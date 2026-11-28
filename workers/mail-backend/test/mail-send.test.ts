@@ -500,7 +500,7 @@ test('frozen inputs: a rerun of release after a restore rewound it builds the sa
     // A send made after the changes freezes the new inputs.
     const { send: later } = await send(mail, from, 'later');
     await h.advance(UNDO);
-    assert.equal((await h.sends.builds()).at(-1)?.version, 2);
+    assert.equal((await h.sends.builds()).at(-1)?.version, 3);
     const text = new TextDecoder().decode(h.objects.get(objectPath((await h.sends.registration(later.id))!.key!)));
     assert.match(text, /^From: "Renamed Owner" </m);
     assert.match(text, /^Reply-To: "Replies" <replies@example\.com>/m);

@@ -2,17 +2,20 @@ import { LIMITS, MailApiError, problem, type LinkUpload, type MailErrorCode, typ
 import { credentialSecret, type S3Credentials } from '../../../packages/link-storage/src/credentials.ts';
 import { linkKek } from '../../../packages/link-storage/src/kek.ts';
 import { deploymentLocations, locationFields, locationFingerprint, refusedZones, type LinkLocationFields } from '../../../packages/link-storage/src/location.ts';
-import { LinkMultipart } from '../../../packages/link-storage/src/multipart.ts';
+import { LINK_PART_TIMEOUT_MS, LinkMultipart } from '../../../packages/link-storage/src/multipart.ts';
 import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { isLinkFileName, isLinkHost, isLinkUploadId, type StoredFileLink } from './link-values.ts';
 
-const DAY = 86_400_000, GIB = 2 ** 30, LEASE = 5 * 60_000;
+const DAY = 86_400_000, GIB = 2 ** 30;
+// A streamed part's network deadline ends one minute before its IO lease can be taken over.
+const LEASE = LINK_PART_TIMEOUT_MS + 60_000;
 export const LINK_UPLOAD_LIFE = 7 * DAY;
 const LIFE = LINK_UPLOAD_LIFE;
 const PART = LIMITS.linkPartBytes;
 export const LINK_UPLOAD_OPS: ReadonlySet<Operation> = new Set(['createLinkUpload', 'getLinkUpload', 'putLinkPart', 'completeLinkUpload', 'deleteLinkUpload']);
 export interface LinkUploadEnv {
   MAIL_FILE_LINKS_ENABLED?: string;
+  MAIL_FILE_LINK_SWEEP_ENABLED?: string;
   LINK_HOST?: string;
   LINK_LOCATIONS?: string;
   LINK_CRED_KEK?: string;
@@ -48,7 +51,7 @@ export function workspaceLinkLimits(env: LinkUploadEnv, ws: string) {
     daily: limit(entry?.dailyBytes, limit(env.LINK_DAILY_BYTES, 20 * GIB)),
   };
 }
-export const linkUploadGate = (env: LinkUploadEnv) => env.MAIL_FILE_LINKS_ENABLED === 'on' && isLinkHost(env.LINK_HOST);
+export const linkUploadGate = (env: LinkUploadEnv) => env.MAIL_FILE_LINKS_ENABLED === 'on' && env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && isLinkHost(env.LINK_HOST);
 const unavailable = () => fail('unavailable', { retryAfterSeconds: 1 });
 
 function workspaceZones(env: LinkUploadEnv): string[] | undefined {

@@ -1,17 +1,17 @@
 import type { S3Credentials } from './credentials.ts';
 import type { LinkLocationFields } from './location.ts';
 import { boundedText, bucketUrl, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
+import { xmlText as tag } from './xml-text.ts';
+
+export const LINK_PART_TIMEOUT_MS = 4 * 60_000;
 
 const identifier = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
 const etag = /^"?[\x21\x23-\x7e]{1,128}"?$/;
-const entities: Record<string, string> = { '&amp;': '&', '&lt;': '<', '&gt;': '>', '&quot;': '"', '&apos;': "'" };
-const decode = (value: string) => value.replace(/&(?:amp|lt|gt|quot|apos);/g, entity => entities[entity]);
 const encode = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 declare const FixedLengthStream: new (length: number) => {
   readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array>;
 };
 const badReply = (): never => { throw new Error('Unexpected link storage response'); };
-const tag = (xml: string, name: string) => new RegExp(`<${name}>([^<>]*)</${name}>`).exec(xml)?.[1];
 const root = (xml: string, name: string) => new RegExp(`^\\s*(?:<\\?xml[^?]*\\?>\\s*)?<${name}(?:\\s+[^>]*)?>([\\s\\S]*)</${name}>\\s*$`).exec(xml)?.[1];
 function length(raw: string | undefined | null): number | undefined {
   if (!raw || !/^(0|[1-9][0-9]*)$/.test(raw)) return undefined;
@@ -36,7 +36,8 @@ export class LinkMultipart {
     body?: string | ReadableStream<Uint8Array>, headers?: Record<string, string>, bucket = false) {
     const url = bucket ? bucketUrl(this.fields) : objectUrl(this.fields, this.key);
     if (params) url.search = new URLSearchParams(params).toString();
-    return s3Request(this.fetcher, this.fields, this.credentials, url, { method, body, headers, timeoutMs: method === 'PUT' || method === 'POST' ? 60_000 : 20_000 });
+    const timeoutMs = method === 'PUT' ? LINK_PART_TIMEOUT_MS : method === 'POST' ? 60_000 : 20_000;
+    return s3Request(this.fetcher, this.fields, this.credentials, url, { method, body, headers, timeoutMs });
   }
 
   private async xml(response: Response, name: string) {
@@ -76,8 +77,8 @@ export class LinkMultipart {
     if (tag(xml, 'IsTruncated') === 'true') return badReply();
     const parts = [];
     for (const [, part] of xml.matchAll(/<Part>([\s\S]*?)<\/Part>/g)) {
-      const number = length(tag(part, 'PartNumber')), size = length(tag(part, 'Size')), entityTag = decode(tag(part, 'ETag') ?? '');
-      if (!number || size === undefined || !etag.test(entityTag)) return badReply();
+      const number = length(tag(part, 'PartNumber')), size = length(tag(part, 'Size')), entityTag = tag(part, 'ETag');
+      if (!number || size === undefined || !entityTag || !etag.test(entityTag)) return badReply();
       parts.push({ number, size, etag: entityTag });
     }
     return parts;
@@ -111,7 +112,7 @@ export class LinkMultipart {
     const xml = await this.xml(await this.call('GET', { uploads: '', prefix: this.key, 'max-uploads': '32' }, undefined, undefined, true), 'ListMultipartUploadsResult');
     const ids = [];
     for (const [, part] of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
-      if (decode(tag(part, 'Key') ?? '') !== this.key) continue;
+      if (tag(part, 'Key') !== this.key) continue;
       const id = tag(part, 'UploadId');
       if (!id || !identifier.test(id)) return badReply();
       ids.push(id);

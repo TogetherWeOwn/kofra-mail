@@ -1007,8 +1007,9 @@ export default {
       }
       if (url.pathname === '/__fixture/backend-cron') {
         const probe = env.SEND_PROBE!;
+        const admissionOff = await req.text() === 'admission-off';
         await handleScheduled({ cron: '* * * * *', scheduledTime: now(env), noRetry() {} }, {
-          ...env, SEND: { send: body => probe.fetch('https://fixture.internal/notice', { method: 'POST', body: JSON.stringify(body) }),
+          ...env, ...(admissionOff && { MAIL_FILE_LINKS_ENABLED: undefined }), SEND: { send: body => probe.fetch('https://fixture.internal/notice', { method: 'POST', body: JSON.stringify(body) }),
             async sendBatch(batch) {
               const response = await probe.fetch('https://fixture.internal/notice', { method: 'POST', body: JSON.stringify([...batch].map(({ body }) => body)) });
               if (!response.ok) throw new Error('Fixture result notice queue unavailable');
@@ -1308,7 +1309,8 @@ export default {
       MAIL_DEV_SESSION: { resolve, members: async (ws) => [...new Map(Object.values(env.ACCOUNTS).filter((p) => p.ws === ws).map((p) => [p.userId, p])).values()]
         .map((p) => ({ id: p.userId, name: p.name, email: p.address, status: p.status ?? 'active' })) },
       LINK_USAGE: fileLinkUsage(env.DIRECTORY),
-      MAIL_FILE_LINKS_ENABLED: env.MAIL_FILE_LINKS_ENABLED, MAIL_RATE_LINK_PARTS: limiter('MAIL_RATE_LINK_PARTS'), LINK_HOST: env.LINK_HOST,
+      MAIL_FILE_LINKS_ENABLED: env.MAIL_FILE_LINKS_ENABLED, MAIL_FILE_LINK_SWEEP_ENABLED: env.MAIL_FILE_LINK_SWEEP_ENABLED, LINK_HOST: env.LINK_HOST,
+      MAIL_RATE_LINK_PARTS: rateCaps.get('MAIL_RATE_LINK_PARTS') === -1 ? undefined : limiter('MAIL_RATE_LINK_PARTS'),
       LINK_CRED_KEK: env.LINK_CRED_KEK, LINK_REFUSED_ZONES: env.LINK_REFUSED_ZONES, LINK_LOCATIONS: env.LINK_LOCATIONS,
       LINK_WRITE_CREDENTIALS: env.LINK_WRITE_CREDENTIALS, LINK_FILE_BYTES: env.LINK_FILE_BYTES,
       LINK_DAILY_BYTES: env.LINK_DAILY_BYTES, LINK_LIVE_BYTES: env.LINK_LIVE_BYTES, LINK_WORKSPACE_LIMITS: env.LINK_WORKSPACE_LIMITS,

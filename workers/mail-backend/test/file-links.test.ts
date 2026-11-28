@@ -165,6 +165,36 @@ test('the dedicated part limiter refuses a part without reaching storage', () =>
   assert.equal(links.stores.workspace.calls.filter(call => call.op === 'UploadPart').length, 0);
 }, uploadOptions));
 
+test('the session and upload routes agree that a missing part limiter disables file links', () => withLinks(async (h, mail) => {
+  await h.sends.rateCap('MAIL_RATE_LINK_PARTS', -1);
+  assert.equal((await mail.getSession()).features.fileLinks, false);
+  await assert.rejects(mail.createLinkUpload({ name: 'no-limiter.bin', size: 1 }, { idempotencyKey: 'link-no-limit' }), { code: 'feature_unavailable' });
+}, uploadOptions));
+
+test('an owning draft carries a transient deleting object without re-waking cleanup', () => withLinks(async (h, mail, from) => {
+  const upload = await realUpload(mail, 'carried-link');
+  let draft = await realDraft(mail, from, upload.id);
+  const attachment = { kind: 'file_link' as const, linkUploadId: upload.id, expiry: 90 };
+  const prior = await h.directoryRows('SELECT wake_rev FROM link_objects WHERE id = ?', upload.id);
+  await h.directoryChange("UPDATE link_objects SET state = 'deleting' WHERE id = ?", upload.id);
+  draft = await mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [attachment] }, { ifMatch: draft.revision });
+  assert.equal(draft.attachments[0].kind, 'file_link');
+  await h.directoryChange("UPDATE link_objects SET state = 'complete' WHERE id = ?", upload.id);
+  draft = await mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [attachment] }, { ifMatch: draft.revision });
+  assert.deepEqual(await h.directoryRows('SELECT wake_rev FROM link_objects WHERE id = ?', upload.id), prior);
+  await h.directoryChange("UPDATE link_objects SET state = 'retiring' WHERE id = ?", upload.id);
+  await assert.rejects(mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [attachment] }, { ifMatch: draft.revision }), { code: 'not_found' });
+}, uploadOptions));
+
+test('cleanup continues after upload admission is disabled', () => withLinks(async (h, mail, _from, links) => {
+  const upload = await realUpload(mail, 'rolled-back-admission');
+  await mail.deleteLinkUpload(upload.id);
+  await h.advance(minute);
+  await h.backendCron(true);
+  assert.equal(links.stores.workspace.objects.size, 0);
+  assert.deepEqual(await h.directoryRows('SELECT size FROM link_live_bytes'), [{ size: 0 }]);
+}, uploadOptions));
+
 test('a registered link must still have a usable registry row after a rewind', () => withLinks(async (h, mail, from, links) => {
   const upload = await realUpload(mail, 'retiring-link');
   const draft = await realDraft(mail, from, upload.id);
@@ -351,6 +381,7 @@ test('the frozen link block is escaped in HTML and release replay builds identic
   assert.equal(/<img>|\p{Bidi_Control}/u.test(parsed.html ?? ''), false);
   await h.restore();
   assert.equal((await mail.getSend(send.id)).state, 'pending');
+  await h.sends.bumpBuilder();
   await h.advance(UNDO);
   assert.equal((await mail.getSend(send.id)).state, 'sending');
   assert.deepEqual(await h.sends.registration(send.id), first);

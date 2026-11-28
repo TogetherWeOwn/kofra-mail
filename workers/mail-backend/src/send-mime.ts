@@ -355,7 +355,8 @@ function planV1<Attachment extends AttachmentHeaders>(input: MimeInput<Attachmen
   const [textHeader, textBody] = textPart(input.text, files.length > 0 || html !== undefined);
   if (html === undefined) pieces.push(textHeader, CRLF, textBody);
   else {
-    const alt = `${boundary}-alt`;
+    if (!boundary.startsWith('=_km_')) throw new SendMimeInvariantError('Invalid linked MIME boundary');
+    const alt = `=_ka_${boundary.slice('=_km_'.length)}`;
     const [htmlHeader, htmlBody] = textPart(html, true, `Content-Type: text/html; charset=UTF-8${CRLF}`);
     pieces.push(`Content-Type: multipart/alternative; boundary="${alt}"${CRLF}${CRLF}--${alt}${CRLF}`,
       textHeader, CRLF, textBody, `--${alt}${CRLF}`, htmlHeader, CRLF, htmlBody, `--${alt}--${CRLF}`);

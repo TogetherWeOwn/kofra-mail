@@ -3,7 +3,7 @@ import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, 
 import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
 import { Directory, type DirectoryDatabase } from './mail-directory.ts';
-import { LINK_UPLOAD_OPS, linkUploadGate, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
+import { LINK_UPLOAD_OPS, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
 import type { LinkDatabase } from '@kofra/link-storage';
 
 export interface LocalPrincipal {
@@ -198,10 +198,11 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const sendEnabled = env.MAIL_SEND_ENABLED === 'on';
     if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && env.MAIL_DRAFT_UPLOADS_ENABLED !== 'on')) fail('not_implemented');
     const linkOp = LINK_UPLOAD_OPS.has(op);
-    if (drive.has(op) || (linkOp && !linkUploadGate(env))) fail('feature_unavailable');
+    if (drive.has(op)) fail('feature_unavailable');
     const linkDb = (env.DIRECTORY.withSession?.('first-primary') ?? env.DIRECTORY) as unknown as LinkDatabase;
-    if (linkOp && !await linkUploadsAvailable(linkDb, env, principal.workspaceId)) fail('feature_unavailable');
-    if (linkOp && typeof env.MAIL_RATE_LINK_PARTS?.limit !== 'function') fail('unavailable');
+    const fileLinksAvailable = (linkOp || op === 'getSession') && !!mailbox && typeof env.MAIL_RATE_LINK_PARTS?.limit === 'function' &&
+      await linkUploadsAvailable(linkDb, env, principal.workspaceId);
+    if (linkOp && !fileLinksAvailable) fail('feature_unavailable');
     const contentOrigin = env.MAIL_CONTENT_ENABLED === 'on' ? separateContentOrigin(env.MAIL_CONTENT_ORIGIN, url, true) : undefined;
     const content = contentOrigin ? env.MAIL_CONTENT : undefined;
     const contentUrl = op === 'getBodyUrl' || op === 'getAttachmentUrl';
@@ -270,8 +271,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
           user: { id: principal.userId, name: principal.name }, mailbox: mailbox ? { id: mailbox.id, primaryAddress: mailbox.primary_address } : undefined,
           workspace: { id: principal.workspaceId, role: principal.role }, csrfToken: principal.csrfToken,
           authTime: new Date(principal.authTime).toISOString(), limits: { ...LIMITS, linkFileBytes: workspaceLinkLimits(env, principal.workspaceId).file },
-          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled,
-            fileLinks: !!mailbox && !!env.MAIL_RATE_LINK_PARTS && await linkUploadsAvailable(linkDb, env, principal.workspaceId) },
+          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, fileLinks: fileLinksAvailable },
           state: (result.body as { state: string }).state,
         };
         result = { body: session };

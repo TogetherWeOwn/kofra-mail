@@ -47,6 +47,17 @@ test('sent MIME matches the forwarded filename golden file and parses with Posta
     attachments.map(({ name, bytes }) => [name, bytes]));
 });
 
+test('a linked HTML alternative uses a boundary not prefixed by its mixed parent', async () => {
+  const { buildSentCopy, LINK_SEND_MIME_VERSION } = await builders();
+  const input = { ...frozen, builderVersion: LINK_SEND_MIME_VERSION, html: '<p>Share</p>', attachments: [file('inline.bin')] };
+  const { bytes } = buildSentCopy(input);
+  const [outer, inner] = [...decoder.decode(bytes).matchAll(/boundary="([^"]+)"/g)].map(([, boundary]) => boundary);
+  assert.ok(outer && inner && !inner.startsWith(outer), 'inner boundary must not start with the enclosing boundary');
+  const parsed = await PostalMime.parse(bytes);
+  assert.equal(parsed.html?.trim(), input.html);
+  assert.equal(parsed.attachments[0]?.filename, 'inline.bin');
+});
+
 test('parts PostalMime treats specially still round-trip as opaque file bytes in the sent copy', async () => {
   const { buildSentCopy, buildSendRequest } = await builders();
   const bytes = encoder.encode('BEGIN:VCALENDAR\r\nEND:VCALENDAR');

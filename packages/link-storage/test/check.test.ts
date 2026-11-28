@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { checkLinkLocation, linkEndpoint, locationFields, refusedZones, S3Credentials, type LinkLocationFields } from '../src/index.ts';
 import { ALL_OPS, fakeS3, MULTIPART_OPS, READ_OPS, type FakeS3Options, type S3Op } from './fake-s3.ts';
+import { LinkMultipart } from '../src/multipart.ts';
 
 // Synthetic values only; no real provider or credential.
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
@@ -37,6 +38,58 @@ test('a private bucket with both keys passes, signed, and leaves nothing behind'
   assert.ok(s3.calls.every(({ op, key }) => op === 'HeadBucket' || op === 'ListObjects' || op === 'ListMultipartUploads' ? key === '' : key.startsWith('riaklo/link-probe-')));
   assert.equal(s3.objects.size, 0);
   assert.equal(s3.uploads.size, 0);
+});
+
+test('a multipart save probe recognizes the XML-encoded apostrophe in its own key', async () => {
+  const s3 = provider();
+  assert.deepEqual(await checkLinkLocation({ ...fields, prefix: "team's/" }, credentials, zones, {
+    fetch: async request => {
+      const response = await s3.fetch(request);
+      const url = new URL(request.url);
+      return url.searchParams.has('uploads') && request.method === 'GET' ?
+        new Response((await response.text()).replaceAll("team's/", 'team&apos;s/'), { status: response.status, headers: response.headers }) : response;
+    },
+  }), { ok: true });
+});
+
+test('multipart completion reuses the same ETag across XML quote spellings', async () => {
+  for (const quote of ['"', '&quot;', '&#34;', '&#x22;']) {
+    let complete = '';
+    const multipart = new LinkMultipart(fields, credentials.write, 'riaklo/object', async request => {
+      if (request.method === 'GET') return new Response(`<ListPartsResult><Part><PartNumber>1</PartNumber><Size>1</Size><ETag>${quote}example${quote}</ETag></Part></ListPartsResult>`);
+      complete = await request.text();
+      return new Response('<CompleteMultipartUploadResult><ETag>"example"</ETag></CompleteMultipartUploadResult>');
+    });
+    await multipart.complete('upload', (await multipart.parts('upload'))!);
+    assert.match(complete, /<ETag>"example"<\/ETag>/);
+  }
+});
+
+test('a streamed part can finish after a simulated minute without exceeding its upload lease', async t => {
+  // Mock only the Workers stream constructor and the clock; the part still pipes
+  // through the real signer and Request body consumed by the provider port.
+  const existing = Object.getOwnPropertyDescriptor(globalThis, 'FixedLengthStream');
+  Object.defineProperty(globalThis, 'FixedLengthStream', { configurable: true, value: class extends TransformStream { constructor() { super(); } } });
+  t.after(() => existing ? Object.defineProperty(globalThis, 'FixedLengthStream', existing) : Reflect.deleteProperty(globalThis, 'FixedLengthStream'));
+  let deadline = 0;
+  const timeout = new AbortController();
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => { deadline = ms; return timeout.signal; });
+  let stream!: ReadableStreamDefaultController<Uint8Array>;
+  const body = new ReadableStream<Uint8Array>({ start(controller) { stream = controller; controller.enqueue(Uint8Array.of(17)); } });
+  const multipart = new LinkMultipart(fields, credentials.write, 'riaklo/slow-part', async request => {
+    const reader = request.body!.getReader();
+    assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
+    // Advance between chunks without a wall-clock sleep in CI.
+    if (deadline <= 61_000) timeout.abort(new Error('streamed part timed out after one minute'));
+    assert.ok(deadline < 300_000, 'the provider deadline must precede the upload lease');
+    stream.enqueue(Uint8Array.of(23));
+    stream.close();
+    request.signal.throwIfAborted();
+    assert.deepEqual((await reader.read()).value, Uint8Array.of(23));
+    assert.equal((await reader.read()).done, true);
+    return new Response(null, { status: 200 });
+  });
+  await multipart.part('upload', 1, body, 2);
 });
 
 test('in a versioned bucket every probe version is deleted, not hidden behind a delete marker', async () => {

@@ -243,7 +243,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       KOFRA_S3_ENDPOINT: 'https://object-store.example.test', KOFRA_S3_ACCESS_KEY_ID: 'fixture', KOFRA_S3_SECRET_ACCESS_KEY: 'fixture',
       ...(realContent && { MAIL_CONTENT_ENABLED: 'on', REAL_CONTENT_ORIGIN: realContent.contentOrigin }),
       ...(fileLinks && { LINK_HOST, LINK_CRED_KEK: LINK_KEK,
-        ...(fileLinks.uploads && { MAIL_FILE_LINKS_ENABLED: 'on', LINK_REFUSED_ZONES: JSON.stringify(['mail.example', 'content.example', LINK_HOST]),
+        ...(fileLinks.uploads && { MAIL_FILE_LINKS_ENABLED: 'on', MAIL_FILE_LINK_SWEEP_ENABLED: 'on', LINK_REFUSED_ZONES: JSON.stringify(['mail.example', 'content.example', LINK_HOST]),
           LINK_LOCATIONS: JSON.stringify({ current: 'links', locations: { links: DEPLOYMENT_LOCATION } }),
           LINK_WRITE_CREDENTIALS: JSON.stringify({ links: LINK_WRITE }) }),
         ...(fileLinks.hourlyFactor && { LINK_HOURLY_FACTOR: String(fileLinks.hourlyFactor) }),
@@ -622,7 +622,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       beginRestore: (principal: 'member' | 'other' = 'member') => controlAction('begin-restore', principal),
       failClaims: (count: number) => controlAction('fail-claims', String(count)),
       failedClaims: () => readControl<number>('failed-claims'),
-      backendCron: () => controlAction('backend-cron'),
+      backendCron: (admissionOff = false) => controlAction('backend-cron', admissionOff ? 'admission-off' : ''),
       sendEvent: (code: string, principal: 'member' | 'other' = 'member') => controlAction('send-event', JSON.stringify({ code, principal })),
       contentRawReads: () => contentRawReads,
       links: linkStores && {

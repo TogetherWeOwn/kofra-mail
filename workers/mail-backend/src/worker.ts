@@ -158,7 +158,7 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
     : undefined;
   // Internal handoffs (M3-8): unexpanded accepted handoffs, pending holder releases and old tombstones.
   const handoffs = reconcileHandoffs(handoffPorts(env), now()).catch(() => console.error({ code: 'handoff_reconcile_failed' }));
-  const links = env.MAIL_FILE_LINKS_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
+  const links = env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
     env, now(), (ws, mb, id) => env.MAILBOX.getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))
     .catch(() => console.error({ code: 'link_sweep_failed' }));
   const alert = mailAlert(env.ALERTS);

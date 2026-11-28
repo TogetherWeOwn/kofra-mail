@@ -864,8 +864,8 @@ export class Mailbox extends DurableObject<Env> {
       'SELECT draft_id, send_id FROM mailbox_link_claims WHERE upload_id = ?', uploadId).toArray()[0];
     if (claim && (claim.draft_id !== draftId || claim.send_id)) return fail('upload_in_use');
     const row = await linkObject(this.linkDatabase(), scope.workspaceId, scope.mailboxId, uploadId);
-    if (!row || row.state !== 'complete' || (row.abandoned && !claim)) return fail('not_found');
-    await this.rescheduleLinkObjects(scope, [uploadId]);
+    if (!row || (row.state !== 'complete' && !(claim && row.state === 'deleting')) || (row.abandoned && !claim)) return fail('not_found');
+    if (!claim) await this.rescheduleLinkObjects(scope, [uploadId]);
     return { name: row.name, size: row.size, link: storedLink(row) };
   }
 
