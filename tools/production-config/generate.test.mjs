@@ -38,7 +38,12 @@ const firstMigrations = [
 ];
 const baselinePath = 'workers/mail-backend/wrangler.do-migrations.json';
 const replace = (role, edit) => (files) => { files[role] = edit(files[role]); };
-const inject = (role, key, value) => replace(role, (text) => text.replace('{', `{${JSON.stringify(key)}:${JSON.stringify(value)},`));
+const inject = (role, key, value) => replace(role, (text) => {
+  const rootBrace = text.indexOf('{');
+  assert.ok(rootBrace >= 0, 'expected the JSONC root object');
+  const afterBrace = rootBrace + 1;
+  return `${text.slice(0, afterBrace)}${JSON.stringify(key)}:${JSON.stringify(value)},${text.slice(afterBrace)}`;
+});
 
 const failures = [
   ['database placeholder as input', { CLOUDFLARE_D1_DATABASE_ID: placeholder }, 'CLOUDFLARE_D1_DATABASE_ID: invalid UUID'],
