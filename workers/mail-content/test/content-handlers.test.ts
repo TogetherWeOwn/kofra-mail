@@ -7,6 +7,8 @@ import { Miniflare } from 'miniflare';
 import { loadContentUrlKeys } from '../src/keys.ts';
 import { mint, type MintClaims, type Purpose } from '../src/tokens.ts';
 import { images } from './proxy-fixtures.ts';
+import { createRuntime, render } from './runtime.ts';
+import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 
 const origin = 'https://content.example';
 const remote = 'https://sender.example/pixel.png?private=canary';
@@ -279,6 +281,52 @@ test('oversized kept markup without CID references falls back to escaped text', 
   assert.ok(!body.includes('large attribute'));
 });
 
+test('a large HTML body is sanitised from the parse in blocks, as from the whole string', async () => {
+  const runtime = await createRuntime();
+  try {
+    // Over the 1 MiB budget, so the parse hands the sanitiser a stream of the part.
+    const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(14_000);
+    // PostalMime ends the part's last line with a line break: the parsed HTML is `large`.
+    for (const raw of [alternative(large.slice(0, -1)), `Content-Type: text/html; charset=utf-8\r\n\r\n${large.slice(0, -1)}`]) {
+      await record(alpha, raw);
+      const res = await get(await bodyUrl());
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), (await render(runtime, { html: large })).html);
+    }
+    // A large plain-text body: the escaped text, and the notice past the page limit.
+    const text = 'Plain <text> & more\n'.repeat(100_000);
+    await record(alpha, `Content-Type: text/plain; charset=utf-8\r\n\r\n${text}`);
+    const page = await get(await bodyUrl());
+    assert.equal(await page.text(), (await render(runtime, { html: text, plain: true })).html);
+    await record(alpha, `Content-Type: text/plain; charset=utf-8\r\n\r\n${text.repeat(5)}`);
+    const notice = await (await get(await bodyUrl())).text();
+    assert.ok(notice.includes('This message cannot be displayed.') && !notice.includes('Plain'));
+  } finally { await runtime.dispose(); }
+});
+
+test('a stored message the viewer refuses is closed with one fixed log line', async () => {
+  const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
+    `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
+  await record(alpha, raw);
+  const before = logs.length;
+  await status(await bodyUrl());
+  assert.deepEqual(logs.slice(before).filter(({ message }) => message.includes('mail_view_refused')).map(({ message }) => message),
+    [JSON.stringify({ code: 'mail_view_refused', reason: 'html_to_text' })]);
+});
+
+test('concurrent viewers of a refused message share one raw read and each get an empty 404', async () => {
+  const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
+    `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
+  const rawKey = await record(alpha, raw);
+  const start = reads.length;
+  const [first, second] = await Promise.all([get(await bodyUrl()), get(await bodyUrl())]);
+  for (const res of [first, second]) {
+    assert.equal(res.status, 404);
+    assert.equal((await res.arrayBuffer()).byteLength, 0);
+  }
+  assert.deepEqual(reads.slice(start), [objectPath('alpha', rawKey)]);
+});
+
 test('one token cannot queue twenty MIME admissions or hold up another mailbox', async () => {
   const key = await record(alpha, alternative('<p>coalesced MIME</p>'));
   const betaKey = await record(beta, alternative('<p>independent MIME</p>'));
@@ -353,7 +401,8 @@ for (const count of [6, 3]) test(`${count} concurrent CIDs all succeed on one ${
     assert.deepEqual(reads.slice(start).filter(read => read === path), [path]);
     const budget = await (await get('/__mime-budget')).json() as { peak: number; inFlight: number };
     assert.equal(budget.inFlight, 0);
-    assert.ok(budget.peak >= Buffer.byteLength(raw) && budget.peak <= 25 * 1024 * 1024);
+    // A load charges its raw message and its text pool, within the isolate's working set.
+    assert.ok(budget.peak >= Buffer.byteLength(raw) && budget.peak <= WORKING_SET_BYTES);
   } finally { objectResponses.delete(objectPath('alpha', rawKey)); store.delete(objectPath('alpha', rawKey)); }
 });
 
@@ -696,7 +745,7 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     // A message the viewer refuses to parse is logged with a fixed code and reason only.
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
-      assert.ok(['text_too_large', 'part_too_large', 'html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
       continue;
     }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);

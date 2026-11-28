@@ -234,6 +234,13 @@ export function isInlineImage(type: string, bytes: Uint8Array): boolean {
   return inlineImageTypes.has(type) && imageTypes.get(type)!(bytes);
 }
 
+// Every inline type is recognised by at most its first 12 bytes.
+const INLINE_SNIFF_BYTES = 12;
+/** isInlineImage for a part decoded as it is read: only its first bytes are decoded. */
+export function isInlineImagePart(type: string, part: { head(bytes: number): Uint8Array }): boolean {
+  return inlineImageTypes.has(type) && imageTypes.get(type)!(part.head(INLINE_SNIFF_BYTES));
+}
+
 class Deadline extends Error {}
 
 const copyList = (list: unknown) => (Array.isArray(list) ? Object.freeze([...list]) : list) as readonly string[];

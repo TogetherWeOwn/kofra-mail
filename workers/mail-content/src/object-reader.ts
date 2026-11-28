@@ -1,8 +1,7 @@
 import { AwsClient } from 'aws4fetch';
-import type { Email } from 'postal-mime';
 import type { VerdictLevel } from '../../../contracts/mail-api/src/wire.ts';
 import { workspaceMailBucket } from '../../mail-backend/src/directory.ts';
-import { viewMime } from '../../mail-backend/src/bounded-mime.ts';
+import { viewMime, WHOLE_TEXT_COST, WORKING_SET_BYTES, type TextResult, type ViewMime, type ViewPart } from '../../mail-backend/src/bounded-mime.ts';
 import { parseObjectKey } from '../../mail-backend/src/object-key.ts';
 import { MAX_RAW_BYTES, readExact, sha256 } from '../../mail-backend/src/bytes.ts';
 import { reserveMime } from './mime-budget.ts';
@@ -74,13 +73,14 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
       return shareMime(`${bucket}/${rawKey}`, sub, requestSignal, async (install, byteWaitMs, flightSignal) => {
         const { stream, size, signal } = await get(rawKey, 'raw', flightSignal);
         try {
-          install((await reserveMime(size, signal, byteWaitMs))());
+          const { textPool, claim } = await admitView(size, signal, byteWaitMs);
+          install(claim());
           const raw = await readExact(stream, size, MAX_RAW_BYTES);
           signal.throwIfAborted();
           if (await sha256(raw) !== parseObjectKey(rawKey)?.digest) throw new Error('mail object digest mismatch');
           signal.throwIfAborted();
           // The parse that indexed the part numbers, in bounded memory.
-          return await viewMime(raw);
+          return await viewMime(raw, { textPool });
         } catch (error) {
           void stream.cancel().catch(() => {});
           throw error;
@@ -98,20 +98,69 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
   };
 }
 
-export type MailMime = Email;
+export type MailMime = ViewMime;
+
+/**
+ * What a viewing parse of a `rawBytes` message may spend on text parts decoded
+ * whole. It is charged with the raw message to the isolate's working set, so
+ * concurrent parses together stay within it: enough to decode every text part
+ * whole (they total at most the raw size), but no more than the working set
+ * leaves beside the raw message. Larger text is read in blocks.
+ */
+export const viewTextPool = (rawBytes: number) => Math.max(0, Math.min(WORKING_SET_BYTES - rawBytes, WHOLE_TEXT_COST * rawBytes));
+
+/** Admits a viewing parse of a `rawBytes` message: its raw message and text pool, from the isolate's working set. */
+export async function admitView(rawBytes: number, signal: AbortSignal, waitMs?: number) {
+  const textPool = viewTextPool(rawBytes);
+  return { textPool, claim: await reserveMime(rawBytes + textPool, signal, waitMs) };
+}
+
+/** The HTML for the sanitiser: the string itself, or, if it holds a large text part, a stream of it. */
+export function htmlInput(html: TextResult): string | ReadableStream<Uint8Array> {
+  if (html.whole !== undefined) return html.whole;
+  const chunks = html.chunks();
+  const encoder = new TextEncoder();
+  return new ReadableStream<Uint8Array>({
+    pull(controller) {
+      for (;;) {
+        const next = chunks.next();
+        if (next.done) { controller.close(); return; }
+        if (next.value) { controller.enqueue(encoder.encode(next.value)); return; }
+      }
+    },
+    cancel() { chunks.return(undefined); },
+  }, { highWaterMark: 0 });
+}
 export const EXTERNAL_PART_BYTES = 256 * 1024;
 const proofBlockBytes = 64 * 1024;
 
 export type AttachmentProof = { key: string; size: number; blocks: readonly string[] };
 
-/** Keep only digests, not the decoded MIME part, for the response transfer. */
-export async function proveAttachment(key: string, bytes: Uint8Array<ArrayBuffer>): Promise<AttachmentProof> {
-  if (await sha256(bytes) !== parseObjectKey(key)?.digest) throw new Error('attachment digest mismatch');
+const hex = (digest: ArrayBuffer) => Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
+
+/**
+ * Keep only digests, not the decoded MIME part, for the response transfer. The
+ * part is decoded from the raw message one 64 KiB block at a time.
+ */
+export async function proveAttachment(key: string, part: ViewPart): Promise<AttachmentProof> {
+  const whole = new crypto.DigestStream('SHA-256');
+  const writer = whole.getWriter();
+  const digest = whole.digest;
+  digest.catch(() => {});
   const blocks: string[] = [];
-  for (let offset = 0; offset < bytes.byteLength; offset += proofBlockBytes) {
-    blocks.push(await sha256(bytes.subarray(offset, offset + proofBlockBytes)));
+  try {
+    for (const block of part.blocks()) {
+      if (block.byteLength !== Math.min(proofBlockBytes, part.size - blocks.length * proofBlockBytes)) throw new Error('attachment block mismatch');
+      await writer.write(block);
+      blocks.push(await sha256(block));
+    }
+  } catch (error) {
+    await writer.abort(error).catch(() => {});
+    throw error;
   }
-  return { key, size: bytes.byteLength, blocks };
+  await writer.close();
+  if (hex(await digest) !== parseObjectKey(key)?.digest) throw new Error('attachment digest mismatch');
+  return { key, size: part.size, blocks };
 }
 
 export function verifiedAttachmentStream(stream: ReadableStream<Uint8Array>, proof: AttachmentProof): ReadableStream<Uint8Array> {
@@ -153,11 +202,3 @@ export function verifiedAttachmentStream(stream: ReadableStream<Uint8Array>, pro
   }, { highWaterMark: 0 });
 }
 
-export function decodedBytes(value: unknown): Uint8Array<ArrayBuffer> {
-  if (value instanceof ArrayBuffer) return new Uint8Array(value);
-  // PostalMime can return a view for calendar parts even in arraybuffer mode.
-  if (value instanceof Uint8Array && value.buffer instanceof ArrayBuffer) {
-    return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-  }
-  throw new Error('invalid decoded part');
-}

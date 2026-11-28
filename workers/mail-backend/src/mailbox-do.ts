@@ -1486,6 +1486,7 @@ export class Mailbox extends DurableObject<Env> {
       (this.env.MAIL_RECOVERY_ENABLED !== 'on' || life.failures >= 5 || (life.restarts ?? 0) >= RESTORE_RESTART_ALERT));
     const sql = this.ctx.storage.sql;
     const skipped = life?.state === 'ready' && (life.restoreSkipped ?? 0) > 0;
+    const refused = life?.state === 'ready' && (life.restoreRefused ?? 0) > 0;
     const conflict = life?.state === 'ready' && !!life.conflict;
     const oldestConfirmation = index ? sql.exec<{ published_at: number }>(`SELECT published_at FROM mailbox_pending_confirmations
       WHERE published_at IS NOT NULL ORDER BY published_at LIMIT 1`).toArray()[0]?.published_at : undefined;
@@ -1505,7 +1506,7 @@ export class Mailbox extends DurableObject<Env> {
     const stalls = new SendStalls(sql);
     const stallAt = life?.state === 'ready' && this.env.MAIL_SEND_ENABLED === 'on' ? Math.min(stalls.next(), stalls.handoffNext()) : Infinity;
     const conditions: Array<[MailboxAlertCode | SendEventCode, boolean]> = [
-      ['backup_stale', !!stale], ['restore_blocked', blocked], ['restore_skipped', skipped], ['backup_conflict', conflict],
+      ['backup_stale', !!stale], ['restore_blocked', blocked], ['restore_skipped', skipped], ['restore_refused', refused], ['backup_conflict', conflict],
       ['holder_confirm_stale', confirmStaleAt <= now], ['holder_source_lost', holderLost], ['send_invariant', breach], ['send_held', held],
       ['send_result_unapplied', unapplied], ['send_result_stuck', stuck], ['send_stalled', stallAt <= now]];
     let next = Math.min(confirmStaleAt > now ? confirmStaleAt : Infinity, stallAt > now ? stallAt : Infinity);
@@ -1528,6 +1529,9 @@ export class Mailbox extends DurableObject<Env> {
       sql.exec('UPDATE mailbox_alerts SET sent_at = ? WHERE code = ?', sentAt, code);
       // A skipped-delivery report is sent once per restore.
       if (code === 'restore_skipped' && index && life?.state === 'ready') index.setLifecycle({ ...life, restoreSkipped: 0 });
+      // So is a report of restored messages the parser refused (read again: the line above may have just written it).
+      const current = index?.lifecycle<Lifecycle>();
+      if (code === 'restore_refused' && index && current?.state === 'ready') index.setLifecycle({ ...current, restoreRefused: 0 });
       next = Math.min(next, sentAt + ALERT_COOLDOWN_MS);
     }
     const pendingPage = 12;

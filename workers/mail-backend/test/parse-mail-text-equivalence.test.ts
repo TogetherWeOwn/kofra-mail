@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import PostalMime, { type Email } from 'postal-mime';
-import { boundedMime, INDEX_OPTIONS, MailParseRefused, sourceBytes, VIEW_PART_BYTES, viewMime, viewTextBudget, type PartSource } from '../src/bounded-mime.ts';
+import { boundedMime, INDEX_OPTIONS, MailParseRefused, safeCut, sourceBytes, viewMime, type PartSource } from '../src/bounded-mime.ts';
 import { MAX_RAW_BYTES, sha256 } from '../src/bytes.ts';
 import { parseMail } from '../src/parse-mail.ts';
 import { corpusMessage, rng, type Rng } from './fixtures/mail-corpus.ts';
@@ -18,7 +18,7 @@ import { installDigestStream } from './fixtures/digest-stream.ts';
 
 installDigestStream();
 const OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 } as const;
-const STREAMED = { textBudget: 0, stream: true };
+const STREAMED = { textPool: 0 };
 const MiB = 1024 ** 2;
 const enc = new TextEncoder();
 const bytesOf = (text: string) => new Uint8Array(enc.encode(text));
@@ -96,8 +96,8 @@ async function assertStreamed(raw: Uint8Array<ArrayBuffer>, label: string, count
 // parseMail with every text part streamed against the reference parseMail.
 async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
   const key = await keyOf(raw);
-  const budget = INDEX_OPTIONS.textBudget;
-  INDEX_OPTIONS.textBudget = 0;
+  const workingSet = INDEX_OPTIONS.workingSet;
+  INDEX_OPTIONS.workingSet = 0;
   try {
     for (const api of [true]) {
       let reference: Awaited<ReturnType<typeof referenceParseMail>> | undefined;
@@ -117,22 +117,30 @@ async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
       }
     }
   } finally {
-    INDEX_OPTIONS.textBudget = budget;
+    INDEX_OPTIONS.workingSet = workingSet;
   }
 }
 
-// The viewing parse returns PostalMime's result, with each part decoded on read.
+// The viewing parse gives PostalMime's result: its text and HTML read through
+// the tokens, and each part's bytes, first bytes and 64 KiB blocks decoded on read.
 async function assertViewed(raw: Uint8Array<ArrayBuffer>, label: string, { stock, stockError }: Stock) {
   let viewed: Awaited<ReturnType<typeof viewMime>> | undefined;
   const viewError = await failure(async () => { viewed = await viewMime(raw); });
+  if (viewError instanceof MailParseRefused) return; // checked by assertStreamed
   assert.equal((viewError as Error | null)?.message, (stockError as Error | null)?.message, `${label}: view parse error`);
   if (!stock || !viewed) return;
-  const withoutContent = (value: Email) => ({ ...value, attachments: value.attachments.map(({ content: _c, ...a }) => a) });
-  assert.deepEqual(withoutContent(viewed), withoutContent(stock), `${label}: view result`);
-  for (const [i, attachment] of viewed.attachments.entries()) {
+  assert.equal(viewed.text.whole ?? join(viewed.text.chunks()), stock.text ?? '', `${label}: viewed text`);
+  assert.equal(viewed.html.whole ?? join(viewed.html.chunks()), stock.html ?? '', `${label}: viewed html`);
+  const rest = (value: Email) => ({ ...value, text: undefined, html: undefined, attachments: value.attachments.map(({ content: _c, ...a }) => a) });
+  assert.deepEqual(rest(viewed.parsed), rest(stock), `${label}: view result`);
+  assert.equal(viewed.parts.length, stock.attachments.length);
+  for (const [i, part] of viewed.parts.entries()) {
     const expected = bytesOfContent(stock.attachments[i].content);
-    if (expected.byteLength > VIEW_PART_BYTES) continue;
-    assert.deepEqual(bytesOfContent(attachment.content), expected, `${label}: viewed attachment ${i + 1}`);
+    assert.equal(part.size, expected.byteLength, `${label}: viewed part ${i + 1} size`);
+    assert.deepEqual(part.head(12), expected.slice(0, 12), `${label}: viewed part ${i + 1} head`);
+    const blocks = [...part.blocks()];
+    assert.ok(blocks.every((block, n) => block.byteLength === Math.min(65_536, expected.byteLength - n * 65_536)), `${label}: part ${i + 1} blocks`);
+    assert.deepEqual(new Uint8Array(Buffer.concat(blocks)), expected, `${label}: viewed part ${i + 1} bytes`);
   }
 }
 
@@ -219,42 +227,119 @@ test('streamed HTML finds remote images and index text across block boundaries',
   assert.ok(counts.htmls >= 10, JSON.stringify(counts));
 });
 
-test('a streamed HTML part that needs htmlToText is refused, and parses as before within the budget', async () => {
-  const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nPlain part.', `Content-Type: text/html\r\n\r\n<p>${'html '.repeat(1000)}</p>`]));
-  await assert.rejects(boundedMime(raw, STREAMED), (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
-  assert.ok(await needsHtmlToText(raw));
-  const counts = tally();
-  await assertAll(raw, 'mixed within the budget', counts);
-  // With the default budget the same message is not refused by parseMail.
+// With the default options: PostalMime's text, HTML and attachment bytes, and
+// the reference parseMail, for a message whose HTML parts get htmlToText.
+async function assertDefault(raw: Uint8Array<ArrayBuffer>, label: string) {
+  const { stock } = await stockParse(raw);
+  const bounded = await boundedMime(raw);
+  assert.equal(join(bounded.text.chunks()), stock!.text ?? '', `${label}: text`);
+  assert.equal(join(bounded.html.chunks()), stock!.html ?? '', `${label}: html`);
+  for (const [i, content] of bounded.contents.entries()) {
+    assert.deepEqual(content instanceof Uint8Array ? content : sourceBytes(content), bytesOfContent(stock!.attachments[i].content), `${label}: part ${i + 1}`);
+  }
   const key = await keyOf(raw);
-  assert.deepEqual(await parseMail(raw, key, true), await referenceParseMail(raw, key, true));
+  for (const api of [false, true]) {
+    const strip = (value: Awaited<ReturnType<typeof parseMail>>) => ({ ...value, attachments: value.attachments.map(({ external, ...row }) => ({ ...row, stored: !!external })) });
+    assert.deepEqual(strip(await parseMail(raw, key, api)), strip(await referenceParseMail(raw, key, api)), `${label}: parseMail (api ${api})`);
+  }
+}
+
+test('an HTML part that needs htmlToText is decoded whole when its cost fits the raw-size pool, whatever came before it', async () => {
+  const mixedHtml = (html: string, plain = 'Plain part.') => mixed('mix', [`Content-Type: text/plain\r\n\r\n${plain}`, `Content-Type: text/html\r\n\r\n${html}`]);
+  const plain = 'a plain line before the html part\r\n'.repeat(Math.floor(900 * 1024 / 35));
+  const newsletter = `<html><body>${'<p>news &amp; more</p>\r\n'.repeat(Math.floor(200 * 1024 / 24))}</body></html>`;
+  for (const [name, raw] of Object.entries({
+    // The review's two 1.12 MiB messages: a plain part takes most of a shared budget first.
+    '900 KiB plain beside 200 KiB html': bytesOf(head + mixedHtml(newsletter, plain)),
+    '900 KiB plain beside a forwarded 200 KiB html-only newsletter': bytesOf(head + mixed('top', [`Content-Type: text/plain\r\n\r\n${plain}`,
+      `Content-Type: message/rfc822\r\n\r\nSubject: newsletter\r\nContent-Type: text/html\r\n\r\n${newsletter}`])),
+    'small html beside plain': bytesOf(head + mixedHtml(`<p>${'html '.repeat(1000)}</p>`)),
+    'html with a body tag and a script': bytesOf(head + mixedHtml(`<html><head><title>t</title></head><body><script>x</script>${'<p>a &amp; b</p>\r\n'.repeat(20_000)}</body></html>`)),
+    'forwarded html beside plain': bytesOf(head + mixed('top', ['Content-Type: text/plain\r\n\r\nSee below.',
+      `Content-Type: message/rfc822\r\n\r\nSubject: inner\r\n${mixedHtml('<p>inner</p>'.repeat(50_000))}`])),
+  })) {
+    assert.ok(await needsHtmlToText(raw), name);
+    await assertDefault(raw, name);
+  }
+  // Over the pool: 3.1 MiB of HTML in a 3.2 MiB message costs 17 x 3.1 MiB > 45 - 3.2 MiB.
+  const large = bytesOf(head + mixedHtml(`<p>${'html '.repeat(650_000)}</p>`));
+  await assert.rejects(boundedMime(large), (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
+  await assert.rejects(parseMail(large, await keyOf(large), true), /html_to_text/);
 });
 
-test('long quoted-printable lines decode in windows to the bytes of the whole', async t => {
-  const counts = tally();
-  for (let seed = 1; seed <= 6; seed++) {
-    const r = rng(1000 + seed);
-    const alphabet = ['=', '=', '=4', '=41', '=4a', '=Zz', '=\r', 'A', '1', 'f', 'x', ' ', '\t', '\r', '\xe9', '\xff', '=\t', '=='];
-    const lines = Array.from({ length: 1 + int(r, 3) }, () => {
-      let line = '';
-      const width = pick(r, [100, 70_000, 140_000, 200_000]);
-      while (line.length < width) line += pick(r, alphabet);
-      return line + pick(r, ['', '=', '=4', ' ']);
-    });
-    const charset = pick(r, ['utf-8', 'iso-8859-1', 'utf-16le', 'x-unknown']);
-    const body = latin1(lines.join(pick(r, ['\r\n', '\n'])));
-    const prefix = latin1(head + mixed('qp', ['Content-Type: text/plain\r\n\r\nBody.', `Content-Type: application/octet-stream; charset=${charset}\r\n` +
-      'Content-Disposition: attachment; filename=q.bin\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nPLACEHOLDER']).split('PLACEHOLDER')[0]);
-    const raw = new Uint8Array(prefix.byteLength + body.byteLength + 8);
-    raw.set(prefix);
-    raw.set(body, prefix.byteLength);
-    raw.set(latin1('\r\n--qp--'), prefix.byteLength + body.byteLength);
-    await assertAll(raw, `qp attachment ${seed}`, counts);
-    // The same lines as a text body.
-    await assertAll(new Uint8Array([...latin1(`${head}Content-Type: text/plain; charset=${charset}\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n`), ...body]),
-      `qp body ${seed}`, counts);
+// PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
+type QP = { chunks: Array<ArrayBuffer | Uint8Array | string>; decodeChunks(str: string): void };
+function qpDecoder(): QP {
+  const root = (new PostalMime() as unknown as { root: { contentType: unknown; setupContentDecoder(encoding: string): void; contentDecoder: QP } }).root;
+  root.contentType = { parsed: { params: {} } };
+  root.setupContentDecoder('quoted-printable');
+  return root.contentDecoder;
+}
+const qpBytes = (decoder: QP) => new Uint8Array(Buffer.concat(decoder.chunks.map(chunk => typeof chunk === 'string' ? Buffer.from(enc.encode(chunk))
+  : Buffer.from(chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk))));
+
+test('quoted-printable windows cut by safeCut decode to the bytes of the whole', () => {
+  // Soft breaks that join an '=' to hex digits ('==\n41', '=4=\n1'), escapes, CR, surrogate pairs.
+  const atoms = ['=', '=', '4', '1', 'a', 'Z', 'x', '\n', '\r', '=\n', '=\r\n', '==\n', '=4=\n', '=41', '\u00e9', '\ud83d\ude00', ' '];
+  const r = rng(77);
+  let cuts = 0;
+  for (let n = 0; n < 4000; n++) {
+    let text = '';
+    const length = 1 + int(r, 40);
+    for (let i = 0; i < length; i++) text += pick(r, atoms);
+    text += '\n';
+    const whole = qpDecoder();
+    whole.decodeChunks(text);
+    const windows = qpDecoder();
+    for (let rest = text, from = 1 + int(r, 4); ;) {
+      const cut = safeCut(rest, from);
+      if (cut < 0) { windows.decodeChunks(rest); break; }
+      cuts++;
+      windows.decodeChunks(rest.slice(0, cut));
+      rest = rest.slice(cut);
+    }
+    assert.deepEqual(qpBytes(windows), qpBytes(whole), JSON.stringify(text));
   }
-  t.diagnostic(JSON.stringify(counts));
+  assert.ok(cuts > 10_000, `${cuts} cuts`);
+});
+
+test('a long quoted-printable line after soft-broken lines decodes as a whole at every 64 KiB cut', async () => {
+  // A soft-broken line ending in '=' or '=4' just before the window size, then
+  // a long line: the break removal joins an escape across the cut point.
+  for (const ending of ['=', '=4=', '==', '=\r']) {
+    for (let width = 65_520; width <= 65_540; width++) {
+      const lines = `${'x'.repeat(width)}${ending}\r\n41${'y'.repeat(150_000)}=\r\n${'z'.repeat(70_000)}`;
+      const raw = latin1(`${head}${mixed('qp', [`Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=q.bin\r\n` +
+        `Content-Transfer-Encoding: quoted-printable\r\n\r\n${lines}`])}`);
+      const { stock } = await stockParse(raw);
+      const expected = bytesOfContent(stock!.attachments[0].content);
+      const [content] = (await boundedMime(raw)).contents;
+      const bytes = content instanceof Uint8Array ? content : sourceBytes(content);
+      assert.equal(bytes.byteLength, expected.byteLength, `${JSON.stringify(ending)} at ${width}: size`);
+      assert.equal(await sha256(bytes), await sha256(expected), `${JSON.stringify(ending)} at ${width}: digest`);
+    }
+  }
+});
+
+test('a calendar block of line breaks before one character is re-encoded in linear time', async () => {
+  // Runs of 200,000 LFs, each followed by one other character inside the same
+  // 256 KiB text block: a backtracking /\n+$/ takes tens of seconds per block.
+  const body = `BEGIN:VCALENDAR\r\n${('\n'.repeat(200_000) + 'x').repeat(3)}\r\nEND:VCALENDAR\r\n`;
+  const raw = bytesOf(head + mixed('cal', ['Content-Type: text/plain\r\n\r\nInvite.', `Content-Type: text/calendar\r\nContent-Disposition: attachment; filename=i.ics\r\n\r\n${body}`]));
+  const started = performance.now();
+  const { contents: [calendar] } = await boundedMime(raw, STREAMED);
+  assert.ok(!(calendar instanceof Uint8Array) && calendar.calendar, 'streamed calendar source');
+  const bytes = sourceBytes(calendar);
+  assert.ok(performance.now() - started < 10_000, `took ${Math.round(performance.now() - started)} ms`);
+  // PostalMime's own rewrite backtracks too, so the expected bytes come from the
+  // same body as an opaque part: its text, CRLF to LF, trailing LFs to one.
+  const { stock } = await stockParse(bytesOf(head + mixed('cal', ['Content-Type: text/plain\r\n\r\nInvite.',
+    `Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=i.bin\r\n\r\n${body}`])));
+  let text = new TextDecoder().decode(bytesOfContent(stock!.attachments[0].content)).replace(/\r?\n/g, '\n');
+  let end = text.length;
+  while (end > 0 && text.charCodeAt(end - 1) === 10) end--;
+  text = `${text.slice(0, end)}\n`;
+  assert.deepEqual(bytes, bytesOf(text));
 });
 
 test('a quoted-printable line with no safe place to cut is refused', async () => {
@@ -292,35 +377,35 @@ test('inline message/rfc822 parts parse in place, nested, encoded and empty', as
   assert.ok(counts.texts >= 5 && counts.calendars >= 3, JSON.stringify(counts));
 });
 
-test('an encoded inline message/rfc822 over 4 MiB is refused', async () => {
-  const inner = `Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(4.2 * MiB / 27))}`;
-  const raw = bytesOf(head + mixed('top', [`Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${b64(bytesOf(inner))}`]));
+test('an encoded inline message/rfc822 parses while the raw message and twice its decoded size fit the working set, and is refused above', async () => {
+  const encoded = (decoded: number) => bytesOf(head + mixed('top', [`Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${
+    b64(bytesOf(`Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(decoded / 27))}`))}`]));
+  // 6 MiB decoded in an 8.2 MiB message: 8.2 + 2 x 6 MiB fits 45 MiB.
+  await assertDefault(encoded(6 * MiB), 'encoded 6 MiB');
+  // 16 MiB decoded in a 21.7 MiB message: 21.7 + 2 x 16 MiB does not.
+  const raw = encoded(16 * MiB);
+  assert.ok(raw.byteLength + 2 * 16 * MiB > 45 * MiB && raw.byteLength < MAX_RAW_BYTES);
   await assert.rejects(boundedMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'rfc822_encoded');
 });
 
-test('the viewing parse refuses text over its budget and decodes no part over its limit', async () => {
-  // 10 MiB of text in a 10 MiB message is over the budget of (45 - 10) / 4 MiB.
-  const raw = bytesOf(`${head}Content-Type: text/plain\r\n\r\n${'a viewed line of text\r\n'.repeat(Math.ceil(10 * MiB / 23))}`);
-  assert.ok(viewTextBudget(raw.byteLength) < 9 * MiB);
+test('the viewing parse reads a large body without refusing it, and refuses only what indexing refuses, with one fixed log line', async () => {
+  // 10 MiB of plain text: read in blocks, never refused.
+  const text = bytesOf(`${head}Content-Type: text/plain\r\n\r\n${'a viewed line of text\r\n'.repeat(Math.ceil(10 * MiB / 23))}`);
+  const mime = await viewMime(text);
+  assert.equal(mime.text.whole, undefined);
+  let size = 0;
+  for (const chunk of mime.text.chunks()) size += chunk.length;
+  assert.equal(size, Math.ceil(10 * MiB / 23) * 22);
+  // An HTML part over 3 MiB that would need htmlToText.
+  const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nPlain part.', `Content-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>`]));
   const logged: unknown[] = [];
   const log = console.error;
   console.error = (...args: unknown[]) => { logged.push(...args); };
   try {
-    await assert.rejects(viewMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'text_too_large');
+    await assert.rejects(viewMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
   } finally { console.error = log; }
-  assert.deepEqual(logged, [JSON.stringify({ code: 'mail_view_refused', reason: 'text_too_large' })]);
+  assert.deepEqual(logged, [JSON.stringify({ code: 'mail_view_refused', reason: 'html_to_text' })]);
   assert.ok(raw.byteLength < MAX_RAW_BYTES);
-  // A part over the limit parses, and is refused when its bytes are read.
-  const big = bytesOf(head + mixed('big', ['Content-Type: text/plain\r\n\r\nBig part.',
-    `Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=big.bin\r\n\r\n${'0123456789abcde\r\n'.repeat(Math.ceil(VIEW_PART_BYTES / 16) + 1)}`]));
-  const mime = await viewMime(big);
-  assert.equal(mime.text, 'Big part.\n');
-  const partLog: unknown[] = [];
-  console.error = (...args: unknown[]) => { partLog.push(...args); };
-  try {
-    assert.throws(() => { void mime.attachments[0].content; }, (error: unknown) => error instanceof MailParseRefused && error.reason === 'part_too_large');
-  } finally { console.error = log; }
-  assert.deepEqual(partLog, [JSON.stringify({ code: 'mail_view_refused', reason: 'part_too_large' })]);
 });
 
 test('streamed text matches the unbounded parse on 80 seeded messages', async t => {

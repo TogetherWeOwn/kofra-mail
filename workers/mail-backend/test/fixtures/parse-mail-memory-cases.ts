@@ -69,18 +69,37 @@ const calendar = (size: number) => `${head}Content-Type: multipart/mixed; bounda
 const inlineForward = (size: number) => `${head}Content-Type: multipart/mixed; boundary=fwd\r\n\r\n--fwd\r\nContent-Type: message/rfc822\r\n\r\n` +
   `${attachmentsMessage(1, 76, 4096, size)}\r\n--fwd--\r\n`;
 
-// A 25 MiB message whose plain text is just under the viewer's text budget
-// ((45 MiB - 25 MiB) / 4) and gets textToHtml for its HTML, beside an
-// alternative part and a base64 attachment that fill the message.
-const textAtViewBudget = (size: number) => {
-  const text = 'A line of plain text near the viewing budget.\r\n'.repeat(Math.floor(((45 * MiB - size) / 4 - 64 * 1024) / 48));
+// A 25 MiB message with a large plain text that gets textToHtml for its HTML,
+// beside an alternative part, or with an HTML part that gets htmlToText for its
+// text, just under the largest that is decoded whole beside a message of this
+// size ((45 MiB - size) / 17), beside a plain part; a base64 attachment fills
+// the message.
+const besideParts = (size: number, first: string) => {
   const head = `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
-    `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/plain\r\n\r\n${text}\r\n` +
-    '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
-    '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--\r\n';
+    `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\n${first}\r\n`;
   const each = Math.floor((size - head.length - 8192) * 76 / 78 / 4) * 3;
   return `${head}--v\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=f.bin\r\n` +
     `Content-Transfer-Encoding: base64\r\n\r\n${base64Lines(filler(each, 9), 76)}\r\n--v--\r\n`;
+};
+const textBesideHtml = (size: number) => besideParts(size, `Content-Type: text/plain\r\n\r\n${'A line of plain text beside an HTML part.\r\n'.repeat(Math.floor(5 * MiB / 42))}\r\n` +
+  '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
+  '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--');
+const htmlBesidePlain = (size: number) => besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
+  `--v\r\nContent-Type: text/html\r\n\r\n${'<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n'.repeat(Math.floor(((45 * MiB - size) / 17 - 64 * 1024) / 66))}`);
+// The review's escape-heavy text: 4 MiB of characters textToHtml escapes to six
+// characters each, beside an alternative part, in a message of about 4 MiB.
+const escapeHeavyText = () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+  `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/plain\r\n\r\n${'<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?\r\n'.repeat(Math.floor(4 * MiB / 50))}\r\n` +
+  '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
+  '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--\r\n--v--\r\n';
+// A base64-encoded inline message/rfc822 (not allowed by RFC 2046) at the
+// largest decoded size that is still parsed: raw + 2 x decoded = 45 MiB.
+const encodedForward = () => {
+  const decoded = Math.floor((45 * MiB - 64 * 1024) / (2 + 4 / 3 * 78 / 76));
+  const inner = attachmentsMessage(1, 76, 0, decoded);
+  return `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: multipart/mixed; boundary=fwd\r\n\r\n--fwd\r\nContent-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n` +
+    `${base64Lines(new TextEncoder().encode(inner), 76)}\r\n--fwd--\r\n`;
 };
 
 // An 8-bit or quoted-printable attachment in lines of `width` bytes made of
@@ -108,5 +127,8 @@ export const CASES: Record<string, (size?: number) => string> = {
   'plain-text-body': (size = MAX_RAW_BYTES) => textBody(size),
   calendar: (size = MAX_RAW_BYTES) => calendar(size),
   'inline-forward': (size = MAX_RAW_BYTES) => inlineForward(size),
-  'text-at-view-budget': (size = MAX_RAW_BYTES) => textAtViewBudget(size),
+  'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
+  'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
+  'escape-heavy-text': () => escapeHeavyText(),
+  'encoded-forward': () => encodedForward(),
 };

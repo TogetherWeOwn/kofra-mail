@@ -43,6 +43,8 @@ export type ReadyLife = {
   reindexAfter: string;
   // Completed deliveries the last restore skipped because their raw object was gone.
   restoreSkipped?: number;
+  // Restored messages the parser refused to reindex in bounded memory (M3-14b).
+  restoreRefused?: number;
   // Background reindex backoff, separate from publication failures.
   reindexFailures?: number; reindexRetryAt?: number;
   // The manifest position a restore rebuilt from; its event is not in the local journal.
