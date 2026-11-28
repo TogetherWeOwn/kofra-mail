@@ -139,3 +139,167 @@ jobs:
           NEEDS_JSON: ${{ toJSON(needs) }}
         run: |
           jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+
+  deploy-gate:
+    needs: ci-ok
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    outputs:
+      current: ${{ steps.tip.outputs.current }}
+      handoff: ${{ steps.tip.outputs.handoff }}
+      deploy: ${{ steps.switch.outputs.deploy }}
+      phase: ${{ steps.phase.outputs.phase }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: switch
+        env:
+          MAIL_DEPLOY: ${{ vars.MAIL_DEPLOY }}
+        run: bash tools/production-config/check-deploy-gate.sh
+      - id: phase
+        if: steps.switch.outputs.deploy == 'true'
+        env:
+          MAIL_S3_PHASE: ${{ vars.MAIL_S3_PHASE }}
+        run: bash tools/production-deploy/check-s3-phase.sh
+      - id: tip
+        if: steps.switch.outputs.deploy == 'true'
+        name: Check main before the concurrency wait
+        run: |
+          if bash tools/sender-allowlist/check-main.sh --classify; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then exit "$status"; fi
+            echo 'handoff=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: [ci-ok, deploy-gate]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.deploy-gate.result == 'success' && needs.deploy-gate.outputs.deploy == 'true' && needs.deploy-gate.outputs.current == 'true' }}
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    outputs:
+      handoff: ${{ steps.tip.outputs.handoff || steps.late-tip.outputs.handoff || steps.apply.outputs.handoff }}
+    concurrency:
+      group: mail-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: tip
+        name: Check main after acquiring the deploy slot
+        timeout-minutes: 2
+        run: bash tools/sender-allowlist/check-main.sh --output
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 4
+        if: steps.tip.outputs.current == 'true'
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
+      - name: Generate production configs without Cloudflare API credentials
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 3
+        env:
+          DEPLOY_PHASE: ${{ needs.deploy-gate.outputs.phase }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          MAIL_RATE_NAMESPACE_IDS: ${{ vars.MAIL_RATE_NAMESPACE_IDS }}
+          LINK_FLOOD_NAMESPACE_ID: ${{ vars.LINK_FLOOD_NAMESPACE_ID }}
+          MAIL_BACKEND_ENABLED: ${{ vars.MAIL_BACKEND_ENABLED }}
+          MAIL_SEND_ENABLED: ${{ vars.MAIL_SEND_ENABLED }}
+          MAIL_DRAFT_UPLOADS_ENABLED: ${{ vars.MAIL_DRAFT_UPLOADS_ENABLED }}
+          MAIL_CONTENT_ENABLED: ${{ vars.MAIL_CONTENT_ENABLED }}
+          MAIL_RECOVERY_ENABLED: ${{ vars.MAIL_RECOVERY_ENABLED }}
+          MAIL_SWEEP_ENABLED: ${{ vars.MAIL_SWEEP_ENABLED }}
+          MAIL_SEND_DAILY_QUOTA: ${{ vars.MAIL_SEND_DAILY_QUOTA }}
+          MAIL_SEND_MONTHLY_CEILING: ${{ vars.MAIL_SEND_MONTHLY_CEILING }}
+          MAIL_SEND_DAILY_RESET_UTC: ${{ vars.MAIL_SEND_DAILY_RESET_UTC }}
+          MAIL_ALERTS_SERVICE: ${{ vars.MAIL_ALERTS_SERVICE }}
+          KOFRA_S3_ENDPOINT: ${{ vars.KOFRA_S3_ENDPOINT }}
+          MAIL_CONTENT_ORIGIN: ${{ vars.MAIL_CONTENT_ORIGIN }}
+          CONTENT_S3_ENDPOINT: ${{ vars.CONTENT_S3_ENDPOINT }}
+          CONTENT_ZONE: ${{ vars.CONTENT_ZONE }}
+          CONTENT_SUITE_DOMAIN: ${{ vars.CONTENT_SUITE_DOMAIN }}
+          CONTENT_STORAGE_DOMAIN: ${{ vars.CONTENT_STORAGE_DOMAIN }}
+          CONTENT_ACCOUNT_DOMAIN: ${{ vars.CONTENT_ACCOUNT_DOMAIN }}
+          CONTENT_WORKERS_DEV_DOMAIN: ${{ vars.CONTENT_WORKERS_DEV_DOMAIN }}
+          LINK_HOST: ${{ vars.LINK_HOST }}
+          LINK_HOSTS: ${{ vars.LINK_HOSTS }}
+          LINK_LOCATIONS: ${{ vars.LINK_LOCATIONS }}
+          LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
+          LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: bash tools/production-deploy/configure.sh
+      - id: build
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 8
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run build
+      - id: late-tip
+        name: Recheck main immediately before provider calls
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 2
+        run: bash tools/sender-allowlist/check-main.sh --output
+      - id: apply
+        name: Migrate the directory, deploy and verify production Workers
+        if: steps.late-tip.outputs.current == 'true'
+        timeout-minutes: 25
+        env:
+          MAIL_DEPLOY: ${{ vars.MAIL_DEPLOY }}
+          DEPLOY_PHASE: ${{ needs.deploy-gate.outputs.phase }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node tools/production-deploy/cli.mjs apply
+      - name: Record the unrouted bootstrap outcome
+        if: steps.apply.outcome == 'success' && needs.deploy-gate.outputs.phase == 'bootstrap'
+        run: |
+          echo 'Unrouted S3 bootstrap completed. Host-mapping and probe checks were skipped; no domains were changed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Roll back only versions installed by this run
+        if: ${{ (failure() || cancelled()) && steps.apply.outcome != '' && steps.apply.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node tools/production-deploy/cli.mjs rollback
+
+  stale-handoff:
+    needs: [deploy-gate, deploy]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.deploy-gate.outputs.handoff == 'true' || needs.deploy.outputs.handoff == 'true') }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Fetch the triggering code anonymously
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init --quiet
+          git -c credential.helper= fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Hand off once to fresh CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND_HANDOFF: ${{ needs.deploy-gate.outputs.handoff || needs.deploy.outputs.handoff }}
+        run: node tools/production-deploy/handoff.mjs

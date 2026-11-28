@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, open, readFile, rm, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WORKER_NAME, isRecord } from './cloudflare.ts';
 import type { Deploy } from './job.ts';
@@ -37,7 +37,8 @@ function deployedVersion(output: string): string {
 }
 
 // Check the base config before the run is allowed to read or change the directory.
-export async function prepareDeploy(configPath: string, env: NodeJS.ProcessEnv, command?: readonly string[]): Promise<Deploy> {
+export async function prepareDeploy(path: string, env: NodeJS.ProcessEnv, command?: readonly string[]): Promise<Deploy> {
+  const configPath = resolve(path);
   const { experimental_readRawConfig } = await import('wrangler');
   const { rawConfig } = experimental_readRawConfig({ config: configPath }, { useRedirectIfAvailable: false });
   if (!isRecord(rawConfig) || rawConfig.name !== WORKER_NAME
@@ -72,7 +73,7 @@ export async function prepareDeploy(configPath: string, env: NodeJS.ProcessEnv, 
         const log = await open(join(scratch, 'deploy.log'), 'wx', 0o600);
         try {
           await new Promise<void>((resolve, reject) => {
-            const child = spawn(wrangler[0], [...wrangler.slice(1), 'deploy', '--config', generated], {
+            const child = spawn(wrangler[0], [...wrangler.slice(1), 'deploy', '--strict', '--config', generated], {
               cwd,
               env: {
                 PATH: env.PATH,

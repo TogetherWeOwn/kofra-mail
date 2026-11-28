@@ -109,7 +109,8 @@ test('lowering comes before deploy; only deployed, still-pending rows can be pro
   assert.equal(fixture.policy(revoked), 'revoked');
   for (const address of [toLower, moved, disabled, unlisted]) assert.equal(fixture.policy(address), 'pending');
   for (const address of [quotedAddress, toLower]) {
-    assert.ok(fixture.calls.some(({ params }) => params.includes(address)));
+    assert.ok(fixture.calls.some(({ sql, params }) => sql.startsWith('WITH') &&
+      (JSON.parse(params[0]) as string[][]).some(row => row[0] === address)));
     assert.ok(fixture.calls.every(({ sql }) => !sql.includes(address)));
   }
 });
@@ -151,7 +152,7 @@ for (const [label, deployments] of deploymentCases) {
   });
 }
 
-test('deploy mode chunks statements at 100 bound parameters and does not mutate D1 on unchanged rerun', async (t) => {
+test('large candidate sets perform one atomic write per phase and no writes on unchanged rerun', async (t) => {
   const fixture = await directoryFixture(t);
   fixture.domain();
   for (let i = 0; i < 120; i++) {
@@ -167,8 +168,8 @@ test('deploy mode chunks statements at 100 bound parameters and does not mutate 
   const first = await runSenderAllowlist(client, deploy);
   assert.equal(first.lowered, 120);
   assert.equal(first.promoted, 120);
-  assert.ok(fixture.events.filter((event) => event === 'lower').length > 1);
-  assert.ok(fixture.events.filter((event) => event === 'promote').length > 1);
+  assert.deepEqual(fixture.events, ['lower', 'deploy', 'verify', 'promote']);
+  assert.deepEqual(fixture.calls.filter(call => call.sql.startsWith('WITH')).map(call => call.params.length), [1, 1]);
   fixture.events.length = 0;
   fixture.calls.length = 0;
   const second = await runSenderAllowlist(client, deploy);
@@ -176,6 +177,33 @@ test('deploy mode chunks statements at 100 bound parameters and does not mutate 
   assert.equal(second.promoted, 0);
   assert.deepEqual(fixture.events, ['deploy', 'verify']);
   assert.equal(fixture.calls.length, 2);
+});
+
+test('a statement failure on the 34th promoted row leaves all senders pending', async t => {
+  const fixture = await directoryFixture(t);
+  fixture.domain();
+  const addresses = Array.from({ length: 34 }, (_, i) => `user-${String(i).padStart(2, '0')}@${exampleDomain}`);
+  addresses.forEach(address => fixture.address(address));
+  fixture.db.exec(`CREATE TRIGGER fail_last BEFORE UPDATE OF send_as_policy ON addresses
+    WHEN new.send_as_policy = 'active' AND new.address_norm = 'user-33@directory-fixture.test'
+    BEGIN SELECT RAISE(ABORT, 'fixture rejects the last promotion'); END;`);
+  await assert.rejects(runSenderAllowlist(new CloudflareMail(credentials, fixture.request), async () => version), /Cloudflare request failed/);
+  assert.equal(addresses.filter(address => fixture.policy(address) === 'active').length, 0);
+});
+
+test('a lost promotion response after commit leaves all active and replay promotes zero', async t => {
+  const fixture = await directoryFixture(t);
+  fixture.domain();
+  const addresses = Array.from({ length: 34 }, (_, i) => `user-${String(i).padStart(2, '0')}@${exampleDomain}`);
+  addresses.forEach(address => fixture.address(address));
+  const deploy = async (listed: string[]) => { assert.deepEqual(listed, addresses); return version; };
+  const client = new CloudflareMail(credentials, fixture.request);
+  fixture.control.losePromotionResponse = true;
+  await assert.rejects(runSenderAllowlist(client, deploy));
+  assert.equal(addresses.filter(address => fixture.policy(address) === 'active').length, 34);
+  fixture.control.losePromotionResponse = false;
+  assert.equal((await runSenderAllowlist(client, deploy)).promoted, 0);
+  assert.equal(fixture.events.filter(event => event === 'promote').length, 1);
 });
 
 test('deploy mode fails closed without the sending worker config', async (t) => {
@@ -190,6 +218,54 @@ test('deploy with the checked-in template fails closed before any D1 request', a
   await assert.rejects(invokeCli(t, fixture.origin, 'deploy', 'template'), { code: 2, stdout: '', stderr: '' });
   assert.deepEqual(fixture.calls, []);
   assert.deepEqual(fixture.events, []);
+});
+
+test('a valid injected config still refuses deployment before D1 when a backend class is missing', async (t) => {
+  const fixture = await directoryFixture(t);
+  fixture.control.backendClasses = ['Mailbox'];
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true), { code: 2, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls, []);
+  assert.deepEqual(fixture.events, []);
+});
+
+test('preview or dispatch namespaces cannot authorize a D1 query', async (t) => {
+  for (const scope of [{ preview: false }, { dispatch_namespace: 'fixture' }]) {
+    const fixture = await directoryFixture(t);
+    fixture.control.backendClasses = ['Mailbox', { class: 'SendQuota', ...scope }];
+    await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true), { code: 2, stdout: '', stderr: '' });
+    assert.deepEqual(fixture.calls, []);
+  }
+});
+
+test('main becoming stale after the namespace check blocks the first directory query', async (t) => {
+  const fixture = await directoryFixture(t);
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true, 'empty', '2'), { code: 3, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls, []);
+});
+
+test('main becoming stale right before upload refuses the deploy', async (t) => {
+  const fixture = await directoryFixture(t);
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true, 'empty', '4'), { code: 4, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls.map(call => call.sql), [SELECT_ADDRESSES, SELECT_DOMAINS]);
+  assert.ok(!fixture.events.includes('verify'));
+});
+
+test('sender deploy shares the production slot, and the workflow checks both the switch and main tip', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /if:.*github\.ref == 'refs\/heads\/main'.*needs\.gate\.outputs\.deploy == 'true'/);
+  const gate = workflow.slice(workflow.indexOf('\n  gate:'), workflow.indexOf('\n  sender-allowlist:'));
+  assert.match(gate, /check-deploy-gate\.sh/);
+  assert.doesNotMatch(gate, /environment:|secrets\./);
+  assert.ok(workflow.lastIndexOf('check-main.sh') > workflow.indexOf('production-config/cli.mjs send'));
+  assert.ok(workflow.lastIndexOf('check-main.sh') < workflow.lastIndexOf('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.match(workflow, /inputs\.mode == 'deploy' && 'mail-production'/);
+  assert.match(workflow, /environment: production/);
+  assert.ok(workflow.indexOf('check-main.sh') < workflow.indexOf('npm ci'));
+  assert.ok(workflow.indexOf('production-deploy/cli.mjs apply') < workflow.indexOf('production-config/cli.mjs send'));
+  assert.ok(workflow.indexOf('production-config/cli.mjs send') < workflow.lastIndexOf('secrets.CLOUDFLARE_API_TOKEN'));
 });
 
 for (const hasSender of [true, false]) {
@@ -238,11 +314,21 @@ test('deployment refuses a stale dispatch even when checked out at its original 
   const stale = { code: 1, stdout: '', stderr: 'Cannot verify this checkout is current main; start a fresh dispatch.\n' };
   await assert.rejects(check(original), stale);
   await assert.rejects(check(current), stale);
+  const output = (sha: string, path: string) => runFile('bash', [guard, '--output'], {
+    cwd: dir, env: { ...env, GITHUB_SHA: sha, GITHUB_OUTPUT: path },
+  });
+  const staleOutput = join(dir, 'stale-output');
+  await output(original, staleOutput);
+  assert.equal(await readFile(staleOutput, 'utf8'), 'handoff=true\n');
+  await assert.rejects(output(current, join(dir, 'wrong-checkout')), { code: 2 });
   await git('checkout', 'main');
   await check(current);
+  const currentOutput = join(dir, 'current-output');
+  await output(current, currentOutput);
+  assert.equal(await readFile(currentOutput, 'utf8'), 'current=true\n');
 });
 
-async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty') {
+async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty', staleAt = '') {
   const dir = await mkdtemp(join(tmpdir(), 'velmora-sender-allowlist-test-'));
   t.after(() => rm(dir, { recursive: true }));
   if (hasConfig) await writeFile(join(dir, 'wrangler.jsonc'), hasConfig === 'template'
@@ -250,7 +336,7 @@ async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig
     : JSON.stringify({ name: 'mail-send', main: 'src/index.ts', d1_databases: [{ binding: 'DIRECTORY',
       database_id: credentials.CLOUDFLARE_D1_DATABASE_ID }] }));
   try {
-    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode], { env: credentials });
+    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode, staleAt], { env: credentials });
   } finally {
     assert.deepEqual(await readdir(dir), hasConfig ? ['wrangler.jsonc'] : []);
   }
