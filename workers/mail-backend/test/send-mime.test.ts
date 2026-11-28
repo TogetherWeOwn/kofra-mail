@@ -47,6 +47,20 @@ test('sent MIME matches the forwarded filename golden file and parses with Posta
     attachments.map(({ name, bytes }) => [name, bytes]));
 });
 
+test('the compose budget accounts for the linked HTML body and link blocks with the real builder', async () => {
+  const { buildSentCopy, LINK_SEND_MIME_VERSION } = await builders();
+  const { linkedBodyHtml, linkTextLines } = await import('../src/file-links.ts');
+  const body = 'a'.repeat(900_000);
+  const links = [{ id: 'synthetic', token: 'AAAAAAAAAAAAAAAAAAAAAA', host: 'files.example.test', name: 'File & notes.bin', size: 20,
+    expiresAt: null, location: { kind: 'deployment' as const, id: 'local' }, key: 'object', fingerprint: '0'.repeat(64) }];
+  const oldBudget = attachmentBudget(LIMITS, body);
+  const linkedBudget = attachmentBudget(LIMITS, body, links.length);
+  const input = { ...frozen, builderVersion: LINK_SEND_MIME_VERSION, text: [body, ...linkTextLines(links)].join('\r\n'), html: linkedBodyHtml(body, links) };
+  assert.throws(() => buildSentCopy({ ...input, attachments: [file('inline.bin', new Uint8Array(oldBudget - 1))] }), { problem: { code: 'message_too_large', limit: LIMITS.outboundMessageBytes } });
+  assert.ok(linkedBudget < oldBudget - 1, 'the compose estimate must reclassify the previously fitting inline file');
+  assert.ok(buildSentCopy({ ...input, attachments: [file('inline.bin', new Uint8Array(linkedBudget))] }).encodedSize <= LIMITS.outboundMessageBytes);
+});
+
 test('a linked HTML alternative uses a boundary not prefixed by its mixed parent', async () => {
   const { buildSentCopy, LINK_SEND_MIME_VERSION } = await builders();
   const input = { ...frozen, builderVersion: LINK_SEND_MIME_VERSION, html: '<p>Share</p>', attachments: [file('inline.bin')] };

@@ -855,7 +855,7 @@ export class Mailbox extends DurableObject<Env> {
     const db = this.linkDatabase(), now = this.mailApiNow();
     await db.batch(ids.map(id => db.prepare(`UPDATE link_objects SET sweep_at = MIN(COALESCE(sweep_at, ?), ?), wake_rev = wake_rev + 1,
       confirm_since = CASE WHEN confirmed = 0 THEN COALESCE(confirm_since, ?) ELSE NULL END
-      WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state = 'complete'`).bind(now, now, now, scope.workspaceId, scope.mailboxId, id)));
+      WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state IN ('complete', 'deleting')`).bind(now, now, now, scope.workspaceId, scope.mailboxId, id)));
   }
 
   private async resolveLinkUpload(scope: Scope, draftId: string, uploadId: string) {

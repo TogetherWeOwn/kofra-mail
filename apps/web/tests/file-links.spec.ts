@@ -16,8 +16,16 @@ test('compose switches a large attachment to a downloadable link', async ({ page
   const bytes = Buffer.alloc(4 * 1024 * 1024, 91);
   const picker = page.getByLabel('Upload attachments');
   await expect(picker).toBeEnabled();
+  let partAttempts = 0;
+  await page.route('**/api/v1/link-uploads/*/parts/1', async route => {
+    if (++partAttempts !== 1) return route.continue();
+    await route.fulfill({ status: 503, contentType: 'application/problem+json', json: {
+      type: 'urn:kofra-mail:problem:unavailable', title: 'unavailable', status: 503, code: 'unavailable', retryAfterSeconds: 0,
+    } });
+  });
   await picker.setInputFiles({ name: 'large.bin', mimeType: 'application/octet-stream', buffer: bytes });
   await expect(page.getByText('large.bin (download link)')).toBeVisible();
+  expect(partAttempts).toBe(2);
   await expect(page.getByText('Files that do not fit are shared as download links.')).toBeVisible();
   await page.getByRole('button', { name: 'Save draft', exact: true }).click();
   await expect(page.getByRole('dialog')).not.toBeVisible();
@@ -27,6 +35,21 @@ test('compose switches a large attachment to a downloadable link', async ({ page
   expect((await page.goto(`${origins.contentOrigin}${path}`))?.status()).toBe(200);
   const [download] = await Promise.all([page.waitForEvent('download'), page.getByRole('link', { name: 'Download' }).click()]);
   expect(createHash('sha256').update(await readFile((await download.path())!)).digest('hex')).toBe(createHash('sha256').update(bytes).digest('hex'));
+});
+
+test('compose keeps a small attachment inline when file links are enabled', async ({ page, origins }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  const picker = page.getByLabel('Upload attachments');
+  await expect(picker).toBeEnabled();
+  await picker.setInputFiles({ name: 'small.txt', mimeType: 'text/plain', buffer: Buffer.from('small file') });
+  await expect(page.getByText('small.txt', { exact: true })).toBeVisible();
+  await expect(page.getByText('Files that do not fit are shared as download links.')).toHaveCount(0);
+  await page.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(page.getByRole('dialog')).not.toBeVisible();
+  const response = await page.request.get(`${origins.appOrigin}/api/v1/drafts`);
+  expect(response.status()).toBe(200);
+  expect((await response.json()).items[0].attachments).toEqual([expect.objectContaining({ kind: 'upload', name: 'small.txt' })]);
 });
 
 test('a recipient downloads a linked file from its page, and hostile names render as text', async ({ page, origins }) => {

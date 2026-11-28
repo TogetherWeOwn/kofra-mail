@@ -49,6 +49,6 @@ export async function runChild(args: string[], options: { timeoutMs: number; env
 // A TAP `# SKIP` or `# TODO` directive; a `#` inside a test name is escaped as `\#`.
 const DIRECTIVE = /(?<!\\)#\s*(?:SKIP|TODO)\b/i;
 // The numbered conformance cases a TAP run reports as passed, without a directive.
-export const passedCases = (output: string) => [...output.matchAll(/^\s+ok \d+ - (\d+a?)\. (.*)$/gm)]
+export const passedCases = (output: string) => [...output.matchAll(/^\s+ok \d+ - (\d+[a-z]?)\. (.*)$/gm)]
   .filter(match => !DIRECTIVE.test(match[2])).map(match => match[1]).sort();
 export const failedTests = (output: string) => [...output.matchAll(/^\s+not ok \d+ - (.+)$/gm)].map(match => match[1]);

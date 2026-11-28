@@ -69,16 +69,26 @@
     try {
       for (const file of selected) {
         const inline = form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message');
-        const remaining = attachmentBudget(limits, form.body) - inline.reduce((n, file) => n + file.size, 0);
+        const inlineBytes = inline.reduce((n, file) => n + file.size, 0);
+        const linkCount = form.attachments.filter(file => file.kind === 'file_link').length;
+        const text = [form.body, ...form.attachments.flatMap(file => file.kind === 'link' ? [`${file.name}: ${file.url}`] : [])].join('\r\n');
+        const remaining = attachmentBudget(limits, text, linkCount) - inlineBytes;
         if (inline.length < limits.attachmentsPerMessage && file.size <= remaining) {
           const upload = await api.createUpload({ name: file.name, type: file.type || 'application/octet-stream', bytes: file }, { idempotencyKey: crypto.randomUUID() });
           form.attachments.push({ kind: 'upload', uploadId: upload.id, name: upload.name, type: upload.type, size: upload.size });
         } else {
-          if (form.attachments.filter(item => item.kind === 'file_link').length >= limits.fileLinksPerMessage) throw new Error('Too many download links on this draft.');
+          if (linkCount >= limits.fileLinksPerMessage) throw new Error('Too many download links on this draft.');
+          // The first link adds an HTML copy of the body. Never convert files
+          // already attached inline; give the sender room to adjust the draft.
+          if (inlineBytes > attachmentBudget(limits, text, linkCount + 1)) {
+            throw new Error('This draft is too large with a download link. Shorten the message or remove an inline attachment and try again.');
+          }
           const upload = await api.createLinkUpload({ name: file.name, size: file.size }, { idempotencyKey: crypto.randomUUID() });
           try {
             for (let i = 0; i < upload.parts; i++) {
-              await api.putLinkPart(upload.id, i + 1, { bytes: file.slice(i * upload.partSize, (i + 1) * upload.partSize) });
+              const part = { bytes: file.slice(i * upload.partSize, (i + 1) * upload.partSize) };
+              try { await api.putLinkPart(upload.id, i + 1, part); }
+              catch { await api.putLinkPart(upload.id, i + 1, part); }
             }
             const complete = await api.completeLinkUpload(upload.id);
             form.attachments.push({ kind: 'file_link', linkUploadId: complete.id, name: complete.name, size: complete.size, expiry: limits.linkExpiryDefaultDays });

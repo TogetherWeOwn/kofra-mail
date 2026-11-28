@@ -164,7 +164,11 @@ async function create(ctx: UploadContext): Promise<{ body: LinkUpload; replayed?
     replayed = row.id !== id;
   }
   if (row.request_fingerprint !== fingerprint) return fail('idempotency_key_reused');
-  if (row.provider_upload || row.state === 'complete') return { body: wire(row, 'uploading'), replayed: true };
+  if (row.abandoned || row.state === 'deleting' || row.state === 'retiring' || row.state === 'deleted') {
+    return { body: wire(row, 'abandoned'), replayed: true };
+  }
+  if (row.state === 'complete') return { body: wire(row, 'complete'), replayed: true };
+  if (row.provider_upload) return { body: wire(row, 'uploading'), replayed: true };
   if (row.state !== 'opening') return fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   const provider = await objectMultipart(db, env, row);
   let remote: string;

@@ -323,7 +323,8 @@ export interface LinkUpload {
   /** Every part is this size except the last, which is the remainder. */
   partSize: number;
   parts: number;
-  state: 'uploading' | 'complete';
+  /** `abandoned` is returned only by a replay of a create whose upload is no longer usable. */
+  state: 'uploading' | 'complete' | 'abandoned';
   /** Released at this time unless a draft refers to it. */
   expiresAt: UTCDate;
 }

@@ -6,7 +6,7 @@
 // mailbox, link). The token itself is never stored outside the send's own
 // frozen record and never logged. Whether a link is live always comes from
 // the mailbox Durable Object (mailbox-links.ts).
-import { isLinkExpiry, LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { isLinkExpiry, LIMITS, mailTextHtml } from '../../../contracts/mail-api/src/limits.ts';
 import type { LinkExpiry } from '../../../contracts/mail-api/src/wire.ts';
 import { newLocationId } from '../../../packages/link-storage/src/store.ts';
 import { isLocationId } from '../../../packages/link-storage/src/location.ts';
@@ -154,7 +154,7 @@ const htmlEscape = (value: string) => value.replaceAll('&', '&amp;').replaceAll(
 
 /** The linked-copy MIME version's HTML alternative, with no raw sender markup. */
 export function linkedBodyHtml(body: string, links: readonly SendLink[]): string {
-  const lines = htmlEscape(body).replace(/\r\n|\r|\n/g, '<br>');
+  const lines = mailTextHtml(body);
   const list = links.map(link => {
     const name = htmlEscape(withoutBidi(link.name));
     const url = htmlEscape(linkUrl(link));

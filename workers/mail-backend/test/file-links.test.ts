@@ -79,6 +79,13 @@ test('link upload create replays the same upload and Complete can be retried', (
   assert.equal((await h.directoryRows('SELECT size FROM link_objects')).length, 1);
 }, { fileLinks: { uploads: true } }));
 
+test('a create replay after abort returns the same id marked abandoned', () => withLinks(async (_h, mail) => {
+  const input = { name: 'aborted.bin', size: 13 }, options = { idempotencyKey: 'link-upload-aborted' };
+  const upload = await mail.createLinkUpload(input, options);
+  await mail.deleteLinkUpload(upload.id);
+  assert.deepEqual(await mail.createLinkUpload(input, options), { ...upload, state: 'abandoned' });
+}, { fileLinks: { uploads: true } }));
+
 test('a completed link upload belongs to one draft lineage until removal or draft deletion', () => withLinks(async (_h, mail, from) => {
   const bytes = new Blob([bytesOf(80)]);
   const upload = await mail.createLinkUpload({ name: 'owned.bin', size: bytes.size }, { idempotencyKey: 'link-upload-claim' });
@@ -184,6 +191,17 @@ test('an owning draft carries a transient deleting object without re-waking clea
   assert.deepEqual(await h.directoryRows('SELECT wake_rev FROM link_objects WHERE id = ?', upload.id), prior);
   await h.directoryChange("UPDATE link_objects SET state = 'retiring' WHERE id = ?", upload.id);
   await assert.rejects(mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [attachment] }, { ifMatch: draft.revision }), { code: 'not_found' });
+}, uploadOptions));
+
+test('dropping a link re-wakes a registry object being claimed by the sweeper', () => withLinks(async (h, mail, from) => {
+  const upload = await realUpload(mail, 'dropped-during-sweep');
+  const draft = await realDraft(mail, from, upload.id);
+  const now = await h.sends.now();
+  const [{ wake_rev: before }] = await h.directoryRows('SELECT wake_rev FROM link_objects WHERE id = ?', upload.id);
+  await h.directoryChange("UPDATE link_objects SET state = 'deleting', sweep_at = ? WHERE id = ?", now + day, upload.id);
+  await mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [] }, { ifMatch: draft.revision });
+  assert.deepEqual(await h.directoryRows('SELECT wake_rev, sweep_at FROM link_objects WHERE id = ?', upload.id),
+    [{ wake_rev: Number(before) + 1, sweep_at: now }]);
 }, uploadOptions));
 
 test('cleanup continues after upload admission is disabled', () => withLinks(async (h, mail, _from, links) => {
