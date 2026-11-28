@@ -10,7 +10,7 @@ import type { RecoveryMailbox } from './fixtures/recovery-worker.ts';
 
 const workspace = 'workspace';
 const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 'missing', 'size', 'legacy', 'collected',
-  'replay-missing', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
+  'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
   'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put'];
 const queue = 'recovery-delivery';
@@ -1144,6 +1144,34 @@ test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts 
   await target.runAlarm();
   await target.runAlarm();
   assert.deepEqual(notices(), expected, 'later alarms repeated the completed restore alert');
+});
+
+test('M3-14b: replay passes a delivery the parser now refuses, and the ready mailbox alerts once', limits, async () => {
+  const mailbox = 'replay-refused';
+  const target = box(mailbox);
+  // An HTML part beside a plain part: PostalMime converts it with htmlToText, which needs it whole.
+  const refused = await ingest(mailbox, 'Refused later', 'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+    '--b\r\nContent-Type: text/plain\r\n\r\nPlain.\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>html</p>\r\n--b--\r\n');
+  assert.equal((await consume(refused)).disposition, 'ack');
+  assert.equal((await delivery(refused)).state, 'done');
+  const readable = await ingestDone(mailbox, 'Replayable');
+  await target.wipe();
+  await target.restoreFromBackup(workspace, mailbox);
+  // With no working set, that part can no longer be decoded whole: the parse refuses the message.
+  assert.equal((await request('/parser-working-set?bytes=0')).status, 200);
+  try {
+    await untilReady(mailbox);
+  } finally {
+    assert.equal((await request('/parser-working-set?bytes=default')).status, 200);
+  }
+  assert.equal(await target.hasReceipt(refused), true, 'the refused delivery gets a receipt so replay goes on');
+  assert.deepEqual((await target.dump()).messages.map(row => row.id), [readable]);
+  await target.runAlarm();
+  const key = boxes.idFromName(nameOf(mailbox)).toString();
+  const notices = () => alerts.filter(alert => alert.key === key && alert.source === 'mail:restore_refused');
+  assert.deepEqual(notices(), [{ source: 'mail:restore_refused', key, title: 'Mailbox restore could not reindex messages within the parser memory bounds' }]);
+  await target.runAlarm();
+  assert.equal(notices().length, 1, 'one alert per restore');
 });
 
 test('delivery replay waits on NoSuchBucket without recording a receipt', limits, async () => {

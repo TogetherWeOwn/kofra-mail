@@ -1,5 +1,6 @@
 import { Mailbox, Sweeper } from '../../src/entry.ts';
 import { storedLifecycle } from '../../src/mailbox-index.ts';
+import { INDEX_OPTIONS, WORKING_SET_BYTES } from '../../src/bounded-mime.ts';
 import { SETTINGS_FLUSH_MS, type Lifecycle } from '../../src/mailbox-recovery.ts';
 import { legacyFixtureObjects, seedLegacyDraft } from './legacy-draft.ts';
 import { Outbox } from '../../src/outbox.ts';
@@ -195,6 +196,11 @@ export default {
       case '/scheduled':
         await handleScheduled({} as ScheduledController, env);
         return new Response(null, { status: 204 });
+      // M3-14b: shrink the index parse's working set, so that a message the
+      // parser accepted at delivery is refused when a restore replays it.
+      case '/parser-working-set':
+        INDEX_OPTIONS.workingSet = url.searchParams.get('bytes') === 'default' ? WORKING_SET_BYTES : Number(url.searchParams.get('bytes'));
+        return new Response(null);
       case '/redrive':
         return Response.json(await env.RECOVERY_ADMIN.redriveDelivery(id));
       default:

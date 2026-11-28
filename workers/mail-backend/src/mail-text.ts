@@ -1,4 +1,4 @@
-import { Parser } from 'htmlparser2';
+import { ChunkedHtmlParser } from './html-chunks.ts';
 
 const INDEX_BODY_BYTES = 64 * 1024;
 // A mail author can omit </head>; skip head-only elements, not the optional container.
@@ -36,7 +36,8 @@ export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterabl
         parser.pause();
       }
     };
-    const parser = new Parser({
+    // Attribute values are not read here.
+    const parser = new ChunkedHtmlParser({
       onopentagname: name => {
         if (OMIT.has(name)) hidden++;
         else if (BREAK.has(name)) append(' ');
@@ -46,7 +47,7 @@ export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterabl
         else if (BREAK.has(name)) append(' ');
       },
       ontext: append,
-    }, { decodeEntities: true });
+    }, () => 'none');
     for (const chunk of html) {
       parser.write(chunk);
       if (capped) break;

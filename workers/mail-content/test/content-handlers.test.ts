@@ -318,8 +318,17 @@ test('concurrent viewers of a refused message share one raw read and each get an
   const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
     `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
   const rawKey = await record(alpha, raw);
+  const path = objectPath('alpha', rawKey);
+  // Hold the storage response so that both requests join the load before it settles.
+  objectResponses.set(path, async () => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const bytes = store.get(path)!;
+    return new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
+  });
   const start = reads.length;
-  const [first, second] = await Promise.all([get(await bodyUrl()), get(await bodyUrl())]);
+  let first: Awaited<ReturnType<typeof get>>, second: Awaited<ReturnType<typeof get>>;
+  try { [first, second] = await Promise.all([get(await bodyUrl()), get(await bodyUrl())]); }
+  finally { objectResponses.delete(path); }
   for (const res of [first, second]) {
     assert.equal(res.status, 404);
     assert.equal((await res.arrayBuffer()).byteLength, 0);

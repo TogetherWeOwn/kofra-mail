@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as next } from 'node:timers/promises';
-import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
+import { MailParseRefused, WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 import { MimeBusy, mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
 import { shareMime } from '../src/mime-flight.ts';
 import type { MailMime } from '../src/object-reader.ts';
@@ -91,6 +91,32 @@ test('a stalled flight continues for live followers when only the leader cancels
     await followers.catch(() => {});
   }
   assert.deepEqual(await followers, [mail.html.template, mail.html.template]);
+  assert.equal(mimeBudgetUsage().inFlight, 0);
+});
+
+test('a follower whose successor load is refused by the parser gets the refusal, not MimeBusy', async () => {
+  const entered = Promise.withResolvers<void>();
+  const origin = Promise.withResolvers<MailMime>();
+  const leader = shareMime('workspace/raw/refused-successor', 'account', new AbortController().signal,
+    async (install: (release: () => void) => void, _: number, signal) => {
+      install((await reserveMime(16, signal))());
+      entered.resolve();
+      return origin.promise;
+    }, () => assert.fail('the failed leader must not prepare a response'), 'cid');
+  const leaderFailed = assert.rejects(leader, /transient read failure/);
+  await entered.promise;
+  let successorLoads = 0;
+  const follower = shareMime('workspace/raw/refused-successor', 'account', new AbortController().signal,
+    async (install: (release: () => void) => void, _: number, signal) => {
+      successorLoads++;
+      install((await reserveMime(16, signal))());
+      throw new MailParseRefused('html_to_text');
+    }, () => assert.fail('a refused parse must not prepare a response'), 'cid');
+  await next();
+  origin.reject(new Error('transient read failure'));
+  await leaderFailed;
+  await assert.rejects(follower, (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
+  assert.equal(successorLoads, 1);
   assert.equal(mimeBudgetUsage().inFlight, 0);
 });
 

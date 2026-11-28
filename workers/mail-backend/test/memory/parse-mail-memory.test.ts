@@ -29,6 +29,9 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   // Review cases: escape-heavy text for textToHtml, an encoded forward at its bound, concurrent viewers.
   'escape-heavy-text': { description: 'a 4 MiB message with 4 MiB of escape-heavy plain text beside an HTML part', replayed: 0, view: views(0) },
   'encoded-forward': { description: 'a base64 inline message/rfc822 at the largest decoded size parsed', replayed: 1, view: views(1) },
+  // HTML read in pieces: a 25 MiB comment, and an image with a 24 MiB data URL.
+  'html-comment': { description: 'a 25 MiB HTML body that is one long comment', replayed: 0, view: views(0) },
+  'html-data-url': { description: 'a 25 MiB HTML body with one image data URL', replayed: 0, view: views(0) },
   'concurrent-2': { description: 'two 12.5 MiB messages viewed at once', view: views(2) },
   'concurrent-3': { description: 'three 8.3 MiB messages viewed at once', view: views(3) },
 };

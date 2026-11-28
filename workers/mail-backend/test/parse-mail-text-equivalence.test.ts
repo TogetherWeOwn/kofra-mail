@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import PostalMime, { type Email } from 'postal-mime';
-import { boundedMime, INDEX_OPTIONS, MailParseRefused, safeCut, sourceBytes, viewMime, type PartSource } from '../src/bounded-mime.ts';
+import { boundedMime, INDEX_OPTIONS, indexOptions, MailParseRefused, safeCut, sourceBytes, viewMime, type PartSource } from '../src/bounded-mime.ts';
 import { MAX_RAW_BYTES, sha256 } from '../src/bytes.ts';
 import { parseMail } from '../src/parse-mail.ts';
 import { corpusMessage, rng, type Rng } from './fixtures/mail-corpus.ts';
@@ -18,7 +18,8 @@ import { installDigestStream } from './fixtures/digest-stream.ts';
 
 installDigestStream();
 const OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 } as const;
-const STREAMED = { textPool: 0 };
+// Every text part streamed: decoding one whole never fits.
+const streamed = (raw: Uint8Array) => ({ ...indexOptions(raw.byteLength), wholeTextCost: Infinity });
 const MiB = 1024 ** 2;
 const enc = new TextEncoder();
 const bytesOf = (text: string) => new Uint8Array(enc.encode(text));
@@ -63,7 +64,7 @@ async function stockParse(raw: Uint8Array<ArrayBuffer>): Promise<Stock> {
 async function assertStreamed(raw: Uint8Array<ArrayBuffer>, label: string, counts: Tally, { stock, stockError }: Stock) {
   counts.messages++;
   let bounded: Awaited<ReturnType<typeof boundedMime>> | undefined;
-  const boundedError = await failure(async () => { bounded = await boundedMime(raw, STREAMED); });
+  const boundedError = await failure(async () => { bounded = await boundedMime(raw, streamed(raw)); });
   if (boundedError instanceof MailParseRefused) {
     counts.refused[boundedError.reason] = (counts.refused[boundedError.reason] ?? 0) + 1;
     assert.equal(boundedError.reason, 'html_to_text', `${label}: refusal`);
@@ -96,15 +97,20 @@ async function assertStreamed(raw: Uint8Array<ArrayBuffer>, label: string, count
 // parseMail with every text part streamed against the reference parseMail.
 async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
   const key = await keyOf(raw);
-  const workingSet = INDEX_OPTIONS.workingSet;
-  INDEX_OPTIONS.workingSet = 0;
+  const cost = INDEX_OPTIONS.wholeTextCost;
+  INDEX_OPTIONS.wholeTextCost = Infinity;
   try {
     for (const api of [true]) {
       let reference: Awaited<ReturnType<typeof referenceParseMail>> | undefined;
       let current: Awaited<ReturnType<typeof parseMail>> | undefined;
       const referenceError = await failure(async () => { reference = await referenceParseMail(raw, key, api); });
       const currentError = await failure(async () => { current = await parseMail(raw, key, api); });
-      if (currentError instanceof MailParseRefused) continue; // checked by assertStreamed
+      // Streamed, only a part that needs htmlToText (which needs it whole) can refuse the parse.
+      if (currentError instanceof MailParseRefused) {
+        assert.equal(currentError.reason, 'html_to_text', `${label}: parseMail refusal`);
+        assert.ok(await needsHtmlToText(raw), `${label}: parseMail refused without htmlToText`);
+        continue;
+      }
       assert.equal((currentError as Error | null)?.message, (referenceError as Error | null)?.message, `${label}: parseMail error (api ${api})`);
       if (!reference || !current) continue;
       const strip = (value: Awaited<ReturnType<typeof parseMail>>) => ({ ...value, attachments: value.attachments.map(({ external, ...row }) => ({ ...row, stored: !!external })) });
@@ -117,7 +123,7 @@ async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
       }
     }
   } finally {
-    INDEX_OPTIONS.workingSet = workingSet;
+    INDEX_OPTIONS.wholeTextCost = cost;
   }
 }
 
@@ -126,7 +132,6 @@ async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
 async function assertViewed(raw: Uint8Array<ArrayBuffer>, label: string, { stock, stockError }: Stock) {
   let viewed: Awaited<ReturnType<typeof viewMime>> | undefined;
   const viewError = await failure(async () => { viewed = await viewMime(raw); });
-  if (viewError instanceof MailParseRefused) return; // checked by assertStreamed
   assert.equal((viewError as Error | null)?.message, (stockError as Error | null)?.message, `${label}: view parse error`);
   if (!stock || !viewed) return;
   assert.equal(viewed.text.whole ?? join(viewed.text.chunks()), stock.text ?? '', `${label}: viewed text`);
@@ -327,7 +332,7 @@ test('a calendar block of line breaks before one character is re-encoded in line
   const body = `BEGIN:VCALENDAR\r\n${('\n'.repeat(200_000) + 'x').repeat(3)}\r\nEND:VCALENDAR\r\n`;
   const raw = bytesOf(head + mixed('cal', ['Content-Type: text/plain\r\n\r\nInvite.', `Content-Type: text/calendar\r\nContent-Disposition: attachment; filename=i.ics\r\n\r\n${body}`]));
   const started = performance.now();
-  const { contents: [calendar] } = await boundedMime(raw, STREAMED);
+  const { contents: [calendar] } = await boundedMime(raw, streamed(raw));
   assert.ok(!(calendar instanceof Uint8Array) && calendar.calendar, 'streamed calendar source');
   const bytes = sourceBytes(calendar);
   assert.ok(performance.now() - started < 10_000, `took ${Math.round(performance.now() - started)} ms`);
@@ -386,6 +391,13 @@ test('an encoded inline message/rfc822 parses while the raw message and twice it
   const raw = encoded(16 * MiB);
   assert.ok(raw.byteLength + 2 * 16 * MiB > 45 * MiB && raw.byteLength < MAX_RAW_BYTES);
   await assert.rejects(boundedMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'rfc822_encoded');
+  // What text parts decoded whole already took counts: 1.5 MiB of plain text
+  // (17 x 1.5 MiB) leaves less than twice a 6 MiB forward.
+  const inner = b64(bytesOf(`Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(6 * MiB / 27))}`));
+  const afterText = bytesOf(head + mixed('top', [`Content-Type: text/plain\r\n\r\n${'plain text before the forward\r\n'.repeat(Math.ceil(1.5 * MiB / 31))}`,
+    `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${inner}`]));
+  assert.ok(afterText.byteLength + 2 * 6 * MiB < 45 * MiB);
+  await assert.rejects(boundedMime(afterText), (error: unknown) => error instanceof MailParseRefused && error.reason === 'rfc822_encoded');
 });
 
 test('the viewing parse reads a large body without refusing it, and refuses only what indexing refuses, with one fixed log line', async () => {

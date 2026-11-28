@@ -1,4 +1,4 @@
-import { Parser } from 'htmlparser2';
+import { ChunkedHtmlParser } from './html-chunks.ts';
 import PostalMime, { addressParser, type Address, type Email } from 'postal-mime';
 import { boundedMime, MailParseRefused, MIME_OPTIONS, sourceBlocks, type PartSource, type TextResult } from './bounded-mime.ts';
 import { sha256 } from './bytes.ts';
@@ -198,13 +198,14 @@ function remoteSrcset(value: string): boolean {
 
 function hasRemoteImages(html: Iterable<string>): boolean {
   let remote = false;
-  const parser = new Parser({
+  // Only the start of a src value (after leading whitespace) and a whole srcset are read.
+  const parser = new ChunkedHtmlParser({
     onopentag(name, attrs) {
       if (name !== 'img' && name !== 'source') return;
       remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) || remoteSrcset(attrs.srcset ?? '');
       if (remote) parser.pause();
     },
-  }, { decodeEntities: true });
+  }, name => name === 'src' ? 'start' : name === 'srcset' ? 'all' : 'none');
   for (const chunk of html) {
     parser.write(chunk);
     if (remote) return true;

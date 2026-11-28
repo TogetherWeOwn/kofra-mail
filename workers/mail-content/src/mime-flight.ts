@@ -259,8 +259,10 @@ export async function shareMime<T>(key: string, sub: string, signal: AbortSignal
   // Use the same admission gate. Multiple recovering followers join the
   // same successor when it is open, not one replacement per requester.
   try { return await useFlight(key, sub, signal, load, prepare, purpose, keepAlive); }
-  catch {
+  catch (error) {
     signal.throwIfAborted();
+    // A refused parse answers like the first attempt would have (an empty 404).
+    if (error instanceof MailParseRefused) throw error;
     throw new MimeBusy();
   }
 }

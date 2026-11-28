@@ -130,5 +130,11 @@ export const CASES: Record<string, (size?: number) => string> = {
   'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
   'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
   'escape-heavy-text': () => escapeHeavyText(),
+  // An HTML-only body that is one 20 MiB comment, then text and a remote image.
+  'html-comment': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: text/html\r\n\r\n<p>before</p><!--${'a comment line that the reader skips\r\n'.repeat(Math.floor((MAX_RAW_BYTES - 4096) / 38))}--><p>after</p><img src="https://example.test/i.png">\r\n`,
+  // An HTML-only body that is one image with a 24 MiB data URL, then text.
+  'html-data-url': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: text/html\r\n\r\n<p>before</p><img src="data:image/png;base64,${base64Lines(filler(Math.floor((MAX_RAW_BYTES - 4096) * 3 / 4 * 76 / 78), 5), 76)}"><p>after</p>\r\n`,
   'encoded-forward': () => encodedForward(),
 };

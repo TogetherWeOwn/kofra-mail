@@ -83,8 +83,9 @@ type TextNode = { body: PartBody; spec: TextSpec; html: boolean; ordinal: number
 type Context = {
   parts: Map<ArrayBuffer, PartSource>;
   nonce: string; texts: TextNode[];
-  // Bytes left for text parts decoded whole; the raw message's size.
-  pool: number; rawBytes: number;
+  // Bytes left of the parse's pool for text parts decoded whole and encoded
+  // forwards; what a text part decoded whole costs per decoded byte.
+  pool: number; wholeTextCost: number;
   // Text and calendar parts counted in parse order, and those to decode whole
   // whatever the pool (their cost is reserved before the parse).
   ordinal: number; whole: ReadonlySet<number>;
@@ -479,7 +480,7 @@ class MeasuringDecoder {
       const ordinal = context.ordinal++;
       // An HTML part whose text PostalMime also converts with htmlToText (see processNodeTree).
       if (context.whole.has(ordinal)) return sourceBytes({ body, size: this.size }).buffer;
-      const cost = WHOLE_TEXT_COST * this.size;
+      const cost = this.size && context.wholeTextCost * this.size;
       if (cost <= context.pool) {
         context.pool -= cost;
         return sourceBytes({ body, size: this.size }).buffer;
@@ -594,8 +595,8 @@ stock.parse = async function (this: PostalInternals, buf: unknown): Promise<Emai
     // An encoded message/rfc822 body (not allowed by RFC 2046) is decoded into
     // one buffer, held while the nested parse runs over it (measured: about
     // twice its size at the peak, beside the raw message).
-    if (context.rawBytes + 2 * body.size > WORKING_SET_BYTES) throw new MailParseRefused('rfc822_encoded');
-    context.pool = Math.max(0, context.pool - 2 * body.size);
+    if (2 * body.size > context.pool) throw new MailParseRefused('rfc822_encoded');
+    context.pool -= 2 * body.size;
     const content = sourceBytes({ body, size: body.size });
     parser = new BoundedParser(context, content, this.options, this.rfc822NestingDepth);
     parsed = await parser.parse(content.buffer);
@@ -652,13 +653,16 @@ export function decodedAttachment(content: unknown): Uint8Array<ArrayBuffer> {
   throw new Error('Invalid decoded attachment');
 }
 
-// `textPool`: the bytes text parts decoded whole may cost (WHOLE_TEXT_COST per
-// decoded byte), in parse order; the others become tokens, which every reader
-// reads in blocks.
-export type BoundedOptions = { textPool: number };
-// The index path's working set (tests lower it to stream every text part).
-export const INDEX_OPTIONS = { workingSet: WORKING_SET_BYTES };
-export const indexOptions = (rawBytes: number): BoundedOptions => ({ textPool: Math.max(0, INDEX_OPTIONS.workingSet - rawBytes) });
+// `textPool`: what the parse may hold beside its raw message, in parse order:
+// text parts decoded whole (`wholeTextCost`, by default WHOLE_TEXT_COST, per
+// decoded byte; the others become tokens, which every reader reads in blocks)
+// and encoded forwards (twice their decoded size).
+export type BoundedOptions = { textPool: number; wholeTextCost?: number };
+// The index path's working set and whole-text cost (tests raise the cost to
+// stream every text part, or lower the working set).
+export const INDEX_OPTIONS = { workingSet: WORKING_SET_BYTES, wholeTextCost: WHOLE_TEXT_COST };
+export const indexOptions = (rawBytes: number): BoundedOptions =>
+  ({ textPool: Math.max(0, INDEX_OPTIONS.workingSet - rawBytes), wholeTextCost: INDEX_OPTIONS.wholeTextCost });
 
 // PostalMime's parse of `raw`, with each attachment's content as its bytes
 // or, for a measured part, as the source to decode it from when it is stored.
@@ -670,22 +674,22 @@ export async function boundedMime(raw: Uint8Array<ArrayBuffer>, options = indexO
   // least one part; the rounds are capped.
   for (let round = 0; ; round++) {
     try {
-      return await boundedParse(raw, options.textPool - reserved, whole);
+      return await boundedParse(raw, options.textPool - reserved, options.wholeTextCost ?? WHOLE_TEXT_COST, whole);
     } catch (error) {
       if (!(error instanceof WholeTextNeeded)) throw error;
       for (const { ordinal, body } of error.nodes) {
         if (whole.has(ordinal)) continue;
         whole.add(ordinal);
-        reserved += WHOLE_TEXT_COST * body.size;
+        reserved += (options.wholeTextCost ?? WHOLE_TEXT_COST) * body.size;
       }
       if (reserved > options.textPool || round === 16) throw new MailParseRefused('html_to_text');
     }
   }
 }
 
-async function boundedParse(raw: Uint8Array<ArrayBuffer>, pool: number, whole: ReadonlySet<number>): Promise<BoundedMime> {
+async function boundedParse(raw: Uint8Array<ArrayBuffer>, pool: number, wholeTextCost: number, whole: ReadonlySet<number>): Promise<BoundedMime> {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('');
-  const context: Context = { parts: new Map(), nonce, texts: [], pool, rawBytes: raw.byteLength, ordinal: 0, whole };
+  const context: Context = { parts: new Map(), nonce, texts: [], pool, wholeTextCost, ordinal: 0, whole };
   const parser = new BoundedParser(context, raw);
   // A whole-buffer view is parsed in place; PostalMime copies any other view.
   const input = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw.buffer : raw;
