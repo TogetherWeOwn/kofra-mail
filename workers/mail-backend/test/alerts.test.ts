@@ -44,7 +44,7 @@ const RECEIVER_CODES = new Set([
 const NOT_YET_RECEIVED = new Set<string>();
 
 test('every mail alert code is accepted by the alerts receiver', () => {
-  assert.ok(MAIL_ALERT_CODES.includes('restore_refused'));
+  for (const code of ['restore_refused', 'view_refused']) assert.ok(MAIL_ALERT_CODES.includes(code), code);
   const missing = MAIL_ALERT_CODES.filter(code => !RECEIVER_CODES.has(code));
   assert.deepEqual(missing.sort(), [...NOT_YET_RECEIVED].sort(), 'codes the receiver refuses');
   for (const code of NOT_YET_RECEIVED) assert.ok(!RECEIVER_CODES.has(code), `${code} is received now: remove it from NOT_YET_RECEIVED`);

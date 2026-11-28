@@ -49,6 +49,8 @@ export function mailAlert(binding?: AlertBinding) {
     } else {
       const key = 'key' in event ? event.key
         : event.deliveryId ? (event.occurrence ? `${event.deliveryId}:${event.occurrence}` : event.deliveryId) : 'invalid-delivery';
+      // A view refusal is reported once per message and reason; sent again after a lost acknowledgement, it counts once.
+      if (event.code === 'view_refused') headers['idempotency-key'] = key;
       body = { source, key, title: TITLE[event.code] };
     }
     const response = await binding.fetch('https://alerts.internal/v1/alert', {
