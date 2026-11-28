@@ -47,7 +47,7 @@ export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterabl
         else if (BREAK.has(name)) append(' ');
       },
       ontext: append,
-    }, () => 'none');
+    }, () => 'none', INDEX_BODY_BYTES);
     for (const chunk of html) {
       parser.write(chunk);
       if (capped) break;

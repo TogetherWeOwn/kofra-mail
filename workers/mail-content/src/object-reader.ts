@@ -1,7 +1,7 @@
 import { AwsClient } from 'aws4fetch';
 import type { VerdictLevel } from '../../../contracts/mail-api/src/wire.ts';
 import { workspaceMailBucket } from '../../mail-backend/src/directory.ts';
-import { viewMime, WHOLE_TEXT_COST, WORKING_SET_BYTES, type TextResult, type ViewMime, type ViewPart } from '../../mail-backend/src/bounded-mime.ts';
+import { MIME_OPTIONS, viewMime, WHOLE_TEXT_COST, WORKING_SET_BYTES, type TextResult, type ViewMime, type ViewPart } from '../../mail-backend/src/bounded-mime.ts';
 import { parseObjectKey } from '../../mail-backend/src/object-key.ts';
 import { MAX_RAW_BYTES, readExact, sha256 } from '../../mail-backend/src/bytes.ts';
 import { reserveMime } from './mime-budget.ts';
@@ -102,12 +102,15 @@ export type MailMime = ViewMime;
 
 /**
  * What a viewing parse of a `rawBytes` message may spend on text parts decoded
- * whole. It is charged with the raw message to the isolate's working set, so
- * concurrent parses together stay within it: enough to decode every text part
- * whole (they total at most the raw size), but no more than the working set
- * leaves beside the raw message. Larger text is read in blocks.
+ * whole (including those htmlToText needs) and on encoded inline forwards. It
+ * is charged with the raw message to the isolate's working set, so concurrent
+ * parses together stay within it: enough for everything the index path's pool
+ * allows, since text parts total at most the raw size and the encoded forwards
+ * of each nesting level too (each costing twice its decoded size), but no more
+ * than the working set leaves beside the raw message. Larger text is read in blocks.
  */
-export const viewTextPool = (rawBytes: number) => Math.max(0, Math.min(WORKING_SET_BYTES - rawBytes, WHOLE_TEXT_COST * rawBytes));
+export const viewTextPool = (rawBytes: number) => Math.max(0,
+  Math.min(WORKING_SET_BYTES - rawBytes, (WHOLE_TEXT_COST + 2 * MIME_OPTIONS.maxRfc822NestingDepth) * rawBytes));
 
 /** Admits a viewing parse of a `rawBytes` message: its raw message and text pool, from the isolate's working set. */
 export async function admitView(rawBytes: number, signal: AbortSignal, waitMs?: number) {

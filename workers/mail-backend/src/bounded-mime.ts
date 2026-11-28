@@ -31,6 +31,7 @@ type PostalNode = {
   state: string; contentDecoder: PostalDecoder | false; contentTransferEncoding?: { encoding?: string };
   contentType: { multipart?: string | false; parsed?: { value?: string | false; params?: Record<string, string | undefined> } };
   contentDisposition?: { parsed?: { value?: string | false } };
+  parentNode?: PostalNode;
   getTextContent(): string;
 };
 type PostalInternals = {
@@ -50,10 +51,10 @@ export class MailParseRefused extends Error {
 }
 
 class BoundedParseFallback extends Error {}
-// Streamed HTML parts that PostalMime converts with htmlToText.
+// The HTML parts PostalMime converts with htmlToText, when one of them was streamed.
 class WholeTextNeeded extends Error {
-  readonly nodes: Array<{ ordinal: number; body: PartBody }>;
-  constructor(nodes: Array<{ ordinal: number; body: PartBody }>) { super('Whole text needed'); this.nodes = nodes; }
+  readonly nodes: HtmlText[];
+  constructor(nodes: HtmlText[]) { super('Whole text needed'); this.nodes = nodes; }
 }
 
 const MiB = 1024 * 1024;
@@ -80,6 +81,8 @@ export type TextSpec = { charset?: string; flowed: boolean; delSp: boolean };
 export type PartSource = { body: PartBody; size: number; calendar?: TextSpec };
 
 type TextNode = { body: PartBody; spec: TextSpec; html: boolean; ordinal: number };
+// An inline HTML part of any parser of the parse, decoded whole or not (a token).
+type HtmlText = { ordinal: number; size: number; node: PostalNode; token: boolean };
 type Context = {
   parts: Map<ArrayBuffer, PartSource>;
   nonce: string; texts: TextNode[];
@@ -89,6 +92,7 @@ type Context = {
   // Text and calendar parts counted in parse order, and those to decode whole
   // whatever the pool (their cost is reserved before the parse).
   ordinal: number; whole: ReadonlySet<number>;
+  html: HtmlText[];
 };
 
 const utf8 = new TextEncoder();
@@ -478,6 +482,9 @@ class MeasuringDecoder {
     const { context } = parser;
     if (this.kind === 'text' || this.kind === 'calendar') {
       const ordinal = context.ordinal++;
+      const html = this.kind === 'text' && node.contentType.parsed?.value === 'text/html';
+      const record = { ordinal, size: this.size, node, token: false };
+      if (html) context.html.push(record);
       // An HTML part whose text PostalMime also converts with htmlToText (see processNodeTree).
       if (context.whole.has(ordinal)) return sourceBytes({ body, size: this.size }).buffer;
       const cost = this.size && context.wholeTextCost * this.size;
@@ -488,7 +495,8 @@ class MeasuringDecoder {
       const params = node.contentType.parsed?.params ?? {};
       const spec = { charset: params.charset, flowed: /^flowed$/i.test(params.format ?? ''), delSp: /^yes$/i.test(params.delsp ?? '') };
       const empty = textOf({ body, spec }).next().done;
-      const token = empty ? '' : tokenFor(context, { body, spec, html: node.contentType.parsed?.value === 'text/html', ordinal });
+      const token = empty ? '' : tokenFor(context, { body, spec, html, ordinal });
+      record.token = token !== '';
       node.getTextContent = () => token;
       return new ArrayBuffer(0);
     }
@@ -520,11 +528,13 @@ class BoundedParser extends PostalMime {
   readonly context: Context;
   readonly raw: Uint8Array<ArrayBuffer>;
   private range: { start: number; end: number } | null = null;
+  private readonly depth: number;
   constructor(context: Context, raw: Uint8Array<ArrayBuffer>, options: PostalMimeOptions = MIME_OPTIONS, depth = 0) {
     // PostalMime takes the rfc822 nesting depth as its second argument.
     super(...[options, depth] as unknown as [PostalMimeOptions]);
     this.context = context;
     this.raw = raw;
+    this.depth = depth;
   }
 
   // Parses lines [start, end) of the outer parser's buffer, as PostalMime parses a copy of them.
@@ -559,20 +569,23 @@ class BoundedParser extends PostalMime {
   async processNodeTree(): Promise<void> {
     await stock.processNodeTree.call(this);
     // An entry without plain text gets htmlToText of its HTML when the message
-    // has plain text elsewhere. That needs the whole HTML string at once: the
-    // parse is repeated with those parts decoded whole.
+    // has plain text elsewhere. That needs the whole HTML string at once. The
+    // outermost parser's textMap holds the entries of every nested parser, so
+    // it alone decides: if any such HTML part is a token, the parse is repeated
+    // once with every such part decoded whole, its cost reserved first.
+    if (this.depth) return;
     const self = this as unknown as PostalInternals;
     if (!self.textContent || !('plain' in self.textContent)) return;
-    const { context } = this;
-    const pattern = new RegExp(`\uE000${context.nonce}:(\\d+)\uE001`, 'g');
-    const whole: TextNode[] = [];
-    for (const entry of self.textMap?.values() ?? []) {
-      if (entry.plain) continue;
-      for (const { type, value } of entry.html ?? []) {
-        if (type === 'text' && typeof value === 'string') for (const match of value.matchAll(pattern)) whole.push(context.texts[Number(match[1])]);
+    const needed = this.context.html.filter(({ node }) => {
+      // The walk's selector: the nearest multipart/alternative ancestor, or the part.
+      let selector = node;
+      for (let parent = node.parentNode; parent; parent = parent.parentNode) {
+        if (parent.contentType.multipart === 'alternative') { selector = parent; break; }
       }
-    }
-    if (whole.length) throw new WholeTextNeeded(whole);
+      const entry = self.textMap?.get(selector);
+      return entry !== undefined && !entry.plain;
+    });
+    if (needed.some(({ token }) => token)) throw new WholeTextNeeded(needed);
   }
 }
 
@@ -667,29 +680,27 @@ export const indexOptions = (rawBytes: number): BoundedOptions =>
 // PostalMime's parse of `raw`, with each attachment's content as its bytes
 // or, for a measured part, as the source to decode it from when it is stored.
 export async function boundedMime(raw: Uint8Array<ArrayBuffer>, options = indexOptions(raw.byteLength)): Promise<BoundedMime> {
-  const whole = new Set<number>();
-  let reserved = 0;
-  // A part found to need htmlToText is decoded whole in the next parse, its
-  // cost reserved first so that no other part can take it. Each round adds at
-  // least one part; the rounds are capped.
-  for (let round = 0; ; round++) {
+  const cost = options.wholeTextCost ?? WHOLE_TEXT_COST;
+  try {
+    return await boundedParse(raw, options.textPool, cost, new Set());
+  } catch (error) {
+    if (!(error instanceof WholeTextNeeded)) throw error;
+    // The first parse found every HTML part that needs htmlToText. The second
+    // decodes them all whole, their cost reserved before any other part's, and
+    // is the last: the same parts are found again, so it cannot need more.
+    const reserved = error.nodes.reduce((total, { size }) => total + cost * size, 0);
+    if (reserved > options.textPool) throw new MailParseRefused('html_to_text');
     try {
-      return await boundedParse(raw, options.textPool - reserved, options.wholeTextCost ?? WHOLE_TEXT_COST, whole);
-    } catch (error) {
-      if (!(error instanceof WholeTextNeeded)) throw error;
-      for (const { ordinal, body } of error.nodes) {
-        if (whole.has(ordinal)) continue;
-        whole.add(ordinal);
-        reserved += (options.wholeTextCost ?? WHOLE_TEXT_COST) * body.size;
-      }
-      if (reserved > options.textPool || round === 16) throw new MailParseRefused('html_to_text');
+      return await boundedParse(raw, options.textPool - reserved, cost, new Set(error.nodes.map(({ ordinal }) => ordinal)));
+    } catch (again) {
+      throw again instanceof WholeTextNeeded ? new MailParseRefused('html_to_text') : again;
     }
   }
 }
 
 async function boundedParse(raw: Uint8Array<ArrayBuffer>, pool: number, wholeTextCost: number, whole: ReadonlySet<number>): Promise<BoundedMime> {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('');
-  const context: Context = { parts: new Map(), nonce, texts: [], pool, wholeTextCost, ordinal: 0, whole };
+  const context: Context = { parts: new Map(), nonce, texts: [], pool, wholeTextCost, ordinal: 0, whole, html: [] };
   const parser = new BoundedParser(context, raw);
   // A whole-buffer view is parsed in place; PostalMime copies any other view.
   const input = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw.buffer : raw;

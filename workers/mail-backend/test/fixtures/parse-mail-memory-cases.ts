@@ -113,6 +113,16 @@ function longLines(size: number, cte: string, unit = 'x', width = 1_000_000): st
     `Content-Disposition: attachment; filename=o.bin\r\nContent-Transfer-Encoding: ${cte}\r\n\r\n${body}\r\n--o--\r\n`;
 }
 
+// An HTML-only body of about 25 MiB: `open`, `unit` repeated, then `close`; or,
+// base64-encoded on one line, of about 18 MiB decoded.
+function htmlFilled(open: string, unit: string, close: string, base64 = false): string {
+  const room = base64 ? Math.floor((MAX_RAW_BYTES - 4096) * 3 / 4) : MAX_RAW_BYTES - 4096;
+  const html = open + unit.repeat(Math.floor((room - open.length - close.length) / unit.length)) + close;
+  return `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n` +
+    (base64 ? `Content-Transfer-Encoding: base64\r\n\r\n${Buffer.from(html).toString('base64')}\r\n` : `\r\n${html}\r\n`);
+}
+const imageData = '<p>before</p><img src="https://example.test/i.png"><p>after</p>';
+
 // `size` scales a case down for equivalence tests; the memory cases use the default.
 export const CASES: Record<string, (size?: number) => string> = {
   'one-attachment': (size = MAX_RAW_BYTES) => attachmentsMessage(1, 76, 0, size),
@@ -137,4 +147,15 @@ export const CASES: Record<string, (size?: number) => string> = {
   'html-data-url': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
     `Content-Type: text/html\r\n\r\n<p>before</p><img src="data:image/png;base64,${base64Lines(filler(Math.floor((MAX_RAW_BYTES - 4096) * 3 / 4 * 76 / 78), 5), 76)}"><p>after</p>\r\n`,
   'encoded-forward': () => encodedForward(),
+  // HTML sections a reader in pieces does not read, or reads only the start of.
+  'html-doctype': () => htmlFilled('<p>before</p><!DOCTYPE html ', 'a declaration line\r\n', `>${imageData}`),
+  'html-cdata': () => htmlFilled('<p>before</p><![CDATA[', 'a CDATA line\r\n', `]]>${imageData}`),
+  'html-svg-cdata': () => htmlFilled('<p>before</p><svg><![CDATA[', 'a CDATA line read as text\r\n', `]]></svg>${imageData}`),
+  'html-tag-whitespace': () => htmlFilled('<p>before</p><img', ' ', ' src="https://example.test/i.png"><p>after</p>'),
+  'html-numeric-reference': () => htmlFilled('<p>before &#', '0', `65;</p>${imageData}`),
+  'html-img-srcset': () => htmlFilled('<p>before</p><img srcset="data:image/png;base64,', 'AAAA', ' 1x, https://example.test/i.png 2x"><p>after</p>'),
+  'html-div-srcset': () => htmlFilled('<p>before</p><div srcset="data:image/png;base64,', 'AAAA', `">${imageData}`),
+  'html-tag-name': () => htmlFilled('<p>before</p><x', 'y', `>${imageData}`, true),
+  'html-attribute-name': () => htmlFilled('<p>before</p><img a', 'b', ` src="https://example.test/i.png"><p>after</p>`, true),
+  'html-declaration-name': () => htmlFilled('<p>before</p><!DOCTYPE', 'x', `>${imageData}`, true),
 };

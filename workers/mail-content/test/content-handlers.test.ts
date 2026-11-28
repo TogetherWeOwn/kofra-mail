@@ -8,7 +8,8 @@ import { loadContentUrlKeys } from '../src/keys.ts';
 import { mint, type MintClaims, type Purpose } from '../src/tokens.ts';
 import { images } from './proxy-fixtures.ts';
 import { createRuntime, render } from './runtime.ts';
-import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
+import { boundedMime, viewMime, WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
+import { htmlInput, viewTextPool } from '../src/object-reader.ts';
 
 const origin = 'https://content.example';
 const remote = 'https://sender.example/pixel.png?private=canary';
@@ -284,14 +285,22 @@ test('oversized kept markup without CID references falls back to escaped text', 
 test('a large HTML body is sanitised from the parse in blocks, as from the whole string', async () => {
   const runtime = await createRuntime();
   try {
-    // Over the 1 MiB budget, so the parse hands the sanitiser a stream of the part.
-    const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(14_000);
+    // About 3.2 MiB of HTML: decoded whole it would cost more than the viewer's
+    // pool leaves (17 x 3.2 MiB > 45 MiB - 3.2 MiB), so the parse hands the
+    // sanitiser a stream of the part; its output stays under maxBodyHtmlBytes.
+    const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(34_000);
+    const whole = (await render(runtime, { html: large })).html;
+    assert.ok(Buffer.byteLength(whole) < 8 * 1024 * 1024);
     // PostalMime ends the part's last line with a line break: the parsed HTML is `large`.
     for (const raw of [alternative(large.slice(0, -1)), `Content-Type: text/html; charset=utf-8\r\n\r\n${large.slice(0, -1)}`]) {
+      const bytes = new Uint8Array(encode.encode(raw));
+      const mime = await viewMime(bytes, { textPool: viewTextPool(bytes.byteLength) });
+      assert.equal(mime.html.whole, undefined, 'the HTML is a token');
+      assert.ok(htmlInput(mime.html) instanceof ReadableStream, 'the sanitiser gets a stream');
       await record(alpha, raw);
       const res = await get(await bodyUrl());
       assert.equal(res.status, 200);
-      assert.equal(await res.text(), (await render(runtime, { html: large })).html);
+      assert.equal(await res.text(), whole);
     }
     // A large plain-text body: the escaped text, and the notice past the page limit.
     const text = 'Plain <text> & more\n'.repeat(100_000);
@@ -302,6 +311,59 @@ test('a large HTML body is sanitised from the parse in blocks, as from the whole
     const notice = await (await get(await bodyUrl())).text();
     assert.ok(notice.includes('This message cannot be displayed.') && !notice.includes('Plain'));
   } finally { await runtime.dispose(); }
+});
+
+// Quoted-printable of ASCII text: '=' escaped, lines over 75 characters soft-broken.
+function qp(text: string): string {
+  return text.split('\r\n').map(line => {
+    const escaped = line.replaceAll('=', '=3D');
+    const out: string[] = [];
+    for (let at = 0; at < escaped.length;) {
+      let end = Math.min(escaped.length, at + 75);
+      // No escape is cut by a soft break.
+      if (end < escaped.length) end = escaped.lastIndexOf('=', end - 1) > end - 3 ? escaped.lastIndexOf('=', end - 1) : end;
+      out.push(escaped.slice(at, end));
+      at = end;
+    }
+    return out.join('=\r\n');
+  }).join('\r\n');
+}
+// A quoted-printable inline forward of `message`.
+const qpForward = (message: string) => `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${qp(message)}`;
+const mixedParts = (boundary: string, parts: string[]) => `Content-Type: multipart/mixed; boundary=${boundary}\r\n\r\n` +
+  parts.map(part => `--${boundary}\r\n${part}\r\n`).join('') + `--${boundary}--\r\n`;
+
+test('the viewer accepts every message the index accepts, with quoted-printable forwards of HTML at each nesting depth', async () => {
+  const htmlMessage = (bytes: number, marker: string) => `Subject: inner\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>${marker}</p>` +
+    '<p class="news">A forwarded paragraph &amp; more.</p>\r\n'.repeat(Math.floor(bytes / 54));
+  // `depth` nested quoted-printable forwards around an HTML-only message, beside a plain part (so htmlToText is needed).
+  const nested = (bytes: number, depth: number, marker: string, plain = 'See below.') => {
+    let message = htmlMessage(bytes, marker);
+    for (let level = depth; level > 1; level--) message = `Subject: level ${level}\r\nMIME-Version: 1.0\r\n${mixedParts(`l${level}`, [qpForward(message)])}`;
+    return mixedParts('top', [`Content-Type: text/plain\r\n\r\n${plain}`, qpForward(message)]);
+  };
+  const cases: Array<[string, string]> = [
+    // The review's 821,870-byte message: outer text beside a quoted-printable HTML forward.
+    ['outer text and a QP HTML forward', nested(410_000, 1, 'marker-sol', 'An outer text line.\r\n'.repeat(18_518))],
+  ];
+  for (const size of [256 * 1024, 1024 * 1024, 2 * 1024 * 1024]) {
+    for (const depth of [1, 2, 3]) cases.push([`${size} bytes at depth ${depth}`, nested(size * 0.95, depth, `marker-${size}-${depth}`)]);
+  }
+  let accepted = 0;
+  for (const [name, raw] of cases) {
+    const bytes = encode.encode(raw);
+    const indexed = await boundedMime(new Uint8Array(bytes)).then(() => true, () => false);
+    await record(alpha, raw);
+    const res = await get(await bodyUrl());
+    const body = await res.text();
+    if (indexed) {
+      accepted++;
+      assert.equal(res.status, 200, `${name} (${bytes.byteLength} bytes): view`);
+      assert.ok(body.includes(`marker-${name.startsWith('outer') ? 'sol' : name.replace(' bytes at depth ', '-')}`), name);
+    } else assert.equal(res.status, 404, `${name}: refused as indexing refuses it`);
+  }
+  assert.ok(accepted >= 8, `${accepted} accepted`);
+  assert.ok(Math.abs(encode.encode(cases[0][1]).byteLength - 821_870) < 4096, `${encode.encode(cases[0][1]).byteLength}`);
 });
 
 test('a stored message the viewer refuses is closed with one fixed log line', async () => {

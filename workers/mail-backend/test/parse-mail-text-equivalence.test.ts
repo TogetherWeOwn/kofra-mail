@@ -272,6 +272,82 @@ test('an HTML part that needs htmlToText is decoded whole when its cost fits the
   await assert.rejects(parseMail(large, await keyOf(large), true), /html_to_text/);
 });
 
+// Outermost parses (PostalMime.prototype.parse at nesting depth 0) while `run` runs.
+async function topParses<T>(run: () => Promise<T>): Promise<{ parses: number; result?: T; error?: unknown }> {
+  const proto = PostalMime.prototype as unknown as { parse(this: { rfc822NestingDepth: number }, buf: unknown): Promise<Email> };
+  const original = proto.parse;
+  let parses = 0;
+  proto.parse = function (buf) { if (!this.rfc822NestingDepth) parses++; return original.call(this, buf); };
+  try { const result = await run(); return { parses, result }; } catch (error) { return { parses, error }; } finally { proto.parse = original; }
+}
+// Parts of exactly `size` decoded bytes (one line each, so no line break is dropped).
+const fill = (size: number, unit: string) => unit.repeat(Math.floor(size / unit.length)) + 'x'.repeat(size % unit.length);
+const plainPart = (size: number) => `Content-Type: text/plain\r\n\r\n${fill(size, 'a plain line beside the html parts. ')}`;
+const htmlPart = (size: number, n: number) => `Content-Type: text/html\r\n\r\n<p>${n}</p>${fill(size - `<p>${n}</p>`.length, '<p>news &amp; more</p>')}`;
+// An attachment of `lines` quoted-printable lines of 1,000,000 bytes dense with escapes.
+const qpDense = (lines: number) => `Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=q.bin\r\n` +
+  `Content-Transfer-Encoding: quoted-printable\r\n\r\n${Array.from({ length: lines }, () => '=41x'.repeat(250_000)).join('\r\n')}`;
+// The HTML part size s at which the pool left beside the message is `ratio` HTML parts decoded whole.
+function htmlSizeFor(build: (s: number) => string, ratio: number): number {
+  let s = 50_000;
+  for (let i = 0; i < 30; i++) s = Math.floor((INDEX_OPTIONS.workingSet - bytesOf(build(s)).byteLength) / (INDEX_OPTIONS.wholeTextCost * ratio));
+  return s;
+}
+// The review's 18.8 MB message: a plain part, then 16 HTML parts and a
+// quoted-printable attachment dense with escapes. With the pool left after the
+// plain part 15.5 HTML parts, a retry that reserved only the parts found as
+// tokens found one more each parse.
+// `twin` is the same message with one line of the attachment.
+const plainBesideHtml = (lines: number) => {
+  const build = (s: number, count = lines) => head + mixed('big', [plainPart(Math.floor(0.7 * s)), ...Array.from({ length: 16 }, (_, n) => htmlPart(s, n)), qpDense(count)]);
+  const s = htmlSizeFor(build, 16.2);
+  return { raw: bytesOf(build(s)), twin: bytesOf(build(s, 1)) };
+};
+// Its 20.6 MB message: 18 HTML parts beside a plain part and the same attachment, 17.5 of them fitting the pool.
+const htmlBesidePlain = (lines: number) => {
+  const build = (s: number) => head + mixed('big', ['Content-Type: text/plain\r\n\r\nA plain part.', ...Array.from({ length: 18 }, (_, n) => htmlPart(s, n)), qpDense(lines)]);
+  return bytesOf(build(htmlSizeFor(build, 17.5)));
+};
+
+test('the HTML parts that need htmlToText are found in one parse, and the second parse is the last', async () => {
+  // A plain part decoded whole leaves the pool too small for the HTML part
+  // beside it, so the first parse makes it a token: the second decodes it
+  // whole, its cost reserved, and streams the plain part instead.
+  const retry = bytesOf(head + mixed('mix', [plainPart(1.9 * MiB), htmlPart(0.7 * MiB, 0)]));
+  assert.ok(await needsHtmlToText(retry));
+  assert.equal((await topParses(() => boundedMime(retry))).parses, 2);
+  await assertDefault(retry, 'first retry');
+  // The review's 3,023,767-byte message: plain parts that fill the pool, then
+  // 17 inline forwards, each a plain part beside an HTML part. Every nested
+  // HTML part is reserved after the first parse, not one forward per parse.
+  const forward = (n: number) => `Content-Type: message/rfc822\r\n\r\nSubject: forward ${n}\r\nMIME-Version: 1.0\r\n` +
+    mixed(`f${n}`, ['Content-Type: text/plain\r\n\r\nForwarded.', htmlPart(20_500, n)]);
+  const forwards = bytesOf(head + mixed('top', [...Array.from({ length: 140 }, () => plainPart(19_000)), ...Array.from({ length: 17 }, (_, n) => forward(n))]));
+  assert.ok(Math.abs(forwards.byteLength - 3_023_767) < 8192, `${forwards.byteLength} bytes`);
+  const nested = await topParses(() => boundedMime(forwards));
+  assert.equal(nested.error, undefined);
+  assert.equal(nested.parses, 2);
+  await assertDefault(forwards, '17 forwards');
+  // The 18.8 MB message is accepted in two parses, and the 20.6 MB one refused
+  // after one, its HTML parts costing more than the pool.
+  const { raw: accepted, twin } = plainBesideHtml(17);
+  assert.ok(accepted.byteLength > 18.6e6 && accepted.byteLength < 19e6, `${accepted.byteLength} bytes`);
+  const big = await topParses(() => boundedMime(accepted));
+  assert.equal(big.error, undefined);
+  assert.equal(big.parses, 2);
+  // PostalMime takes over 20 s on the attachment; the text is the same beside one line of it.
+  const { stock } = await stockParse(twin);
+  assert.equal(join(big.result!.text.chunks()), stock!.text);
+  assert.equal(join(big.result!.html.chunks()), stock!.html);
+  assert.equal(big.result!.contents.length, stock!.attachments.length);
+  const refused = htmlBesidePlain(19);
+  assert.ok(refused.byteLength > 20.4e6 && refused.byteLength < 20.8e6, `${refused.byteLength} bytes`);
+  const over = await topParses(() => boundedMime(refused));
+  assert.ok(over.error instanceof MailParseRefused && over.error.reason === 'html_to_text');
+  assert.equal(over.parses, 1);
+  await assertDefault(plainBesideHtml(1).raw, 'the 18.8 MB message, one attachment line');
+});
+
 // PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
 type QP = { chunks: Array<ArrayBuffer | Uint8Array | string>; decodeChunks(str: string): void };
 function qpDecoder(): QP {

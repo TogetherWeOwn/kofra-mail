@@ -32,6 +32,17 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   // HTML read in pieces: a 25 MiB comment, and an image with a 24 MiB data URL.
   'html-comment': { description: 'a 25 MiB HTML body that is one long comment', replayed: 0, view: views(0) },
   'html-data-url': { description: 'a 25 MiB HTML body with one image data URL', replayed: 0, view: views(0) },
+  // Review cases: what the HTML readers on the index path still held whole.
+  'html-doctype': { description: 'a 25 MiB HTML body that is one long DOCTYPE', replayed: 0 },
+  'html-cdata': { description: 'a 25 MiB HTML body that is one CDATA section', replayed: 0 },
+  'html-svg-cdata': { description: 'a 25 MiB HTML body that is one CDATA section in SVG, read as text', replayed: 0 },
+  'html-tag-whitespace': { description: 'a 25 MiB HTML body with 24 MiB of whitespace inside a tag', replayed: 0 },
+  'html-numeric-reference': { description: 'a 25 MiB HTML body that is one numeric character reference', replayed: 0 },
+  'html-img-srcset': { description: 'a 25 MiB HTML body with one image srcset data URL', replayed: 0 },
+  'html-div-srcset': { description: 'a 25 MiB HTML body with a srcset data URL on a div', replayed: 0 },
+  'html-tag-name': { description: 'an 18 MiB single-line base64 HTML body that is one tag name', replayed: 0 },
+  'html-attribute-name': { description: 'an 18 MiB single-line base64 HTML body that is one attribute name', replayed: 0 },
+  'html-declaration-name': { description: 'an 18 MiB single-line base64 HTML body that is one declaration', replayed: 0 },
   'concurrent-2': { description: 'two 12.5 MiB messages viewed at once', view: views(2) },
   'concurrent-3': { description: 'three 8.3 MiB messages viewed at once', view: views(3) },
 };

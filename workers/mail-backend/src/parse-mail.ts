@@ -1,4 +1,4 @@
-import { ChunkedHtmlParser } from './html-chunks.ts';
+import { ChunkedHtmlParser, type AttributeUse, type ValueReader } from './html-chunks.ts';
 import PostalMime, { addressParser, type Address, type Email } from 'postal-mime';
 import { boundedMime, MailParseRefused, MIME_OPTIONS, sourceBlocks, type PartSource, type TextResult } from './bounded-mime.ts';
 import { sha256 } from './bytes.ts';
@@ -174,7 +174,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
 const remoteImageUrl = /^(?:https?:)?\/\//i;
 const space = /[\t\n\f\r ]/;
 
-function remoteSrcset(value: string): boolean {
+export function remoteSrcset(value: string): boolean {
   // A srcset URL is one non-whitespace token; interior commas (e.g. in a
   // data URL) belong to that URL. After it, commas separate descriptors.
   let i = 0;
@@ -196,16 +196,63 @@ function remoteSrcset(value: string): boolean {
   return false;
 }
 
+// HTML whitespace (the `space` class), by UTF-16 code unit.
+const isSpace = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
+// The longest start remoteImageUrl can match ('https://').
+const URL_START = 8;
+
+// remoteSrcset over a value read in pieces, holding of each URL only its
+// first URL_START characters and its last. value() is '//' when remoteSrcset
+// of the whole value is true, else '' (remoteSrcset gives the same of either).
+export function srcsetReader(): ValueReader {
+  let state: 'between' | 'url' | 'descriptors' = 'between';
+  let start = '';
+  let last = 0;
+  let parentheses = 0;
+  let remote = false;
+  return {
+    add(piece) {
+      for (let i = 0; i < piece.length && !remote; i++) {
+        const c = piece.charCodeAt(i);
+        if (state === 'between') {
+          if (c === 0x2c || isSpace(c)) continue;
+          state = 'url';
+          start = piece[i];
+          last = c;
+        } else if (state === 'url') {
+          if (!isSpace(c)) {
+            if (start.length < URL_START) start += piece[i];
+            last = c;
+          } else if (remoteImageUrl.test(start)) remote = true;
+          else if (last === 0x2c) state = 'between';
+          else { state = 'descriptors'; parentheses = 0; }
+        } else if (c === 0x28) parentheses++;
+        else if (c === 0x29 && parentheses) parentheses--;
+        else if (c === 0x2c && !parentheses) state = 'between';
+      }
+    },
+    value() {
+      if (state === 'url' && remoteImageUrl.test(start)) remote = true;
+      return remote ? '//' : '';
+    },
+  };
+}
+
+// What hasRemoteImages reads of each attribute.
+export const imageAttributes = (name: string, tag: string): AttributeUse =>
+  name === 'src' && tag === 'img' ? 'start' : name === 'srcset' && (tag === 'img' || tag === 'source') ? srcsetReader() : 'none';
+
 function hasRemoteImages(html: Iterable<string>): boolean {
   let remote = false;
-  // Only the start of a src value (after leading whitespace) and a whole srcset are read.
+  // Only the start of an img's src value (after leading whitespace) and what
+  // remoteSrcset finds in an img's or source's srcset are read.
   const parser = new ChunkedHtmlParser({
     onopentag(name, attrs) {
       if (name !== 'img' && name !== 'source') return;
       remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) || remoteSrcset(attrs.srcset ?? '');
       if (remote) parser.pause();
     },
-  }, name => name === 'src' ? 'start' : name === 'srcset' ? 'all' : 'none');
+  }, imageAttributes);
   for (const chunk of html) {
     parser.write(chunk);
     if (remote) return true;

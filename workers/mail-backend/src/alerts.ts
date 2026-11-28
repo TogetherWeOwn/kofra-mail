@@ -1,6 +1,6 @@
 import { sha256 } from './bytes.ts';
 import type { AlertEvent } from './deliver.ts';
-import { sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
+import { SEND_EVENT_CODES, sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
 
 export type AlertBinding = Pick<Fetcher, 'fetch'>;
 export type MailboxAlertCode = 'backup_stale' | 'restore_blocked' | 'restore_skipped' | 'backup_conflict' |
@@ -27,6 +27,9 @@ const TITLE: Record<Event['code'], string> = {
   delete_failed: 'A file link object could not be deleted for 24 hours',
   restore_refused: 'Mailbox restore could not reindex messages within the parser memory bounds',
 };
+
+// Every code mailAlert sends, as the source `mail:<code>`.
+export const MAIL_ALERT_CODES: readonly string[] = [...Object.keys(TITLE), ...SEND_EVENT_CODES, 'send_dlq'];
 
 export function mailAlert(binding?: AlertBinding) {
   return async (event: Event | SendAlert | GateAlert, signal?: AbortSignal): Promise<void> => {

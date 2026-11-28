@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { mailAlert } from '../src/alerts.ts';
+import { MAIL_ALERT_CODES, mailAlert } from '../src/alerts.ts';
 
 test('a send-invariant alert describes the release hold without assuming a registration', async () => {
   let payload: unknown;
@@ -12,4 +12,25 @@ test('a send-invariant alert describes the release hold without assuming a regis
   assert.deepEqual(payload, {
     source: 'mail:send_invariant', key: 'mailbox-fixture', title: 'A send is held after a release invariant failed',
   });
+});
+
+// A pinned copy of the codes the operator alerts receiver accepts as
+// `mail:<code>`: MAIL_TITLES in velmora's workers/alerts/src/index.js (main, with
+// restore_refused and view_refused added). A code it does not list is refused
+// with a 400, so the alert is never sent. Update this copy with the receiver.
+const RECEIVER_CODES = new Set([
+  'delivery_dlq', 'delivery_failed', 'delivery_stuck', 'restore_skipped', 'restore_refused', 'view_refused', 'backup_stale', 'restore_blocked',
+  'backup_conflict', 'holder_confirm_stale', 'holder_source_lost', 'send_invariant', 'handoff_stuck', 'link_reported', 'send_dlq', 'send_outage',
+  'send_unknown_error', 'send_ambiguous_cap', 'send_deadline', 'send_held', 'send_result_unapplied', 'send_result_stuck', 'send_quota_release',
+  'send_quota_failed', 'send_quota_gate_hit', 'send_stale_release_failed', 'send_request_invalid', 'send_stalled',
+]);
+// Codes this repository sends that the receiver does not accept yet. Each must
+// be registered there; this list may only shrink.
+const NOT_YET_RECEIVED = new Set(['link_confirm_stale', 'delete_failed']);
+
+test('every mail alert code is accepted by the alerts receiver', () => {
+  assert.ok(MAIL_ALERT_CODES.includes('restore_refused'));
+  const missing = MAIL_ALERT_CODES.filter(code => !RECEIVER_CODES.has(code));
+  assert.deepEqual(missing.sort(), [...NOT_YET_RECEIVED].sort(), 'codes the receiver refuses');
+  for (const code of NOT_YET_RECEIVED) assert.ok(!RECEIVER_CODES.has(code), `${code} is received now: remove it from NOT_YET_RECEIVED`);
 });
