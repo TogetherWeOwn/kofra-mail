@@ -232,7 +232,7 @@ test('sender deploy shares the production slot, and the workflow checks both the
   assert.match(gate, /check-deploy-gate\.sh/);
   assert.doesNotMatch(gate, /environment:|secrets\./);
   assert.ok(workflow.lastIndexOf('check-main.sh') > workflow.indexOf('production-config/cli.mjs send'));
-  assert.ok(workflow.lastIndexOf('check-main.sh') < workflow.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.ok(workflow.lastIndexOf('check-main.sh') < workflow.lastIndexOf('secrets.CLOUDFLARE_API_TOKEN'));
   assert.match(workflow, /inputs\.mode == 'deploy' && 'mail-production'/);
   assert.match(workflow, /environment: production/);
   assert.ok(workflow.indexOf('check-main.sh') < workflow.indexOf('npm ci'));
@@ -285,8 +285,18 @@ test('deployment refuses a stale dispatch even when checked out at its original 
   const stale = { code: 1, stdout: '', stderr: 'Cannot verify this checkout is current main; start a fresh dispatch.\n' };
   await assert.rejects(check(original), stale);
   await assert.rejects(check(current), stale);
+  const output = (sha: string, path: string) => runFile('bash', [guard, '--output'], {
+    cwd: dir, env: { ...env, GITHUB_SHA: sha, GITHUB_OUTPUT: path },
+  });
+  const staleOutput = join(dir, 'stale-output');
+  await output(original, staleOutput);
+  assert.equal(await readFile(staleOutput, 'utf8'), 'handoff=true\n');
+  await assert.rejects(output(current, join(dir, 'wrong-checkout')), { code: 2 });
   await git('checkout', 'main');
   await check(current);
+  const currentOutput = join(dir, 'current-output');
+  await output(current, currentOutput);
+  assert.equal(await readFile(currentOutput, 'utf8'), 'current=true\n');
 });
 
 async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty', staleAt = '') {

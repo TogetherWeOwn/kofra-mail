@@ -183,6 +183,8 @@ jobs:
       contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 75
+    outputs:
+      handoff: ${{ steps.tip.outputs.handoff || steps.late-tip.outputs.handoff || steps.apply.outputs.handoff }}
     concurrency:
       group: mail-production
       cancel-in-progress: false
@@ -195,12 +197,7 @@ jobs:
       - id: tip
         name: Check main after acquiring the deploy slot
         timeout-minutes: 2
-        run: |
-          if bash tools/sender-allowlist/check-main.sh; then
-            echo 'current=true' >> "$GITHUB_OUTPUT"
-          else
-            echo 'Production deploy skipped: checkout is not verified as current main.' >> "$GITHUB_STEP_SUMMARY"
-          fi
+        run: bash tools/sender-allowlist/check-main.sh --output
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         timeout-minutes: 4
         if: steps.tip.outputs.current == 'true'
@@ -245,23 +242,20 @@ jobs:
           LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
           LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
           WRANGLER_SEND_METRICS: 'false'
-        run: |
-          roles=(backend web)
-          if [[ "$DEPLOY_PHASE" != s2 ]]; then roles=(backend content web); fi
-          node tools/production-config/cli.mjs "${roles[@]}"
-          node tools/production-deploy/cli.mjs validate
+        run: bash tools/production-deploy/configure.sh
       - if: steps.tip.outputs.current == 'true'
         timeout-minutes: 8
         env:
           WRANGLER_SEND_METRICS: 'false'
         run: npm run build
-      - name: Recheck main immediately before provider calls
+      - id: late-tip
+        name: Recheck main immediately before provider calls
         if: steps.tip.outputs.current == 'true'
         timeout-minutes: 2
-        run: bash tools/sender-allowlist/check-main.sh
+        run: bash tools/sender-allowlist/check-main.sh --output
       - id: apply
         name: Migrate the directory, deploy and verify production Workers
-        if: steps.tip.outputs.current == 'true'
+        if: steps.late-tip.outputs.current == 'true'
         timeout-minutes: 25
         env:
           MAIL_DEPLOY: ${{ vars.MAIL_DEPLOY }}
@@ -280,3 +274,28 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
         run: node tools/production-deploy/cli.mjs rollback
+
+  stale-handoff:
+    needs: deploy
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.deploy.outputs.handoff == 'true' }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Fetch the triggering code anonymously
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init --quiet
+          git -c credential.helper= fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Hand off once to fresh CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND_HANDOFF: ${{ needs.deploy.outputs.handoff }}
+        run: node tools/production-deploy/handoff.mjs

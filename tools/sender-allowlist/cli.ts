@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { appendFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CloudflareMail } from './cloudflare.ts';
 import { CONFIG_PATH, prepareDeploy } from './deploy.ts';
@@ -36,8 +37,9 @@ export async function runCli(mode: string, env: NodeJS.ProcessEnv, deps: Depende
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   const checkMain = () => {
     const script = fileURLToPath(new URL('./check-main.sh', import.meta.url));
-    const result = spawnSync('bash', [script], { env: { PATH: process.env.PATH, GITHUB_SHA: process.env.GITHUB_SHA },
+    const result = spawnSync('bash', [script, '--classify'], { env: { PATH: process.env.PATH, GITHUB_SHA: process.env.GITHUB_SHA },
       stdio: 'ignore', timeout: 20_000 });
+    if (result.status === 1 && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'handoff=true\n');
     if (result.status !== 0) throw new Error('Checkout is not current main');
   };
   process.exitCode = process.argv.length > 3 || process.env.MAIL_DEPLOY !== 'on' || process.env.GITHUB_REF !== 'refs/heads/main'

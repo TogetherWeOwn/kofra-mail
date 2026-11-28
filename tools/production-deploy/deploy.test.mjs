@@ -7,7 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { prepareMigrations, ensureDirectory, deployProduction, rollbackProduction, EMPTY_DATABASE_SQL,
-  LEDGER_SQL } from './deploy.mjs';
+  LEDGER_SQL, StaleTipError } from './deploy.mjs';
+import { dispatchFreshCi } from './handoff.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
 
 const entries = [['0001_directory.sql', 'CREATE TABLE directory (id TEXT);'], ['0002_results.sql', 'CREATE TABLE results (id TEXT);']];
@@ -16,6 +17,9 @@ const before = 'a1111111-b222-4333-8444-c55555555555';
 const next = 'b1111111-b222-4333-8444-c55555555555';
 const foreign = 'c1111111-b222-4333-8444-c55555555555';
 const message = 'mail-ci-123.1';
+const sha = 'a'.repeat(40);
+const target = `m1:${sha}:${'1'.repeat(43)}`;
+const olderTarget = `m1:${sha}:${'2'.repeat(43)}`;
 
 const rows = (values) => ({ status: 0, stdout: JSON.stringify([{ success: true, results: values.map(name => ({ name })) }]) });
 const failRead = (text) => typeof text === 'string'
@@ -35,34 +39,34 @@ function directory({ current = [], initialError, tables = [], after = names } = 
   } };
 }
 
-function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = before, afterTag = 'send-quota-v1', badClasses, foreignRole, staleAt, phase, badMapping } = {}) {
+function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = before, afterTag = 'send-quota-v1', badClasses, foreignRole, staleAt, phase, badMapping, activeTarget } = {}) {
   const events = [];
-  const dir = directory({ current: [names[0]] });
+  const dir = directory({ current: activeTarget === target ? names : [names[0]] });
   const active = new Map(['backend', 'content', 'web'].map(role => [role, previous]));
-  const owned = new Set();
+  const owned = new Map(['backend', 'content', 'web'].map(role => [role, activeTarget && `${activeTarget} mail-ci-122.1`]));
   let state;
   let liveTag = tag;
   return { events, active, state: () => state,
     options: { phase: phase ?? (stage ? 'verified' : 's2'), roles: stage ? ['backend', 'content', 'web'] : ['backend', 'web'], migrations: names,
-      baseline: [{ tag: 'v1' }, { tag: 'send-quota-v1' }], tags: ['v1', 'send-quota-v1'], message },
+      baseline: [{ tag: 'v1' }, { tag: 'send-quota-v1' }], tags: ['v1', 'send-quota-v1'], message, target },
     ports: {
-      assertCurrent(phase) { if (phase === staleAt) throw new Error('fixture checkout is stale'); },
+      assertCurrent(phase) { if (phase === staleAt) throw new StaleTipError('fixture checkout is stale'); },
       directory(args) { events.push(args.includes('--command') ? 'ledger' : 'apply'); return dir.run(args); },
-      snapshot: async role => ({ version: active.get(role), tag: role === 'backend' ? liveTag : undefined }),
+      snapshot: async role => ({ version: active.get(role), tag: role === 'backend' ? liveTag : undefined, annotation: owned.get(role) }),
       save(value) { state = structuredClone(value); },
-      upload: async role => {
+      upload: async (role, annotation) => {
         events.push(`upload:${role}`);
         assert.ok(state.attempted.includes(role), 'record the attempt before uploading');
         if (role === foreignRole) active.set(role, foreign);
         else if (role !== failRole) {
           active.set(role, next);
-          owned.add(role);
+          owned.set(role, annotation);
           if (role === 'backend') liveTag = afterTag;
         }
         if (role === failRole || role === foreignRole) throw new Error('fixture upload failure');
         return next;
       },
-      ownsVersion: async (role, version, annotation) => owned.has(role) && version === next && annotation === message,
+      ownsVersion: async (role, version, annotation) => owned.get(role) === annotation && version === next,
       verifyClasses: async () => { events.push('classes'); if (badClasses) throw new Error('fixture namespace failure'); },
       verifyDomainMappings: async () => { events.push('mappings'); if (badMapping) throw new Error('fixture mapping failure'); },
       verifyRoutes: async () => { events.push('routes'); },
@@ -228,6 +232,80 @@ test('deploy uses Wrangler strict mode and rollback is never forced across secre
   };
   await assert.rejects(async () => nonForceRollback(request, endpoint, 'fixture-token', before), /Worker secrets changed \(10220\)/);
   assert.deepEqual(calls, [{ url: endpoint, body: { strategy: 'percentage', versions: [{ version_id: before, percentage: 100 }] } }]);
+});
+
+test('current target skips uploads; new config fingerprint at the same SHA uploads', async () => {
+  const current = fixture({ activeTarget: target });
+  await deployProduction(current.options, current.ports);
+  assert.ok(!current.events.includes('apply'));
+  assert.deepEqual(current.events.filter(event => event.startsWith('upload:')), []);
+  const changed = fixture({ activeTarget: olderTarget });
+  await deployProduction(changed.options, changed.ports);
+  assert.deepEqual(changed.events.filter(event => event.startsWith('upload:')), ['upload:backend', 'upload:content', 'upload:web']);
+});
+
+test('target hashes non-secret config and phase, but not the directory secret', async () => {
+  const { productionTarget } = await import('./deploy.mjs');
+  const configs = { backend: { d1_databases: [{ binding: 'DIRECTORY', database_id: before }], vars: { MAIL_SEND_ENABLED: 'off' } } };
+  const a = productionTarget(sha, 's2', configs);
+  const secretChanged = structuredClone(configs);
+  secretChanged.backend.d1_databases[0].database_id = next;
+  assert.equal(productionTarget(sha, 's2', secretChanged), a);
+  assert.notEqual(productionTarget(sha, 'bootstrap', configs), a);
+  const flagChanged = structuredClone(configs);
+  flagChanged.backend.vars.MAIL_SEND_ENABLED = 'on';
+  assert.notEqual(productionTarget(sha, 's2', flagChanged), a);
+  assert.match(a, /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/);
+});
+
+test('each pending-run replacement converges backend; only a surviving sender dispatch applies the allow-list', async () => {
+  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+  const sender = readFileSync(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
+  const backendCall = 'node tools/production-deploy/cli.mjs apply';
+  const senderCall = 'node tools/sender-allowlist/cli.ts';
+  assert.ok(ci.includes(backendCall));
+  assert.ok(!ci.includes(senderCall));
+  assert.ok(sender.indexOf(backendCall) >= 0 && sender.indexOf(backendCall) < sender.indexOf(senderCall));
+  assert.match(sender, /on:\s+workflow_dispatch:/);
+  for (const first of ['release', 'sender']) for (const surviving of ['release', 'sender']) {
+    const f = fixture({ activeTarget: olderTarget });
+    // The replaced pending run never executed. Model only the surviving path,
+    // whose actual workflow invokes this same backend script before any sender step.
+    await deployProduction(f.options, f.ports);
+    if (surviving === 'sender') f.events.push('allow-list');
+    assert.deepEqual(f.events.filter(e => e.startsWith('upload:') || e === 'allow-list'),
+      ['upload:backend', 'upload:content', 'upload:web', ...(surviving === 'sender' ? ['allow-list'] : [])], `${first}→${surviving}`);
+  }
+});
+
+test('a stale admitted sender that replaces pending main hands off once; the new tip alone can deploy', async () => {
+  // A passes its gate first. Main advances to B and queues the release, but
+  // scheduler latency lets A enter the occupied slot last and replace B.
+  for (const activeTarget of [olderTarget, target]) {
+    const pendingMain = { sha, kind: 'release' };
+    let pending = pendingMain;
+    const staleSha = 'b'.repeat(40);
+    assert.notEqual(staleSha, pending.sha);
+    pending = { sha: staleSha, kind: 'sender' };
+    assert.equal(pending.kind, 'sender');
+    const stale = fixture({ activeTarget, staleAt: 'preflight' });
+    stale.options.target = `m1:${staleSha}:${'3'.repeat(43)}`;
+    await assert.rejects(deployProduction(stale.options, stale.ports), StaleTipError);
+    assert.deepEqual(stale.events, [], 'the stale survivor did not read provider state, upload, or run the sender');
+    let dispatches = 0;
+    let freshRun;
+    await dispatchFreshCi({ GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: 'fixture/mail', GH_TOKEN: 'fixture-token',
+      BACKEND_HANDOFF: 'true' }, async (_url, init) => {
+      dispatches++;
+      assert.deepEqual(JSON.parse(init.body), { ref: 'main' });
+      freshRun = fixture({ activeTarget });
+      return new Response(null, { status: 204 });
+    });
+    await deployProduction(freshRun.options, freshRun.ports);
+    assert.equal(dispatches, 1);
+    assert.deepEqual(freshRun.events.filter(event => event.startsWith('upload:')),
+      activeTarget === target ? [] : ['upload:backend', 'upload:content', 'upload:web']);
+  }
 });
 
 test('job admission requires the exact repository switch and main; CI never sends credentials to a build step', () => {

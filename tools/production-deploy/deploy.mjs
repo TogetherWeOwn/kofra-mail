@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 const S2 = ['backend', 'web'];
 const S3 = ['backend', 'content', 'web'];
 const same = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
@@ -6,7 +8,31 @@ export const versionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const LEDGER_SQL = 'SELECT name FROM d1_migrations ORDER BY id';
 export const EMPTY_DATABASE_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
 export class DeployError extends Error {}
+export class StaleTipError extends DeployError {}
 const refuse = (message) => { throw new DeployError(message); };
+const targetPattern = /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/;
+const runPattern = /^mail-ci-\d+\.\d+$/;
+
+function canonical(value) {
+  if (Array.isArray(value)) return value.map(canonical);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(Object.keys(value).sort().filter(key => key !== 'database_id').map(key => {
+    // The generated config contains no Worker secret vars. Do not fingerprint
+    // credential-shaped fields even if an invalid generated input contains one.
+    if (/(?:^|_)(?:secret|token|password|kek|credentials|access_key_id)(?:_|$)/i.test(key)) {
+      refuse('Credential field in deployment target input');
+    }
+    return [key, canonical(value[key])];
+  }));
+}
+export function productionTarget(sha, phase, configs) {
+  if (!/^[a-f0-9]{40}$/.test(sha) || !['s2', 'bootstrap', 'verified'].includes(phase)) refuse('Invalid deployment target');
+  const hash = createHash('sha256').update(JSON.stringify(canonical({ phase, configs }))).digest('base64url');
+  return `m1:${sha}:${hash}`;
+}
+function targetMatches(annotation, target) {
+  return typeof annotation === 'string' && annotation.startsWith(`${target} `) && runPattern.test(annotation.slice(target.length + 1));
+}
 
 export function prepareMigrations(files) {
   const names = Object.keys(files).sort();
@@ -44,6 +70,7 @@ export function ensureDirectory(names, run, assertCurrent = () => {}) {
     applied = [];
   } else applied = readRows(result);
   if (!same(applied, names.slice(0, applied.length))) refuse('Applied migration ledger is not an exact prefix');
+  if (same(applied, names)) return;
   assertCurrent('migrations');
   if (run(['d1', 'migrations', 'apply', 'DIRECTORY', '--remote']).status !== 0) refuse('D1 migrations apply failed');
   if (!same(readRows(run(query(LEDGER_SQL))), names)) refuse('Applied migration ledger is incomplete');
@@ -85,9 +112,10 @@ function validSnapshot(snapshot, role) {
   }
   return snapshot;
 }
-export async function deployProduction({ phase, roles, migrations, baseline, tags, message }, ports) {
+export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target }, ports) {
   if (!validRoles(roles) || !['s2', 'bootstrap', 'verified'].includes(phase) ||
-      (phase === 's2') === roles.includes('content') || !/^mail-ci-\d+\.\d+$/.test(message)) refuse('Invalid deployment plan');
+      (phase === 's2') === roles.includes('content') || !runPattern.test(message) || !targetPattern.test(target) ||
+      `${target} ${message}`.length > 120) refuse('Invalid deployment plan');
   if (!Array.isArray(baseline) || !Array.isArray(tags) || !baseline.length ||
       !same(baseline.map(entry => entry.tag), tags.slice(0, baseline.length))) refuse('Invalid migration tag baseline');
   ports.assertCurrent('preflight');
@@ -97,18 +125,30 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   if (priorTag !== null && !baseline.some(entry => entry.tag === priorTag)) refuse('Unknown active Durable Object migration tag');
   if (phase === 'verified') await ports.verifyDomainMappings();
   for (const role of roles) ports.log(`${role}: rollback target ${previous[role].version ?? 'none'}`);
-  const state = { roles, previous, attempted: [], message };
+  const state = { roles, previous, attempted: [], message, target };
+  const annotation = `${target} ${message}`;
   ports.save(state);
   ensureDirectory(migrations, ports.directory, ports.assertCurrent);
   ports.log('Directory migrations: PASS');
   for (const role of roles) {
+    ports.assertCurrent(role);
+    const snapshot = validSnapshot(await ports.snapshot(role), role);
+    if (snapshot.version !== previous[role].version || snapshot.tag !== previous[role].tag) {
+      refuse(`${role}: active version changed after preflight`);
+    }
+    if (snapshot.version && targetMatches(snapshot.annotation, target) && (role !== 'backend' || snapshot.tag === tags.at(-1))) {
+      ports.log(`${role}: already at target PASS`);
+      continue;
+    }
     state.attempted.push(role);
     ports.save(state);
     ports.assertCurrent(role);
-    const uploaded = await ports.upload(role, message);
+    const uploaded = await ports.upload(role, annotation);
     if (!versionId.test(uploaded)) refuse(`${role}: upload did not return a version`);
     const active = validSnapshot(await ports.snapshot(role), role);
-    if (active.version !== uploaded || (role === 'backend' && active.tag !== tags.at(-1))) refuse(`${role}: deployment verification failed`);
+    if (active.version !== uploaded || active.annotation !== annotation || (role === 'backend' && active.tag !== tags.at(-1))) {
+      refuse(`${role}: deployment verification failed`);
+    }
     ports.log(`${role}: active version PASS`);
   }
   await ports.verifyClasses();
@@ -118,7 +158,9 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
 
 export async function rollbackProduction(state, ports) {
   if (!validRoles(state?.roles) || !Array.isArray(state.attempted) ||
-      !same(state.attempted, state.roles.slice(0, state.attempted.length)) || !/^mail-ci-\d+\.\d+$/.test(state.message)) refuse('Invalid rollback state');
+      !same(state.attempted, state.roles.filter(role => state.attempted.includes(role))) ||
+      !runPattern.test(state.message) || !targetPattern.test(state.target)) refuse('Invalid rollback state');
+  const annotation = `${state.target} ${state.message}`;
   let failed = false;
   for (const role of [...state.attempted].reverse()) {
     try {
@@ -127,7 +169,7 @@ export async function rollbackProduction(state, ports) {
       if (prior.version === active.version) continue;
       if (prior.version === null) { ports.log(`${role}: first deploy has no rollback target`); continue; }
       if (role === 'backend' && active.tag !== prior.tag) { ports.log('backend: Durable Object migration prevents rollback'); continue; }
-      if (!active.version || !await ports.ownsVersion(role, active.version, state.message)) {
+      if (!active.version || !await ports.ownsVersion(role, active.version, annotation)) {
         ports.log(`${role}: rollback refused; current version is not from this run`);
         failed = true;
         continue;

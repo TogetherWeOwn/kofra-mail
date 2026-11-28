@@ -1,11 +1,11 @@
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' with { type: 'json' };
 import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
-import { deployProduction, rollbackProduction, prepareMigrations, nonForceRollback, uploadArgs, verifyDomainMappings,
-  DeployError, versionId, WORKERS } from './deploy.mjs';
+import { deployProduction, rollbackProduction, prepareMigrations, nonForceRollback, uploadArgs, verifyDomainMappings, productionTarget,
+  DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { backend: 'workers/mail-backend', content: 'workers/mail-content', web: 'apps/web' };
@@ -27,7 +27,8 @@ function deploymentInputs() {
     }
   }
   const directory = configs.backend.d1_databases?.find(entry => entry.binding === 'DIRECTORY');
-  if (!directory || ['migrations_dir', 'migrations_pattern', 'migrations_table'].some(key => Object.hasOwn(directory, key))) {
+  if (!directory || !versionId.test(directory.database_id) ||
+      ['migrations_dir', 'migrations_pattern', 'migrations_table'].some(key => Object.hasOwn(directory, key))) {
     throw new DeployError('Unexpected deployment migration settings');
   }
   const domains = {};
@@ -45,10 +46,10 @@ function deploymentInputs() {
     if (links !== undefined && links !== 'files.riaklo.com') throw new DeployError('Unexpected link host');
     domains['files.riaklo.com'] = WORKERS.content;
   }
-  return { phase, roles, domains, tags: configs.backend.migrations.map(entry => entry.tag) };
+  return { phase, roles, domains, configs, directoryId: directory.database_id, tags: configs.backend.migrations.map(entry => entry.tag) };
 }
 
-function runtime(work, domains = {}) {
+function runtime(work, domains = {}, directoryId) {
   const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = process.env;
   if (!/^[a-f0-9]{32}$/i.test(account ?? '') || !token || !/^[\w-]{20,256}$/.test(token)) throw new DeployError('Cloudflare credentials unavailable');
   const argv = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root));
@@ -79,9 +80,10 @@ function runtime(work, domains = {}) {
   return {
     statePath,
     assertCurrent() {
-      const check = spawnSync('bash', [mainCheck], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
+      const check = spawnSync('bash', [mainCheck, '--classify'], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
         env: { PATH: process.env.PATH, GITHUB_SHA: process.env.GITHUB_SHA } });
-      if (check.status !== 0) throw new DeployError('Checkout is no longer verified as current main');
+      if (check.status === 1) throw new StaleTipError('Current main advanced; this run will not deploy another commit');
+      if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
     verifyDomainMappings: verifyMappings,
     directory: args => run('backend', args),
@@ -95,7 +97,16 @@ function runtime(work, domains = {}) {
       const versions = deployments?.[0]?.versions;
       if (!Array.isArray(versions) || versions.length !== 1 || versions[0]?.percentage !== 100 ||
           !versionId.test(versions[0]?.version_id)) throw new DeployError(`${role}: expected one active version at 100%`);
-      return { version: versions[0].version_id, ...(role === 'backend' ? { tag: metadata.migration_tag } : {}) };
+      const version = versions[0].version_id;
+      const detail = await get(`${script(role)}/versions/${version}`);
+      if (directoryId && role !== 'content') {
+        const bindings = detail.resources?.bindings;
+        const directories = Array.isArray(bindings) ? bindings.filter(binding => binding?.name === 'DIRECTORY') : [];
+        if (directories.length !== 1 || directories[0].type !== 'd1' || directories[0].id !== directoryId) {
+          throw new DeployError(`${role}: existing directory binding does not match the release`);
+        }
+      }
+      return { version, annotation: detail.annotations?.['workers/message'], ...(role === 'backend' ? { tag: metadata.migration_tag } : {}) };
     },
     save(state) {
       const temporary = `${statePath}.next`;
@@ -156,9 +167,11 @@ if (import.meta.main) {
         if (mode === 'apply') mkdirSync(work, { mode: 0o700 });
         const message = `mail-ci-${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}`;
         if (mode === 'apply') {
-          const { phase, roles, domains, tags } = deploymentInputs();
+          const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
           const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
-          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message }, runtime(work, domains));
+          const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
+          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target },
+            runtime(work, domains, directoryId));
         } else {
           const ports = runtime(work);
           const state = JSON.parse(readFileSync(ports.statePath, 'utf8'));
@@ -168,6 +181,7 @@ if (import.meta.main) {
       }
     }
   } catch (error) {
+    if (error instanceof StaleTipError && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'handoff=true\n');
     console.error(error instanceof DeployError ? error.message : 'Production deployment step failed');
     process.exitCode = 1;
   }
