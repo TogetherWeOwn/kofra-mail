@@ -263,6 +263,9 @@ function service(config, name, expectedService, entrypoint) {
 function directory(config, role, id) {
   const message = `${role}: expected exactly one DIRECTORY database placeholder`;
   const entry = binding(config.d1_databases, 'binding', 'DIRECTORY', message);
+  if (['migrations_dir', 'migrations_pattern', 'migrations_table'].some(key => Object.hasOwn(entry, key))) {
+    refuse(`${role}: custom D1 migration settings are forbidden`);
+  }
   if (entry.database_name !== 'mail-directory' || entry.database_id !== ZERO_UUID || count(config, ZERO_UUID) !== 1) refuse(message);
   entry.database_id = id;
 }
