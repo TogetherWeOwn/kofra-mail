@@ -1,6 +1,4 @@
-// @ts-expect-error -- postal-mime does not export or type this module; its entity decoding is linear and reused as is.
-import { decodeHTMLEntities as decodeEntities } from '../node_modules/postal-mime/src/text-format.js';
-const decodeHTMLEntities = decodeEntities as (str: string) => string;
+import { decodeHTMLEntities } from './postal-mime-entities.ts';
 
 // PostalMime 2.7.6's htmlToText (src/text-format.js, pinned) in linear time.
 // Its regular expressions backtrack: an HTML part dense with '<', '<!--',

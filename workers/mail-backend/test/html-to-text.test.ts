@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { htmlToText } from '../src/html-to-text.ts';
-// @ts-expect-error -- postal-mime does not export or type this module.
-import { htmlToText as stockHtmlToText } from '../node_modules/postal-mime/src/text-format.js';
 import { rng } from './fixtures/mail-corpus.ts';
 
-const stock = stockHtmlToText as (html: string) => string;
+// PostalMime's own htmlToText (not exported), from the installed package.
+const textFormat = await import(new URL('./text-format.js', import.meta.resolve('postal-mime')).href) as { htmlToText(html: string): string };
+const stock = textFormat.htmlToText;
 
 // Every expression of PostalMime's htmlToText, in small documents where its
 // backtracking stays cheap: the linear steps must give its result exactly.
@@ -14,7 +14,8 @@ test('htmlToText gives PostalMime\'s result on fuzzed HTML', () => {
     '<td', '<th', '<thead', '<script', '<SCRIPT>', '<scripts', '</script', '</script>', '</SCRIPT >', '<body', '<BODY>', '</body', '</body>', '</BODY>', '<head>',
     '</head', '</head>', '<!doctype', '<!DOCTYPE html>', '</html', '</html>', '<a', '<A ', '<abbr', '<a>', ' href', 'HREF', 'hReF', '=', ' = ', '"', "'", 'x',
     'http://e.test/a', ' ', '  ', '\t', '\n', '\r', '\r\n', '\u00a0', '\u2028', '\u2029', '\ufeff', '\u0001', '\v', '<span', '</span>', '<em>', '<i', '</i>', '<strong',
-    '<b>', '<u', '</a>', '<li', '<LI>', '<li >', '<hr', '<HR>', '<hr/>', '&amp;', '&#65;', '&lt', '&#x41;', '&nbsp;', '&', 'é', '_', '0', '/', 'text'];
+    '<b>', '<u', '</a>', '<li', '<LI>', '<li >', '<hr', '<HR>', '<hr/>', '&amp;', '&#65;', '&lt', '&#x41;', '&nbsp;', '&', '&AElig', '&zwnj;', '&#57344;', '&#xD800;', '&#1114112;', '&#x1F600;', '&aaa;', ';', '#',
+    'é', '_', '0', '/', 'text'];
   const r = rng(77);
   const int = (n: number) => Math.floor(r() * n);
   let changed = 0;
@@ -57,4 +58,11 @@ test('htmlToText takes linear time where PostalMime backtracks', () => {
     const { user, system } = process.cpuUsage(started);
     assert.ok(user + system < 2_000_000, `${name}: ${(user + system) / 1000} ms for 2 MiB`);
   }
+});
+
+test('the copied entity map decodes every PostalMime entity as PostalMime does', async () => {
+  const { htmlEntities } = await import(new URL('./html-entities.js', import.meta.resolve('postal-mime')).href) as { htmlEntities: Record<string, string> };
+  const names = Object.keys(htmlEntities);
+  assert.ok(names.length > 2000);
+  for (const name of names) assert.equal(htmlToText(`x${name}x`), stock(`x${name}x`), name);
 });
