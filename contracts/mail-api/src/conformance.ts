@@ -79,9 +79,11 @@ function checked(service: MailService): MailService {
         const route = ROUTES[property];
         if (route.success === 204) assert.equal(result, undefined);
         else assert.notEqual(result, undefined, `${property} must return a JSON body`);
-        // Exactly the routes marked `state` carry the mailbox state; a Send's own `state` is its send state.
+        // Exactly the routes marked `state` carry the mailbox state. Sends and link uploads carry their own state instead.
         if (route.state) assert.equal(typeof (result as { state?: unknown }).state, 'string', `${property} must carry state`);
-        else if (result !== undefined && property !== 'sendDraft' && property !== 'getSend') {
+        else if (property === 'createLinkUpload' || property === 'getLinkUpload' || property === 'completeLinkUpload') {
+          assert.ok(['uploading', 'complete', 'abandoned'].includes((result as { state: string }).state), `${property} must carry a link upload state`);
+        } else if (result !== undefined && property !== 'sendDraft' && property !== 'getSend') {
           assert.ok(!Object.hasOwn(result as object, 'state'), `${property} must not carry state`);
         }
         return json(result);
@@ -106,17 +108,22 @@ async function rejects(promise: Promise<unknown>, code: MailErrorCode): Promise<
   return result;
 }
 
-export function defineConformance(name: string, makeHarness: () => Promise<ConformanceHarness>): void {
+export function defineConformance(name: string, makeHarness: () => Promise<ConformanceHarness>,
+  fileLinkHarness?: () => Promise<ConformanceHarness>): void {
   describe(name, () => {
     const m3Cases: string[] = [];
     function run(
       title: string, body: (h: ConformanceHarness, mail: MailService) => Promise<void>,
-      { requires }: { requires?: 'm3' | 'm2-only' } = {},
+      { requires }: { requires?: 'm3' | 'm2-only' | 'file-links' } = {},
     ): void {
       if (requires === 'm3') m3Cases.push(title);
       test(title, async (t) => {
-        const harness = await makeHarness();
+        const harness = await (requires === 'file-links' && fileLinkHarness ? fileLinkHarness() : makeHarness());
         try {
+          if (requires === 'file-links' && !fileLinkHarness && !(await harness.as('member').getSession()).features.fileLinks) {
+            t.skip('requires: file-links');
+            return;
+          }
           if (requires === 'm3' && harness.m3 === false) {
             t.skip('requires: m3');
             return;
@@ -1153,7 +1160,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
 
     run('25. file links: link uploads are unavailable while features.fileLinks is off; links are listed, revoked and deleted', async (_h, mail) => {
       const session = await mail.getSession();
-      // Link uploads (M3-15b) add their own cases once an implementation serves them.
       if (session.features.fileLinks) return;
       await rejects(mail.createLinkUpload({ name: 'large.bin', size: 1 }, key('link-upload')), 'feature_unavailable');
       await rejects(mail.getLinkUpload(missing), 'feature_unavailable');
@@ -1179,6 +1185,46 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const many = Array.from({ length: session.limits.fileLinksPerMessage + 1 }, () => fileLink());
       await rejects(mail.createDraft({ ...input, attachments: many }, key('file-links-many')), 'invalid_request');
     }, { requires: 'm3' });
+
+    run('25b. enabled file link uploads support create, resume, part, complete, abort and current-state replay', async (h, mail) => {
+      const session = await mail.getSession();
+      assert.equal(session.features.fileLinks, true);
+      const bytes = new Blob(['a link file']);
+      const input = { name: 'attachment.bin', size: bytes.size };
+      const options = key('link-upload-create');
+      const upload = await mail.createLinkUpload(input, options);
+      assert.equal(upload.partSize, session.limits.linkPartBytes);
+      assert.equal(upload.parts, 1);
+      assert.equal(upload.state, 'uploading');
+      assert.deepEqual(await mail.createLinkUpload(input, options), upload);
+      assert.deepEqual(await mail.getLinkUpload(upload.id), upload);
+      await rejects(h.as('other').putLinkPart(upload.id, 1, { bytes }), 'not_found');
+      await rejects(mail.putLinkPart(upload.id, 1, { bytes: bytes.slice(1) }), 'invalid_request');
+      await mail.putLinkPart(upload.id, 1, { bytes });
+      const complete = await mail.completeLinkUpload(upload.id);
+      assert.deepEqual(complete, { ...upload, state: 'complete' });
+      assert.deepEqual(await mail.completeLinkUpload(upload.id), complete);
+      assert.deepEqual(await mail.createLinkUpload(input, options), complete);
+      await mail.deleteLinkUpload(upload.id);
+      await mail.deleteLinkUpload(upload.id);
+      await rejects(mail.getLinkUpload(upload.id), 'not_found');
+      assert.deepEqual(await mail.createLinkUpload(input, options), { ...upload, state: 'abandoned' });
+    }, { requires: 'file-links' });
+
+    run('25c. a completed link upload is exclusive to one draft lineage', async (_h, mail) => {
+      const session = await mail.getSession();
+      assert.equal(session.features.fileLinks, true);
+      const bytes = new Blob(['link file']);
+      const upload = await mail.createLinkUpload({ name: 'attachment.bin', size: bytes.size }, key('file-link-upload'));
+      const input = { ...draftInput(requiredMailbox(session).primaryAddress), attachments: [{ kind: 'file_link' as const, linkUploadId: upload.id }] };
+      await rejects(mail.createDraft(input, key('incomplete')), 'not_found');
+      await mail.putLinkPart(upload.id, 1, { bytes });
+      await mail.completeLinkUpload(upload.id);
+      const draft = await mail.createDraft(input, key('owner'));
+      await rejects(mail.createDraft(input, key('second-lineage')), 'upload_in_use');
+      await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+      assert.equal((await mail.createDraft(input, key('second-lineage'))).attachments[0]?.kind, 'file_link');
+    }, { requires: 'file-links' });
 
     test('only the named outbound cases require M3', () => {
       assert.deepEqual(m3Cases, [

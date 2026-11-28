@@ -47,6 +47,31 @@ test('sent MIME matches the forwarded filename golden file and parses with Posta
     attachments.map(({ name, bytes }) => [name, bytes]));
 });
 
+test('the compose budget accounts for the linked HTML body and link blocks with the real builder', async () => {
+  const { buildSentCopy, LINK_SEND_MIME_VERSION } = await builders();
+  const { linkedBodyHtml, linkTextLines } = await import('../src/file-links.ts');
+  const body = 'a'.repeat(900_000);
+  const links = [{ id: 'synthetic', token: 'AAAAAAAAAAAAAAAAAAAAAA', host: 'files.example.test', name: 'File & notes.bin', size: 20,
+    expiresAt: null, location: { kind: 'deployment' as const, id: 'local' }, key: 'object', fingerprint: '0'.repeat(64) }];
+  const oldBudget = attachmentBudget(LIMITS, body);
+  const linkedBudget = attachmentBudget(LIMITS, body, links.length);
+  const input = { ...frozen, builderVersion: LINK_SEND_MIME_VERSION, text: [body, ...linkTextLines(links)].join('\r\n'), html: linkedBodyHtml(body, links) };
+  assert.throws(() => buildSentCopy({ ...input, attachments: [file('inline.bin', new Uint8Array(oldBudget - 1))] }), { problem: { code: 'message_too_large', limit: LIMITS.outboundMessageBytes } });
+  assert.ok(linkedBudget < oldBudget - 1, 'the compose estimate must reclassify the previously fitting inline file');
+  assert.ok(buildSentCopy({ ...input, attachments: [file('inline.bin', new Uint8Array(linkedBudget))] }).encodedSize <= LIMITS.outboundMessageBytes);
+});
+
+test('a linked HTML alternative uses a boundary not prefixed by its mixed parent', async () => {
+  const { buildSentCopy, LINK_SEND_MIME_VERSION } = await builders();
+  const input = { ...frozen, builderVersion: LINK_SEND_MIME_VERSION, html: '<p>Share</p>', attachments: [file('inline.bin')] };
+  const { bytes } = buildSentCopy(input);
+  const [outer, inner] = [...decoder.decode(bytes).matchAll(/boundary="([^"]+)"/g)].map(([, boundary]) => boundary);
+  assert.ok(outer && inner && !inner.startsWith(outer), 'inner boundary must not start with the enclosing boundary');
+  const parsed = await PostalMime.parse(bytes);
+  assert.equal(parsed.html?.trim(), input.html);
+  assert.equal(parsed.attachments[0]?.filename, 'inline.bin');
+});
+
 test('parts PostalMime treats specially still round-trip as opaque file bytes in the sent copy', async () => {
   const { buildSentCopy, buildSendRequest } = await builders();
   const bytes = encoder.encode('BEGIN:VCALENDAR\r\nEND:VCALENDAR');
@@ -301,5 +326,5 @@ test('restore rerun uses frozen inputs and ignores later settings and undo chang
   assert.deepEqual(buildSendRequest(rerun), buildSendRequest(input));
   assert.notDeepEqual(buildSentCopy({ ...input, sendId: 'send_002' }).bytes, original.bytes);
   assert.notDeepEqual(buildSentCopy({ ...input, dateAt: frozen.dateAt + 60_000 }).bytes, original.bytes);
-  assert.throws(() => buildSentCopy({ ...input, builderVersion: 2 }), /unsupported MIME builder version/i);
+  assert.throws(() => buildSentCopy({ ...input, builderVersion: 99 }), /unsupported MIME builder version/i);
 });

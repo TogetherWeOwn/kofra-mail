@@ -142,18 +142,33 @@ export function canonicalMailText(text: string): string {
   return text.replace(/\r\n|\r|\n/g, '\r\n');
 }
 
+/** The linked MIME alternative renders the compose body as escaped plain text. */
+export function mailTextHtml(text: string): string {
+  const escaped: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
+  return text.replace(/\r\n|\r|\n|[&<>"]/g, value => escaped[value] ?? '<br>');
+}
+
 /**
  * A conservative estimate of the raw attachment bytes that fit in one
  * outbound message. Pass the body text, or its already-canonicalized UTF-8
  * byte count. Base64 grows bytes by 4/3 and MIME adds CRLF after every 76
  * encoded characters (78/76); the canonical body is counted at the same rate
  * (the backend never encodes it larger than base64). 16 KiB is reserved for
- * headers and MIME structure. Files within the budget pass unless the headers
- * are unusually large; files above it may still pass. The server's check at
- * send time is authoritative.
+ * headers and MIME structure. A linked message also has an HTML copy; reserve
+ * both variants and both link blocks. Files above the estimate may still fit.
+ * The server's check at send time is authoritative.
  */
-export function attachmentBudget(limits: Pick<Limits, 'outboundMessageBytes'>, body: string | number): number {
-  const bodyBytes = typeof body === 'string' ? new TextEncoder().encode(canonicalMailText(body)).length : body;
+export function attachmentBudget(limits: Pick<Limits, 'outboundMessageBytes'>, body: string | number, fileLinks = 0): number {
+  const encoder = new TextEncoder();
+  const canonical = typeof body === 'string' ? canonicalMailText(body) : undefined;
+  let bodyBytes = canonical === undefined ? body as number : encoder.encode(canonical).length;
+  if (fileLinks > 0) {
+    // A byte count alone cannot tell how much HTML-escaping expands the text.
+    const htmlBytes = canonical === undefined ? bodyBytes * 6 : encoder.encode(mailTextHtml(canonical)).length;
+    // A 255-byte name (escaped in HTML), the longest configured host and
+    // token (twice in the HTML link), size, expiry and markup fit this bound.
+    bodyBytes += htmlBytes + 256 + fileLinks * 3 * KiB;
+  }
   const encoded = (raw: number) => Math.ceil((raw * 4 * 78) / (3 * 76));
   return Math.max(0, Math.floor(((limits.outboundMessageBytes - encoded(bodyBytes) - 16 * KiB) * 3 * 76) / (4 * 78)));
 }

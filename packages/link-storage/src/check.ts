@@ -13,6 +13,7 @@
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
 import { boundedText, bucketUrl, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
+import { xmlText } from './xml-text.ts';
 
 export const LINK_CHECK_REASONS = ['endpoint', 'redirect', 'public_bucket', 'read_key_writable', 'auth', 'bucket', 'multipart', 'network'] as const;
 export type LinkCheckReason = (typeof LINK_CHECK_REASONS)[number];
@@ -174,6 +175,13 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const secondId = uploadIdPattern.exec(await boundedText(second) ?? '')?.[1];
     if (!secondId) throw new CheckFailure('multipart');
     cleanup.push(() => call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId: secondId }).toString())).then(discard));
+    // The sweeper must be able to find a session whose initiation reply was lost.
+    const sessions = new URL(bucket);
+    sessions.search = new URLSearchParams({ uploads: '', prefix: multipartKey, 'max-uploads': '32' }).toString();
+    const listing = await boundedText(expect(await call(credentials.write, 'GET', sessions), [200], 'multipart', 'multipart')) ?? '';
+    if (![...listing.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)].some(([, item]) => xmlText(item, 'Key') === multipartKey && xmlText(item, 'UploadId') === secondId)) {
+      throw new CheckFailure('multipart');
+    }
     discard(expect(await call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId: secondId }).toString())),
       [200, 204], 'multipart', 'multipart'));
     cleanup.pop();
