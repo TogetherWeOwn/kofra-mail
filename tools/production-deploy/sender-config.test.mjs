@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
 import { credentials, directoryFixture } from '../sender-allowlist/fixtures/directory.ts';
+import { values } from './workflow-fixture.mjs';
 
 const run = promisify(execFile);
 const directory = fileURLToPath(new URL('../sender-allowlist/fixtures/run-cli.ts', import.meta.url));
@@ -30,8 +31,14 @@ test('the workflow sender config path delivers real generator output to the CLI,
   const generate = yaml.jobs['sender-allowlist'].steps.find(step => step.name === 'Generate sender config after backend convergence');
   // Only the exact whitelisted Node command is executed; never evaluate arbitrary YAML as shell.
   assert.match(generate?.run, /^node tools\/production-config\/cli\.mjs send$/);
+  const synthetic = {
+    secrets: { CLOUDFLARE_D1_DATABASE_ID: credentials.CLOUDFLARE_D1_DATABASE_ID },
+    vars: { MAIL_BACKEND_ENABLED: 'off', MAIL_SEND_ENABLED: 'off', MAIL_SEND_DAILY_QUOTA: '1000',
+      MAIL_SEND_MONTHLY_CEILING: '17000', MAIL_SEND_DAILY_RESET_UTC: '03:00', MAIL_ALERTS_SERVICE: 'velmora-alerts' },
+  };
+  assert.ok(Object.keys(generate.env ?? {}).every(key => Object.hasOwn(synthetic.secrets, key) || Object.hasOwn(synthetic.vars, key)));
   const result = await run(process.execPath, generate.run.split(' ').slice(1), {
-    cwd: scratch, env: { CLOUDFLARE_D1_DATABASE_ID: credentials.CLOUDFLARE_D1_DATABASE_ID },
+    cwd: scratch, env: values(generate.env, synthetic, true),
   });
   assert.equal(result.stdout, 'send: production config PASS\n');
   const sender = yaml.jobs['sender-allowlist'].steps.find(step => step.id === 'sender');

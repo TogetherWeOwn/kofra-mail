@@ -19,9 +19,18 @@ function consumerBody(worker, entry) {
   return { type: 'worker', script_name: worker, ...(entry.dead_letter_queue !== undefined && { dead_letter_queue: entry.dead_letter_queue }), settings };
 }
 
+function ownsConsumer(worker, entry) {
+  if (entry?.type !== 'worker') return false;
+  if (Object.hasOwn(entry, 'service') || Object.hasOwn(entry, 'environment')) {
+    return entry.service === worker && entry.environment === 'production' &&
+      (!Object.hasOwn(entry, 'script') || entry.script === worker);
+  }
+  return entry.script === worker;
+}
+
 async function triggerPlan(worker, config, get) {
   const patches = [];
-  const ingress = (await get(`/workers/workers/${worker}`))?.subdomain;
+  const ingress = await get(`/workers/scripts/${worker}/subdomain`);
   if (ingress?.enabled !== false || ingress.previews_enabled !== false) {
     refuse('Worker workers.dev and Preview URLs must be disabled');
   }
@@ -44,11 +53,10 @@ async function triggerPlan(worker, config, get) {
     if (exact.length !== 1 || !resourceId.test(exact[0]?.queue_id)) refuse('Could not verify the exact Worker queue');
     const consumerPath = `/queues/${exact[0].queue_id}/consumers`;
     // Queue reads use script or service/environment, not the write-only script_name.
-    const actual = exact[0].consumers;
     const count = exact[0].consumers_total_count;
+    const actual = !Object.hasOwn(exact[0], 'consumers') && count === 0 ? [] : exact[0].consumers;
     if (!Array.isArray(actual) || actual.length > 1 || (count !== undefined && count !== actual.length) ||
-        (actual.length === 1 && (actual[0]?.type !== 'worker' || !resourceId.test(actual[0]?.consumer_id) ||
-        !(actual[0].script === worker || (actual[0].service === worker && actual[0].environment === 'production'))))) {
+        (actual.length === 1 && (!ownsConsumer(worker, actual[0]) || !resourceId.test(actual[0]?.consumer_id)))) {
       refuse('Could not verify queue consumer ownership');
     }
     const body = consumerBody(worker, entry);

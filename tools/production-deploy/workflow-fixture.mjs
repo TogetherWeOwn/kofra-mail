@@ -24,7 +24,7 @@ function shouldRun(condition, context, successful) {
   if (!condition) return successful;
   return (successful || statusFunction.test(condition)) && truthy(evaluate(condition, context, successful));
 }
-function values(spec, context, successful) {
+export function values(spec, context, successful) {
   return Object.fromEntries(Object.entries(spec ?? {}).map(([name, value]) => [name,
     typeof value === 'string' && value.trim().startsWith('${{') ? evaluate(value, context, successful).coerceString() : String(value)]));
 }
