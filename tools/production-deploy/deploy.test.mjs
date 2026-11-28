@@ -8,7 +8,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { prepareMigrations, ensureDirectory, deployProduction, rollbackProduction, EMPTY_DATABASE_SQL,
   LEDGER_SQL, StaleTipError } from './deploy.mjs';
-import { dispatchFreshCi } from './handoff.mjs';
+import { parse } from 'yaml';
+import { workflowFixture } from './workflow-fixture.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
 
 const entries = [['0001_directory.sql', 'CREATE TABLE directory (id TEXT);'], ['0002_results.sql', 'CREATE TABLE results (id TEXT);']];
@@ -67,6 +68,7 @@ function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = bef
         return next;
       },
       ownsVersion: async (role, version, annotation) => owned.get(role) === annotation && version === next,
+      ensureTriggers: async () => {},
       verifyClasses: async () => { events.push('classes'); if (badClasses) throw new Error('fixture namespace failure'); },
       verifyDomainMappings: async () => { events.push('mappings'); if (badMapping) throw new Error('fixture mapping failure'); },
       verifyRoutes: async () => { events.push('routes'); },
@@ -191,6 +193,62 @@ test('the generator rejects custom D1 migrations directory, pattern and table be
   }
 });
 
+test('a DIRECTORY name collision is refused by both generation and release preflight', async () => {
+  const template = readFileSync(new URL('../../workers/mail-backend/wrangler.jsonc', import.meta.url), 'utf8');
+  const marker = '"d1_databases": [';
+  const offset = template.indexOf(marker) + marker.length;
+  const decoy = { binding: 'OTHER', database_name: 'DIRECTORY', database_id: foreign };
+  assert.ok(offset >= marker.length);
+  const changed = `${template.slice(0, offset)}${JSON.stringify(decoy)}, ${template.slice(offset)}`;
+  assert.throws(() => generateProductionConfigs({ backend: changed }, { CLOUDFLARE_D1_DATABASE_ID: before }), /ambiguous DIRECTORY/);
+  const { deploymentInputs } = await import('./cli.mjs');
+  const data = {
+    backend: { name: 'mail-backend', workers_dev: false, preview_urls: false, migrations: [],
+      d1_databases: [decoy, { binding: 'DIRECTORY', database_id: before }] },
+    web: { name: 'kofra-mail-web', workers_dev: false, preview_urls: false, vars: { MAIL_CONTENT_ENABLED: 'off' } },
+  };
+  assert.throws(() => deploymentInputs('s2', role => data[role]), /ambiguous DIRECTORY/);
+  data.backend.d1_databases.shift();
+  assert.equal(deploymentInputs('s2', role => data[role]).directoryId, before);
+});
+
+test('a previously activated backend with missing triggers is repaired on retry without re-uploading', async () => {
+  const f = fixture({ stage: false, previous: null, tag: null });
+  const upload = f.ports.upload;
+  let missing = true;
+  f.ports.upload = async (role, annotation) => {
+    const version = await upload(role, annotation);
+    if (role === 'backend') throw new Error('fixture failed after activation');
+    return version;
+  };
+  f.ports.ensureTriggers = async role => {
+    if (role === 'backend' && missing) {
+      missing = false;
+      f.events.push('repair:backend');
+    }
+  };
+  await assert.rejects(deployProduction(f.options, f.ports), /fixture failed after activation/);
+  await rollbackProduction(f.state(), f.ports);
+  assert.equal(f.active.get('backend'), next);
+  f.events.length = 0;
+  await deployProduction({ ...f.options, message: 'mail-ci-124.1' }, f.ports);
+  assert.equal(missing, false);
+  assert.ok(f.events.indexOf('repair:backend') < f.events.indexOf('backend: already at target PASS'));
+  assert.deepEqual(f.events.filter(e => e.startsWith('upload:')), ['upload:web']);
+});
+
+test('active version changed after preflight refuses without uploading', async () => {
+  const f = fixture();
+  const snapshot = f.ports.snapshot;
+  let reads = 0;
+  f.ports.snapshot = async role => {
+    const info = await snapshot(role);
+    return role === 'backend' && ++reads === 2 ? { ...info, version: foreign } : info;
+  };
+  await assert.rejects(deployProduction(f.options, f.ports), /active version changed after preflight/);
+  assert.ok(f.events.every(e => !e.startsWith('upload:')));
+});
+
 test('unknown backend tag blocks D1 and Worker changes', async () => {
   const f = fixture({ tag: 'unknown' });
   await assert.rejects(deployProduction(f.options, f.ports), /migration tag/);
@@ -221,17 +279,18 @@ test('a DO tag advance or a foreign active version is not rolled back', async ()
   assert.equal(f.active.get('web'), foreign);
 });
 
-test('deploy uses Wrangler strict mode and rollback is never forced across secret changes', async () => {
-  const { nonForceRollback, uploadArgs } = await import('./deploy.mjs');
+test('Wrangler strict refusal is clear and rollback uses the non-forcing versions command', async () => {
+  const { rollbackWithWrangler, uploadArgs, checkUploadResult } = await import('./deploy.mjs');
   assert.deepEqual(uploadArgs(message), ['deploy', '--strict', '--message', message]);
+  assert.throws(() => checkUploadResult('backend', { status: 0,
+    stderr: 'Aborting the upload operation because of conflicts. To override and upload anyway, remove the `--strict` flag' }),
+  /backend: Wrangler strict mode refused the upload; resolve remote conflicts/);
   const calls = [];
-  const endpoint = 'https://api.cloudflare.com/client/v4/accounts/fixture/workers/scripts/mail-backend/deployments';
-  const request = async (url, init) => {
-    calls.push({ url, body: JSON.parse(init.body) });
-    return Response.json({ success: false, errors: [{ code: 10220, message: 'Synthetic secret change' }] }, { status: 409 });
-  };
-  await assert.rejects(async () => nonForceRollback(request, endpoint, 'fixture-token', before), /Worker secrets changed \(10220\)/);
-  assert.deepEqual(calls, [{ url: endpoint, body: { strategy: 'percentage', versions: [{ version_id: before, percentage: 100 }] } }]);
+  assert.throws(() => rollbackWithWrangler(args => {
+    calls.push(args);
+    return { status: 1, stderr: 'Synthetic secret change [code: 10220]' };
+  }, before, message), /Worker secrets changed \(10220\)/);
+  assert.deepEqual(calls, [['versions', 'deploy', `${before}@100%`, '--yes', '--message', `Rollback ${message}`]]);
 });
 
 test('current target skips uploads; new config fingerprint at the same SHA uploads', async () => {
@@ -258,54 +317,103 @@ test('target hashes non-secret config and phase, but not the directory secret', 
   assert.match(a, /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/);
 });
 
-test('each pending-run replacement converges backend; only a surviving sender dispatch applies the allow-list', async () => {
-  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const sender = readFileSync(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
-  const backendCall = 'node tools/production-deploy/cli.mjs apply';
-  const senderCall = 'node tools/sender-allowlist/cli.ts';
-  assert.ok(ci.includes(backendCall));
-  assert.ok(!ci.includes(senderCall));
-  assert.ok(sender.indexOf(backendCall) >= 0 && sender.indexOf(backendCall) < sender.indexOf(senderCall));
-  assert.match(sender, /on:\s+workflow_dispatch:/);
+function executeWorkflow(t, kind, f, { captured = sha, tip = () => sha, verifyCi = () => true, prepareSender } = {}) {
+  const run = workflowFixture({ kind, sha: captured, tip, verifyCi, prepareSender,
+    deploy: () => deployProduction(f.options, f.ports),
+    sender: mode => f.events.push(`allow-list:${mode}`),
+  });
+  t.after(() => run.close());
+  return run;
+}
+const writes = f => f.events.filter(event => event.startsWith('upload:') || event.startsWith('allow-list:'));
+const uploads = ['upload:backend', 'upload:content', 'upload:web'];
+
+test('workflow conditions: all four pending replacements converge backend; only the surviving sender promotes', async t => {
   for (const first of ['release', 'sender']) for (const surviving of ['release', 'sender']) {
+    const displaced = fixture();
     const f = fixture({ activeTarget: olderTarget });
-    // The replaced pending run never executed. Model only the surviving path,
-    // whose actual workflow invokes this same backend script before any sender step.
-    await deployProduction(f.options, f.ports);
-    if (surviving === 'sender') f.events.push('allow-list');
-    assert.deepEqual(f.events.filter(e => e.startsWith('upload:') || e === 'allow-list'),
-      ['upload:backend', 'upload:content', 'upload:web', ...(surviving === 'sender' ? ['allow-list'] : [])], `${first}→${surviving}`);
+    const firstRun = executeWorkflow(t, first, displaced);
+    const survivingRun = executeWorkflow(t, surviving, f);
+    assert.equal(await firstRun.prepare(), true);
+    assert.equal(await survivingRun.prepare(), true);
+    // Both qualified to join the same pending slot; only the last executes.
+    await survivingRun.finish();
+    assert.deepEqual(displaced.events, []);
+    assert.deepEqual(writes(f), [...uploads, ...(surviving === 'sender' ? ['allow-list:deploy'] : [])], `${first}→${surviving}`);
+    assert.deepEqual(survivingRun.events, []);
   }
 });
 
-test('a stale admitted sender that replaces pending main hands off once; the new tip alone can deploy', async () => {
-  // A passes its gate first. Main advances to B and queues the release, but
-  // scheduler latency lets A enter the occupied slot last and replace B.
-  for (const activeTarget of [olderTarget, target]) {
-    const pendingMain = { sha, kind: 'release' };
-    let pending = pendingMain;
-    const staleSha = 'b'.repeat(40);
-    assert.notEqual(staleSha, pending.sha);
-    pending = { sha: staleSha, kind: 'sender' };
-    assert.equal(pending.kind, 'sender');
-    const stale = fixture({ activeTarget, staleAt: 'preflight' });
-    stale.options.target = `m1:${staleSha}:${'3'.repeat(43)}`;
-    await assert.rejects(deployProduction(stale.options, stale.ports), StaleTipError);
-    assert.deepEqual(stale.events, [], 'the stale survivor did not read provider state, upload, or run the sender');
-    let dispatches = 0;
-    let freshRun;
-    await dispatchFreshCi({ GITHUB_REF: 'refs/heads/main', GITHUB_REPOSITORY: 'fixture/mail', GH_TOKEN: 'fixture-token',
-      BACKEND_HANDOFF: 'true' }, async (_url, init) => {
-      dispatches++;
-      assert.deepEqual(JSON.parse(init.body), { ref: 'main' });
-      freshRun = fixture({ activeTarget });
-      return new Response(null, { status: 204 });
-    });
-    await deployProduction(freshRun.options, freshRun.ports);
-    assert.equal(dispatches, 1);
-    assert.deepEqual(freshRun.events.filter(event => event.startsWith('upload:')),
-      activeTarget === target ? [] : ['upload:backend', 'upload:content', 'upload:web']);
+test('workflow conditions: either current path skips uploads; unverified sender CI never joins the slot', async t => {
+  for (const kind of ['release', 'sender']) {
+    const f = fixture({ activeTarget: target });
+    const run = executeWorkflow(t, kind, f);
+    assert.equal(await run.prepare(), true);
+    await run.finish();
+    assert.deepEqual(writes(f), kind === 'sender' ? ['allow-list:deploy'] : []);
+    assert.deepEqual(run.events, []);
   }
+  const f = fixture();
+  const run = executeWorkflow(t, 'sender', f, { verifyCi: () => false });
+  assert.equal(await run.prepare(), false);
+  await run.finish();
+  assert.equal(run.completed['verify-ci'].result, 'failure');
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(run.events, []);
+});
+
+test('workflow conditions: either stale survivor hands off once without uploading or promoting', async t => {
+  const staleSha = 'b'.repeat(40);
+  for (const kind of ['release', 'sender']) for (const activeTarget of [olderTarget, target]) {
+    let tip = staleSha;
+    const stale = fixture({ activeTarget });
+    const run = executeWorkflow(t, kind, stale, { captured: staleSha, tip: () => tip });
+    assert.equal(await run.prepare(), true);
+    tip = sha;
+    const displaced = fixture({ activeTarget });
+    const pendingMain = executeWorkflow(t, 'release', displaced);
+    assert.equal(await pendingMain.prepare(), true);
+    // Scheduling admits the already-gated A after B was queued. The actual
+    // post-slot shell check classifies A as stale and drives the hand-off.
+    await run.finish();
+    assert.deepEqual(displaced.events, []);
+    assert.deepEqual(stale.events, []);
+    assert.deepEqual(run.events, ['dispatch:main']);
+    const f = fixture({ activeTarget });
+    const fresh = executeWorkflow(t, 'fresh', f);
+    assert.equal(await fresh.prepare(), true);
+    await fresh.finish();
+    assert.deepEqual(writes(f), activeTarget === target ? [] : uploads);
+    assert.deepEqual(fresh.events, []);
+  }
+});
+
+test('workflow conditions: before the slot, confirmed stale hands off but failing ls-remote fails without dispatch', async t => {
+  for (const kind of ['release', 'sender']) for (const mode of ['stale', 'unverifiable']) {
+    const gate = kind === 'sender' ? 'gate' : 'deploy-gate';
+    const f = fixture();
+    const run = executeWorkflow(t, kind, f, { tip: () => mode === 'stale' ? 'b'.repeat(40) : '' });
+    assert.equal(await run.prepare(), false, `${kind} ${mode} must not take the slot`);
+    await run.finish();
+    assert.equal(run.completed[gate].result, mode === 'stale' ? 'success' : 'failure');
+    assert.deepEqual(run.events, mode === 'stale' ? ['dispatch:main'] : []);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+test('workflow conditions: a failed send configuration cannot prevent the backend release from converging', async t => {
+  const f = fixture();
+  const run = executeWorkflow(t, 'sender', f, { prepareSender() { throw new Error('fixture refuses send config'); } });
+  assert.equal(await run.prepare(), true);
+  await run.finish();
+  assert.deepEqual(writes(f), uploads);
+  assert.equal(run.completed['sender-allowlist'].result, 'failure');
+});
+
+test('sender setup and root install timeouts reserve time for rollback', () => {
+  const steps = parse(readFileSync(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8')).jobs['sender-allowlist'].steps;
+  assert.equal(steps.find(step => step.uses?.startsWith('actions/setup-node@'))['timeout-minutes'], 4);
+  assert.equal(steps.find(step => step.run === 'npm ci --ignore-scripts --no-audit --no-fund')['timeout-minutes'], 5);
 });
 
 test('job admission requires the exact repository switch and main; CI never sends credentials to a build step', () => {

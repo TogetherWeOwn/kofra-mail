@@ -10,8 +10,12 @@ assert.equal(strictFlag, '--strict');
 assert.equal(configFlag, '--config');
 assert.equal(process.env.CLOUDFLARE_D1_DATABASE_ID, undefined);
 const config = JSON.parse(await readFile(configPath, 'utf8'));
-assert.equal(config.main, 'src/index.ts');
-assert.deepEqual(config.send_email, mode === 'empty'
+assert.equal(config.main, mode === 'generated' ? 'src/entry.ts' : 'src/index.ts');
+if (mode === 'generated') {
+  assert.equal(config.vars.MAIL_SEND_ENABLED, 'off');
+  assert.deepEqual(config.services, [{ binding: 'ALERTS', service: 'velmora-alerts', entrypoint: 'MailAlerts' }]);
+}
+assert.deepEqual(config.send_email, mode === 'empty' || mode === 'generated'
   ? undefined : [{ name: 'EMAIL', allowed_sender_addresses: [quotedAddress] }]);
 if (mode === 'failure') process.exit(1);
 await writeFile(process.env.WRANGLER_OUTPUT_FILE_PATH!, `${JSON.stringify({

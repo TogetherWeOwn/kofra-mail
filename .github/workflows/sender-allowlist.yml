@@ -24,6 +24,8 @@ jobs:
     timeout-minutes: 4
     outputs:
       deploy: ${{ steps.switch.outputs.deploy }}
+      current: ${{ steps.tip.outputs.current }}
+      handoff: ${{ steps.tip.outputs.handoff }}
       phase: ${{ steps.phase.outputs.phase }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -39,10 +41,23 @@ jobs:
         env:
           MAIL_S3_PHASE: ${{ vars.MAIL_S3_PHASE }}
         run: bash tools/production-deploy/check-s3-phase.sh
+      - id: tip
+        if: steps.switch.outputs.deploy == 'true'
+        name: Classify main before the concurrency wait
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          if bash tools/sender-allowlist/check-main.sh --classify; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then exit "$status"; fi
+            if [[ "$MODE" == deploy ]]; then echo 'handoff=true' >> "$GITHUB_OUTPUT"; fi
+          fi
 
   verify-ci:
     needs: gate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.outputs.deploy == 'true' && inputs.mode == 'deploy'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.outputs.deploy == 'true' && needs.gate.outputs.current == 'true' && inputs.mode == 'deploy'
     permissions:
       checks: read
       actions: read
@@ -69,7 +84,7 @@ jobs:
 
   sender-allowlist:
     needs: [gate, verify-ci]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && (inputs.mode == 'dry-run' || needs.verify-ci.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && needs.gate.outputs.current == 'true' && (inputs.mode == 'dry-run' || needs.verify-ci.result == 'success') }}
     concurrency:
       group: ${{ inputs.mode == 'deploy' && 'mail-production' || format('mail-send-dry-run-{0}-{1}', github.run_id, github.run_attempt) }}
       cancel-in-progress: false
@@ -89,16 +104,18 @@ jobs:
         timeout-minutes: 2
         run: bash tools/sender-allowlist/check-main.sh --output
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 4
         if: steps.tip.outputs.current == 'true'
         with:
           node-version: '24.22.3'
           package-manager-cache: false
       - if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
         run: npm ci --ignore-scripts --no-audit --no-fund
       - if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
         timeout-minutes: 5
         run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
-      - name: Generate backend and sender configs without Cloudflare API credentials
+      - name: Generate backend configs without Cloudflare API credentials
         if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
         timeout-minutes: 3
         env:
@@ -130,9 +147,7 @@ jobs:
           LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
           LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
           WRANGLER_SEND_METRICS: 'false'
-        run: |
-          bash tools/production-deploy/configure.sh
-          node tools/production-config/cli.mjs send
+        run: bash tools/production-deploy/configure.sh
       - if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
         timeout-minutes: 8
         env:
@@ -164,6 +179,18 @@ jobs:
         if: steps.backend.outcome == 'success' && needs.gate.outputs.phase == 'bootstrap'
         run: |
           echo 'Unrouted S3 bootstrap completed. Host-mapping and probe checks were skipped; no domains were changed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Generate sender config after backend convergence
+        if: inputs.mode == 'deploy' && steps.backend.outcome == 'success'
+        timeout-minutes: 3
+        env:
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          MAIL_BACKEND_ENABLED: ${{ vars.MAIL_BACKEND_ENABLED }}
+          MAIL_SEND_ENABLED: ${{ vars.MAIL_SEND_ENABLED }}
+          MAIL_SEND_DAILY_QUOTA: ${{ vars.MAIL_SEND_DAILY_QUOTA }}
+          MAIL_SEND_MONTHLY_CEILING: ${{ vars.MAIL_SEND_MONTHLY_CEILING }}
+          MAIL_SEND_DAILY_RESET_UTC: ${{ vars.MAIL_SEND_DAILY_RESET_UTC }}
+          MAIL_ALERTS_SERVICE: ${{ vars.MAIL_ALERTS_SERVICE }}
+        run: node tools/production-config/cli.mjs send
       - id: sender-tip
         name: Recheck main immediately before sender work
         if: steps.tip.outputs.current == 'true' && (inputs.mode == 'dry-run' || steps.backend.outcome == 'success')
@@ -183,8 +210,8 @@ jobs:
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
 
   stale-handoff:
-    needs: sender-allowlist
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.sender-allowlist.outputs.handoff == 'true' }}
+    needs: [gate, sender-allowlist]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gate.outputs.handoff == 'true' || needs.sender-allowlist.outputs.handoff == 'true') }}
     permissions:
       actions: write
     runs-on: ubuntu-latest
@@ -204,5 +231,5 @@ jobs:
       - name: Hand off backend only to fresh CI on main
         env:
           GH_TOKEN: ${{ github.token }}
-          BACKEND_HANDOFF: ${{ needs.sender-allowlist.outputs.handoff }}
+          BACKEND_HANDOFF: ${{ needs.gate.outputs.handoff || needs.sender-allowlist.outputs.handoff }}
         run: node tools/production-deploy/handoff.mjs

@@ -40,3 +40,17 @@ test('namespace verification follows pages and excludes preview and dispatch-nam
   await assert.rejects(verifyProductionNamespaces(async () => ({ result: [ns('Mailbox')],
     result_info: { page: 1, per_page: 1, total_count: 2 } }), names), /pagination/);
 });
+
+test('namespace verification accepts total_pages without total_count and rejects disagreements', async () => {
+  const { verifyProductionNamespaces } = await import('./production-namespaces.ts');
+  const names = ['Mailbox', 'SendQuota'];
+  const pages = [];
+  await verifyProductionNamespaces(async query => {
+    const page = Number(query.get('page'));
+    pages.push(page);
+    return { result: [{ script: 'mail-backend', class: names[page - 1] }], result_info: { page, total_pages: 2 } };
+  }, names);
+  assert.deepEqual(pages, [1, 2]);
+  await assert.rejects(verifyProductionNamespaces(async () => ({ result: [{ script: 'mail-backend', class: 'Mailbox' }],
+    result_info: { page: 1, per_page: 1, total_pages: 2, total_count: 3 } }), names), /pagination/);
+});

@@ -4,8 +4,9 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' with { type: 'json' };
 import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
-import { deployProduction, rollbackProduction, prepareMigrations, nonForceRollback, uploadArgs, verifyDomainMappings, productionTarget,
-  DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
+import { reconcileTriggers } from './triggers.mjs';
+import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
+  verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { backend: 'workers/mail-backend', content: 'workers/mail-content', web: 'apps/web' };
@@ -15,19 +16,20 @@ const appHost = 'mail.riaklo.com';
 const contentHost = 'content.watchmy.movie';
 const migrationsDir = new URL('workers/mail-backend/migrations/', root);
 
-function deploymentInputs() {
-  const phase = process.env.DEPLOY_PHASE;
+export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readConfig) {
   if (!['s2', 'bootstrap', 'verified'].includes(phase)) throw new DeployError('Invalid deployment phase');
   const roles = phase === 's2' ? ['backend', 'web'] : ['backend', 'content', 'web'];
-  const configs = Object.fromEntries(roles.map(role => [role, readConfig(role)]));
+  const configs = Object.fromEntries(roles.map(role => [role, read(role)]));
   for (const [role, config] of Object.entries(configs)) {
     if (config.name !== WORKERS[role] || config.workers_dev !== false || config.preview_urls !== false ||
         ['route', 'routes', 'env', 'unsafe', 'build'].some(key => Object.hasOwn(config, key))) {
       throw new DeployError(`${role}: deploy config must not manage routes or override bindings`);
     }
   }
-  const directory = configs.backend.d1_databases?.find(entry => entry.binding === 'DIRECTORY');
-  if (!directory || !versionId.test(directory.database_id) ||
+  const matches = configs.backend.d1_databases?.filter(entry => entry?.binding === 'DIRECTORY' || entry?.database_name === 'DIRECTORY') ?? [];
+  if (matches.length !== 1) throw new DeployError('Missing or ambiguous DIRECTORY database binding');
+  const [directory] = matches;
+  if (directory.binding !== 'DIRECTORY' || !versionId.test(directory.database_id) ||
       ['migrations_dir', 'migrations_pattern', 'migrations_table'].some(key => Object.hasOwn(directory, key))) {
     throw new DeployError('Unexpected deployment migration settings');
   }
@@ -72,12 +74,20 @@ function runtime(work, domains = {}, directoryId) {
     if (!response.ok || body?.success !== true || body.result == null) throw new DeployError('Cloudflare verification read failed');
     return envelope ? body : body.result;
   }
+  async function write(method, path, payload) {
+    const response = await fetch(base + path, {
+      method, headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: JSON.stringify(payload), redirect: 'error', signal: AbortSignal.timeout(15_000),
+    });
+    const reply = await response.json();
+    if (!response.ok || reply?.success !== true) throw new DeployError('Cloudflare trigger update failed');
+  }
   const script = role => `/workers/scripts/${WORKERS[role]}`;
   const statePath = join(work, 'state.json');
   const mainCheck = fileURLToPath(new URL('tools/sender-allowlist/check-main.sh', root));
   const verifyMappings = () => verifyDomainMappings(domains, hostname =>
     get(`/workers/domains?${new URLSearchParams({ hostname })}`));
-  return {
+  const ports = {
     statePath,
     assertCurrent() {
       const check = spawnSync('bash', [mainCheck, '--classify'], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
@@ -116,7 +126,7 @@ function runtime(work, domains = {}, directoryId) {
     async upload(role, message) {
       const output = join(work, `${role}-output.jsonl`);
       const result = run(role, uploadArgs(message), { WRANGLER_OUTPUT_FILE_PATH: output });
-      if (result.status !== 0) throw new DeployError(`${role}: Wrangler upload failed`);
+      checkUploadResult(role, result);
       const reports = readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
       const deployments = reports.filter(line => line?.type === 'deploy');
       const [entry] = deployments;
@@ -124,6 +134,12 @@ function runtime(work, domains = {}, directoryId) {
         throw new DeployError(`${role}: Wrangler upload report invalid`);
       }
       return entry.version_id;
+    },
+    async ensureTriggers(role, version) {
+      await reconcileTriggers(WORKERS[role], readConfig(role), { get, write, async assertCurrent() {
+        if ((await ports.snapshot(role)).version !== version) throw new DeployError(`${role}: active version changed during trigger verification`);
+        ports.assertCurrent();
+      } });
     },
     ownsVersion: async (role, version, message) =>
       (await get(`${script(role)}/versions/${version}`)).annotations?.['workers/message'] === message,
@@ -149,9 +165,10 @@ function runtime(work, domains = {}, directoryId) {
       }
       console.log('Web and content routes: PASS');
     },
-    rollback: (role, version) => nonForceRollback(fetch, base + `${script(role)}/deployments`, token, version),
+    rollback: (role, version, message) => rollbackWithWrangler(args => run(role, args), version, message),
     log: console.log,
   };
+  return ports;
 }
 
 if (import.meta.main) {

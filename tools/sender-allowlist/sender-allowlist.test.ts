@@ -109,7 +109,8 @@ test('lowering comes before deploy; only deployed, still-pending rows can be pro
   assert.equal(fixture.policy(revoked), 'revoked');
   for (const address of [toLower, moved, disabled, unlisted]) assert.equal(fixture.policy(address), 'pending');
   for (const address of [quotedAddress, toLower]) {
-    assert.ok(fixture.calls.some(({ params }) => params.includes(address)));
+    assert.ok(fixture.calls.some(({ sql, params }) => sql.startsWith('WITH') &&
+      (JSON.parse(params[0]) as string[][]).some(row => row[0] === address)));
     assert.ok(fixture.calls.every(({ sql }) => !sql.includes(address)));
   }
 });
@@ -151,7 +152,7 @@ for (const [label, deployments] of deploymentCases) {
   });
 }
 
-test('deploy mode chunks statements at 100 bound parameters and does not mutate D1 on unchanged rerun', async (t) => {
+test('large candidate sets perform one atomic write per phase and no writes on unchanged rerun', async (t) => {
   const fixture = await directoryFixture(t);
   fixture.domain();
   for (let i = 0; i < 120; i++) {
@@ -167,8 +168,8 @@ test('deploy mode chunks statements at 100 bound parameters and does not mutate 
   const first = await runSenderAllowlist(client, deploy);
   assert.equal(first.lowered, 120);
   assert.equal(first.promoted, 120);
-  assert.ok(fixture.events.filter((event) => event === 'lower').length > 1);
-  assert.ok(fixture.events.filter((event) => event === 'promote').length > 1);
+  assert.deepEqual(fixture.events, ['lower', 'deploy', 'verify', 'promote']);
+  assert.deepEqual(fixture.calls.filter(call => call.sql.startsWith('WITH')).map(call => call.params.length), [1, 1]);
   fixture.events.length = 0;
   fixture.calls.length = 0;
   const second = await runSenderAllowlist(client, deploy);
@@ -176,6 +177,33 @@ test('deploy mode chunks statements at 100 bound parameters and does not mutate 
   assert.equal(second.promoted, 0);
   assert.deepEqual(fixture.events, ['deploy', 'verify']);
   assert.equal(fixture.calls.length, 2);
+});
+
+test('a statement failure on the 34th promoted row leaves all senders pending', async t => {
+  const fixture = await directoryFixture(t);
+  fixture.domain();
+  const addresses = Array.from({ length: 34 }, (_, i) => `user-${String(i).padStart(2, '0')}@${exampleDomain}`);
+  addresses.forEach(address => fixture.address(address));
+  fixture.db.exec(`CREATE TRIGGER fail_last BEFORE UPDATE OF send_as_policy ON addresses
+    WHEN new.send_as_policy = 'active' AND new.address_norm = 'user-33@directory-fixture.test'
+    BEGIN SELECT RAISE(ABORT, 'fixture rejects the last promotion'); END;`);
+  await assert.rejects(runSenderAllowlist(new CloudflareMail(credentials, fixture.request), async () => version), /Cloudflare request failed/);
+  assert.equal(addresses.filter(address => fixture.policy(address) === 'active').length, 0);
+});
+
+test('a lost promotion response after commit leaves all active and replay promotes zero', async t => {
+  const fixture = await directoryFixture(t);
+  fixture.domain();
+  const addresses = Array.from({ length: 34 }, (_, i) => `user-${String(i).padStart(2, '0')}@${exampleDomain}`);
+  addresses.forEach(address => fixture.address(address));
+  const deploy = async (listed: string[]) => { assert.deepEqual(listed, addresses); return version; };
+  const client = new CloudflareMail(credentials, fixture.request);
+  fixture.control.losePromotionResponse = true;
+  await assert.rejects(runSenderAllowlist(client, deploy));
+  assert.equal(addresses.filter(address => fixture.policy(address) === 'active').length, 34);
+  fixture.control.losePromotionResponse = false;
+  assert.equal((await runSenderAllowlist(client, deploy)).promoted, 0);
+  assert.equal(fixture.events.filter(event => event === 'promote').length, 1);
 });
 
 test('deploy mode fails closed without the sending worker config', async (t) => {
@@ -236,7 +264,8 @@ test('sender deploy shares the production slot, and the workflow checks both the
   assert.match(workflow, /inputs\.mode == 'deploy' && 'mail-production'/);
   assert.match(workflow, /environment: production/);
   assert.ok(workflow.indexOf('check-main.sh') < workflow.indexOf('npm ci'));
-  assert.ok(workflow.indexOf('production-config/cli.mjs send') < workflow.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.ok(workflow.indexOf('production-deploy/cli.mjs apply') < workflow.indexOf('production-config/cli.mjs send'));
+  assert.ok(workflow.indexOf('production-config/cli.mjs send') < workflow.lastIndexOf('secrets.CLOUDFLARE_API_TOKEN'));
 });
 
 for (const hasSender of [true, false]) {

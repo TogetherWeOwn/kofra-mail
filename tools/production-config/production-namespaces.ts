@@ -6,11 +6,12 @@ function record(value: unknown): value is Record<string, unknown> {
 export async function verifyProductionNamespaces(fetchPage: (query: URLSearchParams) => Promise<unknown>, required: readonly string[]): Promise<void> {
   const found = new Set<string>();
   let observed = 0;
-  let expectedTotal: number | undefined;
-  let expectedSize: number | undefined;
+  let metadata: { total?: number; size?: number; pages?: number } | undefined;
+  const valid = (value: unknown, min: number, max: number): value is number =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value >= min && value <= max;
   for (let page = 1; page <= 50; page++) {
     const reply = await fetchPage(new URLSearchParams({ per_page: '1000', page: String(page) }));
-    if (!record(reply) || !Array.isArray(reply.result)) throw new Error('Invalid namespace response');
+    if (!record(reply) || !Array.isArray(reply.result) || reply.result.length > 1000) throw new Error('Invalid namespace response');
     for (const entry of reply.result) {
       if (record(entry) && entry.script === 'mail-backend' && typeof entry.class === 'string' &&
           entry.preview === undefined && entry.dispatch_namespace === undefined) found.add(entry.class);
@@ -18,15 +19,28 @@ export async function verifyProductionNamespaces(fetchPage: (query: URLSearchPar
     const info = reply.result_info;
     observed += reply.result.length;
     if (info === undefined && page === 1) break;
-    if (!record(info) || info.page !== page || typeof info.per_page !== 'number' || !Number.isSafeInteger(info.per_page) ||
-        info.per_page < 1 || info.per_page > 1000 || typeof info.total_count !== 'number' || !Number.isSafeInteger(info.total_count) ||
-        info.total_count < 0 || info.total_count > 50 * info.per_page) throw new Error('Invalid namespace pagination');
-    expectedTotal ??= info.total_count;
-    expectedSize ??= info.per_page;
-    if (expectedTotal !== info.total_count || expectedSize !== info.per_page || observed > expectedTotal ||
-        reply.result.length > expectedSize) throw new Error('Invalid namespace pagination');
-    if (observed === expectedTotal) break;
-    if (reply.result.length !== expectedSize || page === 50) throw new Error('Incomplete namespace pagination');
+    if (!record(info) || info.page !== page) throw new Error('Invalid namespace pagination');
+    const { total_count: total, per_page: size, total_pages: pages } = info;
+    if ((total !== undefined && !valid(total, 0, 50_000)) || (size !== undefined && !valid(size, 1, 1000)) ||
+        (pages !== undefined && !valid(pages, 0, 50))) throw new Error('Invalid namespace pagination');
+    if (pages === 0) {
+      if (page === 1 && observed === 0 && (total === undefined || total === 0)) break;
+      throw new Error('Invalid namespace pagination');
+    }
+    const derived = total !== undefined && size !== undefined ? Math.max(1, Math.ceil(total / size)) : undefined;
+    const last = pages ?? derived;
+    if (last === undefined || last > 50 || page > last || (pages !== undefined && derived !== undefined && pages !== derived) ||
+        (total !== undefined && observed > total) || (size !== undefined && reply.result.length > size)) {
+      throw new Error('Invalid namespace pagination');
+    }
+    if (!metadata) metadata = { total, size, pages };
+    else if (metadata.total !== total || metadata.size !== size || metadata.pages !== pages) throw new Error('Inconsistent namespace pagination');
+    if (page === last) {
+      if (total !== undefined && observed !== total) throw new Error('Incomplete namespace pagination');
+      break;
+    }
+    if (!reply.result.length || (size !== undefined && reply.result.length !== size) ||
+        (total !== undefined && observed === total)) throw new Error('Incomplete namespace pagination');
   }
   if (!required.every(name => found.has(name))) throw new Error('Backend production Durable Objects unavailable');
 }

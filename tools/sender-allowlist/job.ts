@@ -32,33 +32,35 @@ async function readRows<K extends string>(client: CloudflareMail, sql: string, c
   });
 }
 
-const LOWER = (values: string) => `WITH candidates(address_norm, workspace_id) AS (VALUES ${values})
+const LOWER = `WITH candidates(address_norm, workspace_id) AS (
+  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]') FROM json_each(?)
+)
   UPDATE addresses SET send_as_policy = 'pending' FROM candidates
   WHERE addresses.address_norm = candidates.address_norm AND addresses.workspace_id = candidates.workspace_id
     AND addresses.send_as_policy = 'active'`;
 
 // Match the read's workspace as well as its address, and recheck domain eligibility at mutation time.
-const PROMOTE = (values: string) => `WITH candidates(address_norm, workspace_id, domain) AS (VALUES ${values})
+const PROMOTE = `WITH candidates(address_norm, workspace_id, domain) AS (
+  SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?)
+)
   UPDATE addresses SET send_as_policy = 'active' FROM candidates
   JOIN domains ON domains.name = candidates.domain AND domains.workspace_id = candidates.workspace_id
     AND domains.kind <> 'alias' AND domains.sending_state = 'active'
   WHERE addresses.address_norm = candidates.address_norm AND addresses.workspace_id = candidates.workspace_id
     AND addresses.send_as_policy = 'pending'`;
 
-async function updateRows(client: CloudflareMail, sql: (values: string) => string, rows: string[][], width: number) {
-  const size = Math.floor(100 / width);
-  const rowPlaceholder = `(${Array.from({ length: width }, () => '?').join(', ')})`;
-  let changes = 0;
-  for (let start = 0; start < rows.length; start += size) {
-    const batch = rows.slice(start, start + size);
-    const result = await client.query(sql(batch.map(() => rowPlaceholder).join(', ')), batch.flat());
-    const count = isRecord(result.meta) ? result.meta.changes : undefined;
-    if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > batch.length) {
-      throw new Error('Invalid D1 change count');
-    }
-    changes += count;
+async function updateRows(client: CloudflareMail, sql: string, rows: string[][]) {
+  if (!rows.length) return 0;
+  // One bounded SQLite statement per phase: a failed row cannot commit an
+  // earlier chunk, and retrying after a lost successful response is a no-op.
+  const candidates = JSON.stringify(rows);
+  if (Buffer.byteLength(candidates) > 2_000_000) throw new Error('D1 candidate parameter is too large');
+  const result = await client.query(sql, [candidates]);
+  const count = isRecord(result.meta) ? result.meta.changes : undefined;
+  if (typeof count !== 'number' || !Number.isSafeInteger(count) || count < 0 || count > rows.length) {
+    throw new Error('Invalid D1 change count');
   }
-  return changes;
+  return count;
 }
 
 export class DeploymentError extends Error {
@@ -82,7 +84,7 @@ export async function runSenderAllowlist(client: CloudflareMail, deploy?: Deploy
 
   const listed = new Set(list);
   counts.lowered = await updateRows(client, LOWER, active.filter(({ address_norm }) => !listed.has(address_norm))
-    .map(({ address_norm, workspace_id }) => [address_norm, workspace_id]), 2);
+    .map(({ address_norm, workspace_id }) => [address_norm, workspace_id]));
   let version: string;
   try {
     version = await deploy(list);
@@ -95,6 +97,6 @@ export async function runSenderAllowlist(client: CloudflareMail, deploy?: Deploy
     throw new DeploymentError(5, 'Could not verify active deployment');
   }
   counts.promoted = await updateRows(client, PROMOTE, pending.filter(({ address_norm }) => listed.has(address_norm))
-    .map(({ address_norm, workspace_id }) => [address_norm, workspace_id, domainOf(address_norm)]), 3);
+    .map(({ address_norm, workspace_id }) => [address_norm, workspace_id, domainOf(address_norm)]));
   return counts;
 }

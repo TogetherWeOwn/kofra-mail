@@ -6,7 +6,7 @@ const [origin, mode, directory, wranglerMode, staleAt] = process.argv.slice(2);
 let checks = 0;
 const fakeWrangler = fileURLToPath(new URL('./wrangler.ts', import.meta.url));
 process.exitCode = await runCli(mode, { ...process.env, RUNNER_TEMP: directory }, {
-  configPath: join(directory, 'wrangler.jsonc'),
+  ...(wranglerMode === 'generated' ? {} : { configPath: join(directory, 'wrangler.jsonc') }),
   request: ((input, options) => {
     const url = new URL(String(input));
     return fetch(origin + url.pathname + url.search, options);

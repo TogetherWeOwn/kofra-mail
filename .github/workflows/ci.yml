@@ -149,6 +149,7 @@ jobs:
     timeout-minutes: 4
     outputs:
       current: ${{ steps.tip.outputs.current }}
+      handoff: ${{ steps.tip.outputs.handoff }}
       deploy: ${{ steps.switch.outputs.deploy }}
       phase: ${{ steps.phase.outputs.phase }}
     steps:
@@ -169,10 +170,12 @@ jobs:
         if: steps.switch.outputs.deploy == 'true'
         name: Check main before the concurrency wait
         run: |
-          if bash tools/sender-allowlist/check-main.sh; then
+          if bash tools/sender-allowlist/check-main.sh --classify; then
             echo 'current=true' >> "$GITHUB_OUTPUT"
           else
-            echo 'Production deploy skipped: checkout is not verified as current main.' >> "$GITHUB_STEP_SUMMARY"
+            status=$?
+            if [[ "$status" != 1 ]]; then exit "$status"; fi
+            echo 'handoff=true' >> "$GITHUB_OUTPUT"
           fi
 
   deploy:
@@ -276,8 +279,8 @@ jobs:
         run: node tools/production-deploy/cli.mjs rollback
 
   stale-handoff:
-    needs: deploy
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.deploy.outputs.handoff == 'true' }}
+    needs: [deploy-gate, deploy]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.deploy-gate.outputs.handoff == 'true' || needs.deploy.outputs.handoff == 'true') }}
     permissions:
       actions: write
     runs-on: ubuntu-latest
@@ -297,5 +300,5 @@ jobs:
       - name: Hand off once to fresh CI on main
         env:
           GH_TOKEN: ${{ github.token }}
-          BACKEND_HANDOFF: ${{ needs.deploy.outputs.handoff }}
+          BACKEND_HANDOFF: ${{ needs.deploy-gate.outputs.handoff || needs.deploy.outputs.handoff }}
         run: node tools/production-deploy/handoff.mjs

@@ -78,19 +78,21 @@ export function ensureDirectory(names, run, assertCurrent = () => {}) {
 
 export const uploadArgs = message => ['deploy', '--strict', '--message', message];
 
-export async function nonForceRollback(request, url, token, version) {
-  if (typeof version !== 'string' || !versionId.test(version)) refuse('Invalid rollback version');
-  const response = await request(url, {
-    method: 'POST', redirect: 'error', signal: AbortSignal.timeout(15_000),
-    headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({ strategy: 'percentage', versions: [{ version_id: version, percentage: 100 }] }),
-  });
-  const reply = await response.json();
-  if (!response.ok || reply?.success !== true) {
-    if (Array.isArray(reply?.errors) && reply.errors.some(error => error?.code === 10220)) {
-      refuse('Rollback refused: Worker secrets changed (10220)');
-    }
-    refuse('Cloudflare refused the non-force rollback');
+const commandOutput = result => `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
+export function checkUploadResult(role, result) {
+  if (commandOutput(result).includes('Aborting the upload operation because of conflicts.')) {
+    refuse(`${role}: Wrangler strict mode refused the upload; resolve remote conflicts`);
+  }
+  if (result.status !== 0) refuse(`${role}: Wrangler upload failed`);
+}
+
+export function rollbackWithWrangler(run, version, message) {
+  if (typeof version !== 'string' || !versionId.test(version) || !runPattern.test(message)) refuse('Invalid rollback target');
+  // The pinned versions deploy command does not retry with force on 10220.
+  const result = run(['versions', 'deploy', `${version}@100%`, '--yes', '--message', `Rollback ${message}`]);
+  if (result.status !== 0) {
+    if (commandOutput(result).includes('[code: 10220]')) refuse('Rollback refused: Worker secrets changed (10220)');
+    refuse('Wrangler refused the non-force rollback');
   }
 }
 
@@ -137,6 +139,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
       refuse(`${role}: active version changed after preflight`);
     }
     if (snapshot.version && targetMatches(snapshot.annotation, target) && (role !== 'backend' || snapshot.tag === tags.at(-1))) {
+      await ports.ensureTriggers(role, snapshot.version);
       ports.log(`${role}: already at target PASS`);
       continue;
     }
@@ -149,6 +152,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
     if (active.version !== uploaded || active.annotation !== annotation || (role === 'backend' && active.tag !== tags.at(-1))) {
       refuse(`${role}: deployment verification failed`);
     }
+    await ports.ensureTriggers(role, uploaded);
     ports.log(`${role}: active version PASS`);
   }
   await ports.verifyClasses();
@@ -176,7 +180,7 @@ export async function rollbackProduction(state, ports) {
       }
       const current = validSnapshot(await ports.snapshot(role), role);
       if (current.version !== active.version || current.tag !== active.tag) refuse('Rollback target changed during verification');
-      await ports.rollback(role, prior.version);
+      await ports.rollback(role, prior.version, state.message);
       if ((await ports.snapshot(role)).version !== prior.version) refuse('Rollback verification failed');
       ports.log(`${role}: rollback PASS`);
     } catch (error) {

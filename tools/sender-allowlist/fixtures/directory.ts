@@ -5,7 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { TestContext } from 'node:test';
 
 export const account = 'fixture-account';
-export const database = 'fixture-database';
+export const database = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
 export const token = 'fixture-token';
 export const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 export const otherVersion = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
@@ -29,6 +29,7 @@ export async function directoryFixture(t: TestContext) {
   const control = {
     deployments: [{ versions: [{ version_id: version, percentage: 100 }] }],
     failQuery: false,
+    losePromotionResponse: false,
     backendClasses: ['Mailbox', 'SendQuota'] as (string | { class: string; preview?: boolean; dispatch_namespace?: string })[],
     preflights: 0,
   };
@@ -69,8 +70,13 @@ export async function directoryFixture(t: TestContext) {
       if (/^SELECT/.test(sql)) {
         res.end(JSON.stringify({ success: true, result: [{ success: true, results: stmt.all(...params) }] }));
       } else {
-        events.push(sql.includes("SET send_as_policy = 'pending'") ? 'lower' : 'promote');
+        const action = sql.includes("SET send_as_policy = 'pending'") ? 'lower' : 'promote';
+        events.push(action);
         const { changes } = stmt.run(...params);
+        if (action === 'promote' && control.losePromotionResponse) {
+          res.destroy();
+          return;
+        }
         res.end(JSON.stringify({ success: true, result: [{ success: true, results: [], meta: { changes } }] }));
       }
     } catch {
