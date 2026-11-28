@@ -63,6 +63,9 @@ jobs:
       actions: read
     runs-on: ubuntu-latest
     timeout-minutes: 4
+    outputs:
+      current: ${{ steps.tip.outputs.current }}
+      handoff: ${{ steps.tip.outputs.handoff }}
     steps:
       # This repository is public. Fetch the exact commit anonymously so the
       # check token does not need Contents access and never reaches git.
@@ -71,7 +74,8 @@ jobs:
           GIT_TERMINAL_PROMPT: '0'
         run: |
           git init --quiet
-          git -c credential.helper= fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git remote add origin "https://github.com/$GITHUB_REPOSITORY"
+          git -c credential.helper= fetch --no-tags --depth=1 origin "$GITHUB_SHA"
           git -c advice.detachedHead=false checkout --detach FETCH_HEAD
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -81,10 +85,13 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node tools/production-deploy/check-ci.mjs
+      - id: tip
+        name: Classify main again after verifying CI
+        run: bash tools/sender-allowlist/check-main.sh --output
 
   sender-allowlist:
     needs: [gate, verify-ci]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && needs.gate.outputs.current == 'true' && (inputs.mode == 'dry-run' || needs.verify-ci.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && needs.gate.outputs.current == 'true' && (inputs.mode == 'dry-run' || (needs.verify-ci.result == 'success' && needs.verify-ci.outputs.current == 'true')) }}
     concurrency:
       group: ${{ inputs.mode == 'deploy' && 'mail-production' || format('mail-send-dry-run-{0}-{1}', github.run_id, github.run_attempt) }}
       cancel-in-progress: false
@@ -210,8 +217,8 @@ jobs:
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
 
   stale-handoff:
-    needs: [gate, sender-allowlist]
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gate.outputs.handoff == 'true' || needs.sender-allowlist.outputs.handoff == 'true') }}
+    needs: [gate, verify-ci, sender-allowlist]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gate.outputs.handoff == 'true' || needs.verify-ci.outputs.handoff == 'true' || needs.sender-allowlist.outputs.handoff == 'true') }}
     permissions:
       actions: write
     runs-on: ubuntu-latest
@@ -231,5 +238,5 @@ jobs:
       - name: Hand off backend only to fresh CI on main
         env:
           GH_TOKEN: ${{ github.token }}
-          BACKEND_HANDOFF: ${{ needs.gate.outputs.handoff || needs.sender-allowlist.outputs.handoff }}
+          BACKEND_HANDOFF: ${{ needs.gate.outputs.handoff || needs.verify-ci.outputs.handoff || needs.sender-allowlist.outputs.handoff }}
         run: node tools/production-deploy/handoff.mjs

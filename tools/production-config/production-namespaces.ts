@@ -29,7 +29,10 @@ export async function verifyProductionNamespaces(fetchPage: (query: URLSearchPar
     }
     const derived = total !== undefined && size !== undefined ? Math.max(1, Math.ceil(total / size)) : undefined;
     const last = pages ?? derived;
-    if (last === undefined || last > 50 || page > last || (pages !== undefined && derived !== undefined && pages !== derived) ||
+    if (pages !== undefined && derived !== undefined && pages !== derived) {
+      throw new Error('Namespace total_pages disagrees with total_count and per_page');
+    }
+    if (last === undefined || last > 50 || page > last ||
         (total !== undefined && observed > total) || (size !== undefined && reply.result.length > size)) {
       throw new Error('Invalid namespace pagination');
     }

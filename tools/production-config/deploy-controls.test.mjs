@@ -51,6 +51,12 @@ test('namespace verification accepts total_pages without total_count and rejects
     return { result: [{ script: 'mail-backend', class: names[page - 1] }], result_info: { page, total_pages: 2 } };
   }, names);
   assert.deepEqual(pages, [1, 2]);
-  await assert.rejects(verifyProductionNamespaces(async () => ({ result: [{ script: 'mail-backend', class: 'Mailbox' }],
-    result_info: { page: 1, per_page: 1, total_pages: 2, total_count: 3 } }), names), /pagination/);
+  const inconsistent = [];
+  await assert.rejects(verifyProductionNamespaces(async query => {
+    const page = Number(query.get('page'));
+    inconsistent.push(page);
+    return { result: [{ script: 'mail-backend', class: names[page - 1] }],
+      result_info: { page, per_page: 1, total_pages: 2, total_count: 3 } };
+  }, names), /Namespace total_pages disagrees with total_count and per_page/);
+  assert.deepEqual(inconsistent, [1]);
 });

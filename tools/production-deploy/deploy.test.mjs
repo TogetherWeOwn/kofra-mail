@@ -303,6 +303,12 @@ test('current target skips uploads; new config fingerprint at the same SHA uploa
   assert.deepEqual(changed.events.filter(event => event.startsWith('upload:')), ['upload:backend', 'upload:content', 'upload:web']);
 });
 
+test('current target with an earlier live DO tag still uploads the backend', async () => {
+  const f = fixture({ activeTarget: target, tag: 'v1' });
+  await deployProduction(f.options, f.ports);
+  assert.deepEqual(f.events.filter(event => event.startsWith('upload:')), ['upload:backend']);
+});
+
 test('target hashes non-secret config and phase, but not the directory secret', async () => {
   const { productionTarget } = await import('./deploy.mjs');
   const configs = { backend: { d1_databases: [{ binding: 'DIRECTORY', database_id: before }], vars: { MAIL_SEND_ENABLED: 'off' } } };
@@ -399,6 +405,23 @@ test('workflow conditions: before the slot, confirmed stale hands off but failin
     assert.deepEqual(run.events, mode === 'stale' ? ['dispatch:main'] : []);
     assert.deepEqual(f.events, []);
   }
+});
+
+test('workflow conditions: sender becoming stale during exact-SHA CI verification never enters the slot', async t => {
+  let tip = sha;
+  const f = fixture();
+  const run = executeWorkflow(t, 'sender', f, {
+    tip: () => tip,
+    verifyCi(checked) {
+      assert.equal(checked, sha);
+      tip = 'b'.repeat(40);
+      return true;
+    },
+  });
+  assert.equal(await run.prepare(), false);
+  await run.finish();
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(run.events, ['dispatch:main']);
 });
 
 test('workflow conditions: a failed send configuration cannot prevent the backend release from converging', async t => {

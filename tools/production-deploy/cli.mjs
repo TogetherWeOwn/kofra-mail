@@ -51,17 +51,18 @@ export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readCo
   return { phase, roles, domains, configs, directoryId: directory.database_id, tags: configs.backend.migrations.map(entry => entry.tag) };
 }
 
-function runtime(work, domains = {}, directoryId) {
-  const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = process.env;
+export function runtime(work, domains = {}, directoryId, {
+  environment = process.env, wrangler = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root)),
+} = {}) {
+  const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = environment;
   if (!/^[a-f0-9]{32}$/i.test(account ?? '') || !token || !/^[\w-]{20,256}$/.test(token)) throw new DeployError('Cloudflare credentials unavailable');
-  const argv = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root));
   const base = `https://api.cloudflare.com/client/v4/accounts/${account}`;
-  const env = { PATH: process.env.PATH, HOME: work, XDG_CONFIG_HOME: work, TMPDIR: work, CI: 'true',
+  const env = { PATH: environment.PATH, HOME: work, XDG_CONFIG_HOME: work, TMPDIR: work, CI: 'true',
     CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token, WRANGLER_SEND_METRICS: 'false', WRANGLER_LOG_PATH: join(work, 'wrangler.log') };
 
-  function run(role, args, extra = {}) {
-    return spawnSync(process.execPath, [argv, ...args, '--config', configPath(role)], {
-      cwd: fileURLToPath(root), env: { ...env, ...extra }, encoding: 'utf8', input: '', timeout: 240_000, maxBuffer: 2 * 1024 * 1024,
+  function run(role, args, extra = {}, config = configPath(role), cwd = fileURLToPath(root)) {
+    return spawnSync(process.execPath, [wrangler, ...args, '--config', config], {
+      cwd, env: { ...env, ...extra }, encoding: 'utf8', input: '', timeout: 240_000, maxBuffer: 2 * 1024 * 1024,
     });
   }
   async function get(path, mayNotExist = false, envelope = false) {
@@ -91,7 +92,7 @@ function runtime(work, domains = {}, directoryId) {
     statePath,
     assertCurrent() {
       const check = spawnSync('bash', [mainCheck, '--classify'], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
-        env: { PATH: process.env.PATH, GITHUB_SHA: process.env.GITHUB_SHA } });
+        env: { PATH: environment.PATH, GITHUB_SHA: environment.GITHUB_SHA } });
       if (check.status === 1) throw new StaleTipError('Current main advanced; this run will not deploy another commit');
       if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
@@ -165,7 +166,14 @@ function runtime(work, domains = {}, directoryId) {
       }
       console.log('Web and content routes: PASS');
     },
-    rollback: (role, version, message) => rollbackWithWrangler(args => run(role, args), version, message),
+    rollback(role, version, message) {
+      if (!Object.hasOwn(WORKERS, role)) throw new DeployError('Invalid rollback Worker');
+      const config = join(work, `${role}-rollback.json`);
+      // Do not pass the failed release's configuration or project directory:
+      // versions deploy can patch non-versioned settings from its config.
+      writeFileSync(config, JSON.stringify({ name: WORKERS[role] }), { mode: 0o600, flag: 'wx' });
+      rollbackWithWrangler(args => run(role, args, {}, config, work), version, message);
+    },
     log: console.log,
   };
   return ports;

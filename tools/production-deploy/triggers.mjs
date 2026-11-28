@@ -21,6 +21,10 @@ function consumerBody(worker, entry) {
 
 async function triggerPlan(worker, config, get) {
   const patches = [];
+  const ingress = (await get(`/workers/workers/${worker}`))?.subdomain;
+  if (ingress?.enabled !== false || ingress.previews_enabled !== false) {
+    refuse('Worker workers.dev and Preview URLs must be disabled');
+  }
   const path = `/workers/scripts/${worker}/schedules`;
   const crons = config.triggers?.crons ?? [];
   const remote = (await get(path))?.schedules;
@@ -39,9 +43,12 @@ async function triggerPlan(worker, config, get) {
     const exact = Array.isArray(queues) ? queues.filter(queue => queue?.queue_name === entry.queue) : [];
     if (exact.length !== 1 || !resourceId.test(exact[0]?.queue_id)) refuse('Could not verify the exact Worker queue');
     const consumerPath = `/queues/${exact[0].queue_id}/consumers`;
-    const actual = await get(consumerPath);
-    if (!Array.isArray(actual) || actual.length > 1 || (actual.length === 1 &&
-        (actual[0]?.type !== 'worker' || actual[0]?.script_name !== worker || !resourceId.test(actual[0]?.consumer_id)))) {
+    // Queue reads use script or service/environment, not the write-only script_name.
+    const actual = exact[0].consumers;
+    const count = exact[0].consumers_total_count;
+    if (!Array.isArray(actual) || actual.length > 1 || (count !== undefined && count !== actual.length) ||
+        (actual.length === 1 && (actual[0]?.type !== 'worker' || !resourceId.test(actual[0]?.consumer_id) ||
+        !(actual[0].script === worker || (actual[0].service === worker && actual[0].environment === 'production'))))) {
       refuse('Could not verify queue consumer ownership');
     }
     const body = consumerBody(worker, entry);
