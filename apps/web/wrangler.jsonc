@@ -6,5 +6,34 @@
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": false,
   "preview_urls": false,
-  "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" }
+  "assets": { "binding": "ASSETS", "directory": ".svelte-kit/cloudflare" },
+  // Generate the deploy configuration; do not deploy these placeholders.
+  "vars": {
+    "MAIL_ENVIRONMENT": "production",
+    "MAIL_LOCAL_API": "off",
+    "MAIL_SEND_ENABLED": "off",
+    "MAIL_DRAFT_UPLOADS_ENABLED": "off",
+    "MAIL_CONTENT_ENABLED": "off"
+  },
+  "d1_databases": [{
+    "binding": "DIRECTORY",
+    "database_name": "mail-directory",
+    "database_id": "00000000-0000-0000-0000-000000000000"
+  }],
+  "durable_objects": { "bindings": [
+    { "name": "MAILBOX", "class_name": "Mailbox", "script_name": "mail-backend" }
+  ] },
+  "services": [
+    { "binding": "MAIL_CONTENT", "service": "mail-content", "entrypoint": "ContentMint" },
+    { "binding": "LINK_USAGE", "service": "mail-backend", "entrypoint": "LinkUsage" }
+  ],
+  "ratelimits": [
+    { "name": "MAIL_RATE_READS", "namespace_id": "__MAIL_RATE_READS__", "simple": { "limit": 600, "period": 60 } },
+    { "name": "MAIL_RATE_WRITES", "namespace_id": "__MAIL_RATE_WRITES__", "simple": { "limit": 120, "period": 60 } },
+    { "name": "MAIL_RATE_UPLOADS", "namespace_id": "__MAIL_RATE_UPLOADS__", "simple": { "limit": 64, "period": 60 } },
+    { "name": "MAIL_RATE_SENDS", "namespace_id": "__MAIL_RATE_SENDS__", "simple": { "limit": 20, "period": 60 } },
+    { "name": "MAIL_RATE_UNDO", "namespace_id": "__MAIL_RATE_UNDO__", "simple": { "limit": 10, "period": 60 } },
+    { "name": "MAIL_RATE_UNDO_FLOOD", "namespace_id": "__MAIL_RATE_UNDO_FLOOD__", "simple": { "limit": 600, "period": 60 } },
+    { "name": "MAIL_RATE_ADMIN_WRITES", "namespace_id": "__MAIL_RATE_ADMIN_WRITES__", "simple": { "limit": 60, "period": 60 } }
+  ]
 }
