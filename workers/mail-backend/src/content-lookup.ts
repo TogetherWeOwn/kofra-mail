@@ -5,6 +5,7 @@ import { isId } from './mailbox-api-input.ts';
 import type { MailboxContentRecord } from './mailbox-api-messages.ts';
 import { enabled, mailboxName, type Env } from './worker.ts';
 import { isLinkId, isTokenHash, linkRoute, reportLink } from './file-links.ts';
+import { MailAlerts, VIEW_REFUSED_REASONS } from './mail-alerts.ts';
 import type { ChargeAnswer, LinkTarget } from './mailbox-links.ts';
 import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import type { LinkLocationFields } from '../../../packages/link-storage/src/location.ts';
@@ -88,6 +89,19 @@ export class ContentLookup extends WorkerEntrypoint<LookupEnv> {
         typeof bytes !== 'number' || !Number.isSafeInteger(bytes) || bytes < 0) return 'gone';
     try { workspaceMailBucket(ws); } catch { return 'gone'; }
     return this.env.MAILBOX.getByName(mailboxName(ws, mb)).chargeFileLink(ws, mb, linkId, bytes);
+  }
+
+  /**
+   * A stored message mail-content refused to parse in bounded memory (M3-14b),
+   * for the reader who owns its mailbox: one operator alert per message and
+   * reason, carrying only those. The backend cannot repeat the parse; it checks
+   * the reader and the message exist and that the reason is one of the fixed ones.
+   */
+  async reportViewRefusal(ws: unknown, mb: unknown, sub: unknown, msg: unknown, reason: unknown): Promise<boolean> {
+    if (typeof reason !== 'string' || !VIEW_REFUSED_REASONS.includes(reason)) return false;
+    if (!await this.messageRecord(ws, mb, sub, msg)) return false;
+    await new MailAlerts(this.env.DIRECTORY).recordViewRefused(reason, msg as string, Date.now());
+    return true;
   }
 
   /** An abuse report against a live link (M3-13): stored with the link, at most 10, and an operator alert with the link id only. */

@@ -34,6 +34,8 @@ before(async () => {
     await db.prepare("INSERT INTO mailboxes VALUES (?, 'w', ?, ?)").bind(mb, `owner-${mb}`, `${mb}@mail.example`).run();
   }
   await db.prepare("INSERT INTO mailboxes VALUES ('opaque-owner', 'w', 'account:member', 'opaque@mail.example')").run();
+  const alerts = await readFile(new URL('../migrations/0006_mail_alerts.sql', import.meta.url), 'utf8');
+  for (const statement of alerts.split(/;\s*\n/).filter(s => /CREATE/.test(s))) await db.prepare(statement).run();
   const links = await readFile(new URL('../migrations/0010_link_storage.sql', import.meta.url), 'utf8');
   for (const statement of links.split(/;\s*\n/).filter(s => /CREATE/.test(s))) await db.prepare(statement).run();
   const store = new LinkStorageStore(db as unknown as LinkDatabase);
@@ -50,7 +52,7 @@ async function call(...args: unknown[]) {
 
 test('ContentLookup has exactly its named RPC methods and directly extends WorkerEntrypoint', async () => {
   assert.deepEqual(await call('surface'), {
-    names: ['chargeFileLink', 'constructor', 'fileLink', 'linkReadCredential', 'mailboxOwner', 'messageRecord', 'reportFileLink'], direct: true,
+    names: ['chargeFileLink', 'constructor', 'fileLink', 'linkReadCredential', 'mailboxOwner', 'messageRecord', 'reportFileLink', 'reportViewRefusal'], direct: true,
   });
 });
 test('mail-content can receive only the read-only key of a workspace link location', async () => {
@@ -79,6 +81,20 @@ test('the opaque account subject need not have mailbox-ID syntax', async () => {
   await call('seed', 'opaque-owner', 'ready', Date.now() + 60 * 60 * 1000);
   const result = await call('messageRecord', 'w', 'opaque-owner', 'account:member', 'm') as { value?: { rawKey: string } };
   assert.equal(result.value?.rawKey, 'raw-key');
+});
+test('a view refusal records one alert obligation per message and reason, for its reader only (M3-14b)', async () => {
+  for (const args of [
+    ['w', 'opaque-owner', 'someone-else', 'm', 'html_to_text'], ['w', 'opaque-owner', 'account:member', 'missing', 'html_to_text'],
+    ['w', 'opaque-owner', 'account:member', 'm', 'text_too_large'], ['w', 'opaque-owner', 'account:member', 'm', { reason: 'html_to_text' }],
+    ['other', 'opaque-owner', 'account:member', 'm', 'html_to_text'],
+  ]) assert.deepEqual(await call('reportViewRefusal', ...args), { value: false }, JSON.stringify(args));
+  assert.deepEqual(await call('alerts'), []);
+  for (let i = 0; i < 3; i++) assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'html_to_text'), { value: true });
+  assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'qp_unsplittable'), { value: true });
+  assert.deepEqual(await call('alerts'), [
+    { key: 'view_refused:html_to_text:m', event: { code: 'view_refused', key: 'html_to_text:m' } },
+    { key: 'view_refused:qp_unsplittable:m', event: { code: 'view_refused', key: 'qp_unsplittable:m' } },
+  ]);
 });
 test('malformed workspace, mailbox, user and message values are refused', async () => {
   for (const [method, ...args] of [

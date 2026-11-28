@@ -366,7 +366,8 @@ test('the viewer accepts every message the index accepts, with quoted-printable 
   assert.ok(Math.abs(encode.encode(cases[0][1]).byteLength - 821_870) < 4096, `${encode.encode(cases[0][1]).byteLength}`);
 });
 
-test('a stored message the viewer refuses is closed with one fixed log line', async () => {
+test('a stored message the viewer refuses is closed, logged and reported for the operator alert', async () => {
+  await set('refusals', null);
   const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
     `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
   await record(alpha, raw);
@@ -374,6 +375,8 @@ test('a stored message the viewer refuses is closed with one fixed log line', as
   await status(await bodyUrl());
   assert.deepEqual(logs.slice(before).filter(({ message }) => message.includes('mail_view_refused')).map(({ message }) => message),
     [JSON.stringify({ code: 'mail_view_refused', reason: 'html_to_text' })]);
+  const reported = await (await mf.dispatchFetch(`${origin}/__refusals`, { method: 'POST' })).json();
+  assert.deepEqual(reported, [['alpha', 'a', 'user-a', 'm', 'html_to_text']]);
 });
 
 test('concurrent viewers of a refused message share one raw read and each get an empty 404', async () => {
