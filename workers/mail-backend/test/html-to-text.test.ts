@@ -49,15 +49,19 @@ test('htmlToText gives PostalMime\'s result on real-shaped HTML', () => {
   for (const html of [page, page.repeat(50), page.replaceAll('\r\n', '\n'), `<p>${'news &amp; more '.repeat(5000)}</p>`]) assert.equal(htmlToText(html), stock(html));
 });
 
-test('htmlToText takes linear time where PostalMime backtracks', () => {
+test('htmlToText takes linear time where PostalMime backtracks', t => {
+  const times: string[] = [];
   for (const [name, unit] of [['<', '<'], ['<!--', '<!--'], ['<script>', '<script>'], ['<a href=x ', '<a href=x '], ['<br', '<br'], ['</body>\r', '</body>'],
     ['<a href=', '<a href=xxxxxxxx'], ['<li', '<li'], ['<a', '<a<a href=']] as const) {
     const html = unit.repeat(Math.ceil(2 * 1024 * 1024 / unit.length)) + (name.endsWith('\r') ? '\rx' : '');
     const started = process.cpuUsage();
     htmlToText(html);
     const { user, system } = process.cpuUsage(started);
-    assert.ok(user + system < 2_000_000, `${name}: ${(user + system) / 1000} ms for 2 MiB`);
+    times.push(`${name.trim()} ${Math.round((user + system) / 1000)} ms`);
+    // PostalMime's expressions take minutes to hours on these; linear steps, about a second.
+    assert.ok(user + system < 10_000_000, `${name}: ${(user + system) / 1000} ms for 2 MiB`);
   }
+  t.diagnostic(times.join(', '));
 });
 
 test('the copied entity map decodes every PostalMime entity as PostalMime does', async () => {

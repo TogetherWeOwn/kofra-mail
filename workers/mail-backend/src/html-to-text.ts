@@ -57,10 +57,10 @@ function tags(s: string, test: (s: string, x: number) => boolean, replacement: s
   let out = '';
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
-    if (!test(s, x)) continue;
     const gt = nextGt(x + 1);
     // No '>' after this '<', so none after any later one.
     if (gt < 0) break;
+    if (!test(s, x)) continue;
     const end = after ? after(s, gt + 1) : gt + 1;
     out += s.slice(at, x) + replacement;
     at = end;
@@ -99,6 +99,7 @@ function scripts(s: string): string {
   let out = '';
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
+    if (nextGt(x + 1) < 0) break;
     if (!tag(s, x, '<script')) continue;
     const open = nextGt(x + 7);
     if (open < 0) break;
@@ -135,6 +136,7 @@ function cutFrom(s: string, word: string): string {
   }
   const nextGt = indexer(s, '>');
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
+    if (nextGt(x + 1) < 0) break;
     if (!tag(s, x, word)) continue;
     const gt = nextGt(x + word.length);
     if (gt < 0) break;
@@ -150,6 +152,7 @@ function links(s: string): string {
   let out = '';
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
+    if (nextGt(x + 1) < 0) break;
     if (!tag(s, x, '<a')) continue;
     const gt = nextGt(x + 2);
     if (gt < 0) break;
