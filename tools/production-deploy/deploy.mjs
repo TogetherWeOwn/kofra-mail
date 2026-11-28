@@ -39,7 +39,8 @@ export function prepareMigrations(files) {
   if (!names.length || names.length > 9999) refuse('Invalid migration count');
   for (const [i, name] of names.entries()) {
     if (!/^\d{4}_[a-z0-9_-]+\.sql$/.test(name) || Number(name.slice(0, 4)) !== i + 1) refuse('Migrations must have contiguous ordinals');
-    if (typeof files[name] !== 'string' || !files[name].trim() || /\b(?:DROP|RENAME)\b/i.test(files[name])) refuse('Destructive or empty migration refused');
+    if (typeof files[name] !== 'string' || !files[name].trim()) refuse('Empty migration refused');
+    if (/\b(?:DROP|RENAME)\b/i.test(files[name])) refuse('Migration containing DROP or RENAME refused');
   }
   return names;
 }
@@ -182,7 +183,7 @@ export async function rollbackProduction(state, ports) {
       if (current.version !== active.version || current.tag !== active.tag) refuse('Rollback target changed during verification');
       await ports.rollback(role, prior.version, state.message);
       if ((await ports.snapshot(role)).version !== prior.version) refuse('Rollback verification failed');
-      ports.log(`${role}: rollback PASS`);
+      ports.log(`${role}: Worker version rollback PASS; triggers and migrations were not restored`);
     } catch (error) {
       ports.log(error instanceof DeployError ? `${role}: ${error.message}` : `${role}: rollback failed`);
       failed = true;

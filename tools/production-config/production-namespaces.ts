@@ -27,6 +27,8 @@ export async function verifyProductionNamespaces(fetchPage: (query: URLSearchPar
       if (page === 1 && observed === 0 && (total === undefined || total === 0)) break;
       throw new Error('Invalid namespace pagination');
     }
+    if (pages === undefined && total === undefined) throw new Error('Namespace pagination is missing total_pages and total_count');
+    if (pages === undefined && size === undefined) throw new Error('Namespace pagination needs per_page with total_count');
     const derived = total !== undefined && size !== undefined ? Math.max(1, Math.ceil(total / size)) : undefined;
     const last = pages ?? derived;
     if (pages !== undefined && derived !== undefined && pages !== derived) {
@@ -39,7 +41,9 @@ export async function verifyProductionNamespaces(fetchPage: (query: URLSearchPar
     if (!metadata) metadata = { total, size, pages };
     else if (metadata.total !== total || metadata.size !== size || metadata.pages !== pages) throw new Error('Inconsistent namespace pagination');
     if (page === last) {
-      if (total !== undefined && observed !== total) throw new Error('Incomplete namespace pagination');
+      if ((page > 1 && !reply.result.length) || (total !== undefined && observed !== total)) {
+        throw new Error('Incomplete namespace pagination');
+      }
       break;
     }
     if (!reply.result.length || (size !== undefined && reply.result.length !== size) ||

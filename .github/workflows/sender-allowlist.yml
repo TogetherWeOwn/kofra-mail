@@ -52,7 +52,8 @@ jobs:
           else
             status=$?
             if [[ "$status" != 1 ]]; then exit "$status"; fi
-            if [[ "$MODE" == deploy ]]; then echo 'handoff=true' >> "$GITHUB_OUTPUT"; fi
+            if [[ "$MODE" != deploy ]]; then exit "$status"; fi
+            echo 'handoff=true' >> "$GITHUB_OUTPUT"
           fi
 
   verify-ci:
@@ -109,7 +110,12 @@ jobs:
       - id: tip
         name: Check main after acquiring the slot
         timeout-minutes: 2
-        run: bash tools/sender-allowlist/check-main.sh --output
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          flag=--output
+          if [[ "$MODE" == dry-run ]]; then flag=--require-current-output; fi
+          bash tools/sender-allowlist/check-main.sh "$flag"
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         timeout-minutes: 4
         if: steps.tip.outputs.current == 'true'
@@ -155,7 +161,8 @@ jobs:
           LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
           WRANGLER_SEND_METRICS: 'false'
         run: bash tools/production-deploy/configure.sh
-      - if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
+      - id: build
+        if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
         timeout-minutes: 8
         env:
           WRANGLER_SEND_METRICS: 'false'
@@ -202,7 +209,12 @@ jobs:
         name: Recheck main immediately before sender work
         if: steps.tip.outputs.current == 'true' && (inputs.mode == 'dry-run' || steps.backend.outcome == 'success')
         timeout-minutes: 2
-        run: bash tools/sender-allowlist/check-main.sh --output
+        env:
+          MODE: ${{ inputs.mode }}
+        run: |
+          flag=--output
+          if [[ "$MODE" == dry-run ]]; then flag=--require-current-output; fi
+          bash tools/sender-allowlist/check-main.sh "$flag"
       - id: sender
         name: Run sender allow-list job
         if: steps.sender-tip.outputs.current == 'true'

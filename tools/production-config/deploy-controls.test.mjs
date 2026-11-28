@@ -60,3 +60,18 @@ test('namespace verification accepts total_pages without total_count and rejects
   }, names), /Namespace total_pages disagrees with total_count and per_page/);
   assert.deepEqual(inconsistent, [1]);
 });
+
+test('namespace verification refuses an empty advertised final page even when required classes were found', async () => {
+  const { verifyProductionNamespaces } = await import('./production-namespaces.ts');
+  await assert.rejects(verifyProductionNamespaces(async query => {
+    const page = Number(query.get('page'));
+    return { result: page === 1 ? [{ script: 'mail-backend', class: 'Mailbox' }] : [],
+      result_info: { page, per_page: 1, total_pages: 2 } };
+  }, ['Mailbox']), /Incomplete namespace pagination/);
+});
+
+test('namespace verification identifies the missing totals needed to prove listing completeness', async () => {
+  const { verifyProductionNamespaces } = await import('./production-namespaces.ts');
+  await assert.rejects(verifyProductionNamespaces(async () => ({ result: [{ script: 'mail-backend', class: 'Mailbox' }],
+    result_info: { page: 1, per_page: 1000, count: 1 } }), ['Mailbox']), /Namespace pagination is missing total_pages and total_count/);
+});

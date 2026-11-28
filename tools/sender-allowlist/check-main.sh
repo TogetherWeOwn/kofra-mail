@@ -20,4 +20,7 @@ if [[ "$latest" != "$GITHUB_SHA" ]]; then
   fi
   exit 1
 fi
-if [[ "$mode" == --output ]]; then printf '%s\n' 'current=true' >> "$GITHUB_OUTPUT"; fi
+# Dry runs also need the success output, but must fail rather than hand off.
+if [[ "$mode" == --output || "$mode" == --require-current-output ]]; then
+  printf '%s\n' 'current=true' >> "$GITHUB_OUTPUT"
+fi

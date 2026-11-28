@@ -88,6 +88,11 @@ test('migration files are ordered and neither gaps, duplicate ordinals nor destr
   ]) assert.throws(() => prepareMigrations(Object.fromEntries(bad)), /migration/i);
 });
 
+test('migration diagnostics name the exact SQL restriction', () => {
+  for (const [sql, detail] of [['DROP TABLE directory;', /DROP or RENAME/], ['ALTER TABLE directory RENAME TO other;', /DROP or RENAME/],
+    [' ', /Empty migration/]]) assert.throws(() => prepareMigrations({ [entries[0][0]]: sql }), detail);
+});
+
 test('applied names must exactly match the ordered prefix and read errors fail before apply', () => {
   const ok = directory({ current: [names[0]] });
   ensureDirectory(names, ok.run);
@@ -268,6 +273,7 @@ test('rollback after failure targets only this run’s changed Workers in revers
   await rollbackProduction(f.state(), f.ports);
   assert.deepEqual(f.events.filter(event => event.startsWith('rollback:')), ['rollback:content', 'rollback:backend']);
   assert.equal(f.active.get('web'), before);
+  assert.ok(f.events.includes('backend: Worker version rollback PASS; triggers and migrations were not restored'));
 });
 
 test('a DO tag advance or a foreign active version is not rolled back', async () => {
@@ -323,8 +329,8 @@ test('target hashes non-secret config and phase, but not the directory secret', 
   assert.match(a, /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/);
 });
 
-function executeWorkflow(t, kind, f, { captured = sha, tip = () => sha, verifyCi = () => true, prepareSender } = {}) {
-  const run = workflowFixture({ kind, sha: captured, tip, verifyCi, prepareSender,
+function executeWorkflow(t, kind, f, { captured = sha, tip = () => sha, verifyCi = () => true, prepareSender, inputMode } = {}) {
+  const run = workflowFixture({ kind, sha: captured, tip, verifyCi, prepareSender, inputMode,
     deploy: () => deployProduction(f.options, f.ports),
     sender: mode => f.events.push(`allow-list:${mode}`),
   });
@@ -407,6 +413,31 @@ test('workflow conditions: before the slot, confirmed stale hands off but failin
   }
 });
 
+test('workflow conditions: stale sender dry runs fail at every tip check without writes or handoff', async t => {
+  for (const [staleAt, job, admits] of [[1, 'gate', false], [2, 'sender-allowlist', true], [3, 'sender-allowlist', true]]) {
+    await t.test(`tip check ${staleAt}`, async t => {
+      const f = fixture();
+      let checks = 0;
+      const run = executeWorkflow(t, 'sender', f, { inputMode: 'dry-run', tip: () => ++checks < staleAt ? sha : 'b'.repeat(40) });
+      assert.equal(await run.prepare(), admits);
+      await run.finish();
+      assert.equal(run.completed[job].result, 'failure');
+      assert.deepEqual(f.events, []);
+      assert.deepEqual(run.events, []);
+    });
+  }
+});
+
+test('workflow conditions: a current sender dry run reaches the count step only', async t => {
+  const f = fixture();
+  const run = executeWorkflow(t, 'sender', f, { inputMode: 'dry-run' });
+  assert.equal(await run.prepare(), true);
+  await run.finish();
+  assert.equal(run.completed['sender-allowlist'].result, 'success');
+  assert.deepEqual(f.events, ['allow-list:dry-run']);
+  assert.deepEqual(run.events, []);
+});
+
 test('workflow conditions: sender becoming stale during exact-SHA CI verification never enters the slot', async t => {
   let tip = sha;
   const f = fixture();
@@ -439,7 +470,7 @@ test('sender setup and root install timeouts reserve time for rollback', () => {
   assert.equal(steps.find(step => step.run === 'npm ci --ignore-scripts --no-audit --no-fund')['timeout-minutes'], 5);
 });
 
-test('job admission requires the exact repository switch and main; CI never sends credentials to a build step', () => {
+test('job admission requires the exact repository switch and main', () => {
   const source = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
   const check = source.indexOf('\n  deploy-gate:');
   const deploy = source.indexOf('\n  deploy:');
@@ -461,6 +492,19 @@ test('job admission requires the exact repository switch and main; CI never send
   assert.match(workflow, /group: mail-production\s+cancel-in-progress: false/);
   assert.match(workflow, /environment: production/);
   assert.doesNotMatch(workflow, /mail-send|secrets\.inherit/);
-  assert.ok(workflow.indexOf('npm run build') < workflow.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
   assert.ok(workflow.match(/check-main\.sh/g).length >= 2);
 });
+
+for (const [workflowFile, jobName] of [['ci.yml', 'deploy'], ['sender-allowlist.yml', 'sender-allowlist']]) {
+  test(`${workflowFile}: deployment builds before API credentials are made available`, () => {
+    const credential = /CLOUDFLARE_(?:ACCOUNT_ID|API_TOKEN)/i;
+    const workflow = parse(readFileSync(new URL(`../../.github/workflows/${workflowFile}`, import.meta.url), 'utf8'));
+    const { env, steps } = workflow.jobs[jobName];
+    const build = steps.findIndex(step => step.id === 'build');
+    assert.ok(build >= 0 && steps[build].run?.trim(), 'deployment must have an explicit build step');
+    assert.equal(steps.filter(step => step.id === 'build').length, 1);
+    for (const inherited of [workflow.env, env]) assert.doesNotMatch(JSON.stringify(inherited ?? {}), credential);
+    const firstCredential = steps.findIndex(step => credential.test(JSON.stringify(step)));
+    assert.ok(firstCredential > build, 'the first API credentials must be scoped to a step after the build');
+  });
+}

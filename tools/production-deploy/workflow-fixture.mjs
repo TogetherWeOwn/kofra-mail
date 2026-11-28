@@ -67,10 +67,11 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
         const env = values(step.env, stepContext, successful);
         try {
           const command = step.run ?? '';
-          if (command.includes('check-main.sh') || /^bash tools\/(production-config\/check-deploy-gate|production-deploy\/check-s3-phase)\.sh$/.test(command)) {
+          const checksTip = command.includes('check-main.sh');
+          if (checksTip || /^bash tools\/(production-config\/check-deploy-gate|production-deploy\/check-s3-phase)\.sh$/.test(command)) {
             const output = join(dir, `${name}-${i}.out`);
             const local = spawnSync('bash', ['-e', '-c', command], { cwd: root, encoding: 'utf8', env: {
-              ...env, PATH: `${dir}:${process.env.PATH}`, GITHUB_SHA: sha, FIXTURE_TIP: tip(),
+              ...env, PATH: `${dir}:${process.env.PATH}`, GITHUB_SHA: sha, FIXTURE_TIP: checksTip ? tip() : '',
               GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: join(dir, 'summary'),
             } });
             outputs = existsSync(output) ? Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('='))) : {};
@@ -102,7 +103,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
       if (admission.admit) {
         const group = admission.job.concurrency.group;
         const value = group.trim().startsWith('${{') ? evaluate(group, admission.context, admission.successful).coerceString() : group;
-        assert.equal(value, 'mail-production');
+        assert.equal(value, isSender && inputMode === 'dry-run' ? 'mail-send-dry-run-1-1' : 'mail-production');
       }
       return admission.admit;
     },

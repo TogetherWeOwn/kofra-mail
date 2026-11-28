@@ -5,17 +5,33 @@ function complete(reply, field) {
   return Array.isArray(list) && list.length <= 100 && reply.total_count === list.length ? list : [];
 }
 
-export function qualifiedCi(sha, workflows, checks) {
+export async function qualifiedCi(sha, workflows, checks, readAttemptJobs) {
   if (!commit.test(sha)) return false;
-  // The workflow endpoint is pinned to ci.yml. Link its same-SHA main run
-  // to the actual Actions check suite; a check with the same name is not enough.
-  const suites = new Set(complete(workflows, 'workflow_runs').filter(run =>
-    run?.head_sha === sha && run.head_branch === 'main' && ['push', 'workflow_dispatch'].includes(run.event) &&
-      Number.isSafeInteger(run.check_suite_id) && run.check_suite_id > 0).map(run => run.check_suite_id));
+  // The endpoint is pinned to ci.yml. GitHub numbers runs within a workflow
+  // and increments run_attempt on reruns, which can reuse the check suite.
+  const positive = value => Number.isSafeInteger(value) && value > 0;
+  const runs = complete(workflows, 'workflow_runs').filter(run => run?.head_sha === sha &&
+    run.head_branch === 'main' && ['push', 'workflow_dispatch'].includes(run.event));
+  if (runs.some(run => !positive(run.id) || !positive(run.run_number) || !positive(run.run_attempt) ||
+      !positive(run.check_suite_id))) return false;
+  const latestRun = runs.sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt)[0];
+  if (latestRun?.status !== 'completed' || latestRun.conclusion !== 'success') return false;
+
+  // Do not drop checks from unknown suites before choosing the latest one:
+  // a concurrent check read can see a newer run than the workflow read did.
   const candidates = complete(checks, 'check_runs').filter(check => check?.name === 'ci-ok' && check.head_sha === sha &&
-    check.app?.slug === 'github-actions' && suites.has(check.check_suite?.id) && Number.isSafeInteger(check.id) && check.id > 0);
-  const latest = candidates.sort((a, b) => b.id - a.id)[0];
-  return latest?.status === 'completed' && latest.conclusion === 'success';
+    check.app?.slug === 'github-actions');
+  if (candidates.some(check => !positive(check.id))) return false;
+  const latestCheck = candidates.sort((a, b) => b.id - a.id)[0];
+  if (latestCheck?.check_suite?.id !== latestRun.check_suite_id || latestCheck.status !== 'completed' ||
+      latestCheck.conclusion !== 'success' || typeof latestCheck.url !== 'string' ||
+      !latestCheck.url.endsWith(`/check-runs/${latestCheck.id}`)) return false;
+
+  // Do not count an older check from the same suite after a rerun.
+  const jobs = complete(await readAttemptJobs(latestRun.id, latestRun.run_attempt), 'jobs').filter(job => job?.name === 'ci-ok');
+  const [job] = jobs;
+  return jobs.length === 1 && job.run_id === latestRun.id && job.run_attempt === latestRun.run_attempt &&
+    job.head_sha === sha && job.check_run_url === latestCheck.url && job.status === 'completed' && job.conclusion === 'success';
 }
 
 if (import.meta.main) {
@@ -35,10 +51,11 @@ if (import.meta.main) {
       read('/actions/workflows/ci.yml/runs', { head_sha: sha, branch: 'main', per_page: '100' }),
       read(`/commits/${sha}/check-runs`, { check_name: 'ci-ok', filter: 'latest', per_page: '100' }),
     ]);
-    if (!qualifiedCi(sha, workflows, checks)) throw new Error('CI not successful');
-    console.log('Current main ci-ok: PASS');
+    const attemptJobs = (run, attempt) => read(`/actions/runs/${run}/attempts/${attempt}/jobs`, { per_page: '100' });
+    if (!await qualifiedCi(sha, workflows, checks, attemptJobs)) throw new Error('CI not successful');
+    console.log('Latest main CI attempt and ci-ok: PASS');
   } catch {
-    console.error('Current main has no verified successful ci-ok; no production job was admitted');
+    console.error('Latest main CI attempt and ci-ok were not verified successful; no production job was admitted. Start a fresh dispatch.');
     process.exitCode = 1;
   }
 }

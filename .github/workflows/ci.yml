@@ -246,7 +246,8 @@ jobs:
           LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
           WRANGLER_SEND_METRICS: 'false'
         run: bash tools/production-deploy/configure.sh
-      - if: steps.tip.outputs.current == 'true'
+      - id: build
+        if: steps.tip.outputs.current == 'true'
         timeout-minutes: 8
         env:
           WRANGLER_SEND_METRICS: 'false'
