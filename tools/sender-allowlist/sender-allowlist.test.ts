@@ -217,6 +217,14 @@ test('main becoming stale after the namespace check blocks the first directory q
   assert.deepEqual(fixture.calls, []);
 });
 
+test('main becoming stale right before upload refuses the deploy', async (t) => {
+  const fixture = await directoryFixture(t);
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true, 'empty', '4'), { code: 4, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls.map(call => call.sql), [SELECT_ADDRESSES, SELECT_DOMAINS]);
+  assert.ok(!fixture.events.includes('verify'));
+});
+
 test('sender deploy shares the production slot, and the workflow checks both the switch and main tip', async () => {
   const workflow = await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
   assert.match(workflow, /if:.*github\.ref == 'refs\/heads\/main'.*needs\.gate\.outputs\.deploy == 'true'/);
