@@ -73,6 +73,8 @@ const failures = [
   ['content with a non-Workers.dev proxy domain', { ...content, MAIL_CONTENT_ENABLED: 'on', CONTENT_WORKERS_DEV_DOMAIN: 'worker.example.net' }, 'CONTENT_WORKERS_DEV_DOMAIN: expected Workers.dev subdomain'],
   ['same registrable content origin', { ...content, MAIL_CONTENT_ENABLED: 'on', MAIL_CONTENT_ORIGIN: 'https://content.riaklo.com' }, 'MAIL_CONTENT_ENABLED: requires separate content origin'],
   ['content on without binding', { ...content, MAIL_CONTENT_ENABLED: 'on' }, 'MAIL_CONTENT: expected service binding', replace('web', (s) => s.replace('"binding": "MAIL_CONTENT"', '"binding": "OTHER"'))],
+  ['content on without flood namespace', { ...content, MAIL_CONTENT_ENABLED: 'on', LINK_FLOOD_NAMESPACE_ID: undefined }, 'LINK_FLOOD_NAMESPACE_ID: required when content is on'],
+  ['web without LinkUsage binding', {}, 'LINK_USAGE: expected service binding', replace('web', (s) => s.replace('"binding": "LINK_USAGE"', '"binding": "OTHER"'))],
   ['link host rejected by check', { ...content, LINK_HOST: 'files.riaklo.com', LINK_HOSTS: 'files.riaklo.com' }, 'LINK_HOST: shared_domain'],
   ['sending file links without content serving', { ...quota, ...content, MAIL_SEND_ENABLED: 'on', MAIL_BACKEND_ENABLED: 'on',
     LINK_HOST: 'files.example.org', LINK_HOSTS: 'files.example.org' }, 'LINK_HOST: sending requires MAIL_CONTENT_ENABLED'],
@@ -113,6 +115,9 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.send.send_email, undefined);
   assert.equal(configs.web.vars.MAIL_LOCAL_API, 'off');
   assert.ok(!configs.web.services?.some(({ binding }) => binding === 'MAIL_CONTENT'));
+  assert.deepEqual(configs.web.services.find(({ binding }) => binding === 'LINK_USAGE'), {
+    binding: 'LINK_USAGE', service: 'mail-backend', entrypoint: 'LinkUsage',
+  });
   for (const { binding, limit, period } of Object.values(EXPECTED_BUCKETS)) {
     assert.deepEqual(configs.web.ratelimits.find(({ name }) => name === binding), {
       name: binding, namespace_id: rates[binding], simple: { limit, period },

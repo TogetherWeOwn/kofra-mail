@@ -322,8 +322,8 @@ function render(role, config, input, settings) {
     for (const rate of WEB_RATES) limitBinding(config, rate, ids[rate.binding]);
     if (flags.MAIL_CONTENT_ENABLED === 'on') service(config, 'MAIL_CONTENT', 'mail-content', 'ContentMint');
     else config.services = list(config.services).filter(entry => entry?.binding !== 'MAIL_CONTENT');
-    if (input.LINK_HOST !== undefined || input.LINK_LOCATIONS !== undefined) service(config, 'LINK_USAGE', 'mail-backend', 'LinkUsage');
-    else config.services = list(config.services).filter(entry => entry?.binding !== 'LINK_USAGE');
+    // A workspace can manage its own locations independently of a deployment-default link host.
+    service(config, 'LINK_USAGE', 'mail-backend', 'LinkUsage');
     put(vars, 'MAIL_CONTENT_ORIGIN', contentOrigin);
     put(vars, 'LINK_LOCATIONS', input.LINK_LOCATIONS);
     put(vars, 'LINK_REFUSED_ZONES', input.LINK_REFUSED_ZONES);
