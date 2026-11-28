@@ -1,0 +1,19 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  // Generate the deploy configuration; do not deploy these placeholders.
+  "name": "mail-content",
+  "main": "src/entry.ts",
+  "compatibility_date": "2026-07-30",
+  "compatibility_flags": ["enable_request_signal"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "observability": { "logs": { "enabled": false, "invocation_logs": false } },
+  "services": [
+    { "binding": "MAIL_LOOKUP", "service": "mail-backend", "entrypoint": "ContentLookup" },
+    { "binding": "ACCOUNT_EPOCH", "service": "kofra-api", "entrypoint": "CredentialEpoch" }
+  ],
+  "ratelimits": [
+    { "name": "LINK_FLOOD", "namespace_id": "__LINK_FLOOD_NAMESPACE_ID__", "simple": { "limit": 120, "period": 60 } }
+  ],
+  "vars": { "MAIL_CONTENT_ENABLED": "off", "MAIL_ENVIRONMENT": "production" }
+}

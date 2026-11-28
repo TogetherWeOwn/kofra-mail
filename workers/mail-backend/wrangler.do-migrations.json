@@ -1,0 +1,4 @@
+[
+  { "tag": "v1", "new_sqlite_classes": ["Mailbox", "Sweeper"] },
+  { "tag": "send-quota-v1", "new_sqlite_classes": ["SendQuota"] }
+]

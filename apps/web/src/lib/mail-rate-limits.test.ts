@@ -331,19 +331,30 @@ test('local workerd enforces each configured threshold through the gateway', { t
   }
 });
 
-test('only the local Wrangler config declares all seven namespaces and no config has an off switch', () => {
+test('web config declares seven local namespaces and seven production placeholders, with no off switch', () => {
   const repo = new URL('../../../../', import.meta.url);
   const tracked = execFileSync('git', ['ls-files', '-z'], { cwd: repo, encoding: 'utf8' }).split('\0');
   const local = 'apps/web/wrangler.local.jsonc';
+  const production = 'apps/web/wrangler.jsonc';
   const configs = tracked.filter((path) => /(?:^|\/)(?:wrangler\.[^/]+|\.env(?:\.[^/]+)?|\.dev\.vars(?:\.[^/]+)?)$/.test(path));
   assert.ok(configs.includes(local));
+  assert.ok(configs.includes(production));
   for (const path of configs) {
     const source = readFileSync(new URL(path, repo), 'utf8');
     assert.doesNotMatch(source, /\b(?:MAIL_)?(?:RATE_?LIMITS?|THROTTL\w*)_(?:ENABLED|DISABLED|BYPASS|OFF)\b/i, path);
-    if (path !== local) for (const binding of Object.keys(limits)) {
+    if (path !== local && path !== production) for (const binding of Object.keys(limits)) {
       assert.doesNotMatch(source, new RegExp(`\\b${binding}\\b`), path);
     }
   }
+  const generatedFrom = ts.parseConfigFileTextToJson(production, readFileSync(new URL(production, repo), 'utf8'));
+  assert.equal(generatedFrom.error, undefined);
+  assert.deepEqual(
+    Object.fromEntries(generatedFrom.config.ratelimits.map(({ name, namespace_id, simple }: {
+      name: Binding; namespace_id: string; simple: { limit: number; period: number };
+    }) => [name, { namespace_id, simple }])),
+    Object.fromEntries(Object.entries(limits).map(([name, limit]) => [name, { namespace_id: `__${name}__`, simple: { limit, period } }])),
+  );
+  assert.equal(generatedFrom.config.ratelimits.length, Object.keys(limits).length);
   const { config, error } = ts.parseConfigFileTextToJson(local, readFileSync(new URL(local, repo), 'utf8'));
   assert.equal(error, undefined);
   assert.deepEqual([config.workers_dev, config.preview_urls, config.vars.MAIL_LOCAL_API], [false, false, 'off']);
