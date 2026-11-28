@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { Parser } from 'htmlparser2';
-import { ChunkedHtmlParser, NAME_CHARS } from '../src/html-chunks.ts';
+import { ChunkedHtmlParser, STACK_DEPTH, TAG_CHARS } from '../src/html-chunks.ts';
 import { bodyForIndex, bodyFromChunks } from '../src/mail-text.ts';
 import { imageAttributes, remoteSrcset, srcsetReader } from '../src/parse-mail.ts';
 import { rng, type Rng } from './fixtures/mail-corpus.ts';
@@ -9,7 +9,7 @@ import { rng, type Rng } from './fixtures/mail-corpus.ts';
 // The chunked parser reports what the stock parser reports for the whole
 // string: tag names, closing tags, text, and what hasRemoteImages reads of an
 // image's attributes (src from its first non-whitespace character, whether
-// remoteSrcset holds for srcset).
+// remoteSrcset holds for srcset). It keeps no other attribute.
 type Make = (cbs: ConstructorParameters<typeof Parser>[0]) => { write(chunk: string): void; end(): void };
 function events(make: Make, chunks: string[], cut = (name: string) => name) {
   const out: string[] = [];
@@ -20,7 +20,7 @@ function events(make: Make, chunks: string[], cut = (name: string) => name) {
       flush();
       const image = name === 'img' || name === 'source'
         ? [name === 'img' ? (attrs.src ?? '').trimStart().slice(0, 16) : null, remoteSrcset(attrs.srcset ?? ''), name === 'img' && 'src' in attrs] : [];
-      out.push(`open:${cut(name)}:${JSON.stringify(image)}:${Object.keys(attrs).map(cut).join(',')}`);
+      out.push(`open:${cut(name)}:${JSON.stringify(image)}`);
     },
     onclosetag(name) { flush(); out.push(`close:${cut(name)}`); },
     // Text comes in pieces either way; only the pieces' join is compared.
@@ -78,14 +78,16 @@ test('srcsetReader gives what remoteSrcset gives of the whole value, read in any
   assert.ok(remote > 2000 && remote < 18_000, `${remote} remote`);
 });
 
-test('names over NAME_CHARS are reported cut, with every other event unchanged', () => {
-  const long = (c: string) => c.repeat(NAME_CHARS + 70_000);
-  const cut = (name: string) => name.slice(0, NAME_CHARS);
+test('names over TAG_CHARS are reported by their start and hash, with every other event unchanged', () => {
+  const long = (c: string) => c.repeat(64 * 1024 + 70_000);
+  // The stock name's start, as the chunked parser reports it; the hash is compared by matching closes below.
+  const cut = (name: string) => name.length <= TAG_CHARS ? name : name.slice(0, TAG_CHARS - 17);
+  const short = (name: string) => /^.{47}#[0-9a-f]{16}$/s.test(name) ? name.slice(0, TAG_CHARS - 17) : name;
   const r = rng(5);
   for (const html of [`<p>a</p><${long('x')} id=1>b</${long('y')}><img src="https://e.test/i.png">`, `<img ${long('A')}="v" src=//e.test/i>c`,
-    `<div ${long('d')}>d</div><${long('Z')}/><source srcset="https://e.test/s 1x">`]) {
+    `<div ${long('d')}>d</div><${long('Z')}/><source srcset="https://e.test/s 1x">`, `<${'q'.repeat(200)}><template>x</${'q'.repeat(100)}>y</Q${'q'.repeat(199)}>z`, `<${'Ab'.repeat(40_000)}><b>x</${'aB'.repeat(40_000)}>y`]) {
     const chunks = pieces(r, html, 70_000);
-    assert.deepEqual(events(chunkedParser, chunks), events(stockParser, [html], cut));
+    assert.deepEqual(events(chunkedParser, chunks, short), events(stockParser, [html], cut));
   }
 });
 
@@ -134,4 +136,31 @@ test('index text of HTML read in pieces is the index text of the whole, with lon
     `<svg><![CDATA[${'x'.repeat(65_535)}😀😀]]></svg>`, `<svg><![CDATA[ ]]]]]>${long('y')}`]) {
     assert.equal(bodyFromChunks(undefined, pieces(r, html, 9000)), bodyForIndex(undefined, html));
   }
+});
+
+test('the open-element stack keeps the STACK_DEPTH innermost elements, in linear time', () => {
+  // Within the depth, every event is the stock parser's.
+  const nested = `<div>${'<b><svg><title>'.repeat(Math.floor(STACK_DEPTH / 3) - 1)}text<img src="//e.test/i"></b></div>after`;
+  assert.deepEqual(events(chunkedParser, pieces(rng(3), nested, 500)), events(stockParser, [nested]));
+  // Below it, outer elements are dropped: the stack stays bounded and no
+  // foreign context outlives its element.
+  const parser = new ChunkedHtmlParser({}, imageAttributes);
+  const started = process.cpuUsage();
+  for (let i = 0; i < 64; i++) parser.write('<b><svg><i>'.repeat(20_000));
+  const { user, system } = process.cpuUsage(started);
+  const self = parser as unknown as { stack: string[]; foreignContext: unknown[]; attribs: unknown };
+  assert.equal(self.stack.length, STACK_DEPTH);
+  assert.ok(self.foreignContext.length <= STACK_DEPTH / 3 + 2, `${self.foreignContext.length} foreign contexts`);
+  assert.ok(user + system < 10_000_000, `${(user + system) / 1000} ms for 3.8 million open tags`);
+  parser.write(`${'</svg>'.repeat(STACK_DEPTH)}<p>`);
+  assert.equal(self.foreignContext.length, 1);
+  parser.end();
+});
+
+test('only the attributes a reader uses are kept', () => {
+  let seen: Record<string, string> = {};
+  const parser = new ChunkedHtmlParser({ onopentag(_name, attrs) { seen = attrs; } }, imageAttributes);
+  parser.write(`<img ${Array.from({ length: 10_000 }, (_, i) => `a${i}="v"`).join(' ')} src=" https://e.test/a-long-image-url" srcset="x 1x">`);
+  parser.end();
+  assert.deepEqual(seen, { src: 'https://e.test/a', srcset: '' });
 });

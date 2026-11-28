@@ -1,4 +1,5 @@
 import PostalMime, { type Email, type PostalMimeOptions } from 'postal-mime';
+import { htmlToText } from './html-to-text.ts';
 
 // PostalMime 2.7.6 parsed in bounded memory, with the results of an unbounded
 // parse. The package version is pinned; parse-mail-equivalence.test.ts fails if
@@ -485,11 +486,13 @@ class MeasuringDecoder {
       const html = this.kind === 'text' && node.contentType.parsed?.value === 'text/html';
       const record = { ordinal, size: this.size, node, token: false };
       if (html) context.html.push(record);
-      // An HTML part whose text PostalMime also converts with htmlToText (see processNodeTree).
-      if (context.whole.has(ordinal)) return sourceBytes({ body, size: this.size }).buffer;
+      // Decoded whole: an HTML part whose text PostalMime also converts with
+      // htmlToText (see processNodeTree), or a part whose cost fits the pool.
       const cost = this.size && context.wholeTextCost * this.size;
-      if (cost <= context.pool) {
-        context.pool -= cost;
+      const whole = context.whole.has(ordinal) || cost <= context.pool;
+      if (whole) {
+        if (!context.whole.has(ordinal)) context.pool -= cost;
+        if (html && this.size) linearHtmlToText(node);
         return sourceBytes({ body, size: this.size }).buffer;
       }
       const params = node.contentType.parsed?.params ?? {};
@@ -505,6 +508,22 @@ class MeasuringDecoder {
     if (this.kind === 'rfc822') nestedParts.set(stand, { parser, body });
     return stand;
   }
+}
+
+// PostalMime converts an HTML part's text with its own htmlToText, whose
+// regular expressions backtrack (minutes for some 256 KiB parts). The part's
+// text is given to PostalMime as a value that behaves as the string where
+// PostalMime uses it whole (the HTML result's join), and whose replace(), the
+// first step of htmlToText, gives a value whose every replace() is itself and
+// whose string is the same conversion in linear time (html-to-text.ts).
+function linearHtmlToText(node: PostalNode): void {
+  const read = node.getTextContent.bind(node);
+  let text: string | undefined;
+  let converted: string | undefined;
+  const whole = () => text ??= read();
+  const plain = { replace: () => plain, toString: () => converted ??= htmlToText(whole()) };
+  const value = { replace: () => plain, toString: whole };
+  node.getTextContent = () => value as unknown as string;
 }
 
 // A multipart node's own body (preamble) is never part of the results.
@@ -616,6 +635,12 @@ stock.parse = async function (this: PostalInternals, buf: unknown): Promise<Emai
   }
   this.started = true;
   this.textMap = (parser as unknown as PostalInternals).textMap;
+  // PostalMime reads of a nested message's text and HTML only whether they are
+  // empty; the entries, merged into the outer textMap, carry the text itself.
+  // Drop the nested copies: at each nesting level they would hold the text again.
+  (parser as unknown as PostalInternals).textContent = undefined;
+  if (parsed.text) parsed.text = ' ';
+  if (parsed.html) parsed.html = ' ';
   return parsed;
 };
 

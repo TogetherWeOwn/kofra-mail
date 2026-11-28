@@ -348,6 +348,37 @@ test('the HTML parts that need htmlToText are found in one parse, and the second
   await assertDefault(plainBesideHtml(1).raw, 'the 18.8 MB message, one attachment line');
 });
 
+test('HTML that PostalMime\'s htmlToText backtracks on converts in linear time, as PostalMime converts it', async () => {
+  const message = (html: string) => bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${html}`]));
+  const shapes = { '<': '<', '<!--': '<!--', '<a href=x ': '<a href=x ', '<script>': '<script>', '<br': '<br' };
+  for (const [name, unit] of Object.entries(shapes)) {
+    // Small enough for PostalMime: the same result.
+    const small = message(unit.repeat(Math.ceil(8192 / unit.length)));
+    assert.ok(await needsHtmlToText(small), name);
+    await assertDefault(small, `${name}, 8 KiB`);
+    // The review's 256 KiB message took 31.8 s of CPU in PostalMime; 512 KiB is decoded whole too.
+    const large = message(unit.repeat(Math.ceil(512 * 1024 / unit.length)));
+    const started = process.cpuUsage();
+    const parsed = await parseMail(large, await keyOf(large), true);
+    const { user, system } = process.cpuUsage(started);
+    assert.ok(user + system < 5_000_000, `${name}: ${(user + system) / 1000} ms of CPU for 512 KiB`);
+    assert.ok(parsed.body.startsWith('A plain part.'), name);
+  }
+});
+
+test('HTML of deeply nested or unclosed tags is read in linear time', async () => {
+  // The review's 2 MiB of <b> took 65.5 s of CPU with htmlparser2's unbounded stack.
+  for (const [name, html] of [['2 MiB of <b>', '<b>'.repeat(Math.ceil(2 * 1024 * 1024 / 3))], ['40,000 <b> then 1 MiB of </i>', `${'<b>'.repeat(40_000)}${'</i>'.repeat(262_144)}`]]) {
+    const raw = bytesOf(`${head}Content-Type: text/html\r\n\r\n${html}<p>after</p><img src="https://e.test/i.png">`);
+    const started = process.cpuUsage();
+    const parsed = await parseMail(raw, await keyOf(raw), true);
+    const { user, system } = process.cpuUsage(started);
+    assert.ok(user + system < 3_000_000, `${name}: ${(user + system) / 1000} ms of CPU`);
+    assert.equal(parsed.body.trim(), 'after');
+    assert.equal(parsed.display?.remoteImages, true);
+  }
+});
+
 // PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
 type QP = { chunks: Array<ArrayBuffer | Uint8Array | string>; decodeChunks(str: string): void };
 function qpDecoder(): QP {

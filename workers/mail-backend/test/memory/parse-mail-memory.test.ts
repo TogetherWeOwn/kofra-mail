@@ -26,6 +26,7 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   // The text conversions: textToHtml of a large text part, htmlToText of a large HTML part.
   'text-beside-html': { description: 'a 25 MiB message with 5 MiB of plain text beside an HTML part', replayed: 1, view: views(1) },
   'html-beside-plain': { description: 'a 25 MiB message with HTML beside a plain part, at the size decoded whole for htmlToText', replayed: 1, view: views(1) },
+  'html-beside-plain-non-ascii': { description: 'the same with a non-ASCII character in every line (a two-byte string)', replayed: 1, view: views(1) },
   // Review cases: escape-heavy text for textToHtml, an encoded forward at its bound, concurrent viewers.
   'escape-heavy-text': { description: 'a 4 MiB message with 4 MiB of escape-heavy plain text beside an HTML part', replayed: 0, view: views(0) },
   'encoded-forward': { description: 'a base64 inline message/rfc822 at the largest decoded size parsed', replayed: 1, view: views(1) },
@@ -43,6 +44,11 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   'html-tag-name': { description: 'an 18 MiB single-line base64 HTML body that is one tag name', replayed: 0 },
   'html-attribute-name': { description: 'an 18 MiB single-line base64 HTML body that is one attribute name', replayed: 0 },
   'html-declaration-name': { description: 'an 18 MiB single-line base64 HTML body that is one declaration', replayed: 0 },
+  'nested-forwards': { description: 'a 2.4 MiB message with inline forwards three deep around HTML at its htmlToText limit', replayed: 0, view: views(0) },
+  'html-short-attributes': { description: 'a 25 MiB HTML body with 3.9 million short attribute names on one tag', replayed: 0 },
+  'html-long-attributes': { description: 'a 25 MiB HTML body with 436 distinct 60,000-character attribute names on one tag', replayed: 0 },
+  'html-unclosed-long-tags': { description: 'a 25 MiB HTML body of unclosed tags with 60,000-character names', replayed: 0 },
+  'html-nested-tags': { description: 'a 25 MiB HTML body of 8.7 million nested <b> tags', replayed: 0 },
   'concurrent-2': { description: 'two 12.5 MiB messages viewed at once', view: views(2) },
   'concurrent-3': { description: 'three 8.3 MiB messages viewed at once', view: views(3) },
 };

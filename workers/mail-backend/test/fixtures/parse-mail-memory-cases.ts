@@ -77,15 +77,17 @@ const inlineForward = (size: number) => `${head}Content-Type: multipart/mixed; b
 const besideParts = (size: number, first: string) => {
   const head = `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
     `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\n${first}\r\n`;
-  const each = Math.floor((size - head.length - 8192) * 76 / 78 / 4) * 3;
+  const each = Math.floor((size - new TextEncoder().encode(head).byteLength - 8192) * 76 / 78 / 4) * 3;
   return `${head}--v\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=f.bin\r\n` +
     `Content-Transfer-Encoding: base64\r\n\r\n${base64Lines(filler(each, 9), 76)}\r\n--v--\r\n`;
 };
 const textBesideHtml = (size: number) => besideParts(size, `Content-Type: text/plain\r\n\r\n${'A line of plain text beside an HTML part.\r\n'.repeat(Math.floor(5 * MiB / 42))}\r\n` +
   '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
   '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--');
-const htmlBesidePlain = (size: number) => besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
-  `--v\r\nContent-Type: text/html\r\n\r\n${'<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n'.repeat(Math.floor(((45 * MiB - size) / 17 - 64 * 1024) / 66))}`);
+// `line` is ASCII, or holds one non-ASCII character (the string is then two bytes per character).
+const htmlBesidePlain = (size: number, line = '<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n') =>
+  besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
+  `--v\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${line.repeat(Math.floor(((45 * MiB - size) / 17 - 64 * 1024) / new TextEncoder().encode(line).byteLength))}`);
 // The review's escape-heavy text: 4 MiB of characters textToHtml escapes to six
 // characters each, beside an alternative part, in a message of about 4 MiB.
 const escapeHeavyText = () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
@@ -139,6 +141,7 @@ export const CASES: Record<string, (size?: number) => string> = {
   'inline-forward': (size = MAX_RAW_BYTES) => inlineForward(size),
   'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
   'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
+  'html-beside-plain-non-ascii': (size = MAX_RAW_BYTES) => htmlBesidePlain(size, '<p class="x">A paragraph of <b>HTML</b> beside a plain part, café.</p>\r\n'),
   'escape-heavy-text': () => escapeHeavyText(),
   // An HTML-only body that is one 20 MiB comment, then text and a remote image.
   'html-comment': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
@@ -158,4 +161,26 @@ export const CASES: Record<string, (size?: number) => string> = {
   'html-tag-name': () => htmlFilled('<p>before</p><x', 'y', `>${imageData}`, true),
   'html-attribute-name': () => htmlFilled('<p>before</p><img a', 'b', ` src="https://example.test/i.png"><p>after</p>`, true),
   'html-declaration-name': () => htmlFilled('<p>before</p><!DOCTYPE', 'x', `>${imageData}`, true),
+  // Inline forwards three deep, each level a plain part beside the next, the
+  // innermost an HTML part at the largest size decoded whole for htmlToText.
+  'nested-forwards': () => {
+    // Decoded, a 60-byte line (one character two bytes in UTF-8, so the string
+    // is two bytes per character) is 59 bytes; the raw message is about 60/59 of the HTML.
+    const html = Math.floor(45 * MiB / (17 + 60 / 59)) - 16 * 1024;
+    let message = `Subject: level 3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=l3\r\n\r\n--l3\r\nContent-Type: text/plain\r\n\r\nLevel 3.\r\n` +
+      `--l3\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${'<p class="x">A forwarded paragraph of <b>HTML</b>, é.</p>\r\n'.repeat(Math.floor(html / 59))}\r\n--l3--\r\n`;
+    for (const level of [2, 1]) {
+      message = `Subject: level ${level}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=l${level}\r\n\r\n--l${level}\r\n` +
+        `Content-Type: text/plain\r\n\r\nLevel ${level}.\r\n--l${level}\r\nContent-Type: message/rfc822\r\n\r\n${message}\r\n--l${level}--\r\n`;
+    }
+    return `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+      `Content-Type: multipart/mixed; boundary=top\r\n\r\n--top\r\nContent-Type: text/plain\r\n\r\nTop.\r\n--top\r\nContent-Type: message/rfc822\r\n\r\n${message}\r\n--top--\r\n`;
+  },
+  // Per-element state: attributes, tag names and the open-element stack.
+  'html-short-attributes': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: text/html\r\n\r\n<p>before</p><img${Array.from({ length: 3_900_000 }, (_, i) => ` a${i.toString(36)}`).join('')} src="https://example.test/i.png"><p>after</p>\r\n`,
+  'html-long-attributes': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: text/html\r\n\r\n<p>before</p><img${Array.from({ length: 436 }, (_, i) => ` n${i}${'n'.repeat(59_990)}`).join('')} src="https://example.test/i.png"><p>after</p>\r\n`,
+  'html-unclosed-long-tags': () => htmlFilled('<p>before</p>', `<${'t'.repeat(59_998)}>`, imageData),
+  'html-nested-tags': () => htmlFilled('<p>before</p>', '<b>', imageData),
 };
