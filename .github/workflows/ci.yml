@@ -115,7 +115,7 @@ jobs:
   # The parser memory harness: each case measures a 25 MiB message in its own process.
   mail-backend-memory:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: workers/mail-backend

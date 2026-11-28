@@ -45,7 +45,9 @@ async function run(kind: string, view: boolean): Promise<{ output: string; repor
   return { output: output.trim(), report };
 }
 
-describe('parse memory', () => {
+// The children run three at a time (the job has the runner to itself); each
+// measures only its own process.
+describe('parse memory', { concurrency: 3 }, () => {
   for (const [kind, { description, replayed, view }] of Object.entries(cases)) {
     if (replayed !== undefined) test(`indexing and storing ${description} stays within the 64 MiB budget`, async t => {
       const { output, report } = await run(kind, false);
