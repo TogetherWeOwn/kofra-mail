@@ -192,6 +192,45 @@ test('deploy with the checked-in template fails closed before any D1 request', a
   assert.deepEqual(fixture.events, []);
 });
 
+test('a valid injected config still refuses deployment before D1 when a backend class is missing', async (t) => {
+  const fixture = await directoryFixture(t);
+  fixture.control.backendClasses = ['Mailbox'];
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true), { code: 2, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls, []);
+  assert.deepEqual(fixture.events, []);
+});
+
+test('preview or dispatch namespaces cannot authorize a D1 query', async (t) => {
+  for (const scope of [{ preview: false }, { dispatch_namespace: 'fixture' }]) {
+    const fixture = await directoryFixture(t);
+    fixture.control.backendClasses = ['Mailbox', { class: 'SendQuota', ...scope }];
+    await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true), { code: 2, stdout: '', stderr: '' });
+    assert.deepEqual(fixture.calls, []);
+  }
+});
+
+test('main becoming stale after the namespace check blocks the first directory query', async (t) => {
+  const fixture = await directoryFixture(t);
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true, 'empty', '2'), { code: 3, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 1);
+  assert.deepEqual(fixture.calls, []);
+});
+
+test('sender deploy shares the production slot, and the workflow checks both the switch and main tip', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /if:.*github\.ref == 'refs\/heads\/main'.*needs\.gate\.outputs\.deploy == 'true'/);
+  const gate = workflow.slice(workflow.indexOf('\n  gate:'), workflow.indexOf('\n  sender-allowlist:'));
+  assert.match(gate, /check-deploy-gate\.sh/);
+  assert.doesNotMatch(gate, /environment:|secrets\./);
+  assert.ok(workflow.lastIndexOf('check-main.sh') > workflow.indexOf('production-config/cli.mjs send'));
+  assert.ok(workflow.lastIndexOf('check-main.sh') < workflow.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
+  assert.match(workflow, /inputs\.mode == 'deploy' && 'mail-production'/);
+  assert.match(workflow, /environment: production/);
+  assert.ok(workflow.indexOf('check-main.sh') < workflow.indexOf('npm ci'));
+  assert.ok(workflow.indexOf('production-config/cli.mjs send') < workflow.indexOf('secrets.CLOUDFLARE_API_TOKEN'));
+});
+
 for (const hasSender of [true, false]) {
   test(`fixture deploy ${hasSender ? 'with senders' : 'without a binding'} logs only counts`, async (t) => {
     const fixture = await directoryFixture(t);
@@ -242,7 +281,7 @@ test('deployment refuses a stale dispatch even when checked out at its original 
   await check(current);
 });
 
-async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty') {
+async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty', staleAt = '') {
   const dir = await mkdtemp(join(tmpdir(), 'velmora-sender-allowlist-test-'));
   t.after(() => rm(dir, { recursive: true }));
   if (hasConfig) await writeFile(join(dir, 'wrangler.jsonc'), hasConfig === 'template'
@@ -250,7 +289,7 @@ async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig
     : JSON.stringify({ name: 'mail-send', main: 'src/index.ts', d1_databases: [{ binding: 'DIRECTORY',
       database_id: credentials.CLOUDFLARE_D1_DATABASE_ID }] }));
   try {
-    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode], { env: credentials });
+    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode, staleAt], { env: credentials });
   } finally {
     assert.deepEqual(await readdir(dir), hasConfig ? ['wrangler.jsonc'] : []);
   }

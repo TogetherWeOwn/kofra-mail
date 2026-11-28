@@ -29,6 +29,8 @@ export async function directoryFixture(t: TestContext) {
   const control = {
     deployments: [{ versions: [{ version_id: version, percentage: 100 }] }],
     failQuery: false,
+    backendClasses: ['Mailbox', 'SendQuota'] as (string | { class: string; preview?: boolean; dispatch_namespace?: string })[],
+    preflights: 0,
   };
   const d1Path = `/client/v4/accounts/${account}/d1/database/${database}/query`;
   const deploymentPath = `/client/v4/accounts/${account}/workers/scripts/mail-send/deployments`;
@@ -36,6 +38,15 @@ export async function directoryFixture(t: TestContext) {
     try {
       if (req.headers.authorization !== `Bearer ${token}`) throw new Error('missing fixture authorization');
       res.setHeader('content-type', 'application/json');
+      const path = new URL(req.url ?? '', 'http://fixture.test').pathname;
+      if (path === `/client/v4/accounts/${account}/workers/durable_objects/namespaces` && req.method === 'GET') {
+        control.preflights++;
+        res.end(JSON.stringify({ success: true, result: [
+          ...control.backendClasses.map(entry => ({ script: 'mail-backend', ...(typeof entry === 'string' ? { class: entry } : entry) })),
+          { script: 'another-worker', class: 'SendQuota' },
+        ] }));
+        return;
+      }
       if (req.url === deploymentPath && req.method === 'GET') {
         events.push('verify');
         res.end(JSON.stringify({ success: true, result: { deployments: control.deployments } }));

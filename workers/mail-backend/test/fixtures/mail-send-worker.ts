@@ -45,13 +45,13 @@ function handle(batch: Pick<MessageBatch<unknown>, 'messages' | 'queue'>, env: F
 export default {
   async queue(batch: MessageBatch<unknown>, env: FixtureEnv) { await handle(batch, env, Date.now); },
   async fetch(request: Request, env: FixtureEnv) {
-    const { queue, body, now } = await request.json<{ queue: string; body: unknown; now: number }>();
+    const { queue, body, now, sendEnabled } = await request.json<{ queue: string; body: unknown; now: number; sendEnabled?: 'on' | 'off' }>();
     const calls: string[] = [];
     const message: Message<unknown> = {
       id: 'fixture-delivery-id', body, timestamp: new Date(now), attempts: 1,
       ack: () => { calls.push('ack'); }, retry: () => { calls.push('retry'); },
     };
-    await handle({ queue, messages: [message] }, env, () => now);
+    await handle({ queue, messages: [message] }, sendEnabled === undefined ? env : { ...env, MAIL_SEND_ENABLED: sendEnabled }, () => now);
     return Response.json(calls);
   },
 };

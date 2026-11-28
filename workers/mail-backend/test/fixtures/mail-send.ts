@@ -84,9 +84,9 @@ export async function startMailSendFixture({ quota = true, email = true, environ
   const send = await h.worker('mail-send');
   const queue = await h.queue('SEND', 'mail-send');
   return Object.assign(h, {
-    async batch(queue: string, body: unknown) {
+    async batch(queue: string, body: unknown, sendEnabled?: 'on' | 'off') {
       const res = await send.fetch('https://fixture.internal/batch', { method: 'POST',
-        body: JSON.stringify({ queue, body, now: await h.sends.now() }) });
+        body: JSON.stringify({ queue, body, now: await h.sends.now(), sendEnabled }) });
       assert.equal(res.status, 200);
       return await res.json() as string[];
     },

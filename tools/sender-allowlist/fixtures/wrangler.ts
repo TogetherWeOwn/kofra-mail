@@ -2,10 +2,11 @@ import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
 import { quotedAddress, version } from './directory.ts';
 
-const [mode, command, configFlag, configPath] = process.argv.slice(2);
+const [mode, command, strictFlag, configFlag, configPath] = process.argv.slice(2);
 console.log(`Wrangler listed ${quotedAddress}`);
 console.error(`Wrangler debug ${quotedAddress}`);
 assert.equal(command, 'deploy');
+assert.equal(strictFlag, '--strict');
 assert.equal(configFlag, '--config');
 assert.equal(process.env.CLOUDFLARE_D1_DATABASE_ID, undefined);
 const config = JSON.parse(await readFile(configPath, 'utf8'));

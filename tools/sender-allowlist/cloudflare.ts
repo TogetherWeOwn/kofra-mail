@@ -1,3 +1,5 @@
+import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
+
 export const WORKER_NAME = 'mail-send';
 const API = 'https://api.cloudflare.com/client/v4';
 const PARAM_LIMIT = 100;
@@ -10,11 +12,14 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 export class CloudflareMail {
   private readonly directoryUrl: string;
   private readonly deploymentsUrl: string;
+  private readonly namespacesUrl: string;
   private readonly authorization: string;
   private readonly request: typeof fetch;
+  private readonly checkMain?: () => void;
 
-  constructor(env: NodeJS.ProcessEnv, request = fetch) {
+  constructor(env: NodeJS.ProcessEnv, request = fetch, checkMain?: () => void) {
     this.request = request;
+    this.checkMain = checkMain;
     const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_D1_DATABASE_ID: database, CLOUDFLARE_API_TOKEN: token } = env;
     if (!account || !ID.test(account) || !database || !ID.test(database) || !token?.trim()) {
       throw new Error('Missing or invalid Cloudflare credentials');
@@ -22,10 +27,11 @@ export class CloudflareMail {
     const base = `${API}/accounts/${account}`;
     this.directoryUrl = `${base}/d1/database/${database}/query`;
     this.deploymentsUrl = `${base}/workers/scripts/${WORKER_NAME}/deployments`;
+    this.namespacesUrl = `${base}/workers/durable_objects/namespaces`;
     this.authorization = `Bearer ${token}`;
   }
 
-  private async result(url: string, options: RequestInit = {}): Promise<unknown> {
+  private async result(url: string, options: RequestInit = {}, envelope = false): Promise<unknown> {
     const response = await this.request(url, {
       ...options,
       headers: { authorization: this.authorization, ...options.headers },
@@ -38,10 +44,15 @@ export class CloudflareMail {
     }
     const body: unknown = await response.json();
     if (!isRecord(body) || body.success !== true) throw new Error('Cloudflare request failed');
-    return body.result;
+    return envelope ? body : body.result;
+  }
+
+  async requireBackendClasses(): Promise<void> {
+    await verifyProductionNamespaces(query => this.result(`${this.namespacesUrl}?${query}`, {}, true), ['Mailbox', 'SendQuota']);
   }
 
   async query(sql: string, params: string[]): Promise<Record<string, unknown>> {
+    this.checkMain?.();
     if (params.length > PARAM_LIMIT) throw new Error('D1 parameter limit exceeded');
     const result = await this.result(this.directoryUrl, {
       method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sql, params }),
