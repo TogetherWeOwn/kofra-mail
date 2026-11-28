@@ -216,7 +216,7 @@ Cache-Control: private, no-store
    - Outgoing headers are rebuilt from scratch: the normalised `Content-Type`, `Content-Length` when known, and the security headers of section 3.1. No upstream header is passed through.
 5. **Failures:** anything else answers 404 with an empty body, so the browser shows a broken image.
 6. Version 1 keeps no fetch cache; every image request fetches upstream after verification.
-7. **Logging:** never the token, never the remote URL. Only the purpose, status, byte count and the first 8 characters of `SHA-256(token)`. Workers invocation logs are off for mail-content; any log export is an operator acceptance step that verifies request URLs are redacted.
+7. **Logging:** never the token, never the remote URL. Only the purpose, status, byte count and the first 8 characters of `SHA-256(token)`, plus, for a stored message the viewer refuses to parse in bounded memory, a separate line with the fixed code `mail_view_refused` and a fixed reason. Workers invocation logs are off for mail-content; any log export is an operator acceptance step that verifies request URLs are redacted.
 
 **What users should know:** proxying still tells a sender that someone opened the message, and when. That is why images stay blocked until the user asks. The UI says so next to "Show images".
 

@@ -693,6 +693,12 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     // A transport abort is reported by workerd, not by our application logger.
     if (level === 'error' && message.startsWith('Uncaught exception:')) continue;
     const parsed = JSON.parse(message);
+    // A message the viewer refuses to parse is logged with a fixed code and reason only.
+    if (parsed.code === 'mail_view_refused') {
+      assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
+      assert.ok(['text_too_large', 'part_too_large', 'html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      continue;
+    }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);
     assert.match(parsed.token, /^[\da-f]{8}$/);
     if (parsed.purpose === 'body' && parsed.token === hash && parsed.bytes > 0 && parsed.status === 200) wroteBody = true;

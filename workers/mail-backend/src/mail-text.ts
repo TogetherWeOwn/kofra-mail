@@ -8,11 +8,21 @@ const BREAK = new Set(['p', 'br', 'hr', 'div', 'pre', 'ul', 'ol', 'li', 'dl', 'd
   'address', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
 export function bodyForIndex(text: string | undefined, html: string | undefined): string {
+  return bodyFromChunks(text ? [text] : undefined, html ? [html] : undefined);
+}
+
+// bodyForIndex over a text or HTML given in pieces (undefined when it is empty
+// or absent). No piece ends inside a surrogate pair.
+export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterable<string> | undefined): string {
   const buffer = new Uint8Array(INDEX_BODY_BYTES);
   const encoder = new TextEncoder();
   let offset = 0;
   if (text) {
-    offset = encoder.encodeInto(text, buffer).written;
+    for (const chunk of text) {
+      const { read, written } = encoder.encodeInto(chunk, buffer.subarray(offset));
+      offset += written;
+      if (read < chunk.length) break;
+    }
   } else if (html) {
     let hidden = 0;
     let capped = false;
@@ -37,7 +47,10 @@ export function bodyForIndex(text: string | undefined, html: string | undefined)
       },
       ontext: append,
     }, { decodeEntities: true });
-    parser.write(html);
+    for (const chunk of html) {
+      parser.write(chunk);
+      if (capped) break;
+    }
     if (!capped) parser.end();
   }
   return new TextDecoder().decode(buffer.subarray(0, offset));

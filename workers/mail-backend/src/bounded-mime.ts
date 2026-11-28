@@ -1,0 +1,695 @@
+import PostalMime, { type Email, type PostalMimeOptions } from 'postal-mime';
+
+// PostalMime 2.7.6 parsed in bounded memory, with the results of an unbounded
+// parse. The package version is pinned; parse-mail-equivalence.test.ts fails if
+// the internals used here change.
+//
+// PostalMime holds every part it decodes several times over: the decoded
+// chunks, a Blob of them and the Blob's copy, then for text the decoded string
+// and the strings built from it. This parse holds none of that for a large part:
+// - an attachment part is measured, then decoded again from the raw message
+//   when it is stored (M3-14);
+// - a text part over the text budget is measured too, and stands in the text and
+//   HTML results as a token; its text is decoded again, in blocks, by whatever
+//   reads the token (`expand`);
+// - a calendar part over the budget becomes a source that re-encodes its text in
+//   blocks, as PostalMime does whole;
+// - an inline message/rfc822 part is parsed in place in the raw message instead
+//   of from a copy;
+// - a quoted-printable line over 64 KiB is decoded in windows, not whole.
+// What cannot be produced that way is refused with MailParseRefused.
+
+export const MIME_OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 } as const;
+
+type PostalChunk = ArrayBuffer | Uint8Array | string;
+type PostalDecoder = {
+  chunks: PostalChunk[]; decoder?: TextDecoder; remainder?: string; maxChunkSize?: number;
+  decodeChunks?(str: string): void; update(line: Uint8Array): void; finalize(): Promise<ArrayBuffer>;
+};
+type TextEntry = { type: 'text' | 'subMessage'; value: unknown };
+type PostalNode = {
+  state: string; contentDecoder: PostalDecoder | false; contentTransferEncoding?: { encoding?: string };
+  contentType: { multipart?: string | false; parsed?: { value?: string | false; params?: Record<string, string | undefined> } };
+  contentDisposition?: { parsed?: { value?: string | false } };
+  getTextContent(): string;
+};
+type PostalInternals = {
+  currentNode: PostalNode; readPos: number; buf: ArrayBuffer; av: Uint8Array; options: PostalMimeOptions; rfc822NestingDepth: number;
+  started: boolean; textMap?: Map<unknown, { plain?: TextEntry[]; html?: TextEntry[] }>; textContent?: Record<string, unknown>;
+  processLine(line: Uint8Array, isFinal: boolean): Promise<void>; readLine(): { bytes: Uint8Array; done: boolean };
+  processNodeTree(): Promise<void>; parse(buf: unknown): Promise<Email>;
+};
+const stock = PostalMime.prototype as unknown as PostalInternals;
+
+// A message this parse cannot produce in bounded memory with the results of an
+// unbounded parse. The reason is a fixed code; nothing from the message is in it.
+export type RefusalReason = 'html_to_text' | 'qp_unsplittable' | 'rfc822_encoded' | 'text_too_large' | 'part_too_large';
+export class MailParseRefused extends Error {
+  readonly reason: RefusalReason;
+  constructor(reason: RefusalReason) { super(`Mail parse refused: ${reason}`); this.reason = reason; }
+}
+
+class BoundedParseFallback extends Error {}
+
+// A decoded part body: its lines in `raw` and the decoder PostalMime chose for
+// them. Replaying the lines through a new decoder yields the bytes PostalMime
+// decoded.
+export type PartBody = {
+  raw: Uint8Array<ArrayBuffer>; start: number; end: number; size: number;
+  split: boolean; qp: boolean; passThrough: boolean; decoder: () => PostalDecoder;
+};
+// How PostalMime turns a part's bytes into text (MimeNode.getTextContent).
+export type TextSpec = { charset?: string; flowed: boolean; delSp: boolean };
+// A stored attachment: the decoded part, or for a calendar part its text
+// re-encoded as PostalMime does. `size` is the byte length of either.
+export type PartSource = { body: PartBody; size: number; calendar?: TextSpec };
+
+type TextNode = { body: PartBody; spec: TextSpec; html: boolean };
+type Context = {
+  parts: Map<ArrayBuffer, PartSource>;
+  nonce: string; texts: TextNode[]; budget: number; stream: boolean;
+};
+
+const utf8 = new TextEncoder();
+const chunkBytes = (chunk: PostalChunk): Uint8Array => typeof chunk === 'string' ? utf8.encode(chunk)
+  : chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk;
+
+// The UTF-8 length of a string chunk, as a Blob stores it.
+function chunkSize(chunk: PostalChunk): number {
+  if (typeof chunk !== 'string') return chunk.byteLength;
+  if (chunk.length <= 64) {
+    let ascii = true;
+    for (let i = 0; ascii && i < chunk.length; i++) ascii = chunk.charCodeAt(i) < 0x80;
+    if (ascii) return chunk.length;
+  }
+  return utf8.encode(chunk).byteLength;
+}
+
+// The bytes a Blob of decoder chunks holds, in order, with small chunks packed
+// together: a decoder emits a chunk per line, or per escape run and literal run
+// of quoted-printable. Each yielded array is read before the next one is produced.
+function* packed(batches: Iterable<PostalChunk[]>): Generator<Uint8Array> {
+  let block = new Uint8Array(PACK_BYTES);
+  let used = 0;
+  for (const chunks of batches) {
+    for (const chunk of chunks) {
+      if (typeof chunk === 'string') {
+        // A short ASCII string encodes to its character codes.
+        let ascii = chunk.length <= 64 && used + chunk.length <= PACK_BYTES;
+        for (let i = 0; ascii && i < chunk.length; i++) ascii = chunk.charCodeAt(i) < 0x80;
+        if (ascii) {
+          for (let i = 0; i < chunk.length; i++) block[used++] = chunk.charCodeAt(i);
+          continue;
+        }
+      } else if (chunk.byteLength <= 4096 && used + chunk.byteLength <= PACK_BYTES) {
+        block.set(chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk, used);
+        used += chunk.byteLength;
+        continue;
+      }
+      const bytes = chunkBytes(chunk);
+      if (used + bytes.byteLength <= PACK_BYTES) { block.set(bytes, used); used += bytes.byteLength; continue; }
+      if (used) { yield block.subarray(0, used); block = new Uint8Array(PACK_BYTES); used = 0; }
+      if (bytes.byteLength < PACK_BYTES) { block.set(bytes); used = bytes.byteLength; } else yield bytes;
+    }
+  }
+  if (used) yield block.subarray(0, used);
+}
+
+// PostalMime's line reader: a line ends at LF; trailing CR and LF are not part of it.
+function* lines(raw: Uint8Array, start: number, end: number): Generator<Uint8Array> {
+  for (let pos = start; pos < end;) {
+    const first = pos;
+    let stop = pos;
+    while (pos < end) {
+      const c = raw[pos++];
+      if (c !== 0x0d && c !== 0x0a) stop = pos;
+      if (c === 0x0a) break;
+    }
+    yield raw.subarray(first, stop);
+  }
+}
+
+// One line can hold a whole unwrapped base64 body. PostalMime's base64 decoder
+// keeps only ASCII base64 characters, and an ASCII byte decodes to itself
+// wherever a line is cut, so feeding a long line in pieces yields the same bytes.
+const PIECE_BYTES = 64 * 1024;
+const PACK_BYTES = 64 * 1024;
+function* pieces(line: Uint8Array, size = PIECE_BYTES): Generator<Uint8Array> {
+  if (line.byteLength <= size) { yield line; return; }
+  for (let offset = 0; offset < line.byteLength; offset += size) yield line.subarray(offset, offset + size);
+}
+
+const isHex = (c: number) => (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102);
+// A cut of a quoted-printable string at p decodes, window by window, to the
+// bytes of the whole: no soft line break (=\n, =\r\n) or escape (=XX) spans p,
+// and the window after p starts with an escape or a character that is not '=',
+// so its first part is decoded as the same part of the whole would be (a lone
+// '=' or '=X' as a window's first part is dropped by PostalMime). A surrogate
+// pair is never split.
+function safeCut(s: string, from: number): number {
+  for (let p = Math.max(from, 2); p <= s.length - 3; p++) {
+    const before = s.charCodeAt(p - 1);
+    if (s.charCodeAt(p - 2) === 61 || before === 61 || before === 13 || (before >= 0xd800 && before <= 0xdbff)) continue;
+    if (s.charCodeAt(p) === 61 && !(isHex(s.charCodeAt(p + 1)) && isHex(s.charCodeAt(p + 2)))) continue;
+    return p;
+  }
+  return -1;
+}
+
+const QP_WINDOW = 64 * 1024;
+const QP_UNSPLITTABLE = 4 * 1024 * 1024;
+// QPDecoder.update for one line: str = remainder + decode(line) + '\n'; under
+// maxChunkSize it all stays as the remainder, otherwise decodeChunks(str). The
+// line is decoded in pieces (a TextDecoder stream decodes as the whole) and str
+// is passed to decodeChunks in windows cut at safe points.
+function* qpLine(decoder: PostalDecoder, line: Uint8Array): Generator<void> {
+  const text = decoder.decoder!;
+  const limit = decoder.maxChunkSize!;
+  let pending = decoder.remainder!;
+  decoder.remainder = '';
+  let whole = true;
+  const parts = [...pieces(line)];
+  for (let i = 0; i <= parts.length; i++) {
+    pending += i < parts.length ? text.decode(parts[i], { stream: i < parts.length - 1 }) : '\n';
+    if (pending.length >= limit) whole = false;
+    while (!whole && pending.length >= 2 * QP_WINDOW) {
+      const cut = safeCut(pending, QP_WINDOW);
+      if (cut < 0) {
+        if (pending.length > QP_UNSPLITTABLE) throw new MailParseRefused('qp_unsplittable');
+        break;
+      }
+      decoder.decodeChunks!(pending.slice(0, cut));
+      pending = pending.slice(cut);
+      yield;
+    }
+  }
+  if (whole) { decoder.remainder = pending; return; }
+  decoder.decodeChunks!(pending);
+  yield;
+}
+
+const LONG_QP_LINE = 64 * 1024;
+// Feeds one body line to a PostalMime decoder, yielding its decoded chunks as
+// they are produced, so no more than a window of them is ever held.
+function* feed(decoder: PostalDecoder, line: Uint8Array, body: Pick<PartBody, 'split' | 'qp'>): Generator<PostalChunk[]> {
+  const take = () => { const { chunks } = decoder; decoder.chunks = []; return chunks; };
+  if (body.qp && line.byteLength > LONG_QP_LINE) {
+    for (const _ of qpLine(decoder, line)) yield take();
+    return;
+  }
+  for (const piece of body.split ? pieces(line) : [line]) {
+    decoder.update(piece);
+    yield take();
+  }
+}
+
+// The decoded bytes of a body, in order. The decoders' finalize() adds their
+// last chunks synchronously before it reads them back from a Blob.
+function* decodedChunks(body: PartBody): Generator<Uint8Array> {
+  const decoder = body.decoder();
+  yield* packed((function* () {
+    for (const line of lines(body.raw, body.start, body.end)) yield* feed(decoder, line, body);
+    decoder.finalize().catch(() => {});
+    const { chunks } = decoder;
+    decoder.chunks = [];
+    yield chunks;
+  })());
+}
+
+// Bytes regrouped in blocks of `size` (the last one shorter), each a new buffer.
+function* blocks(input: Iterable<Uint8Array>, size = 64 * 1024): Generator<Uint8Array<ArrayBuffer>> {
+  let block = new Uint8Array(size);
+  let used = 0;
+  for (const bytes of input) {
+    for (let offset = 0; offset < bytes.byteLength;) {
+      const count = Math.min(size - used, bytes.byteLength - offset);
+      block.set(bytes.subarray(offset, offset + count), used);
+      used += count;
+      offset += count;
+      if (used === size) { yield block; block = new Uint8Array(size); used = 0; }
+    }
+  }
+  if (used) yield block.slice(0, used);
+}
+
+// getDecoder in PostalMime's decode-strings.js.
+const charsetAliases = new Map([['iso-8859-8-i', 'iso-8859-8'], ['iso-8859-8-e', 'iso-8859-8']]);
+export function charsetDecoder(charset?: string): TextDecoder {
+  let label = (charset || 'utf8').trim().toLowerCase();
+  label = charsetAliases.get(label) || label;
+  try { return new TextDecoder(label); } catch { return new TextDecoder('windows-1252'); }
+}
+
+// MimeNode.getTextContent in pieces: the decoded text, then format=flowed.
+const TEXT_BLOCK_BYTES = 256 * 1024;
+function* textOf(node: Pick<TextNode, 'body' | 'spec'>): Generator<string> {
+  const decoder = charsetDecoder(node.spec.charset);
+  function* decoded(): Generator<string> {
+    let previous: Uint8Array | null = null;
+    for (const block of blocks(decodedChunks(node.body), TEXT_BLOCK_BYTES)) {
+      if (previous) { const text = decoder.decode(previous, { stream: true }); if (text) yield text; }
+      previous = block;
+    }
+    const text = decoder.decode(previous ?? new Uint8Array(0));
+    if (text) yield text;
+  }
+  yield* node.spec.flowed ? flowed(decoded(), node.spec.delSp) : decoded();
+}
+
+// MimeNode.decodeFlowedText(str, delSp) in pieces: str.split(/\r?\n/) joined by
+// '\n', except after an output line that ends with a space and is not '-- '
+// (with delSp that space is dropped), then .replace(/^ /gm, '').
+function* flowed(input: Iterable<string>, delSp: boolean): Generator<string> {
+  let length = 0; // of the current output line
+  let head = ''; // its first four characters
+  let held = 0; // the spaces that end the output, not yet emitted
+  let cr = false; // the input so far ends with a CR
+  let lineStart = true; // the last emitted character ends a line (or none was emitted)
+  const out: string[] = [];
+  // .replace(/^ /gm, ''): a space at the start or after \n, \r, U+2028, U+2029.
+  const emit = (text: string) => {
+    if (!text) return;
+    let kept = text.replace(/([\n\r\u2028\u2029]) /g, '$1');
+    if (lineStart && kept.charCodeAt(0) === 32) kept = kept.slice(1);
+    lineStart = /[\n\r\u2028\u2029]$/.test(text);
+    if (kept) out.push(kept);
+  };
+  const release = () => {
+    for (; held > 0; held -= PIECE_BYTES) emit(' '.repeat(Math.min(held, PIECE_BYTES)));
+    held = 0;
+  };
+  const append = (text: string) => {
+    if (!text) return;
+    if (length < 4) head = (head + text).slice(0, 4);
+    length += text.length;
+    let end = text.length;
+    while (end > 0 && text.charCodeAt(end - 1) === 32) end--;
+    if (end === 0) { held += text.length; return; }
+    release();
+    emit(text.slice(0, end));
+    held = text.length - end;
+  };
+  const separator = () => {
+    if (held && !(length === 3 && head === '-- ')) {
+      if (!delSp) return;
+      held--;
+      length--;
+      if (length < 4) head = head.slice(0, length);
+      return;
+    }
+    release();
+    emit('\n');
+    length = 0;
+    head = '';
+  };
+  for (let chunk of input) {
+    if (cr) { chunk = `\r${chunk}`; cr = false; }
+    if (chunk.endsWith('\r')) { cr = true; chunk = chunk.slice(0, -1); }
+    const parts = chunk.split(/\r?\n/);
+    for (let i = 0; i < parts.length; i++) {
+      if (i) separator();
+      append(parts[i]);
+    }
+    yield* out.splice(0);
+  }
+  if (cr) append('\r');
+  release();
+  yield* out.splice(0);
+}
+
+// textToHtml(str) without its <div> wrapper: escapeHtml(str) (trim, then
+// &#xNN; for <>"'?&) with each \n as <br />. Trimming needs the last
+// non-whitespace position, so the text is read twice.
+function* textToHtml(node: TextNode): Generator<string> {
+  let first = -1;
+  let last = -1;
+  let offset = 0;
+  for (const text of textOf(node)) {
+    if (first < 0) { const at = text.search(/\S/); if (at >= 0) first = offset + at; }
+    const tail = /\S\s*$/.exec(text);
+    if (tail) last = offset + tail.index;
+    offset += text.length;
+  }
+  if (first < 0) return;
+  offset = 0;
+  for (const text of textOf(node)) {
+    const from = Math.max(first - offset, 0);
+    const to = Math.min(last + 1 - offset, text.length);
+    offset += text.length;
+    if (from >= to) { if (offset > last) break; continue; }
+    yield text.slice(from, to).replace(/[<>"'?&]/g, c => `&#x${c.charCodeAt(0).toString(16).toUpperCase().padStart(2, '0')};`)
+      .replace(/\n/g, '<br />');
+  }
+}
+
+// A calendar part's content: textEncoder.encode(text.replace(/\r?\n/g, '\n').replace(/\n*$/, '\n')).
+function* calendarBytes(body: PartBody, spec: TextSpec): Generator<Uint8Array> {
+  let cr = false;
+  let breaks = 0;
+  const newlines = function* (count: number) {
+    for (; count > 0; count -= PIECE_BYTES) yield utf8.encode('\n'.repeat(Math.min(count, PIECE_BYTES)));
+  };
+  for (let text of textOf({ body, spec })) {
+    if (cr) { text = `\r${text}`; cr = false; }
+    if (text.endsWith('\r')) { cr = true; text = text.slice(0, -1); }
+    text = text.replace(/\r\n/g, '\n');
+    const trailing = text.length - text.replace(/\n+$/, '').length;
+    if (trailing === text.length) { breaks += trailing; continue; }
+    yield* newlines(breaks);
+    yield utf8.encode(text.slice(0, text.length - trailing));
+    breaks = trailing;
+  }
+  if (cr) { yield* newlines(breaks); yield utf8.encode('\r'); }
+  yield utf8.encode('\n');
+}
+
+// The bytes of a stored part in blocks of up to 64 KiB, checked against its size.
+export function* sourceBlocks(source: PartSource): Generator<Uint8Array<ArrayBuffer>> {
+  let total = 0;
+  for (const block of blocks(source.calendar ? calendarBytes(source.body, source.calendar) : decodedChunks(source.body))) {
+    total += block.byteLength;
+    // No byte past the measured size is ever released.
+    if (total > source.size) throw new Error('Attachment size changed on decode');
+    yield block;
+  }
+  if (total !== source.size) throw new Error('Attachment size changed on decode');
+}
+
+// A stored part's bytes in one buffer.
+export function sourceBytes(source: PartSource): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(source.size);
+  let offset = 0;
+  for (const block of sourceBlocks(source)) { bytes.set(block, offset); offset += block.byteLength; }
+  return bytes;
+}
+
+// Which part PostalMime reads how, by the rules of its processNodeTree walk.
+type Kind = 'attachment' | 'rfc822' | 'text' | 'calendar';
+function kindOf(node: PostalNode): Kind {
+  const type = node.contentType.parsed?.value;
+  if (type === 'message/rfc822') return 'rfc822';
+  if ((type === 'text/plain' || type === 'text/html') && node.contentDisposition?.parsed?.value !== 'attachment') return 'text';
+  return type === 'text/calendar' || type === 'application/ics' ? 'calendar' : 'attachment';
+}
+
+// Inline message/rfc822 parts by their stand-in content, for the nested parse.
+const nestedParts = new WeakMap<ArrayBuffer, { parser: BoundedParser; body: PartBody }>();
+
+// Counts a part's decoded bytes and drops them as they are produced. For an
+// attachment its finalize() answers a distinct empty buffer that stands for the
+// part, so the attachment PostalMime returns for it can be matched to its
+// source. A text or calendar part within the text budget gets its bytes back,
+// decoded again into one buffer; one over the budget gets a token.
+class MeasuringDecoder {
+  private start = -1;
+  private end = -1;
+  private size = 0;
+  private readonly parser: BoundedParser;
+  private readonly node: PostalNode;
+  private readonly inner: PostalDecoder;
+  private readonly kind: Kind;
+  private readonly split: boolean;
+  private readonly qp: boolean;
+  constructor(parser: BoundedParser, node: PostalNode, inner: PostalDecoder, kind: Kind) {
+    this.parser = parser; this.node = node; this.inner = inner; this.kind = kind;
+    // MimeNode.setupContentDecoder's own test for base64.
+    this.split = /base64/i.test(node.contentTransferEncoding?.encoding ?? '');
+    this.qp = typeof inner.decodeChunks === 'function';
+  }
+
+  update(line: Uint8Array): void {
+    // A leaf's body lines are contiguous; anything else is not the parse this relies on.
+    if (this.start < 0) this.start = line.byteOffset;
+    else if (line.byteOffset !== this.end) throw new BoundedParseFallback('Non-contiguous part');
+    // PostalMime has already read past this line's LF.
+    this.end = (this.parser as unknown as PostalInternals).readPos;
+    for (const chunks of feed(this.inner, line, { split: this.split, qp: this.qp })) for (const chunk of chunks) this.size += chunkSize(chunk);
+  }
+
+  async finalize(): Promise<ArrayBuffer> {
+    this.inner.finalize().catch(() => {});
+    for (const chunk of this.inner.chunks) this.size += chunkSize(chunk);
+    this.inner.chunks = [];
+    const { inner, parser, node } = this;
+    const Decoder = inner.constructor as new (options: { decoder?: TextDecoder }) => PostalDecoder;
+    const text = inner.decoder;
+    // A replay gets a decoder of its own: a long quoted-printable line is decoded as a stream.
+    const decoder = () => new Decoder({ decoder: text && new TextDecoder(text.encoding, { fatal: text.fatal, ignoreBOM: text.ignoreBOM }) });
+    const body: PartBody = { raw: parser.raw, start: Math.max(this.start, 0), end: Math.max(this.end, 0), size: this.size,
+      split: this.split, qp: this.qp, passThrough: !('remainder' in inner), decoder };
+    const { context } = parser;
+    if (this.kind === 'text' || this.kind === 'calendar') {
+      if (this.size <= context.budget) {
+        context.budget -= this.size;
+        return sourceBytes({ body, size: this.size }).buffer;
+      }
+      if (this.kind === 'text' && !context.stream) throw new MailParseRefused('text_too_large');
+      const params = node.contentType.parsed?.params ?? {};
+      const spec = { charset: params.charset, flowed: /^flowed$/i.test(params.format ?? ''), delSp: /^yes$/i.test(params.delsp ?? '') };
+      const empty = textOf({ body, spec }).next().done;
+      const token = empty ? '' : tokenFor(context, { body, spec, html: node.contentType.parsed?.value === 'text/html' });
+      node.getTextContent = () => token;
+      return new ArrayBuffer(0);
+    }
+    const stand = new ArrayBuffer(0);
+    context.parts.set(stand, { body, size: this.size });
+    if (this.kind === 'rfc822') nestedParts.set(stand, { parser, body });
+    return stand;
+  }
+}
+
+// A multipart node's own body (preamble) is never part of the results.
+class DiscardingDecoder {
+  chunks: PostalChunk[] = [];
+  update(): void {}
+  async finalize(): Promise<ArrayBuffer> { return new ArrayBuffer(0); }
+}
+
+// Tokens are private-use characters around a per-parse random nonce, so no
+// message text can name one. PostalMime's trim, escaping and joins leave them as they are.
+function tokenFor(context: Context, node: TextNode): string {
+  return `\uE000${context.nonce}:${context.texts.push(node) - 1}\uE001`;
+}
+
+// PostalMime with the bodies of attachment parts measured instead of kept and
+// large text parts replaced by tokens. A nested instance parses an inline
+// message/rfc822 part from its lines in the outer message.
+class BoundedParser extends PostalMime {
+  private last: PostalNode | null = null;
+  readonly context: Context;
+  readonly raw: Uint8Array<ArrayBuffer>;
+  private range: { start: number; end: number } | null = null;
+  constructor(context: Context, raw: Uint8Array<ArrayBuffer>, options: PostalMimeOptions = MIME_OPTIONS, depth = 0) {
+    // PostalMime takes the rfc822 nesting depth as its second argument.
+    super(...[options, depth] as unknown as [PostalMimeOptions]);
+    this.context = context;
+    this.raw = raw;
+  }
+
+  // Parses lines [start, end) of the outer parser's buffer, as PostalMime parses a copy of them.
+  parseRange(buf: ArrayBuffer, start: number, end: number): Promise<Email> {
+    if (start >= end) return this.parse(new ArrayBuffer(0));
+    this.range = { start, end };
+    return this.parse(buf);
+  }
+
+  readLine(): { bytes: Uint8Array; done: boolean } {
+    const self = this as unknown as PostalInternals;
+    if (this.range) {
+      self.av = new Uint8Array(self.buf, 0, this.range.end);
+      self.readPos = this.range.start;
+      this.range = null;
+    }
+    return stock.readLine.call(this);
+  }
+
+  async processLine(line: Uint8Array, isFinal: boolean): Promise<void> {
+    await stock.processLine.call(this, line, isFinal);
+    // A part's decoder is created when its header block ends, before its first body line.
+    const node = (this as unknown as PostalInternals).currentNode;
+    if (node === this.last || node.state !== 'body') return;
+    this.last = node;
+    const decoder = node.contentDecoder;
+    if (!decoder || !Array.isArray(decoder.chunks) || decoder.chunks.length) return;
+    node.contentDecoder = (node.contentType.multipart ? new DiscardingDecoder()
+      : new MeasuringDecoder(this, node, decoder, kindOf(node))) as unknown as PostalDecoder;
+  }
+
+  async processNodeTree(): Promise<void> {
+    await stock.processNodeTree.call(this);
+    // An entry without plain text gets htmlToText of its HTML when the message
+    // has plain text elsewhere. That needs the whole HTML string at once.
+    const self = this as unknown as PostalInternals;
+    if (!self.textContent || !('plain' in self.textContent)) return;
+    for (const entry of self.textMap?.values() ?? []) {
+      if (!entry.plain && entry.html?.some(({ type, value }) => type === 'text' && typeof value === 'string' && value.includes(`\uE000${this.context.nonce}:`))) {
+        throw new MailParseRefused('html_to_text');
+      }
+    }
+  }
+}
+
+// PostalMime parses an inline message/rfc822 part with a new PostalMime of its
+// own over the part's content. For a part this parse measured, the content is
+// a stand-in, and the nested parse runs over the part's lines in place.
+const ENCODED_RFC822_BYTES = 4 * 1024 * 1024;
+const stockParse = stock.parse;
+stock.parse = async function (this: PostalInternals, buf: unknown): Promise<Email> {
+  const nested = buf instanceof ArrayBuffer ? nestedParts.get(buf) : undefined;
+  if (!nested) return stockParse.call(this, buf);
+  const { parser: outer, body } = nested;
+  const { context } = outer;
+  let parsed: Email;
+  let parser: BoundedParser;
+  if (body.passThrough) {
+    // Pass-through content is each line followed by LF: the same lines.
+    parser = new BoundedParser(context, outer.raw, this.options, this.rfc822NestingDepth);
+    parsed = await parser.parseRange((outer as unknown as PostalInternals).buf, body.start, body.end);
+  } else {
+    // An encoded message/rfc822 body (not allowed by RFC 2046) is decoded into one buffer.
+    if (body.size > ENCODED_RFC822_BYTES) throw new MailParseRefused('rfc822_encoded');
+    const content = sourceBytes({ body, size: body.size });
+    parser = new BoundedParser(context, content, this.options, this.rfc822NestingDepth);
+    parsed = await parser.parse(content.buffer);
+  }
+  this.started = true;
+  this.textMap = (parser as unknown as PostalInternals).textMap;
+  return parsed;
+};
+
+// A text result: the template PostalMime built, with each token standing for
+// a node's text (or, in HTML, for textToHtml of a plain node's text).
+export type TextResult = { template: string; chunks(): Generator<string> };
+
+function expand(context: Context, template: string | undefined, html: boolean): TextResult {
+  const value = template ?? '';
+  const pattern = new RegExp(`\uE000${context.nonce}:(\\d+)\uE001`, 'g');
+  return {
+    template: value,
+    *chunks() {
+      let at = 0;
+      for (const match of value.matchAll(pattern)) {
+        if (match.index > at) yield value.slice(at, match.index);
+        at = match.index + match[0].length;
+        const node = context.texts[Number(match[1])];
+        // A plain node's text reaches the HTML result only through textToHtml,
+        // and an HTML node's text the plain result only through htmlToText (refused).
+        if (html && !node.html) yield* textToHtml(node);
+        else if (html === node.html) yield* textOf(node);
+        else throw new Error('Unexpected text token');
+      }
+      if (at < value.length) yield value.slice(at);
+    },
+  };
+}
+
+const literal = (value: string | undefined): TextResult => ({ template: value ?? '', *chunks() { if (value) yield value; } });
+
+export type BoundedMime = {
+  parsed: Email;
+  // Each attachment's content: its bytes, or the source to produce them from.
+  contents: Array<Uint8Array<ArrayBuffer> | PartSource>;
+  // parsed.text and parsed.html as they would be (the parsed fields hold templates).
+  text: TextResult; html: TextResult;
+};
+
+export function decodedAttachment(content: unknown): Uint8Array<ArrayBuffer> {
+  if (content instanceof ArrayBuffer) return new Uint8Array(content);
+  // PostalMime emits calendar parts as views even in arraybuffer mode.
+  if (content instanceof Uint8Array && content.buffer instanceof ArrayBuffer) {
+    return new Uint8Array(content.buffer, content.byteOffset, content.byteLength);
+  }
+  throw new Error('Invalid decoded attachment');
+}
+
+// Text parts up to `textBudget` decoded bytes in total are decoded as
+// PostalMime does; larger ones become tokens when `stream` is set (and the
+// parse is refused otherwise).
+export type BoundedOptions = { textBudget: number; stream: boolean };
+// Indexing reads at most 64 KiB of the text and scans the HTML once; both read
+// a token's text in blocks, so only small text parts are decoded whole.
+export const INDEX_OPTIONS: BoundedOptions = { textBudget: 1024 * 1024, stream: true };
+
+// PostalMime's parse of `raw`, with each attachment's content as its bytes
+// or, for a measured part, as the source to decode it from when it is stored.
+export async function boundedMime(raw: Uint8Array<ArrayBuffer>, options = INDEX_OPTIONS): Promise<BoundedMime> {
+  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('');
+  const context: Context = { parts: new Map(), nonce, texts: [], budget: options.textBudget, stream: options.stream };
+  const parser = new BoundedParser(context, raw);
+  // A whole-buffer view is parsed in place; PostalMime copies any other view.
+  const input = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw.buffer : raw;
+  let parsed: Email;
+  try {
+    parsed = await parser.parse(input);
+  } catch (error) {
+    if (!(error instanceof BoundedParseFallback)) throw error;
+    // Not the parse this relies on: keep every part, as an unbounded parse does.
+    console.error({ code: 'mail_parse_fallback' });
+    parsed = await PostalMime.parse(input, MIME_OPTIONS);
+    return { parsed, contents: parsed.attachments.map(attachment => decodedAttachment(attachment.content)),
+      text: literal(parsed.text), html: literal(parsed.html) };
+  }
+  const calendar = new RegExp(`^\uE000${nonce}:(\\d+)\uE001\n$`);
+  const contents = parsed.attachments.map((attachment): Uint8Array<ArrayBuffer> | PartSource => {
+    const { content } = attachment;
+    if (content instanceof ArrayBuffer) return context.parts.get(content) ?? decodedAttachment(content);
+    // A calendar part over the budget: PostalMime encoded its token.
+    const bytes = decodedAttachment(content);
+    const match = bytes.byteLength < 64 ? calendar.exec(new TextDecoder().decode(bytes)) : null;
+    if (!match) return bytes;
+    const { body, spec } = context.texts[Number(match[1])];
+    let size = 0;
+    for (const block of calendarBytes(body, spec)) size += block.byteLength;
+    return { body, size, calendar: spec };
+  });
+  return { parsed, contents, text: expand(context, parsed.text, false), html: expand(context, parsed.html, true) };
+}
+
+// The message-viewing path (mail-content) needs the text and HTML whole and an
+// attachment's bytes whole when it is opened. Text parts are decoded whole up to
+// a budget and the parse is refused above it; an attachment is decoded only
+// when its content is read, and refused above VIEW_PART_BYTES (an attachment
+// of a 25 MiB message in wrapped base64 decodes to about 18.3 MiB).
+//
+// The raw message, the text and HTML strings the result holds and an opened
+// part share 45 MiB (the 64 MiB target less what an isolate holds anyway, as
+// measured by parse-mail-memory.ts). While a text part is decoded PostalMime
+// holds its bytes, its string and, through textToHtml, up to two more copies.
+const VIEW_BYTES = 45 * 1024 * 1024;
+export const viewTextBudget = (rawBytes: number) => Math.floor((VIEW_BYTES - rawBytes) / 4);
+export const VIEW_PART_BYTES = 18.5 * 1024 * 1024;
+
+function refusedView(error: unknown): never {
+  if (error instanceof MailParseRefused) console.error(JSON.stringify({ code: 'mail_view_refused', reason: error.reason }));
+  throw error;
+}
+
+// PostalMime's parse of `raw` for viewing: the same result, with each measured
+// attachment's content decoded from the raw message on read. Requests sharing
+// the parse share a decoded part while one of them still holds it.
+export async function viewMime(raw: Uint8Array<ArrayBuffer>): Promise<Email> {
+  let bounded: BoundedMime;
+  try { bounded = await boundedMime(raw, { textBudget: viewTextBudget(raw.byteLength), stream: false }); }
+  catch (error) { return refusedView(error); }
+  const { parsed, contents } = bounded;
+  // Two bytes a character for the strings the result holds.
+  const strings = 2 * ((parsed.text?.length ?? 0) + (parsed.html?.length ?? 0));
+  const partLimit = Math.min(VIEW_PART_BYTES, VIEW_BYTES - raw.byteLength - strings);
+  parsed.attachments.forEach((attachment, index) => {
+    const source = contents[index];
+    if (source instanceof Uint8Array) return;
+    let held: WeakRef<ArrayBuffer> | undefined;
+    Object.defineProperty(attachment, 'content', {
+      enumerable: true,
+      get(): ArrayBuffer {
+        const kept = held?.deref();
+        if (kept) return kept;
+        if (source.size > partLimit) refusedView(new MailParseRefused('part_too_large'));
+        const bytes = sourceBytes(source).buffer;
+        held = new WeakRef(bytes);
+        return bytes;
+      },
+    });
+  });
+  return parsed;
+}

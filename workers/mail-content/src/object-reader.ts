@@ -1,7 +1,8 @@
 import { AwsClient } from 'aws4fetch';
-import PostalMime from 'postal-mime';
+import type { Email } from 'postal-mime';
 import type { VerdictLevel } from '../../../contracts/mail-api/src/wire.ts';
 import { workspaceMailBucket } from '../../mail-backend/src/directory.ts';
+import { viewMime } from '../../mail-backend/src/bounded-mime.ts';
 import { parseObjectKey } from '../../mail-backend/src/object-key.ts';
 import { MAX_RAW_BYTES, readExact, sha256 } from '../../mail-backend/src/bytes.ts';
 import { reserveMime } from './mime-budget.ts';
@@ -78,8 +79,8 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
           signal.throwIfAborted();
           if (await sha256(raw) !== parseObjectKey(rawKey)?.digest) throw new Error('mail object digest mismatch');
           signal.throwIfAborted();
-          // Same parser version and options as mail-backend's indexed part numbers.
-          return await PostalMime.parse(raw, { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 });
+          // The parse that indexed the part numbers, in bounded memory.
+          return await viewMime(raw);
         } catch (error) {
           void stream.cancel().catch(() => {});
           throw error;
@@ -97,7 +98,7 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
   };
 }
 
-export type MailMime = Awaited<ReturnType<typeof PostalMime.parse>>;
+export type MailMime = Email;
 export const EXTERNAL_PART_BYTES = 256 * 1024;
 const proofBlockBytes = 64 * 1024;
 

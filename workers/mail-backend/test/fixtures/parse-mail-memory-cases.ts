@@ -1,0 +1,112 @@
+// The messages measured by parse-mail-memory.ts, also parsed at a smaller size
+// by the equivalence tests.
+import assert from 'node:assert/strict';
+import { MAX_RAW_BYTES } from '../../src/bytes.ts';
+
+const MiB = 1024 ** 2;
+
+// A deterministic, incompressible-looking byte stream.
+function filler(size: number, seed: number): Uint8Array<ArrayBuffer> {
+  const bytes = new Uint8Array(size);
+  let x = seed >>> 0 || 1;
+  for (let i = 0; i < size; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; bytes[i] = x & 0xff; }
+  return bytes;
+}
+
+function base64Lines(bytes: Uint8Array, width: number): string {
+  const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
+  const lines: string[] = [];
+  for (let i = 0; i < encoded.length; i += width) lines.push(encoded.slice(i, i + width));
+  return lines.join('\r\n');
+}
+
+// Base64 with CRLF every 76 characters is 4/3 of the decoded size times 78/76.
+const encodedSize = (decoded: number) => Math.ceil(decoded / 3) * 4 * 78 / 76;
+
+export function attachmentsMessage(count: number, width = 76, room = 0, size = MAX_RAW_BYTES): string {
+  const head = 'From: Sender <sender@example.test>\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\n' +
+    'Message-ID: <memory@example.test>\r\nDate: Thu, 01 Jan 2026 00:00:00 +0000\r\nMIME-Version: 1.0\r\n' +
+    'Content-Type: multipart/mixed; boundary="=_memory"\r\n\r\n--=_memory\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n' +
+    'One body and large attachments.\r\n';
+  // Leave room for the part headers and the closing boundary.
+  const each = Math.floor((size - room - 4096 * count - head.length) / count * 76 / 78 / 4) * 3;
+  const parts = Array.from({ length: count }, (_, i) => `--=_memory\r\nContent-Type: application/octet-stream; name="file-${i}.bin"\r\n` +
+    `Content-Disposition: attachment; filename="file-${i}.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\n` +
+    `${base64Lines(filler(each, i + 1), width)}\r\n`);
+  assert.ok(encodedSize(each) * count < size);
+  return head + parts.join('') + '--=_memory--\r\n';
+}
+
+function qpMessage(): string {
+  // 1 MiB of decoded UTF-8 text, all non-ASCII, in 76-character soft-broken lines.
+  const sample = 'Grüße, café, 日本語のテキスト。';
+  const full = new TextEncoder().encode(sample.repeat(Math.ceil(MiB / new TextEncoder().encode(sample).byteLength)));
+  // Cut at a character boundary at or below 1 MiB: a UTF-8 continuation byte is 10xxxxxx.
+  let cut = MiB;
+  while ((full[cut] & 0xc0) === 0x80) cut--;
+  const utf8 = full.subarray(0, cut);
+  assert.ok(utf8.byteLength > MiB - 4 && utf8.byteLength <= MiB, `qp body ${utf8.byteLength}`);
+  let encoded = '';
+  let line = '';
+  for (const byte of utf8) {
+    const token = byte >= 0x80 || byte === 0x3d ? `=${byte.toString(16).toUpperCase().padStart(2, '0')}` : String.fromCharCode(byte);
+    if (line.length + token.length > 75) { encoded += `${line}=\r\n`; line = ''; }
+    line += token;
+  }
+  encoded += line;
+  return 'From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: QP benchmark\r\nMessage-ID: <qp@example.test>\r\n' +
+    'MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n' + encoded + '\r\n';
+}
+
+const head = 'From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n';
+// Near-25 MiB shapes that M3-14 leaves unbounded (M3-14b): PostalMime holds
+// text bodies, calendar parts and inline message/rfc822 parts whole.
+const textBody = (size: number) => `${head}Content-Type: text/plain; charset=utf-8\r\n\r\n` +
+  'Plain text line of an enormous body.\r\n'.repeat(Math.floor((size - 4096) / 38));
+const calendar = (size: number) => `${head}Content-Type: multipart/mixed; boundary=cal\r\n\r\n--cal\r\nContent-Type: text/plain\r\n\r\nInvite.\r\n` +
+  '--cal\r\nContent-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\n' +
+  `BEGIN:VCALENDAR\r\n${'DESCRIPTION:An ASCII calendar line\r\n'.repeat(Math.floor((size - 8192) / 36))}END:VCALENDAR\r\n--cal--\r\n`;
+const inlineForward = (size: number) => `${head}Content-Type: multipart/mixed; boundary=fwd\r\n\r\n--fwd\r\nContent-Type: message/rfc822\r\n\r\n` +
+  `${attachmentsMessage(1, 76, 4096, size)}\r\n--fwd--\r\n`;
+
+// A 25 MiB message whose plain text is just under the viewer's text budget
+// ((45 MiB - 25 MiB) / 4) and gets textToHtml for its HTML, beside an
+// alternative part and a base64 attachment that fill the message.
+const textAtViewBudget = (size: number) => {
+  const text = 'A line of plain text near the viewing budget.\r\n'.repeat(Math.floor(((45 * MiB - size) / 4 - 64 * 1024) / 48));
+  const head = `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/plain\r\n\r\n${text}\r\n` +
+    '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
+    '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--\r\n';
+  const each = Math.floor((size - head.length - 8192) * 76 / 78 / 4) * 3;
+  return `${head}--v\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=f.bin\r\n` +
+    `Content-Transfer-Encoding: base64\r\n\r\n${base64Lines(filler(each, 9), 76)}\r\n--v--\r\n`;
+};
+
+// An 8-bit or quoted-printable attachment in lines of `width` bytes made of
+// `unit`, which are fed whole.
+function longLines(size: number, cte: string, unit = 'x', width = 1_000_000): string {
+  // Scaled down, lines stay long: a quarter of the message.
+  const line = unit.repeat(Math.floor((size === MAX_RAW_BYTES ? width : Math.min(width, size / 4)) / unit.length));
+  const room = Math.min(1024 * 1024, size / 25);
+  const body = Array.from({ length: Math.floor((size - room) / (line.length + 2)) }, () => line).join('\r\n');
+  return `${head}Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: application/octet-stream\r\n` +
+    `Content-Disposition: attachment; filename=o.bin\r\nContent-Transfer-Encoding: ${cte}\r\n\r\n${body}\r\n--o--\r\n`;
+}
+
+// `size` scales a case down for equivalence tests; the memory cases use the default.
+export const CASES: Record<string, (size?: number) => string> = {
+  'one-attachment': (size = MAX_RAW_BYTES) => attachmentsMessage(1, 76, 0, size),
+  'eight-attachments': (size = MAX_RAW_BYTES) => attachmentsMessage(8, 76, 0, size),
+  'unwrapped-base64': (size = MAX_RAW_BYTES) => attachmentsMessage(1, Number.MAX_SAFE_INTEGER, 0, size),
+  'qp-body': () => qpMessage(),
+  '8bit-long-lines': (size = MAX_RAW_BYTES) => longLines(size, '8bit'),
+  'qp-long-lines': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable'),
+  // Malformed under RFC 2045 (lines over 76 characters); M3-14b.
+  'qp-escape-dense-lines': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable', '=41x'),
+  'qp-single-line': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable', 'x', size === MAX_RAW_BYTES ? 23_000_000 : Math.floor(size * 0.9)),
+  'plain-text-body': (size = MAX_RAW_BYTES) => textBody(size),
+  calendar: (size = MAX_RAW_BYTES) => calendar(size),
+  'inline-forward': (size = MAX_RAW_BYTES) => inlineForward(size),
+  'text-at-view-budget': (size = MAX_RAW_BYTES) => textAtViewBudget(size),
+};
