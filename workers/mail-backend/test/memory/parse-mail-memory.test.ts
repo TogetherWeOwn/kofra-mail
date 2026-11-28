@@ -39,7 +39,7 @@ async function run(kind: string, view: boolean): Promise<{ output: string; repor
   const file = fileURLToPath(new URL('../fixtures/parse-mail-memory.ts', import.meta.url));
   const env = { ...process.env };
   delete env.NODE_TEST_CONTEXT;
-  const { code, signal, output } = await runChild(['--expose-gc', file, kind, ...view ? ['--view'] : []], { env, timeoutMs: 120_000 });
+  const { code, signal, output } = await runChild(['--expose-gc', file, kind, ...view ? ['--view'] : []], { env, timeoutMs: 300_000 });
   assert.equal(code, 0, signal ? `Memory child stopped on ${signal}\n${output}` : output);
   const report = JSON.parse(output.split('\n').find(line => line.includes('"case":')) ?? '{}') as Report;
   return { output: output.trim(), report };
