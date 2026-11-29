@@ -197,11 +197,20 @@ test('stray end tags after a forced close stay linear with every separating elem
   // The scoped check's shape: every non-void BREAK name and <template> open, <b> nested past STACK_DEPTH, then 8 MiB of stray </q>.
   const breaks = ['p', 'div', 'pre', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'tr', 'td', 'th', 'blockquote', 'section', 'article',
     'header', 'footer', 'main', 'aside', 'nav', 'figure', 'figcaption', 'address', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
-  const html = `${breaks.map(name => `<${name}>`).join('')}<template>${'<b>'.repeat(STACK_DEPTH + 1)}${'</q>'.repeat(2 * 1024 * 1024)}`;
-  const started = process.cpuUsage();
-  bodyForIndex(undefined, html);
-  const { user, system } = process.cpuUsage(started);
-  assert.ok(user + system < 1_000_000, `${(user + system) / 1000} ms of CPU for 8 MiB`);
+  const shape = (open: string[]) => `${open.map(name => `<${name}>`).join('')}<template>${'<b>'.repeat(STACK_DEPTH + 1)}${'</q>'.repeat(2 * 1024 * 1024)}`;
+  const cpu = (html: string) => {
+    const started = process.cpuUsage();
+    bodyForIndex(undefined, html);
+    const { user, system } = process.cpuUsage(started);
+    return (user + system) / 1000;
+  };
+  // Against the same input with no separating element open, measured in the
+  // same process: a close per open separating name per stray end tag (the
+  // ghost set) took 10 times as long; one ghost costs the same.
+  const control = cpu(shape([]));
+  const ghosts = cpu(shape(breaks));
+  assert.ok(ghosts < 3 * control + 200, `${ghosts} ms with every separating element open, ${control} ms without`);
+  assert.ok(ghosts < 10_000, `${ghosts} ms of CPU for 8 MiB`);
 });
 
 test('a long non-ASCII name is reported the same wherever a write splits it', () => {
