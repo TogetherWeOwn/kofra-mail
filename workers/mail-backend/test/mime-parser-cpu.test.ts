@@ -4,7 +4,7 @@ import { HEADER_LIMITS, MAX_MIME_PARTS, MailParseRefused } from '../src/bounded-
 import { sha256 } from '../src/bytes.ts';
 import { readMailMime } from '../src/parse-mail.ts';
 
-const encode = (mime: string) => new TextEncoder().encode(mime);
+const encode = (mime: string) => new Uint8Array(new TextEncoder().encode(mime));
 const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const keyOf = async (raw: Uint8Array<ArrayBuffer>) => `raw/${await sha256(raw)}/01KBN8ZJ7G0000000000000000`;
 const read = async (raw: Uint8Array<ArrayBuffer>) => readMailMime(raw, await keyOf(raw));
