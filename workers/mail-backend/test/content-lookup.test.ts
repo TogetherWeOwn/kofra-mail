@@ -91,7 +91,11 @@ test('a view refusal records one alert obligation per message and reason, for it
   assert.deepEqual(await call('alerts'), []);
   for (let i = 0; i < 3; i++) assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'html_to_text'), { value: true });
   assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'qp_unsplittable'), { value: true });
-  assert.deepEqual(await call('alerts'), [
+  assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'headers'), { value: true });
+  // Pending alerts come in creation order, then key order: compare by key.
+  const byKey = (rows: Array<{ key: string }>) => [...rows].sort((a, b) => a.key < b.key ? -1 : 1);
+  assert.deepEqual(byKey(await call('alerts') as Array<{ key: string }>), [
+    { key: 'view_refused:headers:m', event: { code: 'view_refused', key: 'headers:m' } },
     { key: 'view_refused:html_to_text:m', event: { code: 'view_refused', key: 'html_to_text:m' } },
     { key: 'view_refused:qp_unsplittable:m', event: { code: 'view_refused', key: 'qp_unsplittable:m' } },
   ]);

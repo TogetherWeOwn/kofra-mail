@@ -1,4 +1,5 @@
 import type { AlertEvent } from './deliver.ts';
+import type { RefusalReason } from './bounded-mime.ts';
 import type { HandoffStuckAlert } from './internal-handoff.ts';
 import { isDeliveryId } from './outbox.ts';
 import { isLinkId, isLinkUploadId } from './file-links.ts';
@@ -7,7 +8,7 @@ export type LinkReportedAlert = { code: 'link_reported' | 'link_confirm_stale' |
 // M3-14b: a stored message mail-content refused to parse in bounded memory.
 // The key is `<reason>:<message id>`; nothing from the message is in it.
 export type ViewRefusedAlert = { code: 'view_refused'; key: string };
-export const VIEW_REFUSED_REASONS: readonly string[] = ['html_to_text', 'qp_unsplittable', 'rfc822_encoded'];
+export const VIEW_REFUSED_REASONS: readonly RefusalReason[] = ['html_to_text', 'qp_unsplittable', 'rfc822_encoded', 'headers'];
 // A mail API message id (mailbox-api-input.ts isId).
 const isMessageId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 import { dailySendAlert, dailySendAlertKey, type DailySendAlert, type SendEventCode } from './send-alert-events.ts';
@@ -81,7 +82,7 @@ export class MailAlerts {
       }
       if (key.startsWith(VIEW_REFUSED_PREFIX)) {
         const [reason, messageId] = key.slice(VIEW_REFUSED_PREFIX.length).split(':');
-        return { key, event: VIEW_REFUSED_REASONS.includes(reason) && isMessageId(messageId) ? { code: 'view_refused' as const, key: `${reason}:${messageId}` } : undefined };
+        return { key, event: (VIEW_REFUSED_REASONS as readonly string[]).includes(reason) && isMessageId(messageId) ? { code: 'view_refused' as const, key: `${reason}:${messageId}` } : undefined };
       }
       const prefix = [FAILED_PREFIX, STUCK_PREFIX, DLQ_PREFIX].find(p => key.startsWith(p)) ?? DLQ_PREFIX;
       const code = prefix === FAILED_PREFIX ? 'delivery_failed' : prefix === STUCK_PREFIX ? 'delivery_stuck' : 'delivery_dlq';

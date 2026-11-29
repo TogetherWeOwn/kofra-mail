@@ -98,7 +98,7 @@ export class ContentLookup extends WorkerEntrypoint<LookupEnv> {
    * the reader and the message exist and that the reason is one of the fixed ones.
    */
   async reportViewRefusal(ws: unknown, mb: unknown, sub: unknown, msg: unknown, reason: unknown): Promise<boolean> {
-    if (typeof reason !== 'string' || !VIEW_REFUSED_REASONS.includes(reason)) return false;
+    if (typeof reason !== 'string' || !(VIEW_REFUSED_REASONS as readonly string[]).includes(reason)) return false;
     if (!await this.messageRecord(ws, mb, sub, msg)) return false;
     await new MailAlerts(this.env.DIRECTORY).recordViewRefused(reason, msg as string, Date.now());
     return true;
