@@ -20,6 +20,7 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   // M3-14b: shapes PostalMime held whole.
   'plain-text-body': { description: 'a 25 MiB plain-text body', replayed: 0, view: views(0) },
   'inline-forward': { description: 'a 25 MiB inline message/rfc822 holding a large attachment', replayed: 1, view: views(1) },
+  'header-heavy': { description: 'a 25 MiB message with 1,700 recipients and 20 inline Exchange forwards', replayed: 1, view: views(1) },
   calendar: { description: 'a 25 MiB ASCII calendar attachment', replayed: 1, view: views(1) },
   'qp-escape-dense-lines': { description: 'a 25 MiB quoted-printable attachment in escape-dense 1 MB lines', replayed: 1, view: views(1) },
   'qp-single-line': { description: 'a quoted-printable attachment on one 23 MB line', replayed: 1, view: views(1) },

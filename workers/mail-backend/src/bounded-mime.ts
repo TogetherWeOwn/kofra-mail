@@ -34,7 +34,7 @@ type PostalNode = {
   contentDisposition?: { parsed?: { value?: string | false } };
   parentNode?: PostalNode;
   getTextContent(): string;
-  headerLines?: string[];
+  headerLines?: string[]; headerSize: number;
 };
 type PostalInternals = {
   currentNode: PostalNode; readPos: number; buf: ArrayBuffer; av: Uint8Array; options: PostalMimeOptions; rfc822NestingDepth: number;
@@ -80,9 +80,10 @@ export const TEXT_COSTS = { hr: 110 } as const;
 export const MAX_TEXT_COST = WHOLE_TEXT_COST + Math.ceil(TEXT_COSTS.hr / 3);
 // PostalMime's header handling takes time quadratic in a node's folded lines
 // (MimeNode.processHeaders) and in a header's addresses (addressParser). A
-// message past these, over all its nodes and inline forwards, is refused with
-// 'headers' (measured: under 0.5 s of CPU at the bounds; parse-mail-text-equivalence.test.ts).
-export const HEADER_LIMITS = { lines: 8192, bytes: 256 * 1024, addressHeader: 64 * 1024, addresses: 128 * 1024 } as const;
+// message past these limits is refused with 'headers'. The aggregate byte
+// limit accommodates header-heavy inline forwards, and the per-node limit
+// still caps a single MIME header block at 256 KiB.
+export const HEADER_LIMITS = { lines: 8192, bytes: 384 * 1024, nodeBytes: 256 * 1024, addressHeader: 96 * 1024, addresses: 128 * 1024 } as const;
 // The headers PostalMime parses addresses from.
 const ADDRESS_HEADERS = new Set(['from', 'sender', 'delivered-to', 'return-path', 'to', 'cc', 'bcc', 'reply-to']);
 
@@ -676,7 +677,7 @@ class BoundedParser extends PostalMime {
     const lines = before.state === 'header' ? before.headerLines?.length ?? 0 : -1;
     await stock.processLine.call(this, line, isFinal);
     // A header line was added: bound what PostalMime's header handling will do with it.
-    if (lines >= 0 && before.state === 'header' && (before.headerLines?.length ?? 0) > lines) this.headerLine(line.length, before.headerLines![lines]);
+    if (lines >= 0 && before.state === 'header' && (before.headerLines?.length ?? 0) > lines) this.headerLine(before, line.length, before.headerLines![lines]);
     // A part's decoder is created when its header block ends, before its first body line.
     const node = (this as unknown as PostalInternals).currentNode;
     if (node === this.last || node.state !== 'body') return;
@@ -689,9 +690,8 @@ class BoundedParser extends PostalMime {
 
   // The header field being read (its node, whether PostalMime parses addresses from it, and its bytes).
   private field: { node: PostalNode; address: boolean; bytes: number } | null = null;
-  private headerLine(bytes: number, text: string): void {
+  private headerLine(node: PostalNode, bytes: number, text: string): void {
     const { headers } = this.context;
-    const node = (this as unknown as PostalInternals).currentNode;
     headers.lines++;
     headers.bytes += bytes;
     if (!/^\s/.test(text) || this.field?.node !== node) {
@@ -702,8 +702,8 @@ class BoundedParser extends PostalMime {
       this.field.bytes += bytes;
       headers.addresses += bytes;
     }
-    if (headers.lines > HEADER_LIMITS.lines || headers.bytes > HEADER_LIMITS.bytes || headers.addresses > HEADER_LIMITS.addresses ||
-      this.field.bytes > HEADER_LIMITS.addressHeader) throw new MailParseRefused('headers');
+    if (headers.lines > HEADER_LIMITS.lines || headers.bytes > HEADER_LIMITS.bytes || node.headerSize > HEADER_LIMITS.nodeBytes ||
+      headers.addresses > HEADER_LIMITS.addresses || this.field.bytes > HEADER_LIMITS.addressHeader) throw new MailParseRefused('headers');
   }
 
   async processNodeTree(): Promise<void> {

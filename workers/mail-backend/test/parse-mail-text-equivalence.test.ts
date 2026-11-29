@@ -6,7 +6,7 @@ import { viewTextPool } from '../../mail-content/src/object-reader.ts';
 import { MAX_RAW_BYTES, sha256 } from '../src/bytes.ts';
 import { parseMail } from '../src/parse-mail.ts';
 import { corpusMessage, rng, type Rng } from './fixtures/mail-corpus.ts';
-import { CASES } from './fixtures/parse-mail-memory-cases.ts';
+import { CASES, EXCHANGE_FORWARD_COUNT, exchangeForwardPart, LARGE_RECIPIENT_COUNT, largeRecipientHeader } from './fixtures/parse-mail-memory-cases.ts';
 import { parseMail as referenceParseMail } from './fixtures/parse-mail-reference.ts';
 import { installDigestStream } from './fixtures/digest-stream.ts';
 
@@ -439,7 +439,7 @@ test('a calendar part is never decoded whole: its trailing newlines are rewritte
   assert.ok(run.ms < 5000, `${run.ms} ms of CPU for a 1 MB calendar`);
 });
 
-test('headers past the measured bounds are refused in bounded time, and ordinary headers parse as PostalMime parses them', async () => {
+test('headers past the measured bounds are refused in bounded time, and ordinary headers parse as PostalMime parses them', async t => {
   const message = (headers: string) => bytesOf(`${headers}MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nbody\r\n`);
   const folds = (bytes: number) => `Subject: x${'\r\n y'.repeat(Math.floor(bytes / 4))}\r\n`;
   const addresses = (bytes: number, unit: string) => `To: ${unit.repeat(Math.floor(bytes / unit.length))}x@y\r\n`;
@@ -452,21 +452,22 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
     assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
   }
   // At the bounds: accepted, as PostalMime parses them, in bounded time.
-  const { lines, bytes, addressHeader, addresses: total } = HEADER_LIMITS;
+  const { lines, nodeBytes, addressHeader, addresses: total } = HEADER_LIMITS;
   const atBounds = [
-    ['folded lines and bytes', message(`Subject: x${`\r\n ${'y'.repeat(Math.floor((bytes - 64 * 1024) / lines) - 3)}`.repeat(lines - 16)}\r\n`)],
+    ['folded lines and bytes', message(`Subject: x${`\r\n ${'y'.repeat(Math.floor(nodeBytes / lines) - 1)}`.repeat(lines - 16)}\r\n`)],
     ['two address headers', message(addresses(addressHeader - 1024, 'b@c,') + addresses(total - addressHeader - 1024, 'b@c,').replace('To:', 'Cc:'))],
   ] as const;
   for (const [name, raw] of atBounds) {
     const run = await cpu(() => boundedMime(raw));
     assert.equal(run.error, null, name);
     assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
+    t.diagnostic(`${name}: ${Math.round(run.ms)} ms of CPU`);
     await assertDefault(raw, name);
   }
-  // One line, header byte or address byte over: refused (the last, three address headers each within 64 KiB, over 128 KiB together).
+  // The count, per-node bytes, per-address-field bytes, or aggregate address bytes cross their individual limits.
   const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(addresses(addressHeader + 16, 'b@c,')),
-    message(`Subject: ${'x'.repeat(bytes + 16)}\r\n`),
-    message(addresses(addressHeader - 1024, 'b@c,') + addresses(addressHeader - 1024, 'b@c,').replace('To:', 'Cc:') + addresses(4096, 'b@c,').replace('To:', 'Bcc:'))];
+    message(`Subject: ${'x'.repeat(nodeBytes + 16)}\r\n`),
+    message(addresses(addressHeader - 1024, 'b@c,') + addresses(total - addressHeader + 2048, 'b@c,').replace('To:', 'Cc:'))];
   for (const raw of over) assert.equal(((await failure(() => boundedMime(raw))) as MailParseRefused | null)?.reason, 'headers');
   // A real message with 200 recipients, a long Received chain and DKIM signatures passes.
   const recipients = Array.from({ length: 200 }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
@@ -476,6 +477,28 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   await assertDefault(real, '200 recipients');
   // The 100 To recipients, after the To header of `head`.
   assert.equal((await boundedMime(real)).parsed.to?.length, 101);
+});
+
+test('large recipient lists and inline Exchange forwards parse within the CPU budget', async t => {
+  const recipients = bytesOf(`${largeRecipientHeader()}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nHello.\r\n`);
+  const forwards = (count: number) => bytesOf(head + mixed('exchange', Array.from({ length: count }, (_, i) => exchangeForwardPart(i))));
+  const accepted = forwards(EXCHANGE_FORWARD_COUNT);
+  for (const [label, raw] of [['1,700 recipients', recipients], ['20 inline forwards', accepted]] as const) {
+    const run = await cpu(() => boundedMime(raw));
+    assert.equal(run.error, null, label);
+    assert.ok(run.ms < 2000, `${label}: ${run.ms} ms of CPU`);
+    t.diagnostic(`${label}: ${Math.round(run.ms)} ms of CPU`);
+    await assertDefault(raw, label);
+  }
+  assert.equal((await boundedMime(recipients)).parsed.to?.length, LARGE_RECIPIENT_COUNT);
+  const forwarded = (await boundedMime(accepted)).text;
+  const text = forwarded.whole ?? join(forwarded.chunks());
+  for (let i = 0; i < EXCHANGE_FORWARD_COUNT; i++) {
+    assert.ok(text.includes(`Forwarded body ${i}.`), `missing forward ${i}`);
+  }
+  const over = await cpu(() => boundedMime(forwards(27)));
+  assert.ok(over.error instanceof MailParseRefused && over.error.reason === 'headers', String(over.error));
+  assert.ok(over.ms < 2000, `over the aggregate header limit: ${over.ms} ms of CPU`);
 });
 
 test('an HTML part dense with <<b>hr> is charged for the <hr> matches htmlToText makes of it', async () => {
