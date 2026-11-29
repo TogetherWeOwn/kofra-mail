@@ -1,7 +1,7 @@
 <script lang="ts">
   import '@fontsource-variable/ibm-plex-sans';
   import 'suite-shell/styles.css';
-  import '$lib/mail.css';
+  import '#lib/mail.css';
   import { pushState, replaceState } from '$app/navigation';
   import { page } from '$app/state';
   import { TopBar } from 'suite-shell';
@@ -23,14 +23,14 @@
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
   import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@kofra/mail-contract';
-  import Compose, { type ComposeDraft, type DraftEdits } from '$lib/Compose.svelte';
-  import MailSettings from '$lib/MailSettings.svelte';
-  import MailAdmin from '$lib/MailAdmin.svelte';
-  import ThreadView from '$lib/ThreadView.svelte';
-  import SuppressedRecipients from '$lib/SuppressedRecipients.svelte';
-  import { contentFrameUrl } from '$lib/content-origin';
-  import { mailAction } from '$lib/mail-action';
-  import { sendStatusLabel } from '$lib/send-status';
+  import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
+  import MailSettings from '#lib/MailSettings.svelte';
+  import MailAdmin from '#lib/MailAdmin.svelte';
+  import ThreadView from '#lib/ThreadView.svelte';
+  import SuppressedRecipients from '#lib/SuppressedRecipients.svelte';
+  import { contentFrameUrl } from '#lib/content-origin.ts';
+  import { mailAction } from '#lib/mail-action.ts';
+  import { sendStatusLabel } from '#lib/send-status.ts';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
