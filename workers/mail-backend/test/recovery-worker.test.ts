@@ -850,7 +850,7 @@ test('a real mailbox RPC reset expires a retried inbound delivery and preserves 
   assert.equal((await consume(id)).disposition, 'ack');
   const pending = await delivery(id);
   assert.deepEqual([pending.state, pending.attempts], ['pending', 0]);
-  await db.prepare('UPDATE deliveries SET created_at = ?, next_attempt_at = 0 WHERE id = ?')
+  await db.prepare('UPDATE deliveries SET reset_since = ?, next_attempt_at = 0 WHERE id = ? AND reset_since IS NOT NULL')
     .bind(Date.now() - 5 * 24 * 60 * 60 * 1000, id).run();
 
   await box('reset-expiry').resetOnNextDelivery();

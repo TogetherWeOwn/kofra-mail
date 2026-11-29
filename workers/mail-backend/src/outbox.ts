@@ -38,6 +38,7 @@ export const PRUNE_PAGE = 100;
 const BASE_BACKOFF_MS = 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const MAX_SHIFT = 6;
+const RESET_RETRY_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
 // About 3.5 hours of retries (1, 2, 4, 8, 16, then 30 minutes): raise a stuck-delivery
 // alert without failing the row.
 export const STUCK_RETRIES = 12;
@@ -111,6 +112,8 @@ export class Outbox {
       lease = CASE WHEN next_attempt_at <= ?2 THEN lease + 1 ELSE lease END,
       retries = CASE WHEN next_attempt_at <= ?2 AND claimed = 1 AND claim_owner IS NOT NULL
         THEN min(retries + 1, 30) ELSE retries END,
+      reset_since = CASE WHEN reset_since IS NOT NULL AND (next_attempt_at <= ?2 OR claimed = 0)
+        AND (claim_owner IS NOT NULL OR claim_epoch IS NOT ${EPOCH}) THEN NULL ELSE reset_since END,
       claim_epoch = CASE WHEN next_attempt_at <= ?2 OR claimed = 0 THEN ${EPOCH} ELSE claim_epoch END,
       next_attempt_at = CASE WHEN next_attempt_at <= ?2 OR claimed = 0 THEN ?2 + ?3 ELSE next_attempt_at END,
       claimed = 1, claim_owner = ?4
@@ -140,7 +143,7 @@ export class Outbox {
   // unchanged since the claim. A rejected completion leaves the row pending for
   // the reconciler; mailbox deduplication makes the repeat harmless.
   async complete(id: string, lease: number, now: number, owner: string): Promise<boolean> {
-    const result = await this.db.prepare(`UPDATE deliveries SET state = 'done', done_at = ${NEXT_DONE_AT}, claim_owner = NULL
+    const result = await this.db.prepare(`UPDATE deliveries SET state = 'done', done_at = ${NEXT_DONE_AT}, claim_owner = NULL, reset_since = NULL
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claimed = 1 AND claim_owner = ?4 AND claim_epoch IS ${EPOCH}`)
       .bind(now, id, lease, owner).run();
     return result.meta.changes === 1;
@@ -149,7 +152,7 @@ export class Outbox {
   // Retry later without spending a processing attempt.
   async defer(id: string, lease: number, owner: string, now: number): Promise<void> {
     await this.db.prepare(`UPDATE deliveries SET claimed = 1, claim_owner = NULL, retries = min(retries + 1, 30),
-      next_attempt_at = ?1 + ${BACKOFF('retries')}
+      next_attempt_at = ?1 + ${BACKOFF('retries')}, reset_since = NULL
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner).run();
   }
 
@@ -158,14 +161,19 @@ export class Outbox {
     await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET
       claimed = 1, claim_owner = NULL, attempts = min(attempts + 1, ?5),
       state = CASE WHEN attempts + 1 >= ?5 THEN 'failed' ELSE 'pending' END,
-      next_attempt_at = ?1 + ${BACKOFF('attempts')}
+      next_attempt_at = ?1 + ${BACKOFF('attempts')}, reset_since = NULL
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner, MAX_ATTEMPTS));
   }
 
-  async expire(id: string, lease: number, owner: string, now: number): Promise<void> {
-    await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET state = 'failed', claim_owner = NULL
-      WHERE id = ?1 AND state = 'pending' AND lease = ?2 AND claimed = 1 AND claim_owner = ?3
-        AND claim_epoch IS ${EPOCH}`).bind(id, lease, owner));
+  // Give consecutive reset outcomes their own retry window. A reset can also be
+  // transient infrastructure failure, so other outcomes break the streak.
+  async deferReset(id: string, lease: number, owner: string, now: number): Promise<void> {
+    await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET
+      state = CASE WHEN reset_since <= ?5 THEN 'failed' ELSE 'pending' END,
+      reset_since = coalesce(reset_since, ?1), claim_owner = NULL, retries = min(retries + 1, 30),
+      next_attempt_at = ?1 + ${BACKOFF('retries')}
+      WHERE id = ?2 AND source = 'inbound' AND state = 'pending' AND lease = ?3 AND claimed = 1 AND claim_owner = ?4
+        AND claim_epoch IS ${EPOCH}`).bind(now, id, lease, owner, now - RESET_RETRY_WINDOW_MS));
   }
 
   // Commit the transition and its alert together so a re-drive that follows at
@@ -193,6 +201,7 @@ export class Outbox {
   async reserve(id: string, lease: number, now: number): Promise<boolean> {
     const result = await this.db.prepare(`UPDATE deliveries SET lease = lease + 1, claimed = 0, claim_owner = NULL,
       retries = CASE WHEN claimed = 1 AND claim_owner IS NULL THEN retries ELSE min(retries + 1, 30) END,
+      reset_since = CASE WHEN claimed = 1 AND claim_owner IS NULL THEN reset_since ELSE NULL END,
       next_attempt_at = ?1 + ${BACKOFF('retries')}
       WHERE id = ?2 AND state = 'pending' AND next_attempt_at <= ?1 AND lease = ?3`).bind(now, id, lease).run();
     return result.meta.changes === 1;
@@ -202,7 +211,7 @@ export class Outbox {
   async redrive(id: string, now: number): Promise<boolean> {
     // A new re-drive generation gives any later failed or stuck alert its own
     // identity; earlier obligations, sent or queued, are kept as they are.
-    const result = await this.db.prepare(`UPDATE deliveries SET state = 'pending', attempts = 0, retries = 0,
+    const result = await this.db.prepare(`UPDATE deliveries SET state = 'pending', attempts = 0, retries = 0, reset_since = NULL,
       lease = lease + 1, claimed = 1, claim_owner = NULL, next_attempt_at = ?1, alerted_at = NULL, redrives = redrives + 1
       WHERE id = ?2 AND state = 'failed'`).bind(now, id).run();
     return result.meta.changes === 1;
