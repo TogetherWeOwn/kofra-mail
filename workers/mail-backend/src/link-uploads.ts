@@ -29,7 +29,8 @@ export interface LinkUploadEnv {
 export type LinkObject = {
   workspace_id: string; mailbox_id: string; id: string; location_kind: 'workspace' | 'deployment'; location_id: string;
   fingerprint: string; object_key: string; name: string; size: number; parts: number;
-  state: 'opening' | 'uploading' | 'complete' | 'deleting' | 'retiring' | 'deleted'; provider_upload: string | null; version_id: string | null;
+  state: 'opening' | 'uploading' | 'complete' | 'deleting' | 'retiring' | 'deleted'; provider_upload: string | null;
+  version_id: string | null; etag: string | null;
   abandoned: number;
   idem_key: string | null; request_fingerprint: string; idem_expires: number; created_at: number; sweep_at: number | null; wake_rev: number;
   confirmed: number; confirm_since: number | null; delete_since: number | null; alert_at: number | null; lease: string | null; lease_until: number | null;
@@ -229,19 +230,21 @@ export async function runLinkUpload(op: Operation, ctx: UploadContext): Promise<
     try {
       const provider = await objectMultipart(db, env, row);
       const object = await provider.head();
-      let version: string | null;
+      let identity: { etag: string; version: string | null };
       if (object) {
         if (object.size !== row.size) return fail('invalid_request');
-        version = object.version;
+        if (object.etag === null) return unavailable();
+        identity = { etag: object.etag, version: object.version };
       } else {
         const parts = await provider.parts(row.provider_upload);
         if (!parts) return unavailable();
         parts.sort((a, b) => a.number - b.number);
         if (parts.length !== row.parts || parts.some((part, i) => part.number !== i + 1 || part.size !== partSize(row, i + 1))) return fail('invalid_request');
-        version = await provider.complete(row.provider_upload, parts);
+        identity = await provider.complete(row.provider_upload, parts);
       }
-      const done = await db.prepare(`UPDATE link_objects SET state = 'complete', version_id = ?, lease = NULL, lease_until = NULL
-        WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state = 'uploading' AND lease = ?`).bind(version, ...anchors(row), lease).run();
+      const done = await db.prepare(`UPDATE link_objects SET state = 'complete', version_id = ?, etag = ?, lease = NULL, lease_until = NULL
+        WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state = 'uploading' AND lease = ?`)
+        .bind(identity.version, identity.etag, ...anchors(row), lease).run();
       if (done.meta.changes !== 1) return unavailable();
       return { body: wire(row, 'complete') };
     } finally {

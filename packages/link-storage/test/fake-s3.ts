@@ -2,6 +2,9 @@
 // verifies SigV4 signatures, enforces per-key permissions and can be made
 // public, redirecting or broken. No real provider or credential is involved.
 import { AwsV4Signer } from 'aws4fetch';
+import { createHash } from 'node:crypto';
+
+const objectTag = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 export type S3Op = 'HeadBucket' | 'PutObject' | 'GetObject' | 'DeleteObject' | 'DeleteObjectVersion' | 'ListObjects' | 'CreateMultipart'
   | 'UploadPart' | 'ListParts' | 'CompleteMultipart' | 'AbortMultipart' | 'ListMultipartUploads';
@@ -157,7 +160,7 @@ export function fakeS3(options: FakeS3Options) {
         }
         const version = versions.findLast(v => v.key === where.key)?.versionId;
         return record(new Response(request.method === 'HEAD' ? null : value, { status: 200,
-          headers: { ...extra, 'content-length': String(value.byteLength), ...(version && { 'x-amz-version-id': version }) } }));
+          headers: { etag: `"${objectTag(value)}"`, ...extra, 'content-length': String(value.byteLength), ...(version && { 'x-amz-version-id': version }) } }));
       }
       case 'DeleteObject': {
         objects.delete(where.key);
@@ -213,11 +216,12 @@ export function fakeS3(options: FakeS3Options) {
         const parts = uploads.get(uploadId);
         if (!parts) return record(error('NoSuchUpload', 404));
         if (options.completeError) return record(xml('<Error><Code>InternalError</Code></Error>'));
-        const headers = write(where.key, new Uint8Array(Buffer.concat([...parts].sort(([a], [b]) => a - b).map(([, bytes]) => bytes))));
+        const bytes = new Uint8Array(Buffer.concat([...parts].sort(([a], [b]) => a - b).map(([, data]) => data)));
+        const headers = write(where.key, bytes);
         uploads.delete(uploadId);
         uploadKeys.delete(uploadId);
         if (loseCompleted) { loseCompleted = false; return record(xml('<Error><Code>InternalError</Code></Error>')); }
-        const done = xml(`<CompleteMultipartUploadResult><Key>${where.key}</Key><ETag>"done"</ETag></CompleteMultipartUploadResult>`);
+        const done = xml(`<CompleteMultipartUploadResult><Key>${where.key}</Key><ETag>&quot;${objectTag(bytes)}&quot;</ETag></CompleteMultipartUploadResult>`);
         for (const [name, value] of Object.entries(headers)) done.headers.set(name, value);
         return record(done);
       }

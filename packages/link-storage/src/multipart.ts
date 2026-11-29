@@ -7,6 +7,11 @@ export const LINK_PART_TIMEOUT_MS = 4 * 60_000;
 
 const identifier = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
 const etag = /^"?[\x21\x23-\x7e]{1,128}"?$/;
+const objectTag = /^(?:"([\x21\x23-\x7e]{1,128})"|([\x21\x23-\x7e]{1,128}))$/;
+function objectEtag(value: string | undefined | null): string | null {
+  const match = value && objectTag.exec(value);
+  return match ? match[1] ?? match[2] : null;
+}
 const encode = (value: string) => value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 declare const FixedLengthStream: new (length: number) => {
   readable: ReadableStream<Uint8Array>; writable: WritableStream<Uint8Array>;
@@ -84,13 +89,14 @@ export class LinkMultipart {
     return parts;
   }
 
-  async complete(uploadId: string, parts: readonly { number: number; etag: string }[]): Promise<string | null> {
+  async complete(uploadId: string, parts: readonly { number: number; etag: string }[]): Promise<{ etag: string; version: string | null }> {
     const xml = `<CompleteMultipartUpload>${parts.map(part => `<Part><PartNumber>${part.number}</PartNumber><ETag>${encode(part.etag)}</ETag></Part>`).join('')}</CompleteMultipartUpload>`;
     const response = await this.call('POST', { uploadId }, xml, { 'content-type': 'application/xml' });
     const version = this.version(response);
     // Complete can return HTTP 200 with an Error body.
-    await this.xml(response, 'CompleteMultipartUploadResult');
-    return version;
+    const result = await this.xml(response, 'CompleteMultipartUploadResult');
+    const etag = objectEtag(tag(result, 'ETag'));
+    return etag === null ? badReply() : { etag, version };
   }
 
   private version(response: Response): string | null {
@@ -99,12 +105,13 @@ export class LinkMultipart {
     return value;
   }
 
-  async head(): Promise<{ size: number; version: string | null } | null> {
+  async head(): Promise<{ size: number; etag: string | null; version: string | null } | null> {
     const response = await this.call('HEAD');
     discard(response);
     if (response.status === 404) return null;
     const size = length(response.headers.get('content-length'));
-    return response.ok && size !== undefined ? { size, version: this.version(response) } : badReply();
+    return response.ok && size !== undefined
+      ? { size, etag: objectEtag(response.headers.get('etag')), version: this.version(response) } : badReply();
   }
 
   async sessions(): Promise<{ ids: string[]; truncated: boolean }> {
