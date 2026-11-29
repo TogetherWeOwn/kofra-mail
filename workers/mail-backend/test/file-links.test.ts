@@ -122,7 +122,7 @@ async function realDraft(mail: MailService, from: string, id: string, expiry: Li
   return mail.createDraft({ ...bodyOf(from), attachments: [{ kind: 'file_link', linkUploadId: id, expiry }] }, { idempotencyKey: `draft-${id}` });
 }
 
-test('streams two exact parts with UNSIGNED-PAYLOAD and recovers a completed object by HEAD', () => withLinks(async (_h, mail, _from, links) => {
+test('streams two exact parts with UNSIGNED-PAYLOAD and recovers a completed object by HEAD', () => withLinks(async (h, mail, _from, links) => {
   const part = 16 * 1024 * 1024;
   const first = Buffer.alloc(part, 81);
   const last = Buffer.alloc(9, 27);
@@ -137,7 +137,9 @@ test('streams two exact parts with UNSIGNED-PAYLOAD and recovers a completed obj
   await assert.rejects(mail.completeLinkUpload(upload.id), { code: 'unavailable' });
   assert.equal((await mail.completeLinkUpload(upload.id)).state, 'complete');
   assert.equal(store.calls.filter(call => call.op === 'CompleteMultipart').length, 1);
-  assert.equal(sha([...store.objects.values()][0]), createHash('sha256').update(first).update(last).digest('hex'));
+  const digest = createHash('sha256').update(first).update(last).digest('hex');
+  assert.equal(sha([...store.objects.values()][0]), digest);
+  assert.deepEqual(await h.directoryRows('SELECT etag FROM link_objects WHERE id = ?', upload.id), [{ etag: digest }]);
 }, uploadOptions));
 
 test('multipart rejects another mailbox, wrong part size and a size lie, then accepts a resent failed part', () => withLinks(async (h, mail, _from, links) => {
@@ -287,6 +289,67 @@ test('a missing uploaded object at release is a lost source and never reaches EM
   assert.deepEqual(ledgerOf(await h.sendState(send.id)), ['external:failed:delivery_error']);
   assert.equal(await emailCalls(h), 0);
 }, uploadOptions));
+
+test('an R2 override releases an upload whose completion version is absent on HEAD', () => withLinks(async (h, mail, from, links) => {
+  const bytes = bytesOf(90);
+  const upload = await realUpload(mail, 'r2-release', new Blob([bytes]));
+  const [row] = await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id);
+  assert.match(String(row.version_id), /^v\d+$/);
+  const draft = await realDraft(mail, from, upload.id);
+  const send = await mail.sendDraft(draft.id, { idempotencyKey: 'send-r2-release', ifMatch: draft.revision });
+  const [link] = await frozen(h, send.id);
+  assert.equal(link.location.kind, 'workspace');
+  await h.advance(UNDO);
+  await h.consumer('drain', WS, MB);
+  assert.equal((await mail.getSend(send.id)).state, 'sent');
+  assert.equal(await emailCalls(h), 1);
+  const download = await links.fetch(path(link, '/download'));
+  assert.equal(download.status, 200);
+  assert.equal(sha(await download.arrayBuffer()), sha(bytes));
+}, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true } }));
+
+test('link release rejects a missing or changed ETag, changed size or conflicting version before EMAIL', () => {
+  const headers: Record<string, string> = {};
+  return withLinks(async (h, mail, from, links) => {
+    const bytes = bytesOf(90);
+    for (const field of ['etag', 'size', 'missing-etag', 'version']) {
+      const upload = await realUpload(mail, `changed-${field}`);
+      const draft = await realDraft(mail, from, upload.id);
+      const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-changed-${field}`, ifMatch: draft.revision });
+      const [link] = await frozen(h, send.id);
+      if (field === 'etag') links.stores.workspace.objects.set(link.key, bytesOf(upload.size, 2));
+      if (field === 'size') {
+        links.stores.workspace.objects.set(link.key, bytesOf(upload.size + 1));
+        headers.etag = `"${sha(bytes)}"`;
+      }
+      if (field === 'missing-etag') headers.etag = '';
+      if (field === 'version') headers['x-amz-version-id'] = 'different-version';
+      await h.advance(UNDO);
+      assert.equal((await mail.getSend(send.id)).state, 'failed', field);
+      assert.deepEqual(ledgerOf(await h.sendState(send.id)), ['external:failed:delivery_error'], field);
+      assert.equal(await emailCalls(h), 0, field);
+      delete headers.etag;
+    }
+  }, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true, objectHeaders: headers } });
+});
+
+test('a legacy upload without a saved ETag still requires an exact version match', () => {
+  const headers: Record<string, string> = {};
+  return withLinks(async (h, mail, from) => {
+    for (const match of [false, true]) {
+      const upload = await realUpload(mail, `legacy-${match}`);
+      const [row] = await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id);
+      await h.directoryChange('UPDATE link_objects SET etag = NULL WHERE id = ?', upload.id);
+      if (match) headers['x-amz-version-id'] = String(row.version_id);
+      const draft = await realDraft(mail, from, upload.id);
+      const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-legacy-${match}`, ifMatch: draft.revision });
+      await h.advance(UNDO);
+      await h.consumer('drain', WS, MB);
+      assert.equal((await mail.getSend(send.id)).state, match ? 'sent' : 'failed');
+      assert.equal(await emailCalls(h), match ? 1 : 0);
+    }
+  }, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true, objectHeaders: headers } });
+});
 
 test('test-only expiry sets the frozen lifetime and a published expiry deletes the object', () => withLinks(async (h, mail, from, links) => {
   const upload = await realUpload(mail, 'expiry');

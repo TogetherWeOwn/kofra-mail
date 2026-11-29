@@ -185,7 +185,10 @@ export class Mailbox extends DurableObject<Env> {
         const row = await linkObject(db, scope.workspaceId, scope.mailboxId, link.uploadId);
         if (!row || row.state === 'retiring' || row.state === 'deleted' || row.object_key !== link.key || row.fingerprint !== link.fingerprint) return false;
         const head = await (await objectMultipart(db, this.env, row)).head();
-        return head?.size === link.size && head.version === row.version_id;
+        if (!head || head.size !== link.size) return false;
+        if (row.etag === null) return head.version === row.version_id; // Uploads completed before the ETag migration.
+        // R2 can return an opaque version on Complete that it omits on HEAD.
+        return head.etag === row.etag && (head.version === null || head.version === row.version_id);
       },
       clock: () => this.mailApiNow(),
     };
