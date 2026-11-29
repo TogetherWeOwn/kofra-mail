@@ -2,6 +2,7 @@
 // by the equivalence tests.
 import assert from 'node:assert/strict';
 import { MAX_RAW_BYTES } from '../../src/bytes.ts';
+import { TEXT_COSTS, WHOLE_TEXT_COST } from '../../src/bounded-mime.ts';
 
 const MiB = 1024 ** 2;
 
@@ -72,7 +73,7 @@ const inlineForward = (size: number) => `${head}Content-Type: multipart/mixed; b
 // A 25 MiB message with a large plain text that gets textToHtml for its HTML,
 // beside an alternative part, or with an HTML part that gets htmlToText for its
 // text, just under the largest that is decoded whole beside a message of this
-// size ((45 MiB - size) / 17), beside a plain part; a base64 attachment fills
+// size ((45 MiB - size) / WHOLE_TEXT_COST), beside a plain part; a base64 attachment fills
 // the message.
 const besideParts = (size: number, first: string) => {
   const head = `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
@@ -84,14 +85,30 @@ const besideParts = (size: number, first: string) => {
 const textBesideHtml = (size: number) => besideParts(size, `Content-Type: text/plain\r\n\r\n${'A line of plain text beside an HTML part.\r\n'.repeat(Math.floor(5 * MiB / 42))}\r\n` +
   '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
   '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--');
-// `line` is ASCII, or holds one non-ASCII character (the string is then two bytes per character).
-const htmlBesidePlain = (size: number, line = '<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n') =>
-  besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
-  `--v\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${line.repeat(Math.floor(((45 * MiB - size) / 17 - 64 * 1024) / new TextEncoder().encode(line).byteLength))}`);
+// What a part of `line` repeated costs per decoded byte when decoded whole
+// (bounded-mime.ts's rule), and its decoded and raw bytes per line.
+function lineCost(line: string, html: boolean): { perByte: number; decoded: number; raw: number } {
+  const decoded = new TextEncoder().encode(line.replaceAll('\r\n', '\n'));
+  let extra = 0;
+  for (let i = 0; i < decoded.length; i++) {
+    const c = decoded[i];
+    if (html && c === 0x72 && decoded[i - 1] === 0x68 && decoded[i - 2] === 0x3c) extra += TEXT_COSTS.hr;
+  }
+  return { perByte: WHOLE_TEXT_COST + extra / decoded.length, decoded: decoded.length, raw: new TextEncoder().encode(line).byteLength };
+}
+// `line` is ASCII, or holds one non-ASCII character (the string is then two
+// bytes per character). The HTML is at the largest size decoded whole beside a
+// `size` message.
+const htmlBesidePlain = (size: number, line = '<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n') => {
+  const { perByte, decoded } = lineCost(line, true);
+  return besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
+    `--v\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${line.repeat(Math.floor(((45 * MiB - size) / perByte - 64 * 1024) / decoded))}`);
+};
 // The review's escape-heavy text: 4 MiB of characters textToHtml escapes to six
 // characters each, beside an alternative part, in a message of about 4 MiB.
-const escapeHeavyText = () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
-  `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/plain\r\n\r\n${'<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?\r\n'.repeat(Math.floor(4 * MiB / 50))}\r\n` +
+const ESCAPES = '<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?<>&"\'?\r\n';
+const escapeHeavyText = (text = 4 * MiB, line = ESCAPES, start = '', end = '') => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+  `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n${start}${line.repeat(Math.floor(text / new TextEncoder().encode(line).byteLength))}${end}\r\n` +
   '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
   '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--\r\n--v--\r\n';
 // A base64-encoded inline message/rfc822 (not allowed by RFC 2046) at the
@@ -142,7 +159,23 @@ export const CASES: Record<string, (size?: number) => string> = {
   'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
   'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
   'html-beside-plain-non-ascii': (size = MAX_RAW_BYTES) => htmlBesidePlain(size, '<p class="x">A paragraph of <b>HTML</b> beside a plain part, café.</p>\r\n'),
+  // Tag-dense HTML beside a plain part, at the largest size decoded whole for
+  // htmlToText: each <hr> becomes 15 characters, each <> a space.
+  ...Object.fromEntries([['hr', '<hr>'.repeat(15)], ['lt', '<>'.repeat(31)]].flatMap(([name, line]) => [
+    [`html-${name}-dense`, (size = MAX_RAW_BYTES) => htmlBesidePlain(size, `${line}\r\n`)],
+    [`html-${name}-dense-non-ascii`, (size = MAX_RAW_BYTES) => htmlBesidePlain(size, `${line}é\r\n`)],
+    [`html-${name}-dense-3mib`, () => htmlBesidePlain(3 * MiB, `${line}\r\n`)],
+    [`html-${name}-dense-non-ascii-3mib`, () => htmlBesidePlain(3 * MiB, `${line}é\r\n`)],
+  ])),
   'escape-heavy-text': () => escapeHeavyText(),
+  // Plain text that textToHtml expands (escapes to 6 characters, newlines to
+  // '<br />'), at the largest size decoded whole; `é` makes the string two bytes per character.
+  ...Object.fromEntries([['escape-heavy', ESCAPES, ''], ['newline-dense', 'a\r\n', ''], ['blank-lines', '\r\n', 'x']].flatMap(([name, line, end]) => {
+    const { perByte, decoded, raw } = lineCost(line, false);
+    // The raw message is about raw / decoded of the text, plus 1 KiB of headers.
+    const text = Math.floor((45 * MiB - 128 * 1024) / (perByte + raw / decoded) * raw / decoded);
+    return [[`${name}-text-whole`, () => escapeHeavyText(text, line, end, end)], [`${name}-text-whole-two-byte`, () => escapeHeavyText(text, line, `é${end}`, end)]];
+  })),
   // An HTML-only body that is one 20 MiB comment, then text and a remote image.
   'html-comment': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
     `Content-Type: text/html\r\n\r\n<p>before</p><!--${'a comment line that the reader skips\r\n'.repeat(Math.floor((MAX_RAW_BYTES - 4096) / 38))}--><p>after</p><img src="https://example.test/i.png">\r\n`,
@@ -166,7 +199,7 @@ export const CASES: Record<string, (size?: number) => string> = {
   'nested-forwards': () => {
     // Decoded, a 60-byte line (one character two bytes in UTF-8, so the string
     // is two bytes per character) is 59 bytes; the raw message is about 60/59 of the HTML.
-    const html = Math.floor(45 * MiB / (17 + 60 / 59)) - 16 * 1024;
+    const html = Math.floor(45 * MiB / (WHOLE_TEXT_COST + 60 / 59)) - 16 * 1024;
     let message = `Subject: level 3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=l3\r\n\r\n--l3\r\nContent-Type: text/plain\r\n\r\nLevel 3.\r\n` +
       `--l3\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${'<p class="x">A forwarded paragraph of <b>HTML</b>, é.</p>\r\n'.repeat(Math.floor(html / 59))}\r\n--l3--\r\n`;
     for (const level of [2, 1]) {

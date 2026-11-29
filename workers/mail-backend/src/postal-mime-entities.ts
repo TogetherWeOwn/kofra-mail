@@ -1,7 +1,7 @@
 // PostalMime 2.7.6's decodeHTMLEntities and its entity map (src/text-format.js
-// and src/html-entities.js), which the package does not export. MIT License,
-// Copyright (c) 2021-2025 Andris Reinman. The htmlToText equivalence test
-// compares this copy with PostalMime's.
+// and src/html-entities.js), which the package does not export. PostalMime is
+// MIT-0 (MIT No Attribution) licensed, Copyright (c) 2021-2025 Andris Reinman.
+// The htmlToText equivalence test compares this copy with PostalMime's.
 /* eslint-disable */
 
 // Entity map from https://html.spec.whatwg.org/multipage/named-characters.html#named-character-references

@@ -27,6 +27,21 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   'text-beside-html': { description: 'a 25 MiB message with 5 MiB of plain text beside an HTML part', replayed: 1, view: views(1) },
   'html-beside-plain': { description: 'a 25 MiB message with HTML beside a plain part, at the size decoded whole for htmlToText', replayed: 1, view: views(1) },
   'html-beside-plain-non-ascii': { description: 'the same with a non-ASCII character in every line (a two-byte string)', replayed: 1, view: views(1) },
+  // Review round 4: what the conversions expand, at the largest size decoded whole.
+  'html-hr-dense': { description: 'a 25 MiB message with <hr>-dense HTML beside a plain part', replayed: 1, view: views(1) },
+  'html-hr-dense-non-ascii': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
+  'html-hr-dense-3mib': { description: 'a 3 MiB message with <hr>-dense HTML beside a plain part', replayed: 1, view: views(1) },
+  'html-hr-dense-non-ascii-3mib': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
+  'html-lt-dense': { description: 'a 25 MiB message with <>-dense HTML beside a plain part', replayed: 1, view: views(1) },
+  'html-lt-dense-non-ascii': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
+  'html-lt-dense-3mib': { description: 'a 3 MiB message with <>-dense HTML beside a plain part', replayed: 1, view: views(1) },
+  'html-lt-dense-non-ascii-3mib': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
+  'escape-heavy-text-whole': { description: 'escape-heavy plain text beside an HTML part, decoded whole', replayed: 0 },
+  'escape-heavy-text-whole-two-byte': { description: 'the same, a two-byte string', replayed: 0 },
+  'newline-dense-text-whole': { description: 'plain text of one-character lines beside an HTML part, decoded whole', replayed: 0 },
+  'newline-dense-text-whole-two-byte': { description: 'the same, a two-byte string', replayed: 0 },
+  'blank-lines-text-whole': { description: 'plain text of blank lines beside an HTML part, decoded whole', replayed: 0 },
+  'blank-lines-text-whole-two-byte': { description: 'the same, a two-byte string', replayed: 0 },
   // Review cases: escape-heavy text for textToHtml, an encoded forward at its bound, concurrent viewers.
   'escape-heavy-text': { description: 'a 4 MiB message with 4 MiB of escape-heavy plain text beside an HTML part', replayed: 0, view: views(0) },
   'encoded-forward': { description: 'a base64 inline message/rfc822 at the largest decoded size parsed', replayed: 1, view: views(1) },
@@ -65,9 +80,9 @@ async function run(kind: string, view: boolean): Promise<{ output: string; repor
   return { output: output.trim(), report };
 }
 
-// The children run three at a time (the job has the runner to itself); each
-// measures only its own process.
-describe('parse memory', { concurrency: 3 }, () => {
+// The children run four at a time, one per core of the runner (the job has it
+// to itself); each measures only its own process.
+describe('parse memory', { concurrency: 4 }, () => {
   for (const [kind, { description, replayed, view }] of Object.entries(cases)) {
     if (replayed !== undefined) test(`indexing and storing ${description} stays within the 64 MiB budget`, async t => {
       const { output, report } = await run(kind, false);

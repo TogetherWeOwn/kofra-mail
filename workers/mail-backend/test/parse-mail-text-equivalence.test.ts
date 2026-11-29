@@ -266,7 +266,7 @@ test('an HTML part that needs htmlToText is decoded whole when its cost fits the
     assert.ok(await needsHtmlToText(raw), name);
     await assertDefault(raw, name);
   }
-  // Over the pool: 3.1 MiB of HTML in a 3.2 MiB message costs 17 x 3.1 MiB > 45 - 3.2 MiB.
+  // Over the pool: 3.1 MiB of HTML in a 3.2 MiB message costs 18 x 3.1 MiB > 45 - 3.2 MiB.
   const large = bytesOf(head + mixedHtml(`<p>${'html '.repeat(650_000)}</p>`));
   await assert.rejects(boundedMime(large), (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
   await assert.rejects(parseMail(large, await keyOf(large), true), /html_to_text/);
@@ -377,6 +377,47 @@ test('HTML of deeply nested or unclosed tags is read in linear time', async () =
     assert.equal(parsed.body.trim(), 'after');
     assert.equal(parsed.display?.remoteImages, true);
   }
+});
+
+test('a format=flowed part decoded whole is read in linear time, as PostalMime reads it', async () => {
+  const flowed = (type: string, delsp: string, lines: number) => bytesOf(`${head}Content-Type: ${type}; charset=utf-8; format=flowed; delsp=${delsp}\r\n\r\n` +
+    `${'a flowed line \r\n'.repeat(lines)}${'a \r\n'.repeat(lines)}the end\r\n`);
+  for (const type of ['text/plain', 'text/html']) {
+    for (const delsp of ['yes', 'no']) {
+      // Small enough for PostalMime's quadratic decodeFlowedText: the same result.
+      await assertDefault(flowed(type, delsp, 2000), `${type} delsp=${delsp}, small`);
+      // The review's 2 MiB body took 58 s of CPU; it is decoded whole.
+      const large = flowed(type, delsp, Math.floor(2 * 1024 * 1024 / 20));
+      const started = process.cpuUsage();
+      const bounded = await boundedMime(large);
+      const parsed = await parseMail(large, await keyOf(large), true);
+      const { user, system } = process.cpuUsage(started);
+      assert.ok(user + system < 10_000_000, `${type} delsp=${delsp}: ${(user + system) / 1000} ms of CPU for 2 MiB`);
+      assert.ok(bounded.text.whole !== undefined || type === 'text/html', `${type}: decoded whole`);
+      assert.ok(parsed.body.length > 0);
+    }
+  }
+});
+
+test('a nested parse keeps no copy of its text or HTML', async () => {
+  const proto = PostalMime.prototype as unknown as { parse(this: { rfc822NestingDepth: number }, buf: unknown): Promise<Email> };
+  const original = proto.parse;
+  const nested: Email[] = [];
+  proto.parse = async function (buf) {
+    const parsed = await original.call(this, buf);
+    if (this.rfc822NestingDepth) nested.push(parsed);
+    return parsed;
+  };
+  const raw = bytesOf(CASES['nested-forwards']());
+  let bounded: Awaited<ReturnType<typeof boundedMime>>;
+  try { bounded = await boundedMime(raw); } finally { proto.parse = original; }
+  // Three nested messages (each seen by PostalMime's sub-parser and by the
+  // parse in place), with text and HTML that PostalMime reads only as non-empty.
+  assert.equal(new Set(nested).size, 3);
+  for (const message of nested) assert.deepEqual([message.text, message.html], [' ', ' ']);
+  const { stock } = await stockParse(raw);
+  assert.equal(join(bounded.text.chunks()), stock!.text);
+  assert.equal(join(bounded.html.chunks()), stock!.html);
 });
 
 // PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
@@ -499,7 +540,7 @@ test('an encoded inline message/rfc822 parses while the raw message and twice it
   assert.ok(raw.byteLength + 2 * 16 * MiB > 45 * MiB && raw.byteLength < MAX_RAW_BYTES);
   await assert.rejects(boundedMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'rfc822_encoded');
   // What text parts decoded whole already took counts: 1.5 MiB of plain text
-  // (17 x 1.5 MiB) leaves less than twice a 6 MiB forward.
+  // (18 x 1.5 MiB) leaves less than twice a 6 MiB forward.
   const inner = b64(bytesOf(`Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(6 * MiB / 27))}`));
   const afterText = bytesOf(head + mixed('top', [`Content-Type: text/plain\r\n\r\n${'plain text before the forward\r\n'.repeat(Math.ceil(1.5 * MiB / 31))}`,
     `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${inner}`]));

@@ -15,18 +15,20 @@ test('a send-invariant alert describes the release hold without assuming a regis
 });
 
 // A pinned copy of the codes the operator alerts receiver accepts as
-// `mail:<code>`: MAIL_TITLES in velmora's workers/alerts/src/index.js (main, with
-// restore_refused and view_refused added). A code it does not list is refused
-// with a 400, so the alert is never sent. Update this copy with the receiver.
+// `mail:<code>`: MAIL_TITLES in velmora's workers/alerts/src/index.js, at
+// velmora main d84e084da51eccf5ef8709a74748a1bace6bbdae. A code it does not
+// list is refused with a 400, so the alert is never sent. Update this copy
+// with the receiver.
 const RECEIVER_CODES = new Set([
   'delivery_dlq', 'delivery_failed', 'delivery_stuck', 'restore_skipped', 'restore_refused', 'view_refused', 'backup_stale', 'restore_blocked',
-  'backup_conflict', 'holder_confirm_stale', 'holder_source_lost', 'send_invariant', 'handoff_stuck', 'link_reported', 'send_dlq', 'send_outage',
-  'send_unknown_error', 'send_ambiguous_cap', 'send_deadline', 'send_held', 'send_result_unapplied', 'send_result_stuck', 'send_quota_release',
-  'send_quota_failed', 'send_quota_gate_hit', 'send_stale_release_failed', 'send_request_invalid', 'send_stalled',
+  'backup_conflict', 'holder_confirm_stale', 'holder_source_lost', 'send_invariant', 'handoff_stuck', 'link_reported', 'link_confirm_stale',
+  'delete_failed', 'send_dlq', 'send_outage', 'send_unknown_error', 'send_ambiguous_cap', 'send_deadline', 'send_held', 'send_result_unapplied',
+  'send_result_stuck', 'send_quota_release', 'send_quota_failed', 'send_quota_gate_hit', 'send_stale_release_failed', 'send_request_invalid',
+  'send_stalled',
 ]);
 // Codes this repository sends that the receiver does not accept yet. Each must
 // be registered there; this list may only shrink.
-const NOT_YET_RECEIVED = new Set(['link_confirm_stale', 'delete_failed']);
+const NOT_YET_RECEIVED = new Set<string>();
 
 test('every mail alert code is accepted by the alerts receiver', () => {
   assert.ok(MAIL_ALERT_CODES.includes('restore_refused'));

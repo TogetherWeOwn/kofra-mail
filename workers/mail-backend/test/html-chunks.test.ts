@@ -146,12 +146,13 @@ test('the open-element stack keeps the STACK_DEPTH innermost elements, in linear
   // foreign context outlives its element.
   const parser = new ChunkedHtmlParser({}, imageAttributes);
   const started = process.cpuUsage();
-  for (let i = 0; i < 64; i++) parser.write('<b><svg><i>'.repeat(20_000));
+  // 960,000 open tags, about 940 times STACK_DEPTH: an unbounded stack takes minutes.
+  for (let i = 0; i < 16; i++) parser.write('<b><svg><i>'.repeat(20_000));
   const { user, system } = process.cpuUsage(started);
   const self = parser as unknown as { stack: string[]; foreignContext: unknown[]; attribs: unknown };
   assert.equal(self.stack.length, STACK_DEPTH);
   assert.ok(self.foreignContext.length <= STACK_DEPTH / 3 + 2, `${self.foreignContext.length} foreign contexts`);
-  assert.ok(user + system < 10_000_000, `${(user + system) / 1000} ms for 3.8 million open tags`);
+  assert.ok(user + system < 10_000_000, `${(user + system) / 1000} ms for 960,000 open tags`);
   parser.write(`${'</svg>'.repeat(STACK_DEPTH)}<p>`);
   assert.equal(self.foreignContext.length, 1);
   parser.end();
@@ -163,4 +164,30 @@ test('only the attributes a reader uses are kept', () => {
   parser.write(`<img ${Array.from({ length: 10_000 }, (_, i) => `a${i}="v"`).join(' ')} src=" https://e.test/a-long-image-url" srcset="x 1x">`);
   parser.end();
   assert.deepEqual(seen, { src: 'https://e.test/a', srcset: '' });
+});
+
+// The index text as the stock parser gives it, from the whole string.
+const stockBody = (html: string) => bodyFromChunks(undefined, [html], cbs => new Parser(cbs, { decodeEntities: true }));
+
+test('a tracked element dropped below STACK_DEPTH still closes on its end tag, and a stray </p> drops nothing', () => {
+  const r = rng(11);
+  for (const html of [
+    `<p>before</p><template>${'<b>'.repeat(STACK_DEPTH)}x</template><p>Visible paragraph after the template.</p>`,
+    `<p>before</p><template>${'<b>'.repeat(STACK_DEPTH - 1)}x</template><p>Visible paragraph after the template.</p>`,
+    `<template>${'<span>'.repeat(STACK_DEPTH - 1)}x</p>${'</span>'.repeat(STACK_DEPTH - 1)}</template>after`,
+    `<div>${'<noscript><b>'.repeat(STACK_DEPTH)}hidden${'</b></noscript>'.repeat(STACK_DEPTH)}</div>shown`,
+  ]) {
+    const expected = stockBody(html);
+    assert.equal(bodyForIndex(undefined, html), expected);
+    assert.equal(bodyFromChunks(undefined, pieces(r, html, 3000)), expected);
+  }
+});
+
+test('a long non-ASCII name is reported the same wherever a write splits it', () => {
+  for (const name of [`aİ${'a'.repeat(70)}`, `${'a'.repeat(60)}Σab${'b'.repeat(10)}`, `Aİ${'Bc'.repeat(40)}`]) {
+    const html = `<${name}><template>x</${name}>y<img src=x>`;
+    const expected = stockBody(html);
+    assert.equal(expected.trim(), 'y');
+    for (let at = 1; at < html.length; at++) assert.equal(bodyFromChunks(undefined, [html.slice(0, at), html.slice(at)]), expected, `${name}: split at ${at}`);
+  }
 });

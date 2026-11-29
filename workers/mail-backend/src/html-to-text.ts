@@ -6,7 +6,33 @@ import { decodeHTMLEntities } from './postal-mime-entities.ts';
 // 32 KiB one, over 30 s), because each failed match is retried at the next
 // position. Each step below gives the same result as the expression it names,
 // scanning forward only; the steps that cannot backtrack are the expressions
-// themselves. The equivalence test fuzzes every step against PostalMime.
+// themselves (its closing replace chain is PostalMime's, which is MIT-0, MIT No
+// Attribution, Copyright (c) 2021-2025 Andris Reinman). The equivalence test
+// fuzzes every step against PostalMime.
+
+// For the memory harness: called between steps and every PROBE_EVERY pieces of output.
+export const probe: { sample?: () => void } = {};
+const PROBE_EVERY = 4096;
+
+// The output of a step, built from pieces joined in groups (one string per
+// group, not one rope node per piece, which can cost more than the text).
+class Output {
+  private readonly groups: string[] = [];
+  private pieces: string[] = [];
+  add(...pieces: string[]): void {
+    for (const piece of pieces) if (piece) this.pieces.push(piece);
+    if (this.pieces.length >= PROBE_EVERY) {
+      this.groups.push(this.pieces.join(''));
+      this.pieces = [];
+      probe.sample?.();
+    }
+  }
+  text(): string {
+    this.groups.push(this.pieces.join(''));
+    this.pieces = [];
+    return this.groups.join('');
+  }
+}
 
 const WORD = /[A-Za-z0-9_]/;
 // A character `.` does not match.
@@ -54,7 +80,7 @@ function terminators(s: string) {
 // x; the match ends at the next '>'. `after` extends a match past it.
 function tags(s: string, test: (s: string, x: number) => boolean, replacement: string, after?: (s: string, end: number) => number): string {
   const nextGt = indexer(s, '>');
-  let out = '';
+  const out = new Output();
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
     const gt = nextGt(x + 1);
@@ -62,29 +88,33 @@ function tags(s: string, test: (s: string, x: number) => boolean, replacement: s
     if (gt < 0) break;
     if (!test(s, x)) continue;
     const end = after ? after(s, gt + 1) : gt + 1;
-    out += s.slice(at, x) + replacement;
+    out.add(s.slice(at, x), replacement);
     at = end;
     x = end - 1;
   }
-  return at ? out + s.slice(at) : s;
+  if (!at) return s;
+  out.add(s.slice(at));
+  return out.text();
 }
 
 // /<\!\-\-.*?\-\->/gi → ' '
 function comments(s: string): string {
   const close = indexer(s, '-->');
   const terminator = terminators(s);
-  let out = '';
+  const out = new Output();
   let at = 0;
   for (let x = s.indexOf('<!--'); x >= 0; x = s.indexOf('<!--', x + 1)) {
     const end = close(x + 4);
     if (end < 0) break;
     const line = terminator(x + 4);
     if (line >= 0 && line < end) continue;
-    out += s.slice(at, x) + ' ';
+    out.add(s.slice(at, x), ' ');
     at = end + 3;
     x = end + 2;
   }
-  return at ? out + s.slice(at) : s;
+  if (!at) return s;
+  out.add(s.slice(at));
+  return out.text();
 }
 
 // /<script\b[^>]*>.*?<\/script\b[^>]*>/gi → ' '
@@ -96,7 +126,7 @@ function scripts(s: string): string {
     for (let q = s.indexOf('<', from); q >= 0; q = s.indexOf('<', q + 1)) if (tag(s, q, '</script')) return q;
     return -1;
   });
-  let out = '';
+  const out = new Output();
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
     if (nextGt(x + 1) < 0) break;
@@ -109,11 +139,13 @@ function scripts(s: string): string {
     if (line >= 0 && line < q) continue;
     const end = nextGt(q + 8);
     if (end < 0) break;
-    out += s.slice(at, x) + ' ';
+    out.add(s.slice(at, x), ' ');
     at = end + 1;
     x = end;
   }
-  return at ? out + s.slice(at) : s;
+  if (!at) return s;
+  out.add(s.slice(at));
+  return out.text();
 }
 
 // /^.*<word\b[^>]*>/i → '': the last such tag on the first line with a '>' after it.
@@ -149,7 +181,7 @@ function cutFrom(s: string, word: string): string {
 const isValue = (c: number) => !isSpace(c) && c !== 0x22 && c !== 0x27;
 function links(s: string): string {
   const nextGt = indexer(s, '>');
-  let out = '';
+  const out = new Output();
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
     if (nextGt(x + 1) < 0) break;
@@ -183,11 +215,13 @@ function links(s: string): string {
       x = gt;
       continue;
     }
-    out += `${s.slice(at, x)} (${match.value}) `;
+    out.add(s.slice(at, x), ` (${match.value}) `);
     at = match.end;
     x = match.end - 1;
   }
-  return at ? out + s.slice(at) : s;
+  if (!at) return s;
+  out.add(s.slice(at));
+  return out.text();
 }
 
 const optionalSlash = (s: string, at: number) => s.charCodeAt(at) === 0x2f ? at + 1 : at;
@@ -200,24 +234,39 @@ const inline = anyTag(['span', 'em', 'i', 'strong', 'b', 'u', 'a']);
 
 export function htmlToText(input: string): string {
   let str = input.replace(/\r?\n/g, '\u0001');
+  probe.sample?.();
   str = comments(str);
+  probe.sample?.();
   str = tags(str, (s, x) => tag(s, x + 1, 'br'), '\n');
+  probe.sample?.();
   str = tags(str, blocks, '\n\n');
+  probe.sample?.();
   str = scripts(str);
+  probe.sample?.();
   str = cutBefore(str, '<body');
+  probe.sample?.();
   str = cutBefore(str, '</head');
+  probe.sample?.();
   str = cutBefore(str, '<!doctype');
+  probe.sample?.();
   str = cutFrom(str, '</body');
+  probe.sample?.();
   str = cutFrom(str, '</html');
+  probe.sample?.();
   str = links(str);
+  probe.sample?.();
   str = tags(str, inline, '');
+  probe.sample?.();
   // [\n\u0001\s]* after the '>'.
   str = tags(str, (s, x) => tag(s, x + 1, 'li'), '* ', (s, end) => {
     while (end < s.length && (isSpace(s.charCodeAt(end)) || s.charCodeAt(end) === 1)) end++;
     return end;
   });
+  probe.sample?.();
   str = tags(str, (s, x) => tag(s, x + 1, 'hr', false), '\n-------------\n');
+  probe.sample?.();
   str = tags(str, () => true, ' ');
+  probe.sample?.();
   str = str
     .replace(/\u0001/g, '\n')
     .replace(/[ \t]+/g, ' ')

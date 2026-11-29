@@ -93,12 +93,21 @@ export class ChunkedHtmlParser extends Parser {
   private held: { start: number; text: string } | null = null;
   // A name read across writes: where it starts and what is kept of it so far.
   private name: { start: number; read: number; kept: LongName } | null = null;
+  // A long name's reported form, from the slice just taken (not lower-cased again).
+  private longForm: string | null = null;
+  // This parser's hash seeds, so that no one can precompute two names that collide.
+  private readonly seed = crypto.getRandomValues(new Uint32Array(2));
+  // Elements of `tracked` names dropped below STACK_DEPTH, by name.
+  private readonly tracked: ReadonlySet<string>;
+  private readonly dropped = new Map<string, number>();
   // `textChars`: what a reader of text reads of a text at most, as characters
   // after its leading whitespace (trimStart's); a reader without ontext reads none.
-  constructor(cbs: Partial<Handler>, use: (name: string, tag: string) => AttributeUse, textChars = Infinity) {
+  // `tracked`: the element names whose close events the reader uses.
+  constructor(cbs: Partial<Handler>, use: (name: string, tag: string) => AttributeUse, textChars = Infinity, tracked: ReadonlySet<string> = new Set()) {
     super(cbs, { decodeEntities: true });
     this.use = use;
     this.textChars = textChars;
+    this.tracked = tracked;
     this.comments = !!(cbs.oncomment || cbs.oncommentend);
     this.instructions = !!cbs.onprocessinginstruction;
     this.text = cbs.ontext;
@@ -135,7 +144,7 @@ export class ChunkedHtmlParser extends Parser {
       }
     } else if (NAMES.has(state) && sectionStart >= 0) {
       // A name that goes on past this write: keep its start and hash, and release.
-      if (this.name?.start !== sectionStart) this.name = { start: sectionStart, read: sectionStart, kept: longName() };
+      if (this.name?.start !== sectionStart) this.name = { start: sectionStart, read: sectionStart, kept: longName(this.seed) };
       const { name } = this;
       name.kept.add(stockSlice.call(this, name.read, tokenizer.index));
       name.read = tokenizer.index;
@@ -163,10 +172,66 @@ export class ChunkedHtmlParser extends Parser {
   }
 
   onattribname(start: number, endIndex: number): void {
+    this.longForm = null;
     super.onattribname(start, endIndex);
     const self = this as unknown as Internals;
-    self.attribname = shortName(self.attribname);
+    self.attribname = this.reported(self.attribname, start, endIndex);
     this.attribute = this.use(self.attribname, self.tagname);
+  }
+
+  // A name as reported: lower-cased by the stock parser if its raw text is at
+  // most TAG_CHARS characters, else its long form (see longName).
+  private reported(lowered: string, start: number, end: number): string {
+    const form = this.longForm;
+    this.longForm = null;
+    if (form) return form;
+    if (end - start <= TAG_CHARS) return copy(lowered);
+    const kept = longName(this.seed);
+    kept.add(stockSlice.call(this, start, end));
+    return kept.form();
+  }
+
+  // The open-element stack keeps the STACK_DEPTH innermost elements: past
+  // that, an explicitly opened element drops the outermost one (an element
+  // the stock parser opens implicitly, for a stray '</p>', closes at once).
+  onopentagname(start: number, endIndex: number): void {
+    super.onopentagname(start, endIndex);
+    const { stack, foreignContext } = this as unknown as Internals;
+    if (stack.length <= STACK_DEPTH) return;
+    // Index 0 is the innermost; the dropped element's foreign context is the outermost above the base entry.
+    const dropped = stack.pop()!;
+    if (FOREIGN.has(dropped) && foreignContext.length > 1) foreignContext.splice(foreignContext.length - 2, 1);
+    if (this.tracked.has(dropped)) this.dropped.set(dropped, (this.dropped.get(dropped) ?? 0) + 1);
+  }
+
+  // Parser.onclosetag, with a tracked element dropped below the stack closed by
+  // its end tag: it encloses every element left, which close first, as they would.
+  onclosetag(start: number, endIndex: number): void {
+    const self = this as unknown as Internals & ParserInternals;
+    const name = self.readTagName(start, endIndex);
+    self.endIndex = endIndex;
+    const count = this.dropped.get(name) ?? 0;
+    if (!self.isVoidElement(name) && count && !self.stack.includes(name)) {
+      while (self.stack.length) self.popElement(true);
+      this.dropped.set(name, count - 1);
+      self.cbs.onclosetag?.(name, false);
+      self.startIndex = endIndex + 1;
+      return;
+    }
+    closeTag.call(this, name, endIndex);
+  }
+
+  // At the end, the dropped tracked elements close after the stack's, as the stock parser closes every open element.
+  onend(): void {
+    const self = this as unknown as Internals & ParserInternals;
+    if (self.cbs.onclosetag) {
+      self.endIndex = self.startIndex;
+      for (const element of self.stack) self.cbs.onclosetag(element, true);
+      self.stack.length = 0;
+      for (const [element, count] of this.dropped) for (let i = 0; i < count; i++) self.cbs.onclosetag(element, true);
+      this.dropped.clear();
+    }
+    self.cbs.onend?.();
   }
 
   private keep(value: string): void {
@@ -223,60 +288,72 @@ function kept(chars: number): Kept {
 // A copy of a short string, so that it keeps no chunk it was sliced from reachable.
 const copy = (value: string) => value.length > 12 ? (` ${value}`).slice(1) : value;
 
-// A name read in pieces: its first characters, its length and its hash.
-type LongName = { add(piece: string): void; name(): string };
+// A name read in pieces (or whole): its first raw characters, its length and
+// its hash. A name over TAG_CHARS characters is reported by one rule whatever
+// its pieces: A-Z folded to a-z (and nothing else, unlike toLowerCase, whose
+// result depends on the characters around), its first HASH_START characters,
+// '#' and two seeded 32-bit FNV-1a hashes of all of it and its length.
+type LongName = { add(piece: string): void; length: number; raw: string; form(): string };
 const HASH_START = TAG_CHARS - 17;
-function longName(): LongName {
-  let start = '';
-  let length = 0;
-  // Two 32-bit FNV-1a hashes, with different offsets.
-  let a = 0x811c9dc5;
-  let b = 0x050c5d1f;
-  return {
-    add(piece) {
-      if (start.length < TAG_CHARS) start = copy((start + piece).slice(0, TAG_CHARS));
-      length += piece.length;
-      const lower = piece.toLowerCase();
-      for (let i = 0; i < lower.length; i++) {
-        const c = lower.charCodeAt(i);
+const foldAZ = (value: string) => value.replace(/[A-Z]+/g, upper => upper.toLowerCase());
+function longName(seed: Uint32Array): LongName {
+  let a = seed[0];
+  let b = seed[1] ^ 0x5bd1e995;
+  const kept = {
+    length: 0, raw: '',
+    add(piece: string) {
+      if (kept.raw.length <= TAG_CHARS) kept.raw = copy((kept.raw + piece).slice(0, TAG_CHARS + 1));
+      kept.length += piece.length;
+      for (let i = 0; i < piece.length; i++) {
+        let c = piece.charCodeAt(i);
+        if (c >= 0x41 && c <= 0x5a) c += 0x20;
         a = Math.imul(a ^ c, 0x01000193) >>> 0;
         b = Math.imul(b ^ c, 0x01000193) >>> 0;
       }
     },
-    name: () => length <= TAG_CHARS ? start
-      : `${start.slice(0, HASH_START)}#${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`,
+    form() {
+      const h = (x: number) => (Math.imul(x ^ kept.length, 0x01000193) >>> 0).toString(16).padStart(8, '0');
+      return `${foldAZ(kept.raw.slice(0, HASH_START))}#${h(a)}${h(b)}`;
+    },
   };
-}
-// A name of any length as the parser reports it.
-function shortName(value: string): string {
-  if (value.length <= TAG_CHARS) return copy(value);
-  const kept = longName();
-  kept.add(value);
-  return kept.name();
+  return kept;
 }
 
 // htmlparser2's elements that push a foreign context (Parser.ts foreignContextElements and htmlIntegrationElements).
 const FOREIGN = new Set(['math', 'svg', 'mi', 'mo', 'mn', 'ms', 'mtext', 'annotation-xml', 'foreignObject', 'desc', 'title']);
-type TagInternals = { readTagName(start: number, end: number): string; emitOpenTag(name: string): void };
-const stockTag = Parser.prototype as unknown as TagInternals;
+type ParserInternals = {
+  cbs: Partial<Handler>; startIndex: number; htmlMode: boolean;
+  readTagName(start: number, end: number): string; isVoidElement(name: string): boolean;
+  popElement(implied: boolean): void; emitOpenTag(name: string): void; closeCurrentTag(isOpenImplied: boolean): void;
+};
+const stockTag = Parser.prototype as unknown as ParserInternals;
 Object.defineProperty(ChunkedHtmlParser.prototype, 'readTagName', {
   configurable: true, writable: true,
   value(this: ChunkedHtmlParser, start: number, end: number): string {
-    return shortName(stockTag.readTagName.call(this, start, end));
+    const self = this as unknown as { longForm: string | null; reported(lowered: string, start: number, end: number): string };
+    self.longForm = null;
+    return self.reported(stockTag.readTagName.call(this, start, end), start, end);
   },
 });
-Object.defineProperty(ChunkedHtmlParser.prototype, 'emitOpenTag', {
-  configurable: true, writable: true,
-  value(this: ChunkedHtmlParser, name: string): void {
-    stockTag.emitOpenTag.call(this, name);
-    const { stack, foreignContext } = this as unknown as Internals;
-    if (stack.length <= STACK_DEPTH) return;
-    // Drop the outermost element (index 0 is the innermost), and the foreign
-    // context it pushed: the outermost one above the base entry.
-    const dropped = stack.pop()!;
-    if (FOREIGN.has(dropped) && foreignContext.length > 1) foreignContext.splice(foreignContext.length - 2, 1);
-  },
-});
+// Parser.onclosetag after its name is read (htmlparser2 12.0.0).
+function closeTag(this: ChunkedHtmlParser, name: string, endIndex: number): void {
+  const self = this as unknown as Internals & ParserInternals;
+  if (!self.isVoidElement(name)) {
+    const pos = self.stack.indexOf(name);
+    if (pos !== -1) {
+      for (let index = 0; index < pos; index++) self.popElement(true);
+      self.popElement(false);
+    } else if (self.htmlMode && name === 'p') {
+      self.emitOpenTag('p');
+      self.closeCurrentTag(true);
+    }
+  } else if (self.htmlMode && name === 'br') {
+    self.cbs.onopentagname?.('br');
+    self.cbs.onopentag?.('br', {}, true);
+    self.cbs.onclosetag?.('br', false);
+  }
+  self.startIndex = endIndex + 1;
+}
 
 // Parser.getSlice is private; every slice the parser takes goes through it.
 // A held text or a name read across writes is reported as kept; a released
@@ -294,7 +371,9 @@ Object.defineProperty(ChunkedHtmlParser.prototype, 'getSlice', {
     if (name && start === name.start) {
       self.name = null;
       name.kept.add(stockSlice.call(this, name.read, end));
-      return name.kept.name();
+      if (name.kept.length <= TAG_CHARS) return name.kept.raw;
+      (this as unknown as { longForm: string | null }).longForm = name.kept.form();
+      return (this as unknown as { longForm: string }).longForm;
     }
     if (start < (this as unknown as Internals).bufferOffset) return '';
     return stockSlice.call(this, start, end);

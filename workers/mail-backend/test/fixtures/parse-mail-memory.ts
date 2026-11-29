@@ -10,6 +10,7 @@ import { attachmentsMessage, CASES } from './parse-mail-memory-cases.ts';
 // A namespace import, so this also runs against a parser without the part functions.
 import * as parser from '../../src/parse-mail.ts';
 import { MailParseRefused, viewMime } from '../../src/bounded-mime.ts';
+import { probe } from '../../src/html-to-text.ts';
 import { admitView, EXTERNAL_PART_BYTES, htmlInput, proveAttachment } from '../../../mail-content/src/object-reader.ts';
 import { boundedPlainText, maxBodyHtmlBytes } from '../../../mail-content/src/sanitise.ts';
 
@@ -65,6 +66,8 @@ const sample = () => {
   if (used(current) > used(peak)) peak = current;
   sumPeak = Math.max(sumPeak, sum(current));
 };
+// Inside htmlToText's steps too: a step's output is collected before any later sample.
+probe.sample = sample;
 
 // The parser does not yield to timers, so sample at the allocation points a
 // MIME parser can use for a large part: Blob assembly and reads, large text

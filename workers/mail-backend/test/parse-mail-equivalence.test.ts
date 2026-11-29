@@ -72,7 +72,12 @@ async function assertEquivalent(raw: Uint8Array<ArrayBuffer>, label: string, tal
   }
   if (!stock || !bounded) { tally.rejected++; return; }
   const withoutContent = (parsed: NonNullable<typeof stock>) => ({ ...parsed, attachments: parsed.attachments.map(({ content: _content, ...rest }) => rest) });
-  assert.deepEqual(withoutContent(bounded.parsed), withoutContent(stock), `${label}: PostalMime result`);
+  // The text and HTML as read (a large part stands in them as a token).
+  const read = (chunks: Iterable<string>) => { let out = ''; for (const chunk of chunks) out += chunk; return out; };
+  const expanded = { ...bounded.parsed,
+    ...bounded.parsed.text === undefined ? {} : { text: read(bounded.text.chunks()) },
+    ...bounded.parsed.html === undefined ? {} : { html: read(bounded.html.chunks()) } };
+  assert.deepEqual(withoutContent(expanded), withoutContent(stock), `${label}: PostalMime result`);
   assert.equal(bounded.contents.length, stock.attachments.length);
   for (const [i, content] of bounded.contents.entries()) {
     tally.attachments++;

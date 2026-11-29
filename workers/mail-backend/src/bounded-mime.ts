@@ -64,9 +64,16 @@ const MiB = 1024 * 1024;
 // without the raw message).
 export const WORKING_SET_BYTES = 45 * MiB;
 // A text part decoded whole, as PostalMime does, peaks at up to this many bytes
-// per decoded byte: measured for htmlToText; textToHtml of escape-heavy text and
-// the calendar rewrite need less. A part is decoded whole only if that fits.
-export const WHOLE_TEXT_COST = 17;
+// per decoded byte (measured for htmlToText of ordinary HTML), plus
+// TEXT_COSTS.hr for each '<hr' of an HTML part: htmlToText makes '<hr>' 15
+// characters (measured at the limit with one- and two-byte strings,
+// parse-mail-memory-cases.ts, with about 2 MiB to spare). A plain part's
+// textToHtml, which also expands, is never built whole (see wholePlain). A
+// part is decoded whole only if its cost fits.
+export const WHOLE_TEXT_COST = 18;
+export const TEXT_COSTS = { hr: 80 } as const;
+// The most a decoded byte can cost: an HTML part of '<hr' (three bytes each).
+export const MAX_TEXT_COST = WHOLE_TEXT_COST + Math.ceil(TEXT_COSTS.hr / 3);
 
 // A decoded part body: its lines in `raw` and the decoder PostalMime chose for
 // them. Replaying the lines through a new decoder yields the bytes PostalMime
@@ -83,7 +90,7 @@ export type PartSource = { body: PartBody; size: number; calendar?: TextSpec };
 
 type TextNode = { body: PartBody; spec: TextSpec; html: boolean; ordinal: number };
 // An inline HTML part of any parser of the parse, decoded whole or not (a token).
-type HtmlText = { ordinal: number; size: number; node: PostalNode; token: boolean };
+type HtmlText = { ordinal: number; size: number; cost: number; node: PostalNode; token: boolean };
 type Context = {
   parts: Map<ArrayBuffer, PartSource>;
   nonce: string; texts: TextNode[];
@@ -453,11 +460,13 @@ class MeasuringDecoder {
   private readonly kind: Kind;
   private readonly split: boolean;
   private readonly qp: boolean;
+  private readonly expansion: Expansion | null;
   constructor(parser: BoundedParser, node: PostalNode, inner: PostalDecoder, kind: Kind) {
     this.parser = parser; this.node = node; this.inner = inner; this.kind = kind;
     // MimeNode.setupContentDecoder's own test for base64.
     this.split = /base64/i.test(node.contentTransferEncoding?.encoding ?? '');
     this.qp = typeof inner.decodeChunks === 'function';
+    this.expansion = kind === 'text' && node.contentType.parsed?.value === 'text/html' ? new Expansion() : null;
   }
 
   update(line: Uint8Array): void {
@@ -466,12 +475,20 @@ class MeasuringDecoder {
     else if (line.byteOffset !== this.end) throw new BoundedParseFallback('Non-contiguous part');
     // PostalMime has already read past this line's LF.
     this.end = (this.parser as unknown as PostalInternals).readPos;
-    for (const chunks of feed(this.inner, line, { split: this.split, qp: this.qp })) for (const chunk of chunks) this.size += chunkSize(chunk);
+    for (const chunks of feed(this.inner, line, { split: this.split, qp: this.qp })) {
+      for (const chunk of chunks) {
+        this.size += chunkSize(chunk);
+        this.expansion?.add(chunk);
+      }
+    }
   }
 
   async finalize(): Promise<ArrayBuffer> {
     this.inner.finalize().catch(() => {});
-    for (const chunk of this.inner.chunks) this.size += chunkSize(chunk);
+    for (const chunk of this.inner.chunks) {
+      this.size += chunkSize(chunk);
+      this.expansion?.add(chunk);
+    }
     this.inner.chunks = [];
     const { inner, parser, node } = this;
     const Decoder = inner.constructor as new (options: { decoder?: TextDecoder }) => PostalDecoder;
@@ -484,19 +501,26 @@ class MeasuringDecoder {
     if (this.kind === 'text' || this.kind === 'calendar') {
       const ordinal = context.ordinal++;
       const html = this.kind === 'text' && node.contentType.parsed?.value === 'text/html';
-      const record = { ordinal, size: this.size, node, token: false };
+      const cost = this.size && context.wholeTextCost * this.size + (this.expansion?.cost ?? 0);
+      const record = { ordinal, size: this.size, cost, node, token: false };
       if (html) context.html.push(record);
+      const params = node.contentType.parsed?.params ?? {};
+      const spec = { charset: params.charset, flowed: /^flowed$/i.test(params.format ?? ''), delSp: /^yes$/i.test(params.delsp ?? '') };
       // Decoded whole: an HTML part whose text PostalMime also converts with
       // htmlToText (see processNodeTree), or a part whose cost fits the pool.
-      const cost = this.size && context.wholeTextCost * this.size;
       const whole = context.whole.has(ordinal) || cost <= context.pool;
       if (whole) {
         if (!context.whole.has(ordinal)) context.pool -= cost;
+        if (this.size && spec.flowed) {
+          // PostalMime's decodeFlowedText is quadratic (it re-joins the text
+          // per line); the text is the same from the linear flowed() reader.
+          let text: string | undefined;
+          node.getTextContent = () => text ??= Array.from(textOf({ body, spec })).join('');
+        }
         if (html && this.size) linearHtmlToText(node);
+        else if (this.kind === 'text' && this.size > WHOLE_PLAIN_HTML_BYTES) wholePlain(node, context, { body, spec, html: false, ordinal });
         return sourceBytes({ body, size: this.size }).buffer;
       }
-      const params = node.contentType.parsed?.params ?? {};
-      const spec = { charset: params.charset, flowed: /^flowed$/i.test(params.format ?? ''), delSp: /^yes$/i.test(params.delsp ?? '') };
       const empty = textOf({ body, spec }).next().done;
       const token = empty ? '' : tokenFor(context, { body, spec, html, ordinal });
       record.token = token !== '';
@@ -523,6 +547,43 @@ function linearHtmlToText(node: PostalNode): void {
   const whole = () => text ??= read();
   const plain = { replace: () => plain, toString: () => converted ??= htmlToText(whole()) };
   const value = { replace: () => plain, toString: whole };
+  node.getTextContent = () => value as unknown as string;
+}
+
+// What htmlToText adds to an HTML part's whole-decode cost, counted over its
+// decoded bytes (or code units): TEXT_COSTS.hr per '<hr'.
+class Expansion {
+  cost = 0;
+  private last = 0;
+  private before = 0;
+  add(chunk: PostalChunk): void {
+    if (typeof chunk === 'string') for (let i = 0; i < chunk.length; i++) this.unit(chunk.charCodeAt(i));
+    else {
+      const bytes = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      for (let i = 0; i < bytes.length; i++) this.unit(bytes[i]);
+    }
+  }
+  private unit(c: number): void {
+    if (c === 0x72 && this.last === 0x68 && this.before === 0x3c) this.cost += TEXT_COSTS.hr;
+    this.before = this.last;
+    this.last = c;
+  }
+}
+
+// A plain part over 64 KiB decoded whole is PostalMime's text, but its textToHtml (up to 6
+// characters per character) is a token in the HTML, read in blocks like a
+// streamed part's: PostalMime calls escapeHtml(text) = text.trim().replace(...),
+// then .replace(/\n/g, '<br />') and puts the result between '<div>' and
+// '</div>'. The value behaves as the text where PostalMime joins it.
+// Below this size a plain part's textToHtml is built whole, as PostalMime builds it.
+const WHOLE_PLAIN_HTML_BYTES = 64 * 1024;
+function wholePlain(node: PostalNode, context: Context, text: TextNode): void {
+  const read = node.getTextContent.bind(node);
+  let whole: string | undefined;
+  let token: string | undefined;
+  const escaped = { replace: () => escaped, toString: () => token ??= tokenFor(context, text) };
+  const trimmed = { replace: () => escaped };
+  const value = { trim: () => trimmed, toString: () => whole ??= read() };
   node.getTextContent = () => value as unknown as string;
 }
 
@@ -713,7 +774,7 @@ export async function boundedMime(raw: Uint8Array<ArrayBuffer>, options = indexO
     // The first parse found every HTML part that needs htmlToText. The second
     // decodes them all whole, their cost reserved before any other part's, and
     // is the last: the same parts are found again, so it cannot need more.
-    const reserved = error.nodes.reduce((total, { size }) => total + cost * size, 0);
+    const reserved = error.nodes.reduce((total, node) => total + node.cost, 0);
     if (reserved > options.textPool) throw new MailParseRefused('html_to_text');
     try {
       return await boundedParse(raw, options.textPool - reserved, cost, new Set(error.nodes.map(({ ordinal }) => ordinal)));

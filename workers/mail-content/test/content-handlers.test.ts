@@ -286,7 +286,7 @@ test('a large HTML body is sanitised from the parse in blocks, as from the whole
   const runtime = await createRuntime();
   try {
     // About 3.2 MiB of HTML: decoded whole it would cost more than the viewer's
-    // pool leaves (17 x 3.2 MiB > 45 MiB - 3.2 MiB), so the parse hands the
+    // pool leaves (18 x 3.2 MiB > 45 MiB - 3.2 MiB), so the parse hands the
     // sanitiser a stream of the part; its output stays under maxBodyHtmlBytes.
     const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(34_000);
     const whole = (await render(runtime, { html: large })).html;
