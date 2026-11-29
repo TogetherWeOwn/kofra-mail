@@ -182,10 +182,14 @@ test('a tracked element dropped below STACK_DEPTH still closes on its end tag, a
     // Final check: an end tag after the first forced close, of an element dropped before it.
     `<p>before</p><template>${'<b>'.repeat(STACK_DEPTH)}x</q><noscript>y</template><p>Visible after.</p>`,
     `<p>before</p><template>${'<b>'.repeat(STACK_DEPTH)}x</p><noscript>y</template><p>Visible after.</p>`,
+    // Scoped check: stray end tags after a drop still separate the words around them.
+    `<div>${'<b>'.repeat(STACK_DEPTH)}one</p>two</p>three`,
   ]) {
-    const expected = stockBody(html);
-    assert.equal(bodyForIndex(undefined, html), expected);
-    assert.equal(bodyFromChunks(undefined, pieces(r, html, 3000)), expected);
+    // The same words: a forced close can add a separator, never join or hide words.
+    const words = (text: string) => text.split(/\s+/).filter(Boolean).join(' ');
+    const expected = words(stockBody(html));
+    assert.equal(words(bodyForIndex(undefined, html)), expected);
+    assert.equal(words(bodyFromChunks(undefined, pieces(r, html, 3000))), expected);
   }
 });
 

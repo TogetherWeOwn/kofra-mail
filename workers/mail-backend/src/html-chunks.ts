@@ -101,6 +101,8 @@ export class ChunkedHtmlParser extends Parser {
   private readonly tracked: ReadonlySet<string>;
   private readonly dropped = new Map<string, number>();
   private droppedAny = false;
+  // Tracked elements a forced close has closed that the stock parser may still have open.
+  private readonly ghosts = new Set<string>();
   // `textChars`: what a reader of text reads of a text at most, as characters
   // after its leading whitespace (trimStart's); a reader without ontext reads none.
   // `tracked`: the element names whose close events the reader uses.
@@ -215,13 +217,22 @@ export class ChunkedHtmlParser extends Parser {
     const name = self.readTagName(start, endIndex);
     self.endIndex = endIndex;
     if (this.droppedAny && !self.isVoidElement(name) && !self.stack.includes(name)) {
-      while (self.stack.length) self.popElement(true);
+      const ghosts = [...this.ghosts];
+      while (self.stack.length) {
+        if (this.tracked.has(self.stack[0])) this.ghosts.add(self.stack[0]);
+        self.popElement(true);
+      }
       const own = this.dropped.get(name) ?? 0;
       this.dropped.delete(name);
-      for (const [element, count] of this.dropped) for (let i = 0; i < count; i++) self.cbs.onclosetag?.(element, true);
+      for (const [element, count] of this.dropped) {
+        this.ghosts.add(element);
+        for (let i = 0; i < count; i++) self.cbs.onclosetag?.(element, true);
+      }
       for (let i = 0; i < own; i++) self.cbs.onclosetag?.(name, i < own - 1);
+      if (own) this.ghosts.add(name);
       this.dropped.clear();
-      self.startIndex = endIndex + 1;
+      for (const element of ghosts) self.cbs.onclosetag?.(element, true);
+      closeTag.call(this, name, endIndex);
       return;
     }
     closeTag.call(this, name, endIndex);
