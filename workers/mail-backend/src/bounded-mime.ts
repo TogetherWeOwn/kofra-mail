@@ -1,4 +1,4 @@
-import PostalMime, { type Email, type PostalMimeOptions } from 'postal-mime';
+import PostalMime, { decodeWords, type Email, type PostalMimeOptions } from 'postal-mime';
 import { htmlToText } from './html-to-text.ts';
 
 // PostalMime 2.7.6 parsed in bounded memory, with the results of an unbounded
@@ -86,11 +86,32 @@ export const MAX_TEXT_COST = WHOLE_TEXT_COST + Math.ceil(TEXT_COSTS.hr / 3);
 // still caps a single MIME header block at 256 KiB.
 export const HEADER_LIMITS = {
   lines: 8192, bytes: 448 * 1024, nodeBytes: 256 * 1024,
-  addressHeader: 124 * 1024, addresses: 128 * 1024,
+  addressLine: 1024, addressHeader: 124 * 1024, addresses: 128 * 1024,
   entriesPerAddressHeader: 4096, addressEntries: 8192,
 } as const;
 // The headers PostalMime parses addresses from.
 const ADDRESS_HEADERS = new Set(['from', 'sender', 'delivered-to', 'return-path', 'to', 'cc', 'bcc', 'reply-to']);
+
+function countAddressEntries(line: string): number {
+  let entries = 0;
+  // Count separators even inside quoted names, comments and groups.
+  for (let i = 0; i < line.length; i++) {
+    if (line[i] === ',' || line[i] === ';') entries++;
+  }
+  if (!line.includes('=?')) return entries;
+  for (const match of line.matchAll(/=\?[\w*-]+\?[bq]\?/gi)) {
+    const end = line.indexOf('?', match.index + match[0].length);
+    // RFC 2047 words stay on a single physical line.
+    if (end < 0) throw new MailParseRefused('headers');
+    if (line[end + 1] !== '=') continue;
+    const word = line.slice(match.index, end + 2);
+    const decoded = decodeWords(word);
+    // PostalMime may parse an encoded word again as an address list. Reserve
+    // an entry for each byte of the word when its decoded form may be a list.
+    if (decoded.includes('<') && decoded.includes('@')) entries += word.length;
+  }
+  return entries;
+}
 
 // A decoded part body: its lines in `raw` and the decoder PostalMime chose for
 // them. Replaying the lines through a new decoder yields the bytes PostalMime
@@ -714,15 +735,12 @@ class BoundedParser extends PostalMime {
     if (!this.field.address) return;
     this.field.bytes += bytes;
     headers.addresses += bytes;
-    if (headers.addresses > HEADER_LIMITS.addresses || this.field.bytes > HEADER_LIMITS.addressHeader) throw new MailParseRefused('headers');
-    // PostalMime's address list work depends on the number of entries. Charge
-    // every comma and semicolon, including punctuation inside names or comments.
-    for (let i = 0; i < text.length; i++) {
-      if (text[i] === ',' || text[i] === ';') {
-        this.field.entries++;
-        headers.addressEntries++;
-      }
+    if (bytes > HEADER_LIMITS.addressLine || headers.addresses > HEADER_LIMITS.addresses || this.field.bytes > HEADER_LIMITS.addressHeader) {
+      throw new MailParseRefused('headers');
     }
+    const entries = countAddressEntries(text);
+    this.field.entries += entries;
+    headers.addressEntries += entries;
     if (headers.addressEntries > HEADER_LIMITS.addressEntries || this.field.entries > HEADER_LIMITS.entriesPerAddressHeader) {
       throw new MailParseRefused('headers');
     }
