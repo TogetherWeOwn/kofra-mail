@@ -7,8 +7,8 @@ import { fileURLToPath } from 'node:url';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { sveltekit } from '@sveltejs/kit/vite';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { createServer } from 'vite';
-import config from '../../svelte.config.js';
 /** @typedef {import('vite').ViteDevServer} ViteDevServer */
 
 // Keep the Workerd test types in the backend project; the browser receives only the URLs.
@@ -154,10 +154,20 @@ try {
   process.env.MAIL_DEMO_CONTENT_ORIGIN = process.argv.includes('--plain') ? '' : backend.contentOrigin;
 
   // The loopback relay talks to the workerd fixture.
-  const { kit, ...svelte } = config;
   server = await createServer({
     configFile: false,
-    plugins: await sveltekit({ ...svelte, ...kit, adapter: undefined, outDir: join(scratch, 'svelte-kit') }),
+    plugins: [
+      {
+        name: 'mail-fixture-cloudflare-bindings',
+        resolveId(id) {
+          if (id === 'cloudflare:workers') return '\0mail-fixture-cloudflare-bindings';
+        },
+        load(id) {
+          if (id === '\0mail-fixture-cloudflare-bindings') return 'export const env = {};';
+        },
+      },
+      sveltekit({ preprocess: vitePreprocess(), outDir: join(scratch, 'svelte-kit') }),
+    ],
     cacheDir: join(scratch, 'vite'),
     server: {
       middlewareMode: true, hmr: false, ws: false,

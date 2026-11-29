@@ -1,14 +1,14 @@
-import { dev } from '$app/environment';
-import { env } from '$env/dynamic/private';
+import { dev } from '$app/env';
+import { env as bindings } from 'cloudflare:workers';
 import type { RequestHandler } from './$types';
-import { handleMailApi } from '$lib/server/mail-api';
+import { handleMailApi } from '#lib/server/mail-api.ts';
 
 const forwardHeaders = ['accept', 'content-type', 'content-length', 'x-csrf-token', 'idempotency-key', 'if-match'];
-const handle: RequestHandler = ({ request, platform, url }) => {
+const handle: RequestHandler = ({ request, url }) => {
   // Vite has no Durable Object bindings. Its local test relay is compiled out
   // of the Worker build and neither sends cookies nor forwards account selection.
   if (dev && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
-    const configured = env.MAIL_DEV_API_ORIGIN;
+    const configured = process.env.MAIL_DEV_API_ORIGIN;
     if (configured && /^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(configured)) {
       const upstream = new URL(configured);
       upstream.pathname = url.pathname;
@@ -26,7 +26,7 @@ const handle: RequestHandler = ({ request, platform, url }) => {
       return fetch(upstream, options);
     }
   }
-  return handleMailApi(request, platform?.env);
+  return handleMailApi(request, bindings);
 };
 
 // The shipped Worker config has no local flag, session provider or demo bindings.
