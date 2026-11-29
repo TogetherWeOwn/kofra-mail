@@ -12,7 +12,7 @@
 
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
-import { boundedText, bucketUrl, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
+import { boundedText, bucketUrl, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
 import { xmlText } from './xml-text.ts';
 
 export const LINK_CHECK_REASONS = ['endpoint', 'redirect', 'public_bucket', 'read_key_writable', 'auth', 'bucket', 'multipart', 'network'] as const;
@@ -34,7 +34,6 @@ class CheckFailure extends Error {
 const PROBE_BYTES = 'k';
 const uploadIdPattern = /<UploadId>([A-Za-z0-9._~+/=-]{1,1024})<\/UploadId>/;
 const idPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
-const notImplemented = /^\s*(?:<\?xml[^>]*\?>\s*)?<Error>\s*<Code>NotImplemented<\/Code>[\s\S]*<\/Error>\s*$/;
 
 /**
  * Runs the check for `fields` with the read-only and read-write credentials.
@@ -88,8 +87,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   };
   const removal = (key: string, versionId: string | undefined) =>
     objectAt(key, versionId === undefined ? '' : new URLSearchParams({ versionId }).toString());
-  const versionDeleteUnsupported = async (response: Response) =>
-    response.status === 501 && notImplemented.test(await boundedText(response, 4096) ?? '');
   const deleteProbe = async (key: string, versionId: string | undefined) => {
     const response = await call(credentials.write, 'DELETE', removal(key, versionId));
     // R2 returns version IDs even though it only supports ordinary deletes.

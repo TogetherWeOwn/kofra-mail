@@ -3,6 +3,7 @@ import test from 'node:test';
 import { checkLinkLocation, linkEndpoint, locationFields, refusedZones, S3Credentials, type LinkLocationFields } from '../src/index.ts';
 import { ALL_OPS, fakeS3, MULTIPART_OPS, READ_OPS, type FakeS3Options, type S3Op } from './fake-s3.ts';
 import { LinkMultipart } from '../src/multipart.ts';
+import { objectUrl, s3Request } from '../src/s3.ts';
 
 // Synthetic values only; no real provider or credential.
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
@@ -93,6 +94,25 @@ test('a different 501 error does not permit an unversioned delete', async () => 
   assert.deepEqual(result, { ok: false, reason: 'bucket' });
   assert.deepEqual(s3.versions, []);
   assert.equal(s3.calls.filter(({ op, signedBy }) => op === 'DeleteObject' && signedBy === WRITE.accessKeyId).length, 0);
+});
+
+test('a completed upload with a version on HEAD never falls back to an ordinary DELETE', async () => {
+  const s3 = provider({ versioning: true });
+  const key = 'riaklo/versioned-object';
+  const put = await s3Request(s3.fetch, fields, credentials.write, objectUrl(fields, key),
+    { method: 'PUT', body: Uint8Array.of(1), timeoutMs: 1000 });
+  assert.equal(put.status, 200);
+  const version = put.headers.get('x-amz-version-id');
+  assert.ok(version);
+  const multipart = new LinkMultipart(fields, credentials.write, key, request =>
+    request.method === 'DELETE' && new URL(request.url).searchParams.has('versionId')
+      ? Promise.resolve(new Response('<Error><Code>NotImplemented</Code></Error>', { status: 501 }))
+      : s3.fetch(request));
+  await assert.rejects(multipart.delete(version), /Unexpected link storage response/);
+  assert.equal(s3.objects.size, 1);
+  assert.equal(s3.versions.length, 1);
+  assert.equal(s3.markers.length, 0);
+  assert.equal(s3.calls.filter(({ op }) => op === 'DeleteObject').length, 0);
 });
 
 test('a multipart save probe recognizes the XML-encoded apostrophe in its own key', async () => {

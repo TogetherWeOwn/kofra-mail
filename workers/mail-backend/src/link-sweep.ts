@@ -86,7 +86,7 @@ async function sweep(db: LinkDatabase, env: LinkUploadEnv, row: LinkObject, now:
     // Never infer absence from a truncated listing or leave a batch of sessions unprocessed.
     if (sessions.truncated || sessions.ids.length > 4) throw new Error('Link upload listing incomplete');
     const object = await provider.head();
-    if (row.version_id && object && row.version_id !== object.version) throw new Error('Link object version changed');
+    if (row.version_id && object?.version && row.version_id !== object.version) throw new Error('Link object version changed');
     if (object || row.version_id) {
       await provider.delete(row.version_id ?? object?.version ?? null);
       if (await provider.head()) throw new Error('Link object still present');

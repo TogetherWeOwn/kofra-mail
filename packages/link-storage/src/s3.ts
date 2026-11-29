@@ -73,6 +73,13 @@ export async function boundedText(response: Response, max = 64 * 1024): Promise<
   }
 }
 
+/** A version DELETE may return this on a provider that does not support versioning. */
+export async function versionDeleteUnsupported(response: Response): Promise<boolean> {
+  if (response.status !== 501) return false;
+  const xml = await boundedText(response, 4096);
+  return /^\s*(?:<\?xml[^>]*\?>\s*)?<Error>\s*<Code>NotImplemented<\/Code>[\s\S]*<\/Error>\s*$/.test(xml ?? '');
+}
+
 /** Discards a body without reading it. */
 export function discard(response: Response): void {
   void response.body?.cancel().catch(() => {});

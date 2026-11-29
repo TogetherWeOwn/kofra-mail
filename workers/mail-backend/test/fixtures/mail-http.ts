@@ -153,6 +153,8 @@ export type FileLinkOptions = {
   totalFactor?: number;
   // Extra headers the fake providers add to every object GET.
   objectHeaders?: Record<string, string>;
+  // Simulate an R2 workspace override that returns an ID only on writes.
+  workspaceVersionIdsOnly?: boolean;
   // mail-content's LINK_REFUSED_ZONES (a JSON array); null leaves the binding out.
   refusedZones?: string | null;
 };
@@ -195,6 +197,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       keys: { [LINK_READ.accessKeyId]: { secret: LINK_READ.secretAccessKey, ops: new Set(['GetObject']) },
         [LINK_WRITE.accessKeyId]: { secret: LINK_WRITE.secretAccessKey, ops: new Set(['GetObject', 'CreateMultipart', 'UploadPart', 'ListParts', 'CompleteMultipart', 'AbortMultipart', 'ListMultipartUploads', 'DeleteObject', 'DeleteObjectVersion']) } } }),
     workspace: fakeS3({ host: 'ws-links.example.test', bucket: WORKSPACE_LOCATION.bucket, objectHeaders: fileLinks.objectHeaders,
+      versionIdsOnly: fileLinks.workspaceVersionIdsOnly,
       keys: { [LINK_WS_READ.accessKeyId]: { secret: LINK_WS_READ.secretAccessKey, ops: new Set(['GetObject']) },
         [LINK_WS_WRITE.accessKeyId]: { secret: LINK_WS_WRITE.secretAccessKey, ops: new Set(['GetObject', 'CreateMultipart', 'UploadPart', 'ListParts', 'CompleteMultipart', 'AbortMultipart', 'ListMultipartUploads', 'DeleteObject', 'DeleteObjectVersion']) } } }),
   };
