@@ -535,14 +535,23 @@ test('physical address lines and encoded address fields stay within the header w
   const { parsed } = await boundedMime(message(`${normal}, ${encoded}`));
   assert.deepEqual(parsed.to, [{ name: 'Renée Reader', address: 'reader@example.test' },
     { name: 'Legacy Reader', address: 'legacy@example.test' }]);
+  const folded = `${word('Renée')}\r\n ${word('Reader')} <reader@example.test>`;
+  await assertDefault(message(folded), 'folded encoded display name');
 
-  const remaining = HEADER_LIMITS.entriesPerAddressHeader - encoded.length - 1;
-  const nearLimit = `${shortAddressEntries(remaining, ',')},\r\n ${encoded}`;
-  await boundedMime(message(nearLimit));
-  for (const to of [`"${longName}a${tail}`, `${nearLimit},\r\n reader@example.test`, '=?UTF-8?Q?Reader\r\n Name?= <reader@example.test>']) {
+  const commented = `${word('Renée Reader')} (Project contact) <reader@example.test>`;
+  const nearLimit = (entry: string) => {
+    const remaining = HEADER_LIMITS.entriesPerAddressHeader - Buffer.byteLength(entry) - 1;
+    return `${shortAddressEntries(remaining, ',')},\r\n ${entry}`;
+  };
+  for (const entry of [encoded, commented]) await boundedMime(message(nearLimit(entry)));
+  const longComment = `${word('Renée Reader')} (${('Keep this synthetic contact note. '.repeat(8) + '\r\n ').repeat(5)}end) <reader@example.test>`;
+  for (const to of [`"${longName}a${tail}`, `${nearLimit(encoded)},\r\n reader@example.test`,
+    `${nearLimit(commented)},\r\n reader@example.test`, longComment]) {
     const refused = await failure(() => boundedMime(message(to)));
     assert.ok(refused instanceof MailParseRefused && refused.reason === 'headers', String(refused));
   }
+  await assert.rejects(() => boundedMime(bytesOf(`To: ${nearLimit(commented)},\r\n reader@example.test`)),
+    (error: unknown) => error instanceof MailParseRefused && error.reason === 'headers');
 });
 
 test('large recipient lists and inline Exchange forwards parse within the CPU budget', async t => {
