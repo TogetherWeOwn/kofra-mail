@@ -125,6 +125,24 @@ test('a fake binding drop survives stored-result replay and contributes one dige
   assert.equal((await calls(h)).length, 1);
 }));
 
+test('a late drop does not count a recipient already confirmed sent by another fence', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'late-drop');
+  await script(h, { result: 'accept', value: { messageId: 'older', suppressed_recipients: ['friend@example.net'] } });
+  await pauseAt(h, 'before:recordResult');
+  const late = consume(h, id);
+  await pausedAt(h, 'before:recordResult');
+  try {
+    await h.advance(LEASE + SKEW + minute);
+    assert.equal(step(await consume(h, id)), 'recorded');
+  } finally {
+    await resumeAt(h, 'before:recordResult');
+    assert.equal(step(await late), 'recorded');
+  }
+  await h.advance(minute);
+  assert.equal((await mail.getSend(id)).state, 'sent');
+  assert.deepEqual(await h.directoryRows("SELECT key FROM mail_alerts WHERE key LIKE 'send-suppression:%'"), []);
+}));
+
 const MIXED = { to: [{ email: 'friend@example.net' }, { email: 'other@example.com' }] };
 const THREE = { to: [{ email: 'friend@example.net' }, { email: 'second@example.net' }], cc: [{ email: 'third@example.net' }] };
 const scope = (sendId: string) => ({ workspaceId: WS, mailboxId: MB, sendId });

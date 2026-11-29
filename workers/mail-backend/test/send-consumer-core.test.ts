@@ -51,9 +51,13 @@ test('a fulfilled call is accepted, with a null id unless it carries a usable on
 
 test('the fake binding maps only dropped addresses from the claimed recipients to ledger indexes', () => {
   const recipients = [{ idx: 2, email: 'friend+tag@example.net', field: 'to' },
-    { idx: 4, email: 'someone@example.net', field: 'cc' }, { idx: 8, email: 'hidden@example.net', field: 'bcc' }] as const;
+    { idx: 4, email: 'someone@example.net', field: 'cc' }, { idx: 8, email: 'Hidden@Example.net', field: 'bcc' }] as const;
   const value = { messageId: 'id', suppressed_recipients: ['hidden@example.net', 'friend@example.net', 'hidden@example.net', 4, 'other@example.net'] };
   assert.deepEqual(classifySend({ ok: true, value }, recipients), { kind: 'accepted', messageId: 'id', suppressed: [8] });
+  const variants = [...recipients, { idx: 9, email: 'hidden@example.net', field: 'to' }] as const;
+  assert.deepEqual(classifySend({ ok: true, value }, variants), { kind: 'accepted', messageId: 'id', suppressed: [9] });
+  assert.deepEqual(classifySend({ ok: true, value: { ...value, suppressed_recipients: ['HIDDEN@example.net'] } }, variants),
+    { kind: 'accepted', messageId: 'id' });
   for (const dropped of ['hidden@example.net', null, [], Array(51).fill('hidden@example.net')]) {
     assert.deepEqual(classifySend({ ok: true, value: { ...value, suppressed_recipients: dropped } }, recipients),
       { kind: 'accepted', messageId: 'id' });

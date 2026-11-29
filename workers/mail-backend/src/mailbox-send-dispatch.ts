@@ -708,8 +708,7 @@ export class SendDispatcher {
           for (const mark of m.markSet(fence)) {
             const outcome = suppressed.has(mark.idx) ? 'suppressed' : 'sent';
             m.putMark({ ...mark, outcome, providerId: outcome === 'sent' ? result.messageId : null });
-            confirm(m, mark.idx, outcome);
-            if (outcome === 'suppressed') stageSendSuppression(ports.sql, id, mark.idx, ctx.now);
+            if (confirm(m, mark.idx, outcome) && outcome === 'suppressed') stageSendSuppression(ports.sql, id, mark.idx, ctx.now);
           }
           m.d.refusals = m.d.outages = 0;
           break;
@@ -776,8 +775,10 @@ export class SendDispatcher {
       const outcome = suppressed.has(mark.idx) ? 'suppressed' : 'sent';
       m.putMark({ ...mark, outcome, providerId: outcome === 'sent' ? result.messageId : null });
       const before = m.recipient(mark.idx)?.state;
-      if (confirm(m, mark.idx, outcome) && before === 'failed') late = true;
-      if (outcome === 'suppressed') stageSendSuppression(this.ports.sql, m.row.id, mark.idx, ctx.now);
+      if (confirm(m, mark.idx, outcome)) {
+        if (outcome === 'suppressed') stageSendSuppression(this.ports.sql, m.row.id, mark.idx, ctx.now);
+        if (before === 'failed') late = true;
+      }
     }
     m.putFence({ ...row, outcome: 'accepted' });
     let driveAt: number | null = null;

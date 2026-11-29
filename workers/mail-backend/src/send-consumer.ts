@@ -96,6 +96,25 @@ export type SettledSend = { ok: true; value: unknown } | { ok: false; error: unk
 // The provider's daily limit is not a recorded result: it goes to delaySend.
 export type SendClass = ProviderResult | { kind: 'provider_daily' };
 
+// The fake binding uses the REST field. The Workers binding documents only messageId.
+function droppedRecipientIndexes(dropped: unknown, recipients: readonly ClaimedRecipient[]): number[] {
+  if (!Array.isArray(dropped) || dropped.length > LIMITS.recipientsPerMessage) return [];
+  const addresses = new Set(recipients.map(({ email }) => email));
+  const folded = new Map<string, string | null>();
+  for (const address of addresses) {
+    const key = address.toLowerCase();
+    folded.set(key, folded.has(key) ? null : address);
+  }
+  const matched = new Set<string>();
+  for (const address of dropped) {
+    if (typeof address !== 'string' || address.length > LIMITS.addressBytes || !/^[\x21-\x7e]+$/.test(address)) continue;
+    // Prefer exact matches when a call includes separately addressed case variants.
+    const recipient = addresses.has(address) ? address : folded.get(address.toLowerCase());
+    if (recipient) matched.add(recipient);
+  }
+  return recipients.filter(({ email }) => matched.has(email)).map(({ idx }) => idx);
+}
+
 // Classifies the settled send() promise, and only that (section 2.4, step 6).
 // A fulfilled promise is accepted, with a null id if it carries no usable one.
 // A rejection is classified by its `code`; a rejection without a usable code,
@@ -105,10 +124,7 @@ export function classifySend(settled: SettledSend, recipients: readonly ClaimedR
     const response = settled.value !== null && typeof settled.value === 'object'
       ? settled.value as { messageId?: unknown; suppressed_recipients?: unknown } : {};
     const id = response.messageId;
-    // The fake binding uses the REST field. The Workers binding documents only messageId.
-    const dropped = response.suppressed_recipients;
-    const suppressed = Array.isArray(dropped) && dropped.length <= LIMITS.recipientsPerMessage
-      ? recipients.filter(({ email }) => dropped.includes(email)).map(({ idx }) => idx) : [];
+    const suppressed = droppedRecipientIndexes(response.suppressed_recipients, recipients);
     return { kind: 'accepted', messageId: typeof id === 'string' && validProviderId(id) ? id : null,
       ...(suppressed.length > 0 && { suppressed }) };
   }
