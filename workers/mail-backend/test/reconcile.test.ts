@@ -257,6 +257,24 @@ test('an ordinary failure or an unreported lease breaks the run of mailbox reset
   assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
 });
 
+test('a queued retry arriving after its reservation expired must start a fresh reset window', async () => {
+  await insert(20);
+  await deliver(id(20), { ...ports(100), index: resetMailbox }, 'first-reset');
+  const firstRetry = await outbox.get(id(20));
+  assert.ok(firstRetry);
+  const cron = ports(firstRetry.nextAttemptAt);
+  await reconcile(cron);
+  assert.deepEqual(cron.queued, [id(20)]);
+  const reserved = await outbox.get(id(20));
+  assert.ok(reserved && reserved.nextAttemptAt < fiveDays + 100);
+
+  const now = fiveDays + 100;
+  await deliver(id(20), { ...ports(now), index: resetMailbox }, 'delayed-queue-copy');
+  assert.equal((await outbox.get(id(20)))?.state, 'pending');
+  assert.equal(await resetSince(20), now);
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+});
+
 test('expiry is fenced by lease and recovery epoch, and rolls back if its alert write fails', async () => {
   const now = fiveDays + 100;
   await insert(17);

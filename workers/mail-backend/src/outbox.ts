@@ -113,7 +113,8 @@ export class Outbox {
       retries = CASE WHEN next_attempt_at <= ?2 AND claimed = 1 AND claim_owner IS NOT NULL
         THEN min(retries + 1, 30) ELSE retries END,
       reset_since = CASE WHEN reset_since IS NOT NULL AND (next_attempt_at <= ?2 OR claimed = 0)
-        AND (claim_owner IS NOT NULL OR claim_epoch IS NOT ${EPOCH}) THEN NULL ELSE reset_since END,
+        AND ((next_attempt_at <= ?2 AND claimed = 0) OR claim_owner IS NOT NULL OR claim_epoch IS NOT ${EPOCH})
+        THEN NULL ELSE reset_since END,
       claim_epoch = CASE WHEN next_attempt_at <= ?2 OR claimed = 0 THEN ${EPOCH} ELSE claim_epoch END,
       next_attempt_at = CASE WHEN next_attempt_at <= ?2 OR claimed = 0 THEN ?2 + ?3 ELSE next_attempt_at END,
       claimed = 1, claim_owner = ?4
