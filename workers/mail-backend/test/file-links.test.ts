@@ -306,6 +306,21 @@ test('test-only expiry sets the frozen lifetime and a published expiry deletes t
   assert.equal((await mail.listLinks({})).items[0].state, 'expired');
 }, { ...uploadOptions, configureWorkers: worker => { worker.bindings = { ...worker.bindings, LINK_TEST_EXPIRY_SECONDS: '120' }; } }));
 
+test('the sweeper removes a completed R2 link upload that reports a version ID', () => withLinks(async (h, mail, _from, links) => {
+  const upload = await realUpload(mail, 'r2-delete');
+  const store = links.stores.workspace;
+  assert.equal(store.objects.size, 1);
+  assert.match(String((await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id))[0].version_id), /^v\d+$/);
+  await mail.deleteLinkUpload(upload.id);
+  await h.advance(minute);
+  await h.backendCron();
+  const [row] = await h.directoryRows('SELECT state FROM link_objects WHERE id = ?', upload.id);
+  assert.equal(store.objects.size, 0, JSON.stringify({ row, calls: store.calls.map(({ op, status }) => [op, status]) }));
+  assert.equal(row.state, 'deleted');
+  assert.deepEqual(store.calls.filter(({ op }) => op.startsWith('DeleteObject')).map(({ op, status }) => [op, status]),
+    [['DeleteObjectVersion', 501], ['DeleteObject', 204]]);
+}, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true } }));
+
 test('test-only expiry is refused in production', () => withLinks(async (h, mail, from) => {
   const upload = await realUpload(mail, 'production-expiry');
   const draft = await realDraft(mail, from, upload.id, 7);

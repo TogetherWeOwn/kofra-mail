@@ -27,6 +27,10 @@ export interface FakeS3Options {
   anonymousRefusal?: number;
   /** Keep every written version; a DELETE without `versionId` only adds a delete marker. */
   versioning?: boolean;
+  /** Return version IDs on writes even though version DELETE is unsupported (R2). */
+  versionIdsOnly?: boolean;
+  /** Return an alias for each upload ID in ListMultipartUploads (R2). */
+  listUploadAliases?: boolean;
   /** Extra headers on every object GET, as a hostile or careless provider might send. */
   objectHeaders?: Record<string, string>;
 }
@@ -47,9 +51,9 @@ export function fakeS3(options: FakeS3Options) {
   let versionCounter = 0;
   const write = (key: string, body: Uint8Array<ArrayBuffer>): Record<string, string> => {
     objects.set(key, body);
-    if (!options.versioning) return {};
+    if (!options.versioning && !options.versionIdsOnly) return {};
     const versionId = `v${++versionCounter}`;
-    versions.push({ key, versionId });
+    if (options.versioning) versions.push({ key, versionId });
     return { 'x-amz-version-id': versionId };
   };
   const calls: FakeCall[] = [];
@@ -69,9 +73,11 @@ export function fakeS3(options: FakeS3Options) {
     const datetime = request.headers.get('x-amz-date');
     if (!key || signedRegion !== region || !datetime) return false;
     const headers = new Headers();
-    for (const name of signedHeaders.split(';')) if (name !== 'host') headers.set(name, request.headers.get(name) ?? '');
+    const names = signedHeaders.split(';');
+    if (request.headers.has('range') && !names.includes('range')) return false;
+    for (const name of names) if (name !== 'host') headers.set(name, request.headers.get(name) ?? '');
     const expected = await new AwsV4Signer({ method: request.method, url: request.url, headers, body, accessKeyId: keyId,
-      secretAccessKey: key.secret, service: 's3', region, datetime }).authHeader();
+      secretAccessKey: key.secret, service: 's3', region, datetime, allHeaders: true }).authHeader();
     return expected === auth ? keyId : false;
   }
 
@@ -115,18 +121,28 @@ export function fakeS3(options: FakeS3Options) {
     if (where.bucket !== options.bucket) return record(error('NoSuchBucket', 404));
     if (op === 'unknown') return record(error('NotImplemented', 501));
     if (signedBy === false) return record(error('SignatureDoesNotMatch', 403));
+    if (op === 'DeleteObjectVersion' && options.versionIdsOnly) return record(error('NotImplemented', 501));
     const allowed = signedBy === null ? (options.anonymous ?? []).includes(op) : options.keys[signedBy].ops.has(op);
     if (!allowed) return record(signedBy === null && options.anonymousRefusal
       ? error('InvalidArgument', options.anonymousRefusal) : error('AccessDenied', 403));
     const remaining = failures.get(op) ?? 0;
     if (remaining > 0) { failures.set(op, remaining - 1); return record(error('ServiceUnavailable', 503)); }
-    const uploadId = url.searchParams.get('uploadId') ?? '';
+    const requestedId = url.searchParams.get('uploadId') ?? '';
+    const uploadId = options.listUploadAliases ? requestedId.replace(/^listed-/, '') : requestedId;
     switch (op) {
       case 'HeadBucket': return record(new Response(null, { status: 200 }));
       case 'PutObject': return record(new Response(null, { status: 200, headers: { etag: '"put"', ...write(where.key, body) } }));
       case 'GetObject': {
         const value = objects.get(where.key);
-        if (!value) return record(error('NoSuchKey', 404));
+        if (!value) {
+          const missing = error('NoSuchKey', 404);
+          const marker = markers.findLast(m => m.key === where.key);
+          if (marker) {
+            missing.headers.set('x-amz-delete-marker', 'true');
+            missing.headers.set('x-amz-version-id', marker.versionId);
+          }
+          return record(missing);
+        }
         const extra = options.objectHeaders ?? {};
         // One byte range, as S3 serves it: 206 with Content-Range, or 416 past the end.
         const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
@@ -168,7 +184,11 @@ export function fakeS3(options: FakeS3Options) {
       case 'ListMultipartUploads': {
         const prefix = url.searchParams.get('prefix') ?? '';
         const entries = [...uploadKeys].filter(([, key]) => key.startsWith(prefix));
-        return record(xml(`<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>${entries.map(([id, key]) => `<Upload><Key>${key}</Key><UploadId>${id}</UploadId></Upload>`).join('')}</ListMultipartUploadsResult>`));
+        const items = entries.map(([id, key]) => {
+          const listedId = options.listUploadAliases ? `listed-${id}` : id;
+          return `<Upload><Key>${key}</Key><UploadId>${listedId}</UploadId></Upload>`;
+        });
+        return record(xml(`<ListMultipartUploadsResult><IsTruncated>false</IsTruncated>${items.join('')}</ListMultipartUploadsResult>`));
       }
       case 'CreateMultipart': {
         const id = `upload-${++uploadCounter}`;

@@ -6,13 +6,13 @@
 // refused; a probe multipart (create, part, ListParts, complete, delete); a
 // second multipart that is created and aborted; then the probe delete. The read
 // key must read the probe but be refused a write and a delete. Probes are
-// deleted by version id where the provider returns one. The
+// deleted by version id where the provider supports it. The
 // answer is one fixed reason code. Provider bodies, headers and statuses are
 // never returned or logged.
 
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
-import { boundedText, bucketUrl, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
+import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
 import { xmlText } from './xml-text.ts';
 
 export const LINK_CHECK_REASONS = ['endpoint', 'redirect', 'public_bucket', 'read_key_writable', 'auth', 'bucket', 'multipart', 'network'] as const;
@@ -33,7 +33,7 @@ class CheckFailure extends Error {
 
 const PROBE_BYTES = 'k';
 const uploadIdPattern = /<UploadId>([A-Za-z0-9._~+/=-]{1,1024})<\/UploadId>/;
-const versionIdPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
+const idPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
 
 /**
  * Runs the check for `fields` with the read-only and read-write credentials.
@@ -54,7 +54,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   const cleanup: (() => Promise<unknown>)[] = [];
 
   const call = async (as: S3Credentials | undefined, method: 'GET' | 'HEAD' | 'PUT' | 'POST' | 'DELETE', url: URL,
-    body?: string, headers?: Record<string, string>): Promise<Response> => {
+    body?: string | Uint8Array<ArrayBuffer>, headers?: Record<string, string>): Promise<Response> => {
     let response: Response;
     try {
       response = await s3Request(fetcher, location, as, url, { method, body, headers, timeoutMs });
@@ -83,10 +83,12 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   // is deleted by the version id its write returned (if the provider returned one).
   const versionOf = (response: Response) => {
     const id = response.headers.get('x-amz-version-id');
-    return id && versionIdPattern.test(id) ? id : undefined;
+    return id && idPattern.test(id) ? id : undefined;
   };
   const removal = (key: string, versionId: string | undefined) =>
     objectAt(key, versionId === undefined ? '' : new URLSearchParams({ versionId }).toString());
+  const deleteProbe = (key: string, versionId: string | undefined) =>
+    deleteS3Object((method, version) => call(credentials.write, method, removal(key, version)), versionId);
 
   try {
     // A read-only key must not be the write key.
@@ -98,7 +100,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
       { 'content-type': 'application/octet-stream' }), [200], 'auth', 'bucket');
     discard(put);
     const probeVersion = versionOf(put);
-    cleanup.push(() => call(credentials.write, 'DELETE', removal(probeKey, probeVersion)).then(discard));
+    cleanup.push(() => deleteProbe(probeKey, probeVersion).then(discard));
     const got = expect(await call(credentials.read, 'GET', objectAt(probeKey)), [200], 'auth', 'bucket');
     if (await boundedText(got, 1024) !== PROBE_BYTES) throw new CheckFailure('bucket');
     // The write key reads objects too (an upload's Complete is confirmed by HEAD): a denied HEAD is `auth`.
@@ -110,7 +112,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     discard(readPut);
     if (readPut.ok) {
       const written = versionOf(readPut);
-      cleanup.push(() => call(credentials.write, 'DELETE', removal(readKey, written)).then(discard));
+      cleanup.push(() => deleteProbe(readKey, written).then(discard));
       throw new CheckFailure('read_key_writable');
     }
     if (readPut.status !== 401 && readPut.status !== 403) throw new CheckFailure('bucket');
@@ -119,12 +121,15 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const readDeletes = [objectAt(readKey), ...(probeVersion === undefined ? [] : [removal(probeKey, probeVersion)])];
     for (const url of readDeletes) {
       const readDelete = await call(credentials.read, 'DELETE', url);
-      discard(readDelete);
       if (readDelete.ok) {
         const marker = versionOf(readDelete);
-        if (url.search === '' && marker !== undefined) cleanup.push(() => call(credentials.write, 'DELETE', removal(readKey, marker)).then(discard));
+        discard(readDelete);
+        if (url.search === '' && marker !== undefined) cleanup.push(() => deleteProbe(readKey, marker).then(discard));
         throw new CheckFailure('read_key_writable');
       }
+      // Reaching the versioned request means the ordinary DELETE was denied.
+      if (url.search !== '' && await versionDeleteUnsupported(readDelete)) continue;
+      discard(readDelete);
       if (readDelete.status !== 401 && readDelete.status !== 403) throw new CheckFailure('bucket');
     }
 
@@ -149,10 +154,11 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const uploadId = uploadIdPattern.exec(await boundedText(created) ?? '')?.[1];
     if (!uploadId) throw new CheckFailure('multipart');
     let completed: { versionId: string | undefined } | undefined;
-    cleanup.push(() => completed ? call(credentials.write, 'DELETE', removal(multipartKey, completed.versionId)).then(discard)
+    cleanup.push(() => completed ? deleteProbe(multipartKey, completed.versionId).then(discard)
       : call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString())).then(discard));
+    // A string body makes fetch add a Content-Type after signing.
     const part = expect(await call(credentials.write, 'PUT', objectAt(multipartKey, new URLSearchParams({ partNumber: '1', uploadId }).toString()),
-      PROBE_BYTES), [200], 'multipart', 'multipart');
+      Uint8Array.of(PROBE_BYTES.charCodeAt(0))), [200], 'multipart', 'multipart');
     discard(part);
     const etag = part.headers.get('etag');
     if (!etag || !/^"?[\x21\x23-\x7e]{1,128}"?$/.test(etag)) throw new CheckFailure('multipart');
@@ -167,26 +173,33 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const result = await boundedText(complete);
     if (!result || !result.includes('<CompleteMultipartUploadResult') || result.includes('<Error>')) throw new CheckFailure('multipart');
     completed = { versionId: completeVersion };
-    discard(expect(await call(credentials.write, 'DELETE', removal(multipartKey, completeVersion)), [200, 204], 'multipart', 'multipart'));
+    discard(expect(await deleteProbe(multipartKey, completeVersion), [200, 204], 'multipart', 'multipart'));
     cleanup.pop();
 
     // A second multipart upload, created and aborted.
     const second = expect(await call(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const secondId = uploadIdPattern.exec(await boundedText(second) ?? '')?.[1];
     if (!secondId) throw new CheckFailure('multipart');
-    cleanup.push(() => call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId: secondId }).toString())).then(discard));
+    const sessionUrl = (id: string) => objectAt(multipartKey, new URLSearchParams({ uploadId: id }).toString());
+    cleanup.push(() => call(credentials.write, 'DELETE', sessionUrl(secondId)).then(discard));
     // The sweeper must be able to find a session whose initiation reply was lost.
     const sessions = new URL(bucket);
     sessions.search = new URLSearchParams({ uploads: '', prefix: multipartKey, 'max-uploads': '32' }).toString();
     const listing = await boundedText(expect(await call(credentials.write, 'GET', sessions), [200], 'multipart', 'multipart')) ?? '';
-    if (![...listing.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)].some(([, item]) => xmlText(item, 'Key') === multipartKey && xmlText(item, 'UploadId') === secondId)) {
+    const matching = [...listing.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)]
+      .filter(([, item]) => xmlText(item, 'Key') === multipartKey);
+    const listedId = matching.length === 1 ? xmlText(matching[0][1], 'UploadId') : undefined;
+    if (!listedId || !idPattern.test(listedId) || xmlText(listing, 'IsTruncated') === 'true') {
       throw new CheckFailure('multipart');
     }
-    discard(expect(await call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId: secondId }).toString())),
-      [200, 204], 'multipart', 'multipart'));
+    // R2 can list the same session under a different opaque upload ID.
+    discard(expect(await call(credentials.write, 'DELETE', sessionUrl(listedId)), [200, 204], 'multipart', 'multipart'));
+    if (listedId !== secondId) {
+      discard(expect(await call(credentials.write, 'GET', sessionUrl(secondId)), [404], 'multipart', 'multipart'));
+    }
     cleanup.pop();
 
-    discard(expect(await call(credentials.write, 'DELETE', removal(probeKey, probeVersion)), [200, 204], 'auth', 'bucket'));
+    discard(expect(await deleteProbe(probeKey, probeVersion), [200, 204], 'auth', 'bucket'));
     cleanup.length = 0;
     return { ok: true };
   } catch (error) {

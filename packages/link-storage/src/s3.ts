@@ -48,7 +48,7 @@ export async function s3Request(fetcher: Fetcher, fields: LinkLocationFields, cr
   const { accessKeyId, secretAccessKey } = credentials.reveal();
   const client = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: fields.region, retries: 0 });
   // Sign metadata without inspecting the stream. aws4fetch signs S3 with UNSIGNED-PAYLOAD.
-  return fetcher(attach(await client.sign(url.href, request)));
+  return fetcher(attach(await client.sign(url.href, { ...request, aws: { allHeaders: true } })));
 }
 
 /** Reads at most `max` bytes of a body as UTF-8; undefined if larger or not text. */
@@ -71,6 +71,33 @@ export async function boundedText(response: Response, max = 64 * 1024): Promise<
   } finally {
     void reader.cancel().catch(() => {});
   }
+}
+
+/** A version DELETE may return this on a provider that does not support versioning. */
+export async function versionDeleteUnsupported(response: Response): Promise<boolean> {
+  if (response.status !== 501) return false;
+  const xml = await boundedText(response, 4096);
+  return /^\s*(?:<\?xml[^>]*\?>\s*)?<Error>\s*<Code>NotImplemented<\/Code>[\s\S]*<\/Error>\s*$/.test(xml ?? '');
+}
+
+/** Deletes the exact version, or verifies an unversioned provider's fallback. */
+export async function deleteS3Object(request: (method: 'DELETE' | 'HEAD', versionId?: string) => Promise<Response>,
+  versionId?: string): Promise<Response> {
+  const versionDelete = await request('DELETE', versionId);
+  if (versionId === undefined || !await versionDeleteUnsupported(versionDelete)) return versionDelete;
+
+  // R2 reports a version ID on write and omits it on HEAD. A versioned
+  // provider can report a hidden object as a 404 with a delete marker.
+  const head = async (statuses: number[]) => {
+    const response = await request('HEAD');
+    discard(response);
+    return statuses.includes(response.status) && !response.headers.has('x-amz-version-id') && !response.headers.has('x-amz-delete-marker');
+  };
+  if (!await head([200, 404])) return versionDelete;
+  const fallback = await request('DELETE');
+  if (!fallback.ok && fallback.status !== 404) return fallback;
+  discard(fallback);
+  return await head([404]) ? fallback : versionDelete;
 }
 
 /** Discards a body without reading it. */
