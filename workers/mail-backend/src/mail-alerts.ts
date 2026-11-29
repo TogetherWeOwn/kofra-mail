@@ -8,7 +8,7 @@ export type LinkReportedAlert = { code: 'link_reported' | 'link_confirm_stale' |
 // M3-14b: a stored message mail-content refused to parse in bounded memory.
 // The key is `<reason>:<message id>`; nothing from the message is in it.
 export type ViewRefusedAlert = { code: 'view_refused'; key: string };
-export const VIEW_REFUSED_REASONS: readonly RefusalReason[] = ['html_to_text', 'qp_unsplittable', 'rfc822_encoded', 'headers'];
+export const VIEW_REFUSED_REASONS: readonly RefusalReason[] = ['html_to_text', 'qp_unsplittable', 'rfc822_encoded', 'headers', 'structure'];
 // A mail API message id (mailbox-api-input.ts isId).
 const isMessageId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
 import { dailySendAlert, dailySendAlertKey, type DailySendAlert, type SendEventCode } from './send-alert-events.ts';

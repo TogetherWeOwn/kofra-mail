@@ -24,7 +24,7 @@ import { builds, fixtureBuilders, requests as mimeRequests } from './send-mime.t
 import { legacyFixtureObjects } from './legacy-draft.ts';
 import { sha256 } from '../../src/bytes.ts';
 import { encodeDraftObject } from '../../src/mailbox-api-drafts.ts';
-import { decodedAttachment, readMailMime } from '../../src/parse-mail.ts';
+import { readMailMime } from '../../src/parse-mail.ts';
 import { FakeSendQuota } from './send-quota-fake.ts';
 import { quotaFixture } from './send-quota-worker.ts';
 import { sendConsumerFixture } from './send-consumer.ts';
@@ -471,8 +471,9 @@ export class HttpMailbox extends Mailbox {
     const row = sql.exec<{ name: string; type: string; size: number }>(
       'SELECT name, mime_type AS type, size FROM attachments WHERE message_id = ? AND part = ?', input.messageId, input.part).one();
     return this.mutate(ws, mb, SETTINGS_FLUSH_MS, async index => {
-      const parsed = await readMailMime(await index.readObject(message.raw), message.raw);
-      const bytes = decodedAttachment(parsed.attachments[input.part - 1].content);
+      const { parts } = await readMailMime(await index.readObject(message.raw), message.raw);
+      const attachment = parts[input.part - 1];
+      const bytes = attachment.head(attachment.size);
       const draft = { version: 1 as const,
         fields: { from: input.from, to: (input.to ?? ['friend@example.net']).map(email => ({ email })), cc: [], bcc: [], subject: 'Forwarded', body: 'See attached',
           forwardOf: input.messageId },

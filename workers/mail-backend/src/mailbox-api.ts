@@ -12,7 +12,7 @@ import { canonical, cursorPosition, fail, invalid, isId, makeCursor, need, objec
 import type { MailboxIndex } from './mailbox-index.ts';
 import type { JournalEvent } from './mail-journal.ts';
 import { parseObjectKey } from './object-key.ts';
-import { decodedAttachment, normalizeSearch, readMailMime } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, readMailMime } from './parse-mail.ts';
 
 // userId is the verified account user making the request; a send records it as its submitter.
 export type MailboxApiOptions = { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; pendingPrimary?: string;
@@ -260,8 +260,12 @@ export class MailboxApi {
   async content(messageId: string, part: number | undefined): Promise<MailContentResult> {
     const message = messageRow(this.sql, messageId, this.now);
     if (part === undefined) {
-      const parsed = await readMailMime(await this.index.readObject(message.raw_key), message.raw_key);
-      return { body: { html: parsed.html, text: parsed.text, auth: message.auth } };
+      const { parsed, html, text } = await readMailMime(await this.index.readObject(message.raw_key), message.raw_key);
+      return { body: {
+        html: parsed.html ? html.whole ?? Array.from(html.chunks()).join('') : undefined,
+        text: parsed.text ? text.whole ?? Array.from(text.chunks()).join('') : undefined,
+        auth: message.auth,
+      } };
     }
     partNumber(part, '/part');
     const row = attachmentRow(this.sql, message, part);
@@ -272,10 +276,12 @@ export class MailboxApi {
       bytes = await this.index.readObject(row.object_key);
       if (await sha256(bytes) !== key.digest) throw new Error('Attachment digest mismatch');
     } else {
-      const parsed = await readMailMime(await this.index.readObject(message.raw_key), message.raw_key);
-      const attachment = parsed.attachments[part - 1];
-      if (!attachment || (parsed.attachments.length > 512 && part >= 512) || displayOf(message)?.syntheticPart === part) return fail('not_found');
-      bytes = decodedAttachment(attachment.content);
+      const { parts } = await readMailMime(await this.index.readObject(message.raw_key), message.raw_key);
+      const attachment = parts[part - 1];
+      if (!attachment || (parts.length > MAX_INDEXED_ATTACHMENTS && part >= MAX_INDEXED_ATTACHMENTS) ||
+        displayOf(message)?.syntheticPart === part) return fail('not_found');
+      if (attachment.size !== row.size) throw new Error('Attachment size mismatch');
+      bytes = attachment.head(attachment.size);
     }
     if (bytes.byteLength !== row.size) throw new Error('Attachment size mismatch');
     return { body: { stream: new Blob([bytes]).stream(), name: row.name, mediaType: row.mime_type, sizeBytes: row.size } };

@@ -1,6 +1,6 @@
 import { ChunkedHtmlParser, type AttributeUse, type ValueReader } from './html-chunks.ts';
-import PostalMime, { addressParser, type Address, type Email } from 'postal-mime';
-import { boundedMime, MailParseRefused, MIME_OPTIONS, sourceBlocks, type PartSource, type TextResult } from './bounded-mime.ts';
+import { addressParser, type Address, type Email } from 'postal-mime';
+import { boundedMime, MailParseRefused, sourceBlocks, viewMime, type PartSource, type TextResult } from './bounded-mime.ts';
 import { sha256 } from './bytes.ts';
 import { bodyFromChunks } from './mail-text.ts';
 import { parseObjectKey } from './object-key.ts';
@@ -57,7 +57,7 @@ async function verifyRaw(raw: Uint8Array<ArrayBuffer>, rawKey: string): Promise<
 
 export async function readMailMime(raw: Uint8Array<ArrayBuffer>, rawKey: string) {
   await verifyRaw(raw, rawKey);
-  return PostalMime.parse(raw, MIME_OPTIONS);
+  return viewMime(raw);
 }
 
 function hex(digest: ArrayBuffer): string {
