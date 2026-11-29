@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { encodedSentCopySize } from '../src/send-mime.ts';
 import type { EmailCall } from './fixtures/send-consumer.ts';
 import { LONG_WS, type SendStateView } from './fixtures/mail-http.ts';
 import {
-  addAlias, ADMIN, children, deleteAlias, emailCalls, folderOf, handoff, handoffKeyOf, hour, ledgerOf, liveHolders, MEMBER, messages, minute,
+  addAlias, ADMIN, children, deleteAlias, emailCalls, folderOf, handoff, handoffKeyOf, hour, key, ledgerOf, liveHolders, MEMBER, messages, minute,
   moveAlias, OTHER, outboxDown, OUTSIDE, released, SENT_FLAG, submit, UNDO, withInternal, WS, type Fixture,
 } from './fixtures/internal-delivery.ts';
 
@@ -113,6 +115,32 @@ test('a mixed reply to a sent copy uses the parent ID delivered on each route', 
   const recipient = h.as('other');
   const [thread] = (await recipient.listThreads({ view: 'inbox' })).items;
   assert.deepEqual((await recipient.getThread(thread.id)).messages.map(message => message.id).sort(), [parentCopy.id, replyCopy.id].sort());
+}));
+
+test('an internal reply near the size limit uses only its local threading headers', () => withInternal(async (h, mail, from) => {
+  const parent = await released(h, mail, from, 'limit-parent', [OUTSIDE]);
+  const providerId = `<${'p'.repeat(970)}@example.net>`;
+  await h.consumer('scriptEmail', [{ result: 'accept', value: { messageId: providerId } }]);
+  await h.consumer('drain', WS, 'mailbox-a');
+  const localId = (await h.sentHeaders(parent))['message-id'];
+  const { from: sender, dateAt, builderVersion } = JSON.parse((await h.sends.row(parent))!.record);
+  const subject = 'Re: Internal hello', body = 'Reply', name = 'file.bin', type = 'application/octet-stream';
+  const size = 3_830_000;
+  const bytes = (to: string, parentId: string) => encodedSentCopySize({
+    from: sender, to: [{ email: to }], cc: [], bcc: [], subject, text: body, dateAt, builderVersion,
+    sendId: parent.toLowerCase(), threading: { inReplyTo: parentId, references: parentId }, attachments: [{ name, type, size }],
+  });
+  assert.ok(bytes(OTHER, localId) < LIMITS.outboundMessageBytes);
+  assert.ok(bytes(OTHER, providerId) > LIMITS.outboundMessageBytes);
+  const upload = await mail.createUpload({ name, type, bytes: new Blob([new Uint8Array(size)]) }, key('near-limit-upload'));
+  const fields = { inReplyTo: parent, subject, body, attachments: [{ kind: 'upload' as const, uploadId: upload.id }] };
+  const internal = await released(h, mail, from, 'limit-internal', [OTHER], fields);
+  assert.equal((await mail.getSend(internal)).state, 'sent');
+  assert.equal((await h.sentHeaders(internal))['in-reply-to'], localId);
+
+  const external = await released(h, mail, from, 'limit-external', [OUTSIDE], fields);
+  assert.equal((await mail.getSend(external)).recipients[0].reason, 'message_too_large');
+  assert.equal(await emailCalls(h), 1, 'the oversized reply did not reach the provider');
 }));
 
 test('sending to oneself and to an alias of oneself leaves one copy, the sent copy, and no delivery', () => withInternal(async (h, mail, from) => {

@@ -44,14 +44,28 @@ export function sendByMessage(sql: SqlStorage, messageId: string): SendRow | und
   return row && decode(row);
 }
 
-export function providerReplyHeaders(sql: SqlStorage, parentId: string, local: ThreadingHeaders): SendRecord['providerReplyHeaders'] {
+function receiptAddress(email: string): string {
+  // Compare external envelope addresses, keeping the local part and plus tag.
+  const at = email.lastIndexOf('@');
+  return email.slice(0, at) + email.slice(at).toLowerCase();
+}
+
+export function providerReplyHeaders(sql: SqlStorage, parentId: string, local: ThreadingHeaders,
+  recipients: SendRecord['recipients']): SendRecord['providerReplyHeaders'] {
   const parent = sendByMessage(sql, parentId);
   if (!parent || local.inReplyTo !== parent.record.messageId) return;
-  // An ambiguous retry may have produced two copies. Pick the latest fence
-  // with a usable ID from a successful delivery, ordered independently of
-  // when each result was recorded.
-  const receipts = sql.exec<{ id: string }>(`SELECT provider_id AS id FROM mailbox_send_marks
-    WHERE send_id = ? AND outcome = 'sent' AND provider_id IS NOT NULL ORDER BY epoch DESC, attempt DESC, idx DESC`, parent.id);
+  const wanted = new Set(recipients.map(({ email }) => receiptAddress(email)));
+  const parentMatches = parent.record.recipients.map(({ email }) => {
+    const address = receiptAddress(email);
+    return wanted.has(address) ? address : null;
+  });
+  // A retry may have delivered to a subset. Prefer the receipt that covers
+  // the most reply addresses, breaking ties by the newest dispatch fence.
+  const receipts = sql.exec<{ id: string }>(`SELECT m.provider_id AS id FROM mailbox_send_marks m
+    LEFT JOIN json_each(?) r ON r.key = m.idx
+    WHERE m.send_id = ? AND m.outcome = 'sent' AND m.provider_id IS NOT NULL
+    GROUP BY m.epoch, m.attempt, m.provider_id
+    ORDER BY count(DISTINCT r.value) DESC, m.epoch DESC, m.attempt DESC, m.provider_id`, JSON.stringify(parentMatches), parent.id);
   for (const { id } of receipts) {
     const candidate = id.startsWith('<') ? id : `<${id}>`;
     if (!/^<[^<>@]+@[^<>@]+>$/.test(candidate) || !isSafeMessageId(candidate)) continue;

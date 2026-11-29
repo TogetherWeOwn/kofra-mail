@@ -17,7 +17,7 @@ import { canonical, cursorPosition, fail, invalid, isId, makeCursor, need, pageL
 import { SENT_COPY_FLAGS } from './mailbox-api-messages.ts';
 import { mailboxState } from './mailbox-api.ts';
 import type { MailboxIndex } from './mailbox-index.ts';
-import type { SendMimeBuilder, SendMimeBuilders, SendMimeMessage, SendMimeParts } from './mailbox-send-mime.ts';
+import type { SendMimeBuilders, SendMimeMessage, SendMimeParts } from './mailbox-send-mime.ts';
 import type { SendRequest } from './send-mime.ts';
 import { senderActive, senderState } from './mailbox-send-sender.ts';
 import { LINK_SEND_MIME_VERSION, SendMimeError, SendMimeInvariantError, sendMimeBoundary, sendMimeMessageId } from './send-mime.ts';
@@ -116,11 +116,6 @@ export function mimeMessage(record: SendRecord, draft: DraftObject, external = f
     ...(replyHeaders?.inReplyTo ? { inReplyTo: replyHeaders.inReplyTo } : {}),
     ...(replyHeaders?.references ? { references: replyHeaders.references } : {}),
   };
-}
-
-function fitsMime(record: SendRecord, draft: DraftObject, builder: SendMimeBuilder): boolean {
-  return builder.encodedSize(mimeMessage(record, draft)) <= LIMITS.outboundMessageBytes &&
-    (!record.providerReplyHeaders || builder.encodedSize(mimeMessage(record, draft, true)) <= LIMITS.outboundMessageBytes);
 }
 
 // Contract section 8.3's sendDraft checks, shared with release step 2's limits.
@@ -247,7 +242,7 @@ export class SendApi {
     const linksAt = (dateAt: number): SendLink[] => fileLinks.map(({ wire, link }, i) => ({ ...minted[i], host: this.linkHost!, name: wire.name,
       size: wire.size, expiresAt: linkExpiresAt(dateAt, wire.expiry, this.testLinkSeconds ?? undefined), ...link }));
     const externalReply = draft.fields.inReplyTo && draft.replyHeaders
-      ? providerReplyHeaders(this.sql, draft.fields.inReplyTo, draft.replyHeaders) : undefined;
+      ? providerReplyHeaders(this.sql, draft.fields.inReplyTo, draft.replyHeaders, recipients) : undefined;
     const frozen = (at: number, source: Pick<DraftObjectRef, 'rawKey' | 'revision' | 'updatedAt'> & { holder: string }): SendRecord => {
       const id = ulid(at);
       const mimeId = id.toLowerCase();
@@ -261,7 +256,7 @@ export class SendApi {
       };
     };
     const tooLarge = (record: SendRecord) => {
-      try { return !fitsMime(record, draft, builder); }
+      try { return builder.encodedSize(mimeMessage(record, draft)) > LIMITS.outboundMessageBytes; }
       catch (error) {
         if (!(error instanceof SendMimeError)) throw error;
         const { code, ...extra } = error.problem;
@@ -582,7 +577,7 @@ export class SendDriver {
       if (!(draft = await this.draftOf(start, record))) failure = 'delivery_error';
       else {
         let withinLimits: boolean;
-        try { withinLimits = this.withinLimits(record, draft); }
+        try { withinLimits = this.withinLimits(record, draft, kinds); }
         catch (error) { return this.mimeRefusal(start, kinds, error); }
         if (!withinLimits) failure = 'message_too_large';
         // A forwarded part that no longer decodes to the bytes attached is unusable, like a lost source.
@@ -904,10 +899,15 @@ export class SendDriver {
     return record.recipients.map((_, idx) => internal.has(idx) ? 'internal' : 'external');
   }
 
-  private withinLimits(record: SendRecord, draft: DraftObject): boolean {
+  private withinLimits(record: SendRecord, draft: DraftObject, kinds: readonly SendRecipientKind[]): boolean {
     const builder = this.ports.mime.get(record.builderVersion);
-    return record.recipients.length <= LIMITS.recipientsPerMessage && files(draft).length <= LIMITS.attachmentsPerMessage &&
-      !!builder && fitsMime(record, draft, builder);
+    if (!builder || record.recipients.length > LIMITS.recipientsPerMessage || files(draft).length > LIMITS.attachmentsPerMessage ||
+        builder.encodedSize(mimeMessage(record, draft)) > LIMITS.outboundMessageBytes) return false;
+    if (!record.providerReplyHeaders) return true;
+    // The provider headers only affect the external request. Release knows
+    // which addresses will use it and checks their size before any dispatch.
+    const recipients = record.recipients.filter((_, idx) => kinds[idx] === 'external');
+    return !recipients.length || builder.encodedSize(mimeMessage({ ...record, recipients }, draft, true)) <= LIMITS.outboundMessageBytes;
   }
 
   private sourceLost(record: SendRecord): Promise<boolean> {
