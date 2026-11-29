@@ -12,7 +12,7 @@ const workspace = 'workspace';
 const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 'missing', 'size', 'legacy', 'collected',
   'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
-  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put'];
+  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry'];
 const queue = 'recovery-delivery';
 let mf: Miniflare;
 let db: D1Database;
@@ -843,6 +843,29 @@ function alertKeys(kind: 'failed' | 'stuck', id: string) {
 }
 
 const drainAlerts = async () => assert.equal((await request('/scheduled')).status, 204);
+
+test('a real mailbox RPC reset expires a retried inbound delivery and preserves it for re-drive', limits, async () => {
+  const id = await ingest('reset-expiry', 'Recoverable after reset expiry');
+  await box('reset-expiry').resetOnNextDelivery();
+  assert.equal((await consume(id)).disposition, 'ack');
+  const pending = await delivery(id);
+  assert.deepEqual([pending.state, pending.attempts], ['pending', 0]);
+  await db.prepare('UPDATE deliveries SET created_at = ?, next_attempt_at = 0 WHERE id = ?')
+    .bind(Date.now() - 5 * 24 * 60 * 60 * 1000, id).run();
+
+  await box('reset-expiry').resetOnNextDelivery();
+  assert.equal((await consume(id)).disposition, 'ack');
+  const failed = await delivery(id);
+  assert.deepEqual([failed.state, failed.attempts, failed.raw_key], ['failed', 0, pending.raw_key]);
+  assert.deepEqual(await obligation('failed', id), { sent_at: null });
+  await drainAlerts();
+  await drainAlerts();
+  assert.deepEqual(alertKeys('failed', id), [id]);
+  assert.equal(await redrive(id), true);
+  assert.equal((await consume(id)).disposition, 'ack');
+  assert.equal((await delivery(id)).state, 'done');
+  assert.deepEqual(await box('reset-expiry').search('recoverable'), [id]);
+});
 
 async function assertLaterAlertGenerations(kind: 'failed' | 'stuck', id: string,
   trigger: () => Promise<void>, redriveAgain: () => Promise<unknown>) {

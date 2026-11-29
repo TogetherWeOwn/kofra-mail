@@ -1,9 +1,11 @@
 import { isDeliveryId, type DeliverySource, type Outbox } from './outbox.ts';
 
+const INBOUND_RETRY_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
+
 export type MailboxOutcome = 'indexed' | 'deferred' | 'rejected';
 
 export type DeliveryPorts = {
-  outbox: Pick<Outbox, 'get' | 'claim' | 'complete' | 'defer' | 'reject'>;
+  outbox: Pick<Outbox, 'get' | 'claim' | 'complete' | 'defer' | 'expire' | 'reject'>;
   index(workspaceId: string, mailboxId: string, deliveryId: string): Promise<MailboxOutcome>;
   // An internal child's holder is tombstoned, never deleted (section 2.4, release step 6).
   release(workspaceId: string, rawKey: string, deliveryId: string, source: DeliverySource): Promise<void>;
@@ -30,9 +32,17 @@ export async function deliver(body: unknown, ports: DeliveryPorts, queueMessageI
   try {
     // Single-recipient deliveries only (group delivery is not enabled).
     outcome = await ports.index(row.workspaceId, row.mailboxIds[0], row.id);
-  } catch {
-    // Transient: mailbox, storage or network unavailable, or the reply was lost.
-    outcome = 'deferred';
+  } catch (error) {
+    const now = ports.now();
+    // Workerd marks an RPC interrupted by a Durable Object reset. Other RPC
+    // failures (including overload or a lost reply) keep retrying with backoff.
+    if (row.source === 'inbound' && row.retries > 0 && now - row.createdAt >= INBOUND_RETRY_WINDOW_MS &&
+        error instanceof Error && 'durableObjectReset' in error && error.durableObjectReset === true) {
+      await ports.outbox.expire(row.id, row.lease, queueMessageId, now);
+    } else {
+      await ports.outbox.defer(row.id, row.lease, queueMessageId, now);
+    }
+    return;
   }
   if (outcome === 'deferred') {
     await ports.outbox.defer(row.id, row.lease, queueMessageId, ports.now());

@@ -29,8 +29,8 @@ export type Delivery = Omit<NewDelivery, 'mailboxId'> & {
 
 type Row = Omit<Delivery, 'mailboxIds'> & { encodedMailboxIds: string };
 // Only processing failures of the stored message (parse, digest, size cap) spend
-// one of these. Mailbox not ready, timeouts, lost replies and storage, D1 or queue
-// errors retry with capped backoff and never fail a delivery.
+// one of these. Deferred deliveries retry with capped backoff. Inbound mailbox
+// resets can exhaust the time window without spending processing attempts.
 export const MAX_ATTEMPTS = 8;
 export const RECONCILE_PAGE = 12;
 export const PRUNE_PAGE = 100;
@@ -154,14 +154,25 @@ export class Outbox {
   }
 
   // The stored message cannot be processed; the eighth such failure is terminal.
-  // The transition to failed and its alert obligation commit in one D1 batch, so a
-  // re-drive that follows at once can never lose that generation's alert.
   async reject(id: string, lease: number, owner: string, now: number): Promise<void> {
+    await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET
+      claimed = 1, claim_owner = NULL, attempts = min(attempts + 1, ?5),
+      state = CASE WHEN attempts + 1 >= ?5 THEN 'failed' ELSE 'pending' END,
+      next_attempt_at = ?1 + ${BACKOFF('attempts')}
+      WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner, MAX_ATTEMPTS));
+  }
+
+  async expire(id: string, lease: number, owner: string, now: number): Promise<void> {
+    await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET state = 'failed', claim_owner = NULL
+      WHERE id = ?1 AND state = 'pending' AND lease = ?2 AND claimed = 1 AND claim_owner = ?3
+        AND claim_epoch IS ${EPOCH}`).bind(id, lease, owner));
+  }
+
+  // Commit the transition and its alert together so a re-drive that follows at
+  // once can never lose that generation's alert.
+  private async recordFailure(id: string, now: number, update: D1PreparedStatement): Promise<void> {
     await this.db.batch([
-      this.db.prepare(`UPDATE deliveries SET claimed = 1, claim_owner = NULL, attempts = min(attempts + 1, ?5),
-        state = CASE WHEN attempts + 1 >= ?5 THEN 'failed' ELSE 'pending' END,
-        next_attempt_at = ?1 + ${BACKOFF('attempts')}
-        WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner, MAX_ATTEMPTS),
+      update,
       this.db.prepare(`INSERT OR IGNORE INTO mail_alerts (key, source, created_at)
         SELECT ${FAILED_ALERT_KEY}, 'mail:delivery_failed', ?1 FROM deliveries
         WHERE id = ?2 AND state = 'failed' AND alerted_at IS NULL`).bind(now, id),
