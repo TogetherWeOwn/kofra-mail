@@ -12,13 +12,15 @@
   import Paperclip from '@lucide/svelte/icons/paperclip';
   import Trash2 from '@lucide/svelte/icons/trash';
   import X from '@lucide/svelte/icons/x';
-  import { onMount } from 'svelte';
-  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService } from '@kofra/mail-contract';
+  import { onMount, type Snippet } from 'svelte';
+  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@kofra/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { initial, restoredEdits, identities, api, m3, fileLinks = false, limits = LIMITS, onClose, onStatus }: {
-    initial: ComposeDraft; restoredEdits?: DraftEdits; identities: Identity[]; api: MailService; m3: boolean; fileLinks?: boolean; limits?: Limits;
+  let { initial, restoredEdits, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
+    initial: ComposeDraft; restoredEdits?: DraftEdits; identities: Identity[]; api: MailService; m3: boolean;
+    draftUploads: boolean; fileLinks?: boolean; limits?: Limits;
     onClose: () => void; onStatus: (message: string) => void;
+    onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
   } = $props();
   const addressText = (items: AddressInput[]) => items.map(({ email }) => email).join(', ');
   function start(value: ComposeDraft) {
@@ -52,6 +54,15 @@
   let conflict = $state(false);
   let modal: HTMLDialogElement;
   const create = mailAction();
+  const submission = mailAction();
+  let savedInput: string | undefined;
+  let sendUnconfirmed = $state(false);
+  const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
+  const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
+  const linkCount = $derived(form.attachments.filter(file => file.kind === 'file_link').length);
+  const outboundBody = $derived([form.body, ...form.attachments.flatMap(file => file.kind === 'link' ? [`${file.name}: ${file.url}`] : [])].join('\r\n'));
+  const budget = $derived(attachmentBudget(limits, outboundBody, linkCount));
+  const budgetWarning = $derived((m3 || draftUploads || fileLinks) && (inlineBytes > budget || (budget === 0 && Boolean(form.body))));
   let customExpiry = $state<Record<string, boolean>>({});
   function expiryChoice(file: Extract<DraftAttachment, { kind: 'file_link' }>) {
     return customExpiry[file.linkUploadId] || (typeof file.expiry === 'number' && ![7, 30, 90].includes(file.expiry)) ? 'custom' : String(file.expiry);
@@ -64,23 +75,23 @@
     const picker = event.currentTarget as HTMLInputElement;
     const selected = [...(picker.files ?? [])];
     picker.value = '';
-    if (pending || !fileLinks || !selected.length) return;
+    if (pending || (!draftUploads && !fileLinks) || !selected.length) return;
     pending = true; error = '';
     try {
       for (const file of selected) {
-        const inline = form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message');
-        const inlineBytes = inline.reduce((n, file) => n + file.size, 0);
-        const linkCount = form.attachments.filter(file => file.kind === 'file_link').length;
-        const text = [form.body, ...form.attachments.flatMap(file => file.kind === 'link' ? [`${file.name}: ${file.url}`] : [])].join('\r\n');
-        const remaining = attachmentBudget(limits, text, linkCount) - inlineBytes;
-        if (inline.length < limits.attachmentsPerMessage && file.size <= remaining) {
+        const canUpload = draftUploads && inline.length < limits.attachmentsPerMessage &&
+          file.size <= limits.uploadBytes && inlineBytes + file.size <= limits.outboundMessageBytes;
+        if (canUpload && (!fileLinks || file.size <= budget - inlineBytes)) {
           const upload = await api.createUpload({ name: file.name, type: file.type || 'application/octet-stream', bytes: file }, { idempotencyKey: crypto.randomUUID() });
           form.attachments.push({ kind: 'upload', uploadId: upload.id, name: upload.name, type: upload.type, size: upload.size });
         } else {
+          if (!fileLinks) throw new Error(inline.length >= limits.attachmentsPerMessage
+            ? `You can attach up to ${limits.attachmentsPerMessage} files.`
+            : 'This file is too large to upload as an attachment.');
           if (linkCount >= limits.fileLinksPerMessage) throw new Error('Too many download links on this draft.');
           // The first link adds an HTML copy of the body. Never convert files
           // already attached inline; give the sender room to adjust the draft.
-          if (inlineBytes > attachmentBudget(limits, text, linkCount + 1)) {
+          if (inlineBytes > attachmentBudget(limits, outboundBody, linkCount + 1)) {
             throw new Error('This draft is too large with a download link. Shorten the message or remove an inline attachment and try again.');
           }
           const upload = await api.createLinkUpload({ name: file.name, size: file.size }, { idempotencyKey: crypto.randomUUID() });
@@ -130,18 +141,63 @@
     if (conflict) error = 'This draft changed elsewhere. Copy any edits you want to keep before reloading the saved draft.';
     else if (isMailApiError(cause) && (cause.status === 401 || cause.status === 403)) {
       error = 'Your draft is still open. Try again when your mail session is ready.';
-    } else if (!m3 && form.attachments.length && isMailApiError(cause, 'not_implemented')) error = 'Draft attachments are not available yet. Remove the attachments to save this draft.';
+    } else if (isMailApiError(cause, 'message_too_large')) error = 'This message is too large to send. Shorten it or remove an attachment and try again.';
+    else if (!draftUploads && form.attachments.length && isMailApiError(cause, 'not_implemented')) error = 'Draft attachments are not available yet. Remove the attachments to save this draft.';
     else error = cause instanceof Error ? cause.message : 'This action did not complete.';
   }
   function finish() { modal.close(); onClose(); }
+  async function persist(reuseSaved = false) {
+    const body = input();
+    const fingerprint = JSON.stringify(body);
+    if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
+    const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
+      : await api.createDraft(body, create.options(body));
+    form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
+    savedInput = fingerprint;
+    sendUnconfirmed = false;
+    return saved;
+  }
   async function save() {
     if (pending || conflict) return;
+    if (sendUnconfirmed && savedInput === JSON.stringify(input())) {
+      onStatus('Send status could not be confirmed. Check Sent or Drafts.');
+      finish();
+      return;
+    }
     pending = true; error = '';
     try {
-      const body = input();
-      if ('id' in form) await api.replaceDraft(form.id, body, { ifMatch: form.revision });
-      else await api.createDraft(body, create.options(body));
+      await persist();
       onStatus('Draft saved.'); finish();
+    } catch (cause) { failure(cause); }
+    finally { pending = false; }
+  }
+  async function send(event: MouseEvent) {
+    if (pending || conflict || !m3) return;
+    const body = input();
+    if (!body.to.length && !body.cc.length && !body.bcc.length) {
+      error = 'Add at least one recipient.';
+      return;
+    }
+    if (!identities.some(identity => identity.email === body.from && identity.sendAs === 'active')) {
+      error = 'Choose a From address that can send mail.';
+      return;
+    }
+    pending = true; error = '';
+    try {
+      const { id, revision } = await persist(true);
+      try {
+        const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
+        onSent(sent, body.subject, event.detail === 0);
+        finish();
+      } catch (cause) {
+        // The draft may already be consumed. Retry sendDraft with the same
+        // revision and key before attempting to write the draft again.
+        if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
+          (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
+        else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
+        failure(cause);
+        if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
+      }
     } catch (cause) { failure(cause); }
     finally { pending = false; }
   }
@@ -150,6 +206,8 @@
     pending = true;
     try {
       form = start(await api.getDraft(form.id));
+      savedInput = undefined;
+      sendUnconfirmed = false;
       ccVisible = !!form.ccText || !!form.bccText;
       error = ''; conflict = false;
     } catch (cause) { error = cause instanceof Error ? cause.message : 'Could not reload the draft.'; }
@@ -208,10 +266,16 @@
     {/if}
     {#if error}<p class="notice warning form-error" role="alert">{error}</p>{/if}
     {#if conflict}<button class="pill" type="button" disabled={pending} onclick={reload}>Reload saved draft</button>{/if}
-    <p id="send-availability" class="compose-availability muted">{m3 ? 'Sending is not supported in this version of Mail.' : 'Sending not available yet'}</p>
+    {#if budgetWarning}
+      <p id="attachment-budget" class="notice warning">This message may be too large to send. Shorten it or remove an attachment.</p>
+    {/if}
+    {#if !m3}<p id="send-availability" class="compose-availability muted">Sending not available yet</p>{/if}
+    {@render sendNotices()}
     <footer class="compose-actions">
-      <button class="pill primary" type="button" disabled aria-describedby="send-availability">Send</button>
-      <label class="file-picker icon" title="Upload attachments"><Paperclip size={20} /><input type="file" multiple aria-label="Upload attachments" disabled={pending || !fileLinks} onchange={addFiles} /></label>
+      <button class="pill primary" type="button" disabled={!m3 || pending || conflict}
+        aria-describedby={!m3 ? 'send-availability' : budgetWarning ? 'attachment-budget' : undefined}
+        onclick={send}>{sendUnconfirmed ? 'Retry send' : 'Send'}</button>
+      <label class="file-picker icon" title="Upload attachments"><Paperclip size={20} /><input type="file" multiple aria-label="Upload attachments" disabled={pending || (!draftUploads && !fileLinks)} onchange={addFiles} /></label>
       <button class="icon" type="button" aria-label="Attach from Drive" disabled><HardDrive size={20} /></button>
       <span class="toolbar-spacer"></span><button class="pill" type="button" disabled={pending || conflict} onclick={save}>Save draft</button>
       <button class="icon" type="button" aria-label="Discard draft" disabled={pending || conflict} onclick={discard}><Trash2 size={19} /></button>

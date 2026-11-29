@@ -11,14 +11,16 @@ function isOrigins(value: unknown): value is Origins {
     && typeof value.appOrigin === 'string' && typeof value.contentOrigin === 'string';
 }
 
-export const test = playwright.extend<{ origins: Origins; contentOriginEnabled: boolean; realContent: boolean; inlineCids: boolean; fileLinks: boolean }>({
+export const test = playwright.extend<{ origins: Origins; contentOriginEnabled: boolean; realContent: boolean; inlineCids: boolean; fileLinks: boolean; sending: boolean; draftUploads: boolean }>({
   contentOriginEnabled: [true, { option: true }],
   realContent: [false, { option: true }],
   inlineCids: [false, { option: true }],
   fileLinks: [false, { option: true }],
-  origins: async ({ contentOriginEnabled, realContent, inlineCids, fileLinks }, use) => {
+  sending: [false, { option: true }],
+  draftUploads: [false, { option: true }],
+  origins: async ({ contentOriginEnabled, realContent, inlineCids, fileLinks, sending, draftUploads }, use) => {
     const flags = [...(contentOriginEnabled ? [] : ['--plain']), ...(realContent ? ['--real-content'] : []), ...(inlineCids ? ['--inline-cids'] : []),
-      ...(fileLinks ? ['--file-links'] : [])];
+      ...(fileLinks ? ['--file-links'] : []), ...(sending ? ['--sending'] : []), ...(draftUploads ? ['--draft-uploads'] : [])];
     const child = fork(fileURLToPath(new URL('./mail-app.mjs', import.meta.url)), flags, {
       cwd: fileURLToPath(new URL('../../', import.meta.url)),
     });
