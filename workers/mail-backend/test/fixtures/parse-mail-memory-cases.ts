@@ -85,24 +85,40 @@ const besideParts = (size: number, first: string) => {
 const textBesideHtml = (size: number) => besideParts(size, `Content-Type: text/plain\r\n\r\n${'A line of plain text beside an HTML part.\r\n'.repeat(Math.floor(5 * MiB / 42))}\r\n` +
   '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
   '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--');
+const utf16le = (text: string) => { const bytes = new Uint8Array(text.length * 2); for (let i = 0; i < text.length; i++) { bytes[2 * i] = text.charCodeAt(i) & 0xff; bytes[2 * i + 1] = text.charCodeAt(i) >> 8; } return bytes; };
 // What a part of `line` repeated costs per decoded byte when decoded whole
-// (bounded-mime.ts's rule), and its decoded and raw bytes per line.
-function lineCost(line: string, html: boolean): { perByte: number; decoded: number; raw: number } {
-  const decoded = new TextEncoder().encode(line.replaceAll('\r\n', '\n'));
-  let extra = 0;
-  for (let i = 0; i < decoded.length; i++) {
-    const c = decoded[i];
-    if (html && c === 0x72 && decoded[i - 1] === 0x68 && decoded[i - 2] === 0x3c) extra += TEXT_COSTS.hr;
-  }
-  return { perByte: WHOLE_TEXT_COST + extra / decoded.length, decoded: decoded.length, raw: new TextEncoder().encode(line).byteLength };
+// (bounded-mime.ts's rule: per '<hr' match, the least common of '<', 'h' and
+// 'r'), and its decoded and raw bytes per line.
+function lineCost(line: string, html: boolean, utf16 = false): { perByte: number; decoded: number; raw: number } {
+  const text = line.replaceAll('\r\n', '\n');
+  const decoded = utf16 ? text.length * 2 : new TextEncoder().encode(text).byteLength;
+  const count = (c: string) => [...text].filter(x => x === c).length;
+  const extra = html ? TEXT_COSTS.hr * Math.min(count('<'), count('h'), count('r')) : 0;
+  return { perByte: WHOLE_TEXT_COST + extra / decoded, decoded, raw: utf16 ? line.length * 2 : new TextEncoder().encode(line).byteLength };
 }
-// `line` is ASCII, or holds one non-ASCII character (the string is then two
-// bytes per character). The HTML is at the largest size decoded whole beside a
-// `size` message.
+// `line` is ASCII, or holds a character such as '€' that makes the string two
+// bytes per character ('é' does not: V8 keeps Latin-1 text one byte). The HTML
+// is at the largest size decoded whole beside a `size` message.
 const htmlBesidePlain = (size: number, line = '<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n') => {
   const { perByte, decoded } = lineCost(line, true);
   return besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
     `--v\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${line.repeat(Math.floor(((45 * MiB - size) / perByte - 64 * 1024) / decoded))}`);
+};
+// The review's cases: a base64 HTML part of `line` repeated, then `tail`, in
+// UTF-8 or UTF-16LE, beside a plain part, at the largest size decoded whole.
+const base64HtmlBesidePlain = (size: number, line: string, tail = '', utf16 = false) => {
+  const { perByte, decoded } = lineCost(line, true, utf16);
+  const html = line.repeat(Math.floor(((45 * MiB - size) / perByte - 64 * 1024) / decoded)) + tail;
+  const bytes = utf16 ? utf16le(html) : new TextEncoder().encode(html);
+  return besideParts(size, 'Content-Type: text/plain\r\n\r\nA plain part.\r\n' +
+    `--v\r\nContent-Type: text/html; charset=${utf16 ? 'utf-16le' : 'utf-8'}\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Lines(bytes, 76)}`);
+};
+// The review's plain parts: `count` base64 UTF-8 parts of about 64 KiB, each `unit` repeated then '€', after a small HTML part.
+const plainParts = (count: number, unit: string) => {
+  const part = new TextEncoder().encode(`${unit.repeat(Math.floor((64 * 1024 - 3) / unit.length))}€`);
+  return `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+    `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\nContent-Type: text/html\r\n\r\n<p>A small HTML part.</p>\r\n` +
+    Array.from({ length: count }, () => `--v\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n${base64Lines(part, 76)}\r\n`).join('') + '--v--\r\n';
 };
 // The review's escape-heavy text: 4 MiB of characters textToHtml escapes to six
 // characters each, beside an alternative part, in a message of about 4 MiB.
@@ -158,23 +174,23 @@ export const CASES: Record<string, (size?: number) => string> = {
   'inline-forward': (size = MAX_RAW_BYTES) => inlineForward(size),
   'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
   'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
-  'html-beside-plain-non-ascii': (size = MAX_RAW_BYTES) => htmlBesidePlain(size, '<p class="x">A paragraph of <b>HTML</b> beside a plain part, café.</p>\r\n'),
+  'html-beside-plain-non-ascii': (size = MAX_RAW_BYTES) => htmlBesidePlain(size, '<p class="x">A paragraph of <b>HTML</b> beside a plain part, cost €.</p>\r\n'),
   // Tag-dense HTML beside a plain part, at the largest size decoded whole for
   // htmlToText: each <hr> becomes 15 characters, each <> a space.
   ...Object.fromEntries([['hr', '<hr>'.repeat(15)], ['lt', '<>'.repeat(31)]].flatMap(([name, line]) => [
     [`html-${name}-dense`, (size = MAX_RAW_BYTES) => htmlBesidePlain(size, `${line}\r\n`)],
-    [`html-${name}-dense-non-ascii`, (size = MAX_RAW_BYTES) => htmlBesidePlain(size, `${line}é\r\n`)],
+    [`html-${name}-dense-non-ascii`, (size = MAX_RAW_BYTES) => htmlBesidePlain(size, `${line}€\r\n`)],
     [`html-${name}-dense-3mib`, () => htmlBesidePlain(3 * MiB, `${line}\r\n`)],
-    [`html-${name}-dense-non-ascii-3mib`, () => htmlBesidePlain(3 * MiB, `${line}é\r\n`)],
+    [`html-${name}-dense-non-ascii-3mib`, () => htmlBesidePlain(3 * MiB, `${line}€\r\n`)],
   ])),
   'escape-heavy-text': () => escapeHeavyText(),
   // Plain text that textToHtml expands (escapes to 6 characters, newlines to
-  // '<br />'), at the largest size decoded whole; `é` makes the string two bytes per character.
+  // '<br />'), at the largest size decoded whole; '€' makes the string two bytes per character.
   ...Object.fromEntries([['escape-heavy', ESCAPES, ''], ['newline-dense', 'a\r\n', ''], ['blank-lines', '\r\n', 'x']].flatMap(([name, line, end]) => {
     const { perByte, decoded, raw } = lineCost(line, false);
     // The raw message is about raw / decoded of the text, plus 1 KiB of headers.
     const text = Math.floor((45 * MiB - 128 * 1024) / (perByte + raw / decoded) * raw / decoded);
-    return [[`${name}-text-whole`, () => escapeHeavyText(text, line, end, end)], [`${name}-text-whole-two-byte`, () => escapeHeavyText(text, line, `é${end}`, end)]];
+    return [[`${name}-text-whole`, () => escapeHeavyText(text, line, end, end)], [`${name}-text-whole-two-byte`, () => escapeHeavyText(text, line, `€${end}`, end)]];
   })),
   // An HTML-only body that is one 20 MiB comment, then text and a remote image.
   'html-comment': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
@@ -197,11 +213,12 @@ export const CASES: Record<string, (size?: number) => string> = {
   // Inline forwards three deep, each level a plain part beside the next, the
   // innermost an HTML part at the largest size decoded whole for htmlToText.
   'nested-forwards': () => {
-    // Decoded, a 60-byte line (one character two bytes in UTF-8, so the string
-    // is two bytes per character) is 59 bytes; the raw message is about 60/59 of the HTML.
-    const html = Math.floor(45 * MiB / (WHOLE_TEXT_COST + 60 / 59)) - 16 * 1024;
+    // '€' makes the string two bytes per character; the raw message is about raw / decoded of the HTML.
+    const line = '<p class="x">A forwarded paragraph of <b>HTML</b>, €.</p>\r\n';
+    const { perByte, decoded, raw } = lineCost(line, true);
+    const html = Math.floor(45 * MiB / (perByte + raw / decoded)) - 16 * 1024;
     let message = `Subject: level 3\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=l3\r\n\r\n--l3\r\nContent-Type: text/plain\r\n\r\nLevel 3.\r\n` +
-      `--l3\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${'<p class="x">A forwarded paragraph of <b>HTML</b>, é.</p>\r\n'.repeat(Math.floor(html / 59))}\r\n--l3--\r\n`;
+      `--l3\r\nContent-Type: text/html; charset=utf-8\r\n\r\n${line.repeat(Math.floor(html / decoded))}\r\n--l3--\r\n`;
     for (const level of [2, 1]) {
       message = `Subject: level ${level}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=l${level}\r\n\r\n--l${level}\r\n` +
         `Content-Type: text/plain\r\n\r\nLevel ${level}.\r\n--l${level}\r\nContent-Type: message/rfc822\r\n\r\n${message}\r\n--l${level}--\r\n`;
@@ -209,6 +226,17 @@ export const CASES: Record<string, (size?: number) => string> = {
     return `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
       `Content-Type: multipart/mixed; boundary=top\r\n\r\n--top\r\nContent-Type: text/plain\r\n\r\nTop.\r\n--top\r\nContent-Type: message/rfc822\r\n\r\n${message}\r\n--top--\r\n`;
   },
+  // Review round 5: the '<hr' charge (two-byte strings, '<<b>hr>', UTF-16LE), at 25 and 6 MiB, and many small plain parts.
+  ...Object.fromEntries([['', 25 * MiB], ['-6mib', 6 * MiB]].flatMap(([suffix, size]) => [
+    [`html-b64-hr${suffix}`, () => base64HtmlBesidePlain(size as number, `${'<hr>'.repeat(15)}\r\n`, '€')],
+    [`html-b64-bold-hr${suffix}`, () => base64HtmlBesidePlain(size as number, `${'<<b>hr>'.repeat(9)}\r\n`)],
+    [`html-b64-bold-hr-two-byte${suffix}`, () => base64HtmlBesidePlain(size as number, `${'<<b>hr>'.repeat(9)}\r\n`, '€')],
+    [`html-utf16-hr${suffix}`, () => base64HtmlBesidePlain(size as number, `${'<hr>'.repeat(15)}\r\n`, '', true)],
+    [`html-utf16-hr-two-byte${suffix}`, () => base64HtmlBesidePlain(size as number, `${'<hr>'.repeat(15)}\r\n`, '€', true)],
+    [`html-b64-paragraph-two-byte${suffix}`, () => base64HtmlBesidePlain(size as number, '<p class="x">A paragraph of <b>HTML</b> beside a plain part.</p>\r\n', '€')],
+  ])),
+  'plain-parts-newlines': () => plainParts(36, 'a\n'),
+  'plain-parts-escapes': () => plainParts(36, '<'),
   // Per-element state: attributes, tag names and the open-element stack.
   'html-short-attributes': () => `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
     `Content-Type: text/html\r\n\r\n<p>before</p><img${Array.from({ length: 3_900_000 }, (_, i) => ` a${i.toString(36)}`).join('')} src="https://example.test/i.png"><p>after</p>\r\n`,

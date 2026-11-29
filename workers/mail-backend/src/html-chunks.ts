@@ -100,6 +100,7 @@ export class ChunkedHtmlParser extends Parser {
   // Elements of `tracked` names dropped below STACK_DEPTH, by name.
   private readonly tracked: ReadonlySet<string>;
   private readonly dropped = new Map<string, number>();
+  private droppedAny = false;
   // `textChars`: what a reader of text reads of a text at most, as characters
   // after its leading whitespace (trimStart's); a reader without ontext reads none.
   // `tracked`: the element names whose close events the reader uses.
@@ -202,19 +203,25 @@ export class ChunkedHtmlParser extends Parser {
     const dropped = stack.pop()!;
     if (FOREIGN.has(dropped) && foreignContext.length > 1) foreignContext.splice(foreignContext.length - 2, 1);
     if (this.tracked.has(dropped)) this.dropped.set(dropped, (this.dropped.get(dropped) ?? 0) + 1);
+    this.droppedAny = true;
   }
 
-  // Parser.onclosetag, with a tracked element dropped below the stack closed by
-  // its end tag: it encloses every element left, which close first, as they would.
+  // Parser.onclosetag, except that once an element has been dropped below the
+  // stack, an end tag of no element left on it may be a dropped one's: it
+  // closes every element left, then every dropped tracked element. (This can
+  // only show index text the stock parser hides, never hide text it shows.)
   onclosetag(start: number, endIndex: number): void {
     const self = this as unknown as Internals & ParserInternals;
     const name = self.readTagName(start, endIndex);
     self.endIndex = endIndex;
-    const count = this.dropped.get(name) ?? 0;
-    if (!self.isVoidElement(name) && count && !self.stack.includes(name)) {
+    if (this.droppedAny && !self.isVoidElement(name) && !self.stack.includes(name)) {
       while (self.stack.length) self.popElement(true);
-      this.dropped.set(name, count - 1);
-      self.cbs.onclosetag?.(name, false);
+      const own = this.dropped.get(name) ?? 0;
+      this.dropped.delete(name);
+      for (const [element, count] of this.dropped) for (let i = 0; i < count; i++) self.cbs.onclosetag?.(element, true);
+      for (let i = 0; i < own; i++) self.cbs.onclosetag?.(name, i < own - 1);
+      this.dropped.clear();
+      this.droppedAny = false;
       self.startIndex = endIndex + 1;
       return;
     }

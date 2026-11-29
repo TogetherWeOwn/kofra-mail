@@ -176,6 +176,9 @@ test('a tracked element dropped below STACK_DEPTH still closes on its end tag, a
     `<p>before</p><template>${'<b>'.repeat(STACK_DEPTH - 1)}x</template><p>Visible paragraph after the template.</p>`,
     `<template>${'<span>'.repeat(STACK_DEPTH - 1)}x</p>${'</span>'.repeat(STACK_DEPTH - 1)}</template>after`,
     `<div>${'<noscript><b>'.repeat(STACK_DEPTH)}hidden${'</b></noscript>'.repeat(STACK_DEPTH)}</div>shown`,
+    // Review round 5: a dropped element inside the closed one, and the close of an untracked dropped element.
+    `<p>before</p><template><noscript>${'<b>'.repeat(STACK_DEPTH)}x</template><p>Visible after.</p>`,
+    `<p>before</p><b><template>${'<i>'.repeat(STACK_DEPTH - 1)}x</b><p>Visible after.</p>`,
   ]) {
     const expected = stockBody(html);
     assert.equal(bodyForIndex(undefined, html), expected);

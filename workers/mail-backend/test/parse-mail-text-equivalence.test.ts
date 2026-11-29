@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import PostalMime, { type Email } from 'postal-mime';
-import { boundedMime, INDEX_OPTIONS, indexOptions, MailParseRefused, safeCut, sourceBytes, viewMime, type PartSource } from '../src/bounded-mime.ts';
+import { boundedMime, HEADER_LIMITS, INDEX_OPTIONS, indexOptions, MailParseRefused, safeCut, sourceBytes, viewMime, type PartSource } from '../src/bounded-mime.ts';
+import { viewTextPool } from '../../mail-content/src/object-reader.ts';
 import { MAX_RAW_BYTES, sha256 } from '../src/bytes.ts';
 import { parseMail } from '../src/parse-mail.ts';
 import { corpusMessage, rng, type Rng } from './fixtures/mail-corpus.ts';
@@ -418,6 +419,72 @@ test('a nested parse keeps no copy of its text or HTML', async () => {
   const { stock } = await stockParse(raw);
   assert.equal(join(bounded.text.chunks()), stock!.text);
   assert.equal(join(bounded.html.chunks()), stock!.html);
+});
+
+const cpu = async (run: () => Promise<unknown>) => {
+  const started = process.cpuUsage();
+  const error = await failure(run);
+  const { user, system } = process.cpuUsage(started);
+  return { ms: (user + system) / 1000, error };
+};
+
+test('a calendar part is never decoded whole: its trailing newlines are rewritten in linear time', async () => {
+  // The review's case: a text/calendar attachment of CRLF lines, then 'x' (1 MB took 76.4 s in PostalMime).
+  const calendar = (lines: number) => bytesOf(head + mixed('cal', ['Content-Type: text/plain\r\n\r\nInvite.',
+    `Content-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\n${'\r\n'.repeat(lines)}x\r\n${'\r\n'.repeat(lines)}`]));
+  await assertDefault(calendar(2000), 'small calendar');
+  const large = calendar(Math.floor(1_000_000 / 4));
+  const run = await cpu(() => boundedMime(large));
+  assert.equal(run.error, null);
+  assert.ok(run.ms < 5000, `${run.ms} ms of CPU for a 1 MB calendar`);
+});
+
+test('headers past the measured bounds are refused in bounded time, and ordinary headers parse as PostalMime parses them', async () => {
+  const message = (headers: string) => bytesOf(`${headers}MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nbody\r\n`);
+  const folds = (bytes: number) => `Subject: x${'\r\n y'.repeat(Math.floor(bytes / 4))}\r\n`;
+  const addresses = (bytes: number, unit: string) => `To: ${unit.repeat(Math.floor(bytes / unit.length))}x@y\r\n`;
+  // The review's shapes: 0.5 and 1 MiB of folds (6.2 s and 28.7 s in PostalMime), 0.5 and 1 MiB of 'b@c,' (15.2 s and 68.7 s), 1.9 MiB of '"a" <b@c>, ' (31.6 s).
+  for (const [name, raw] of [['0.5 MiB of folds', message(folds(512 * 1024))], ['1 MiB of folds', message(folds(1024 * 1024))],
+    ['0.5 MiB of b@c,', message(addresses(512 * 1024, 'b@c,'))], ['1 MiB of b@c,', message(addresses(1024 * 1024, 'b@c,'))],
+    ['1.9 MiB of "a" <b@c>,', message(addresses(1.9 * 1024 * 1024, '"a" <b@c>, '))]] as const) {
+    const run = await cpu(async () => parseMail(raw, await keyOf(raw), true));
+    assert.ok(run.error instanceof MailParseRefused && run.error.reason === 'headers', `${name}: ${String(run.error)}`);
+    assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
+  }
+  // At the bounds: accepted, as PostalMime parses them, in bounded time.
+  const { lines, bytes, addressHeader, addresses: total } = HEADER_LIMITS;
+  const atBounds = [
+    ['folded lines and bytes', message(`Subject: x${`\r\n ${'y'.repeat(Math.floor((bytes - 64 * 1024) / lines) - 3)}`.repeat(lines - 16)}\r\n`)],
+    ['two address headers', message(addresses(addressHeader - 1024, 'b@c,').replace('To:', 'To:') + addresses(total - addressHeader - 1024, 'b@c,').replace('To:', 'Cc:'))],
+  ] as const;
+  for (const [name, raw] of atBounds) {
+    const run = await cpu(() => boundedMime(raw));
+    assert.equal(run.error, null, name);
+    assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
+    await assertDefault(raw, name);
+  }
+  // One line or address byte over: refused.
+  const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(addresses(addressHeader + 16, 'b@c,')),
+    message(`Subject: ${'x'.repeat(bytes + 16)}\r\n`)];
+  for (const raw of over) assert.equal(((await failure(() => boundedMime(raw))) as MailParseRefused | null)?.reason, 'headers');
+  // A real message with 200 recipients, a long Received chain and DKIM signatures passes.
+  const recipients = Array.from({ length: 200 }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
+  const real = bytesOf(`${Array.from({ length: 30 }, (_, i) => `Received: from mx${i}.example.test (mx${i}.example.test [192.0.2.${i}])\r\n\tby mx${i + 1}.example.test with ESMTPS id ${i}abc\r\n\tfor <a@example.test>; Thu, 01 Jan 2026 00:00:${String(i).padStart(2, '0')} +0000\r\n`).join('')}` +
+    `DKIM-Signature: v=1; a=rsa-sha256; d=example.test; s=s1;\r\n\tb=${'A'.repeat(76)}\r\n\t${'B'.repeat(76)}\r\n${head}` +
+    `To: ${recipients.slice(0, 100).join(',\r\n ')}\r\nCc: ${recipients.slice(100).join(',\r\n ')}\r\n` + mixed('m', ['Content-Type: text/plain\r\n\r\nHello.']));
+  await assertDefault(real, '200 recipients');
+  // The 100 To recipients, after the To header of `head`.
+  assert.equal((await boundedMime(real)).parsed.to?.length, 101);
+});
+
+test('the viewer pool covers a sub-MiB <hr>-dense message the index accepts', async () => {
+  // The review's 450 KiB message: refused by a (WHOLE_TEXT_COST + 6) x raw viewer pool, accepted by the index.
+  const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${`${'<hr>'.repeat(15)}\r\n`.repeat(Math.floor(450 * 1024 / 62))}`]));
+  assert.ok(raw.byteLength > 440 * 1024 && raw.byteLength < 460 * 1024);
+  await boundedMime(raw);
+  await viewMime(raw, { textPool: viewTextPool(raw.byteLength) });
+  const old = await failure(() => viewMime(raw, { textPool: (INDEX_OPTIONS.wholeTextCost + 6) * raw.byteLength }));
+  assert.ok(old instanceof MailParseRefused && old.reason === 'html_to_text');
 });
 
 // PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
