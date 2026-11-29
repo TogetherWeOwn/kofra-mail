@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import PostalMime from 'postal-mime';
 import { sha256 } from '../src/bytes.ts';
-import { boundedMime, decodedAttachment, parseMail, partDigest, partStream, type PartSource } from '../src/parse-mail.ts';
+import { boundedMime, decodedAttachment, MailParseRefused, parseMail, partDigest, partStream, type PartSource } from '../src/parse-mail.ts';
 import { installDigestStream } from './fixtures/digest-stream.ts';
 import { corpusMessage } from './fixtures/mail-corpus.ts';
 import { parseMail as referenceParseMail } from './fixtures/parse-mail-reference.ts';
@@ -237,7 +237,7 @@ test('the bounded parse matches the unbounded parse on 200 seeded messages', asy
   assert.ok(tally.measured >= 200 && tally.externalMeasured >= 5, JSON.stringify(tally));
 });
 
-test('a parse that breaks the contiguous-part assumption falls back to the unbounded parse', async () => {
+test('a parse that breaks the contiguous-part assumption refuses the message', async () => {
   const raw = EDGE_CASES['nested multipart with an inline image']();
   const proto = PostalMime.prototype as unknown as { processLine(line: Uint8Array, isFinal: boolean): Promise<void>; currentNode: { state: string; feed(line: Uint8Array): void } };
   const original = proto.processLine;
@@ -247,17 +247,13 @@ test('a parse that breaks the contiguous-part assumption falls back to the unbou
     await original.call(this, line, isFinal);
     if (!skewed && this.currentNode.state === 'body' && line.byteLength === 76) { skewed = true; this.currentNode.feed(line); }
   };
-  const logged: unknown[] = [];
-  const log = console.error;
-  console.error = (...args: unknown[]) => { logged.push(...args); };
-  let bounded: Awaited<ReturnType<typeof boundedMime>>;
-  try { bounded = await boundedMime(raw); }
-  finally { proto.processLine = original; console.error = log; }
+  try {
+    await assert.rejects(() => boundedMime(raw),
+      (error: unknown) => error instanceof MailParseRefused && error.reason === 'structure');
+  } finally {
+    proto.processLine = original;
+  }
   assert.ok(skewed);
-  assert.deepEqual(logged, [{ code: 'mail_parse_fallback' }]);
-  const stock = await PostalMime.parse(raw, OPTIONS);
-  assert.deepEqual(bounded.contents, stock.attachments.map(a => decodedAttachment(a.content)));
-  assert.ok(bounded.contents.every(content => content instanceof Uint8Array));
 });
 
 test('a stored part whose bytes no longer match the registered digest errors before the stream ends', async () => {
