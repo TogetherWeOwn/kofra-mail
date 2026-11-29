@@ -80,6 +80,26 @@ export async function versionDeleteUnsupported(response: Response): Promise<bool
   return /^\s*(?:<\?xml[^>]*\?>\s*)?<Error>\s*<Code>NotImplemented<\/Code>[\s\S]*<\/Error>\s*$/.test(xml ?? '');
 }
 
+/** Deletes the exact version, or verifies an unversioned provider's fallback. */
+export async function deleteS3Object(request: (method: 'DELETE' | 'HEAD', versionId?: string) => Promise<Response>,
+  versionId?: string): Promise<Response> {
+  const versionDelete = await request('DELETE', versionId);
+  if (versionId === undefined || !await versionDeleteUnsupported(versionDelete)) return versionDelete;
+
+  // R2 reports a version ID on write and omits it on HEAD. A versioned
+  // provider can report a hidden object as a 404 with a delete marker.
+  const head = async (statuses: number[]) => {
+    const response = await request('HEAD');
+    discard(response);
+    return statuses.includes(response.status) && !response.headers.has('x-amz-version-id') && !response.headers.has('x-amz-delete-marker');
+  };
+  if (!await head([200, 404])) return versionDelete;
+  const fallback = await request('DELETE');
+  if (!fallback.ok && fallback.status !== 404) return fallback;
+  discard(fallback);
+  return await head([404]) ? fallback : versionDelete;
+}
+
 /** Discards a body without reading it. */
 export function discard(response: Response): void {
   void response.body?.cancel().catch(() => {});

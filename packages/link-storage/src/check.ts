@@ -12,7 +12,7 @@
 
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
-import { boundedText, bucketUrl, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
+import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
 import { xmlText } from './xml-text.ts';
 
 export const LINK_CHECK_REASONS = ['endpoint', 'redirect', 'public_bucket', 'read_key_writable', 'auth', 'bucket', 'multipart', 'network'] as const;
@@ -87,13 +87,8 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   };
   const removal = (key: string, versionId: string | undefined) =>
     objectAt(key, versionId === undefined ? '' : new URLSearchParams({ versionId }).toString());
-  const deleteProbe = async (key: string, versionId: string | undefined) => {
-    const response = await call(credentials.write, 'DELETE', removal(key, versionId));
-    // R2 returns version IDs even though it only supports ordinary deletes.
-    return versionId !== undefined && await versionDeleteUnsupported(response)
-      ? call(credentials.write, 'DELETE', objectAt(key))
-      : response;
-  };
+  const deleteProbe = (key: string, versionId: string | undefined) =>
+    deleteS3Object((method, version) => call(credentials.write, method, removal(key, version)), versionId);
 
   try {
     // A read-only key must not be the write key.

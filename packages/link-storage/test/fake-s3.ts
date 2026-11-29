@@ -134,7 +134,15 @@ export function fakeS3(options: FakeS3Options) {
       case 'PutObject': return record(new Response(null, { status: 200, headers: { etag: '"put"', ...write(where.key, body) } }));
       case 'GetObject': {
         const value = objects.get(where.key);
-        if (!value) return record(error('NoSuchKey', 404));
+        if (!value) {
+          const missing = error('NoSuchKey', 404);
+          const marker = markers.findLast(m => m.key === where.key);
+          if (marker) {
+            missing.headers.set('x-amz-delete-marker', 'true');
+            missing.headers.set('x-amz-version-id', marker.versionId);
+          }
+          return record(missing);
+        }
         const extra = options.objectHeaders ?? {};
         // One byte range, as S3 serves it: 206 with Content-Range, or 416 past the end.
         const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');

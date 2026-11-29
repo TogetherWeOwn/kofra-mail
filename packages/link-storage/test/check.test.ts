@@ -96,23 +96,59 @@ test('a different 501 error does not permit an unversioned delete', async () => 
   assert.equal(s3.calls.filter(({ op, signedBy }) => op === 'DeleteObject' && signedBy === WRITE.accessKeyId).length, 0);
 });
 
-test('a completed upload with a version on HEAD never falls back to an ordinary DELETE', async () => {
+test('a location with versions on HEAD never falls back to an ordinary probe DELETE', async () => {
   const s3 = provider({ versioning: true });
-  const key = 'riaklo/versioned-object';
+  const result = await checkLinkLocation(fields, credentials, zones, { fetch: request => {
+    if (request.method === 'DELETE' && new URL(request.url).searchParams.has('versionId') &&
+        request.headers.get('authorization')?.includes(`Credential=${WRITE.accessKeyId}/`)) {
+      return Promise.resolve(new Response('<Error><Code>NotImplemented</Code></Error>', { status: 501 }));
+    }
+    return s3.fetch(request);
+  } });
+  assert.deepEqual(result, { ok: false, reason: 'multipart' });
+  assert.equal(s3.markers.length, 0);
+  assert.equal(s3.calls.filter(({ op, signedBy }) => op === 'DeleteObject' && signedBy === WRITE.accessKeyId).length, 0);
+});
+
+test('retirement refuses a versioned object including one hidden by a delete marker', async t => {
+  for (const hidden of [false, true]) {
+    await t.test(hidden ? 'hidden by a marker' : 'visible', async () => {
+      const s3 = provider({ versioning: true });
+      const key = 'riaklo/versioned-object';
+      const url = objectUrl(fields, key);
+      const put = await s3Request(s3.fetch, fields, credentials.write, url,
+        { method: 'PUT', body: Uint8Array.of(1), timeoutMs: 1000 });
+      assert.equal(put.status, 200);
+      const version = put.headers.get('x-amz-version-id');
+      assert.ok(version);
+      if (hidden) {
+        assert.equal((await s3Request(s3.fetch, fields, credentials.write, url, { method: 'DELETE', timeoutMs: 1000 })).status, 204);
+      }
+      const multipart = new LinkMultipart(fields, credentials.write, key, request =>
+        request.method === 'DELETE' && new URL(request.url).searchParams.has('versionId')
+          ? Promise.resolve(new Response('<Error><Code>NotImplemented</Code></Error>', { status: 501 }))
+          : s3.fetch(request));
+      await assert.rejects(multipart.delete(version), /Unexpected link storage response/);
+      assert.equal(s3.versions.length, 1);
+      assert.equal(s3.markers.length, hidden ? 1 : 0);
+      assert.equal(s3.calls.filter(({ op }) => op === 'DeleteObject').length, hidden ? 1 : 0);
+    });
+  }
+});
+
+test('version fallback requires HEAD to confirm the ordinary DELETE removed the object', async () => {
+  const s3 = provider({ versionIdsOnly: true });
+  const key = 'riaklo/undeleted-object';
   const put = await s3Request(s3.fetch, fields, credentials.write, objectUrl(fields, key),
     { method: 'PUT', body: Uint8Array.of(1), timeoutMs: 1000 });
-  assert.equal(put.status, 200);
   const version = put.headers.get('x-amz-version-id');
   assert.ok(version);
   const multipart = new LinkMultipart(fields, credentials.write, key, request =>
-    request.method === 'DELETE' && new URL(request.url).searchParams.has('versionId')
-      ? Promise.resolve(new Response('<Error><Code>NotImplemented</Code></Error>', { status: 501 }))
+    request.method === 'DELETE' && !new URL(request.url).search
+      ? Promise.resolve(new Response(null, { status: 204 }))
       : s3.fetch(request));
   await assert.rejects(multipart.delete(version), /Unexpected link storage response/);
   assert.equal(s3.objects.size, 1);
-  assert.equal(s3.versions.length, 1);
-  assert.equal(s3.markers.length, 0);
-  assert.equal(s3.calls.filter(({ op }) => op === 'DeleteObject').length, 0);
 });
 
 test('a multipart save probe recognizes the XML-encoded apostrophe in its own key', async () => {

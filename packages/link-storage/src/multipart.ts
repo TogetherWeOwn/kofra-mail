@@ -1,6 +1,6 @@
 import type { S3Credentials } from './credentials.ts';
 import type { LinkLocationFields } from './location.ts';
-import { boundedText, bucketUrl, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
+import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
 import { xmlText as tag } from './xml-text.ts';
 
 export const LINK_PART_TIMEOUT_MS = 4 * 60_000;
@@ -127,15 +127,7 @@ export class LinkMultipart {
   }
 
   async delete(version: string | null): Promise<void> {
-    let response = await this.call('DELETE', version ? { versionId: version } : undefined);
-    if (version && await versionDeleteUnsupported(response)) {
-      // R2 returns a version ID on Complete, but HEAD reports an unversioned
-      // object. Never turn a version DELETE into a delete marker on S3.
-      const current = await this.head();
-      if (!current) return;
-      if (current.version !== null) return badReply();
-      response = await this.call('DELETE');
-    }
+    const response = await deleteS3Object((method, versionId) => this.call(method, versionId ? { versionId } : undefined), version ?? undefined);
     discard(response);
     if (!response.ok && response.status !== 404) return badReply();
   }
