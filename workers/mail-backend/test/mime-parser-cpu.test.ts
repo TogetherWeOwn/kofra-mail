@@ -8,8 +8,8 @@ const encode = (mime: string) => new Uint8Array(new TextEncoder().encode(mime));
 const decode = (bytes: Uint8Array) => new TextDecoder().decode(bytes);
 const keyOf = async (raw: Uint8Array<ArrayBuffer>) => `raw/${await sha256(raw)}/01KBN8ZJ7G0000000000000000`;
 const read = async (raw: Uint8Array<ArrayBuffer>) => readMailMime(raw, await keyOf(raw));
-const multipart = (count: number) => 'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
-  '--b\r\n\r\n'.repeat(count) + '--b--\r\n';
+const multipart = (count: number, final = '--b--\r\n') => 'Content-Type: multipart/mixed; boundary=b\r\n\r\n' +
+  '--b\r\n\r\n'.repeat(count) + final;
 const fromChunks = (result: { chunks(): Iterable<string> }) => Array.from(result.chunks()).join('');
 
 test('mailbox reads keep CPU and latency bounded as MIME inputs grow', async t => {
@@ -91,5 +91,13 @@ test('mailbox reads enforce structure and unfolded address limits', async () => 
   const atLimit = MAX_MIME_PARTS - 1; // The root counts as a node.
   await read(encode(multipart(atLimit)));
   await assert.rejects(() => read(encode(multipart(atLimit + 1))), (error: unknown) =>
+    error instanceof MailParseRefused && error.reason === 'structure');
+});
+
+test('empty inline forwards at EOF count their nested root against the MIME node limit', async () => {
+  const closingPart = '--b\r\nContent-Type: message/rfc822\r\n\r\n';
+  // Count the outer root, the part's wrapper, and the forward's own root.
+  await read(encode(multipart(MAX_MIME_PARTS - 3, closingPart)));
+  await assert.rejects(() => read(encode(multipart(MAX_MIME_PARTS - 2, closingPart))), (error: unknown) =>
     error instanceof MailParseRefused && error.reason === 'structure');
 });

@@ -5,7 +5,7 @@ import { sha256 } from './bytes.ts';
 import { attachmentRow, displayOf, messageRow, partNumber } from './mailbox-api-messages.ts';
 import { fail, invalid, isId, iso, need, object, requireId, text, utf8 } from './mailbox-api-input.ts';
 import type { ApiDraftRef, MailboxIndex } from './mailbox-index.ts';
-import { MAX_INDEXED_ATTACHMENTS, parseMail, readMailMime } from './parse-mail.ts';
+import { MailParseRefused, MAX_INDEXED_ATTACHMENTS, parseMail, readMailMime } from './parse-mail.ts';
 import { unusableSource, uploadReferenced, uploadRow } from './mailbox-upload.ts';
 import { ObjectInvalidError } from './object-errors.ts';
 import { draftLinkExpiry, isLinkFileName, isStoredFileLink, type StoredFileLink } from './file-links.ts';
@@ -144,7 +144,12 @@ export async function eachForwardedPart<T extends { key: string; part: number }>
   for (const item of wanted) sources.set(item.key, [...sources.get(item.key) ?? [], item]);
   for (const [key, items] of sources) {
     const copies = await (async () => {
-      const { parts } = await readMailMime(await read(key), key);
+      const source = await read(key);
+      const { parts } = await readMailMime(source, key).catch(error => {
+        // A stored message refused by this parser cannot supply a forwarded part.
+        if (error instanceof MailParseRefused) return { parts: [] };
+        throw error;
+      });
       return items.map(({ part }) => {
         // As the content endpoint does: past the indexed limit, the last indexed part
         // is the synthetic "(N more attachments)" row, never a real file.

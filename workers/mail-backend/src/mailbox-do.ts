@@ -9,6 +9,7 @@ import { idemExpiry, uploadExpiry } from './mailbox-expiry.ts';
 import { IDEM_EXPIRY, IN_PROGRESS_TTL_MS, UPLOAD_EXPIRY, UPLOAD_TTL_MS, readUpload, uploadMediaType, uploadName, wireUpload, type UploadBody } from './mailbox-upload.ts';
 import { contentRecord, type MailboxContentRecord } from './mailbox-api-messages.ts';
 import { ObjectMissingError } from './object-errors.ts';
+import { MailParseRefused } from './bounded-mime.ts';
 import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, type SendEventCode } from './send-alert-events.ts';
@@ -1000,7 +1001,7 @@ export class Mailbox extends DurableObject<Env> {
       });
     } catch (error) {
       if (error instanceof ApiFault) return { error: error.problem };
-      if (error instanceof ObjectMissingError) return { error: { code: 'not_found' } };
+      if (error instanceof ObjectMissingError || error instanceof MailParseRefused) return { error: { code: 'not_found' } };
       return { error: { code: 'unavailable', retryAfterSeconds: 1 } };
     }
   }

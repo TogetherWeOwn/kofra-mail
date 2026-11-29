@@ -958,6 +958,28 @@ test('a forwarded part that no longer decodes to its frozen digest fails the sen
   assert.equal(await h.sends.emailCalls(), 0);
 }));
 
+test('a parser refusal on a legacy forwarded source fails the send before building MIME', () => withSend(async (h, mail, from) => {
+  const { pending } = await forwardDraft(h, mail, from);
+  const { attachmentKeys: [sourceKey] } = JSON.parse((await h.sends.row(pending.id))!.record) as { attachmentKeys: string[] };
+  const stored = h.objects.get(objectPath(sourceKey))!;
+  // Preserve the attachment and use a digest-valid source with a long legacy address field.
+  const legacy = Uint8Array.from(new TextEncoder().encode(
+    `Reply-To: Contact${`\r\n ${'word '.repeat(20).trimEnd()}`.repeat(12)}\r\n${new TextDecoder().decode(stored)}`,
+  ));
+  const legacyKey = `raw/${sha256(legacy.buffer)}/${sourceKey.split('/').at(-1)}`;
+  h.objects.set(objectPath(legacyKey), legacy.buffer);
+  await rewriteFrozenDraft(h, pending.id, draft => { (draft.attachments as { key: string }[])[0].key = legacyKey; });
+  const builds = (await h.sends.builds()).length;
+  await h.advance(UNDO);
+  const failed = await mail.getSend(pending.id);
+  assert.equal(failed.state, 'failed');
+  assert.deepEqual(failed.recipients.map(({ state, reason }) => ({ state, reason })), [{ state: 'failed', reason: 'delivery_error' }]);
+  assert.equal((await h.sends.builds()).length, builds);
+  assert.deepEqual(await h.sends.queue(), []);
+  await h.advance(minute);
+  assert.ok((await h.alerts()).includes('mail:holder_source_lost'));
+}));
+
 test('an invariant breach followed by recovery leaves no breach row and no active alert', () => withSend(async (h, mail, from) => {
   const { send: pending } = await send(mail, from, 'one');
   await h.sends.dropBuilder(true);

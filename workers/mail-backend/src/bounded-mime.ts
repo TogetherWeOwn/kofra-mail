@@ -45,6 +45,7 @@ type PostalInternals = {
   root: PostalNode; currentNode: PostalNode; readPos: number; buf: ArrayBuffer; av: Uint8Array; options: PostalMimeOptions; rfc822NestingDepth: number;
   started: boolean; textMap?: Map<unknown, { plain?: TextEntry[]; html?: TextEntry[] }>; textContent?: Record<string, unknown>;
   processLine(line: Uint8Array, isFinal: boolean): Promise<void>; readLine(): { bytes: Uint8Array; done: boolean };
+  finalize(): Promise<void>;
   processNodeTree(): Promise<void>; parse(buf: unknown): Promise<Email>;
 };
 const stock = PostalMime.prototype as unknown as PostalInternals;
@@ -710,7 +711,6 @@ function tokenFor(context: Context, node: TextNode): string {
 // large text parts replaced by tokens. A nested instance parses an inline
 // message/rfc822 part from its lines in the outer message.
 class BoundedParser extends PostalMime {
-  private last: PostalNode | null = null;
   readonly context: Context;
   readonly raw: Uint8Array<ArrayBuffer>;
   private range: { start: number; end: number } | null = null;
@@ -744,23 +744,17 @@ class BoundedParser extends PostalMime {
   async processLine(line: Uint8Array, isFinal: boolean): Promise<void> {
     const self = this as unknown as PostalInternals;
     const before = self.currentNode;
-    await stock.processLine.call(this, line, isFinal);
+    await stock.processLine.call(this, line, false);
     const node = self.currentNode;
-    // A boundary creates a fresh child, or returns to a parent already set up.
+    // Prepare a fresh child before finalizing it, even if its opening boundary
+    // was the last line. A closing boundary can return to an existing parent.
     if (node !== before && !preparedNodes.has(node)) this.prepareNode(node);
-    // A part's decoder is created when its header block ends, before its first body line.
-    if (node === this.last || node.state !== 'body') return;
-    this.last = node;
-    const decoder = node.contentDecoder;
-    if (!decoder || !Array.isArray(decoder.chunks) || decoder.chunks.length) return;
-    node.contentDecoder = (node.contentType.multipart ? new DiscardingDecoder()
-      : new MeasuringDecoder(this, node, decoder, kindOf(node))) as unknown as PostalDecoder;
+    if (isFinal) await stock.finalize.call(this);
   }
 
   private prepareNode(node: PostalNode): void {
     if (++this.context.mimeParts > MAX_MIME_PARTS) throw new MailParseRefused('structure');
     preparedNodes.add(node);
-    if (node.state !== 'header') return;
     const { feed, processHeaders } = node;
     const fields: string[] = [];
     let field: HeaderField | undefined;
@@ -794,6 +788,13 @@ class BoundedParser extends PostalMime {
       fields.length = 0;
       node.feed = feed;
       node.processHeaders = processHeaders;
+      // The decoder must be ready even if the part ends at this line. An
+      // empty message/rfc822 still starts a nested parser and counts as a node.
+      const decoder = node.contentDecoder;
+      if (decoder) {
+        node.contentDecoder = (node.contentType.multipart ? new DiscardingDecoder()
+          : new MeasuringDecoder(this, node, decoder, kindOf(node))) as unknown as PostalDecoder;
+      }
     };
     let finalizedChildren = 0;
     node.finalizeChildNodes = async () => {
