@@ -455,7 +455,7 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   const { lines, bytes, addressHeader, addresses: total } = HEADER_LIMITS;
   const atBounds = [
     ['folded lines and bytes', message(`Subject: x${`\r\n ${'y'.repeat(Math.floor((bytes - 64 * 1024) / lines) - 3)}`.repeat(lines - 16)}\r\n`)],
-    ['two address headers', message(addresses(addressHeader - 1024, 'b@c,').replace('To:', 'To:') + addresses(total - addressHeader - 1024, 'b@c,').replace('To:', 'Cc:'))],
+    ['two address headers', message(addresses(addressHeader - 1024, 'b@c,') + addresses(total - addressHeader - 1024, 'b@c,').replace('To:', 'Cc:'))],
   ] as const;
   for (const [name, raw] of atBounds) {
     const run = await cpu(() => boundedMime(raw));
