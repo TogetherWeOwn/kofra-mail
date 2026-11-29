@@ -5,7 +5,8 @@ import { deliver, type AlertEvent, type MailboxOutcome } from '../src/deliver.ts
 import type { HandoffStuckAlert } from '../src/internal-handoff.ts';
 import type { LinkReportedAlert, ViewRefusedAlert } from '../src/mail-alerts.ts';
 import { MailAlerts } from '../src/mail-alerts.ts';
-import { dailySendAlertKey } from '../src/send-alert-events.ts';
+import { dailySendAlertKey, SEND_ALERT_DAY_MS, SUPPRESSION_DIGEST } from '../src/send-alert-events.ts';
+import { mailAlert } from '../src/alerts.ts';
 import { LEASE_MS, Outbox, RECONCILE_PAGE } from '../src/outbox.ts';
 import { reconcile, RETENTION_MS } from '../src/reconcile.ts';
 import { handleScheduled, type Env } from '../src/worker.ts';
@@ -342,6 +343,40 @@ test('a second cron cannot take a daily send alert during the first reservation'
   assert.equal(await outbox.reserveSend(key, now), false);
   assert.equal(await outbox.reserveSend(key, now + 59_999), false);
   assert.equal(await outbox.reserveSend(key, now + 60_000), true);
+});
+
+test('the UTC suppression digest reports a count once, with a stable count and key on retries', async () => {
+  const mailAlerts = new MailAlerts(db);
+  const first = `mailbox-a:${id(1)}:0`;
+  await Promise.all([mailAlerts.recordSuppression('test', first), mailAlerts.recordSuppression('test', first)]);
+  await mailAlerts.recordSuppression('test', `mailbox-b:${id(1)}:0`);
+  await mailAlerts.recordSuppression('other', first);
+  const now = Date.now();
+  const today = dailySendAlertKey('test', SUPPRESSION_DIGEST, now);
+  const yesterday = dailySendAlertKey('test', SUPPRESSION_DIGEST, now - SEND_ALERT_DAY_MS);
+  const dayStart = Math.floor(now / SEND_ALERT_DAY_MS) * SEND_ALERT_DAY_MS;
+  assert.equal(await mailAlerts.reserveSend(today, now + SEND_ALERT_DAY_MS, dayStart + SEND_ALERT_DAY_MS), false);
+
+  // Move the test day's facts and marker back one day to close the bucket without waiting for midnight.
+  await db.batch([
+    db.prepare('UPDATE mail_alerts SET source = ?, sent_at = sent_at - ? WHERE source = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
+    db.prepare('UPDATE mail_alerts SET key = ?, created_at = created_at - ? WHERE key = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
+  ]);
+  await mailAlerts.recordSuppression('test', first);
+  const alerts: Record<string, unknown>[] = [];
+  const sendAlert = mailAlert({ fetch: async (_url: RequestInfo | URL, init?: RequestInit) => {
+    alerts.push(JSON.parse(String(init?.body)));
+    // The first acknowledgement is lost after the receiver sees the digest.
+    return new Response(null, { status: alerts.length === 1 ? 503 : 204 });
+  } });
+  await reconcile({ ...ports(now), mailAlerts, sendAlert });
+  await reconcile({ ...ports(now + 60_000), mailAlerts, sendAlert });
+  await reconcile({ ...ports(now + 120_000), mailAlerts, sendAlert });
+  assert.equal(alerts.length, 2);
+  assert.deepEqual(alerts[0], alerts[1]);
+  assert.deepEqual(alerts[0], { source: 'mail:send_suppressed', title: 'Outbound mail recipients suppressed',
+    environment: 'test', time: dayStart - SEND_ALERT_DAY_MS, count: 2, key: alerts[0].key });
+  assert.match(String(alerts[0].key), /^[a-f0-9]{64}$/);
 });
 
 test('a malformed daily send alert cannot pin the bounded outbox page', async () => {

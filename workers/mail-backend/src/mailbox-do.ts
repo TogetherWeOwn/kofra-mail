@@ -12,7 +12,7 @@ import { ObjectMissingError } from './object-errors.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
-import { isSendEventCode, sendAlertEnvironment, stageSendEvent, type SendEventCode } from './send-alert-events.ts';
+import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
 import { kofra } from './kofra.ts';
 import { MailboxIndex, PermanentMailError, storedLifecycle } from './mailbox-index.ts';
 import {
@@ -338,8 +338,11 @@ export class Mailbox extends DurableObject<Env> {
     await new MailAlerts(this.env.DIRECTORY).recordSend(sendAlertEnvironment(this.env.MAIL_ENVIRONMENT), code, now);
   }
 
-  private async flushSendEvent(day: number, code: SendEventCode, occurredAt: number): Promise<void> {
-    await this.enqueueSendEvent(code, occurredAt);
+  private async flushSendEvent(day: number, code: string, occurredAt: number): Promise<void> {
+    const suppression = suppressionOccurrence(code);
+    if (suppression !== undefined) {
+      await new MailAlerts(this.env.DIRECTORY).recordSuppression(sendAlertEnvironment(this.env.MAIL_ENVIRONMENT), `${this.ctx.id}:${suppression}`);
+    } else if (isSendEventCode(code)) await this.enqueueSendEvent(code, occurredAt);
     this.ctx.storage.sql.exec('DELETE FROM mailbox_send_event_outbox WHERE day = ? AND code = ?', day, code);
   }
 
@@ -1539,7 +1542,7 @@ export class Mailbox extends DurableObject<Env> {
       next = Math.min(next, sentAt + ALERT_COOLDOWN_MS);
     }
     const pendingPage = 12;
-    const pending = sql.exec<{ day: number; code: SendEventCode; occurred_at: number }>(`SELECT day, code, occurred_at
+    const pending = sql.exec<{ day: number; code: string; occurred_at: number }>(`SELECT day, code, occurred_at
       FROM mailbox_send_event_outbox ORDER BY day, code LIMIT ?`, pendingPage).toArray();
     if (pending.length === pendingPage) next = Math.min(next, now + SETTINGS_FLUSH_MS);
     for (const { day, code, occurred_at } of pending) {

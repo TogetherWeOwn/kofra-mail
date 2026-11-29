@@ -5,8 +5,9 @@
 // producer and the clock. The `mail-send` Worker (M3-5c) wires the ports and
 // turns the outcome into an acknowledgement or a retry. Nothing here logs
 // message content, subjects or addresses.
+import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type {
-  AbandonAnswer, AuthorizeAnswer, ClaimAnswer, DelayAnswer, MarkAnswer, ProviderResult, ReportAnswer, RequestAnswer,
+  AbandonAnswer, AuthorizeAnswer, ClaimAnswer, ClaimedRecipient, DelayAnswer, MarkAnswer, ProviderResult, ReportAnswer, RequestAnswer,
 } from './mailbox-send-dispatch.ts';
 import type { QuotaAnswer, QuotaPort, SendFence } from './mailbox-send-quota.ts';
 import { validErrorCode, validProviderId, validSendId } from './mailbox-send-store.ts';
@@ -95,14 +96,37 @@ export type SettledSend = { ok: true; value: unknown } | { ok: false; error: unk
 // The provider's daily limit is not a recorded result: it goes to delaySend.
 export type SendClass = ProviderResult | { kind: 'provider_daily' };
 
+// The fake binding uses the REST field. The Workers binding documents only messageId.
+function droppedRecipientIndexes(dropped: unknown, recipients: readonly ClaimedRecipient[]): number[] {
+  if (!Array.isArray(dropped) || dropped.length > LIMITS.recipientsPerMessage) return [];
+  const addresses = new Set(recipients.map(({ email }) => email));
+  const folded = new Map<string, string | null>();
+  for (const address of addresses) {
+    const key = address.toLowerCase();
+    folded.set(key, folded.has(key) ? null : address);
+  }
+  const matched = new Set<string>();
+  for (const address of dropped) {
+    if (typeof address !== 'string' || address.length > LIMITS.addressBytes || !/^[\x21-\x7e]+$/.test(address)) continue;
+    // Prefer exact matches when a call includes separately addressed case variants.
+    const recipient = addresses.has(address) ? address : folded.get(address.toLowerCase());
+    if (recipient) matched.add(recipient);
+  }
+  return recipients.filter(({ email }) => matched.has(email)).map(({ idx }) => idx);
+}
+
 // Classifies the settled send() promise, and only that (section 2.4, step 6).
 // A fulfilled promise is accepted, with a null id if it carries no usable one.
 // A rejection is classified by its `code`; a rejection without a usable code,
 // or with a code not in the table, is ambiguous and raises the unknown-code alert.
-export function classifySend(settled: SettledSend): SendClass {
+export function classifySend(settled: SettledSend, recipients: readonly ClaimedRecipient[] = []): SendClass {
   if (settled.ok) {
-    const id = settled.value !== null && typeof settled.value === 'object' ? (settled.value as { messageId?: unknown }).messageId : undefined;
-    return { kind: 'accepted', messageId: typeof id === 'string' && validProviderId(id) ? id : null };
+    const response = settled.value !== null && typeof settled.value === 'object'
+      ? settled.value as { messageId?: unknown; suppressed_recipients?: unknown } : {};
+    const id = response.messageId;
+    const suppressed = droppedRecipientIndexes(response.suppressed_recipients, recipients);
+    return { kind: 'accepted', messageId: typeof id === 'string' && validProviderId(id) ? id : null,
+      ...(suppressed.length > 0 && { suppressed }) };
   }
   const { error } = settled;
   const raw = error !== null && typeof error === 'object' ? (error as { code?: unknown }).code : undefined;
@@ -237,7 +261,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   try { call = email.send(built.request); }
   catch (error) { call = Promise.reject(error); }
   const settled = await call.then((value): SettledSend => ({ ok: true, value }), (error: unknown): SettledSend => ({ ok: false, error }));
-  const classified = classifySend(settled);
+  const classified = classifySend(settled, claim.recipients);
 
   // Step 6. After the authorization only the missed deadline abandons: the
   // daily limit waits in delaySend, every other class is recorded.

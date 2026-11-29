@@ -103,6 +103,46 @@ test('a released send goes out once through the drive row\'s dispatch message an
   assert.equal((await mail.getSend(id)).state, 'sent');
 }));
 
+test('a fake binding drop survives stored-result replay and contributes one digest fact per recipient', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'suppressed', {
+    cc: [{ email: 'cc@example.net', name: 'Named recipient' }], bcc: [{ email: 'bcc@example.net' }],
+  });
+  await script(h, { result: 'accept', value: { messageId: 'accepted', suppressed_recipients: ['bcc@example.net', 'cc@example.net'] } });
+  await h.consumer('failNext', 'recordResult');
+  assert.equal(step(await consume(h, id)), 'stored');
+  assert.deepEqual(await h.directoryRows('SELECT suppressed FROM send_results WHERE send_id = ?', id), [{ suppressed: 6 }]);
+  await h.advance(LEASE + SKEW + minute);
+  const shown = await mail.getSend(id);
+  assert.equal(shown.state, 'partial');
+  assert.deepEqual(shown.recipients.map(({ state }) => state), ['sent', 'suppressed', 'suppressed']);
+  const [{ fence }] = await calls(h);
+  await h.sendRpc('recordResult', id, fence, { kind: 'accepted', messageId: 'accepted', suppressed: [1, 2] });
+  await h.advance(minute);
+  const facts = await h.directoryRows("SELECT key FROM mail_alerts WHERE key LIKE 'send-suppression:%' ORDER BY key");
+  assert.equal(facts.length, 2);
+  assert.match(String(facts[0].key), new RegExp(`^send-suppression:test:[a-f0-9]{64}:${id}:1$`));
+  assert.match(String(facts[1].key), new RegExp(`^send-suppression:test:[a-f0-9]{64}:${id}:2$`));
+  assert.equal((await calls(h)).length, 1);
+}));
+
+test('a late drop does not count a recipient already confirmed sent by another fence', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'late-drop');
+  await script(h, { result: 'accept', value: { messageId: 'older', suppressed_recipients: ['friend@example.net'] } });
+  await pauseAt(h, 'before:recordResult');
+  const late = consume(h, id);
+  await pausedAt(h, 'before:recordResult');
+  try {
+    await h.advance(LEASE + SKEW + minute);
+    assert.equal(step(await consume(h, id)), 'recorded');
+  } finally {
+    await resumeAt(h, 'before:recordResult');
+    assert.equal(step(await late), 'recorded');
+  }
+  await h.advance(minute);
+  assert.equal((await mail.getSend(id)).state, 'sent');
+  assert.deepEqual(await h.directoryRows("SELECT key FROM mail_alerts WHERE key LIKE 'send-suppression:%'"), []);
+}));
+
 const MIXED = { to: [{ email: 'friend@example.net' }, { email: 'other@example.com' }] };
 const THREE = { to: [{ email: 'friend@example.net' }, { email: 'second@example.net' }], cc: [{ email: 'third@example.net' }] };
 const scope = (sendId: string) => ({ workspaceId: WS, mailboxId: MB, sendId });
