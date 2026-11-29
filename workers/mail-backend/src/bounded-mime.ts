@@ -99,19 +99,25 @@ function encodedAddressWork(entry: string): number {
   // a plain phrase followed by a literal angle address, it already has one.
   if (/^[^"(<,:;]*<[^<>\s@]+@[^<>\s@]+>\s*$/.test(entry)) return 0;
   // Charge the whole entry because tokenizing may remove comments or join
-  // pieces before decoding. This also covers encoded text in a group.
+  // pieces before decoding.
   const bytes = utf8.encode(entry.trim()).byteLength;
   if (bytes > HEADER_LIMITS.addressLine) throw new MailParseRefused('headers');
   return bytes;
 }
 
-function extraAddressEntries(value: string): number {
+function extraAddressEntries(value: string, allowGroup = true): number {
   if (!value.includes('=') || !value.includes('?')) return 0;
   let expected = '';
   let start = 0;
   let count = 0;
-  // Match PostalMime's operator boundaries. Keep groups opaque, and treat
-  // separators inside quotes, comments and angle addresses as part of an entry.
+  let group = false;
+  const chargeEntry = (end: number) => {
+    const entry = value.slice(start, end);
+    return group ? extraAddressEntries(entry, false) : encodedAddressWork(entry);
+  };
+  // PostalMime first reads a group through its semicolon, then parses the
+  // members. Mirror that for one RFC 5322 group; keep nested groups opaque.
+  // Separators inside quotes, comments and angle addresses stay in the entry.
   for (let i = 0; i < value.length; i++) {
     const char = value[i];
     if (expected) {
@@ -121,13 +127,18 @@ function extraAddressEntries(value: string): number {
       if (char !== ';') continue;
     }
     if (char === ',' || char === ';') {
-      count += encodedAddressWork(value.slice(start, i));
+      count += chargeEntry(i);
       start = i + 1;
+      group = false;
     } else {
       expected = ADDRESS_OPERATORS.get(char) ?? '';
+      if (char === ':' && allowGroup) {
+        start = i + 1;
+        group = true;
+      }
     }
   }
-  return count + encodedAddressWork(value.slice(start));
+  return count + chargeEntry(value.length);
 }
 
 type HeaderField = { node: PostalNode; address: boolean; bytes: number; entries: number; lines: string[] };

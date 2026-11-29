@@ -537,6 +537,12 @@ test('physical address lines and encoded address fields stay within the header w
     { name: 'Legacy Reader', address: 'legacy@example.test' }]);
   const folded = `${word('Renée')}\r\n ${word('Reader')} <reader@example.test>`;
   await assertDefault(message(folded), 'folded encoded display name');
+  const groupMembers = Array.from({ length: 30 }, (_, i) => `${word(`Renée Reader ${i}`)} <reader${i}@example.test>`);
+  const group = `Project Team: ${groupMembers.join(',\r\n ')};`;
+  assert.ok(Buffer.byteLength(group.replaceAll('\r\n', '')) > 1024);
+  const groupMessage = message(group);
+  await assertViewed(groupMessage, 'group of folded encoded names', await stockParse(groupMessage));
+  assert.equal((await boundedMime(groupMessage)).parsed.to?.[0]?.group?.length, groupMembers.length);
 
   const commented = `${word('Renée Reader')} (Project contact) <reader@example.test>`;
   const nearLimit = (entry: string) => {
