@@ -544,13 +544,20 @@ test('physical address lines and encoded address fields stay within the header w
   await assertViewed(groupMessage, 'group of folded encoded names', await stockParse(groupMessage));
   assert.equal((await boundedMime(groupMessage)).parsed.to?.[0]?.group?.length, groupMembers.length);
 
-  const commented = `${word('Renée Reader')} (Project contact) <reader@example.test>`;
+  const quoted = Array.from({ length: 100 }, (_, i) => `"${word(`Renée Reader ${i}`)}" <reader${i}@example.test>`).join(',\r\n ');
+  for (const [label, raw] of [['quoted encoded names', message(quoted)],
+    ['group with quoted encoded names', message(`Project Team: ${quoted};`)]] as const) {
+    await assertViewed(raw, label, await stockParse(raw));
+  }
+
+  const commented = `${word('Renée Reader')} (Project contact)`;
   const nearLimit = (entry: string) => {
     const remaining = HEADER_LIMITS.entriesPerAddressHeader - Buffer.byteLength(entry) - 1;
     return `${shortAddressEntries(remaining, ',')},\r\n ${entry}`;
   };
   for (const entry of [encoded, commented]) await boundedMime(message(nearLimit(entry)));
-  const longComment = `${word('Renée Reader')} (${('Keep this synthetic contact note. '.repeat(8) + '\r\n ').repeat(5)}end) <reader@example.test>`;
+  const longComment = `${word('Renée Reader')} (${('Keep this synthetic contact note. '.repeat(8) + '\r\n ').repeat(5)}end)`;
+  await assertDefault(message(`${longComment} <reader@example.test>`), 'encoded name and folded comment with a literal address');
   for (const to of [`"${longName}a${tail}`, `${nearLimit(encoded)},\r\n reader@example.test`,
     `${nearLimit(commented)},\r\n reader@example.test`, longComment]) {
     const refused = await failure(() => boundedMime(message(to)));

@@ -95,9 +95,6 @@ const ADDRESS_OPERATORS = new Map([['"', '"'], ['(', ')'], ['<', '>'], [':', ';'
 
 function encodedAddressWork(entry: string): number {
   if (!entry.includes('=') || !entry.includes('?')) return 0;
-  // PostalMime can reparse encoded text when the entry lacks an address. For
-  // a plain phrase followed by a literal angle address, it already has one.
-  if (/^[^"(<,:;]*<[^<>\s@]+@[^<>\s@]+>\s*$/.test(entry)) return 0;
   // Charge the whole entry because tokenizing may remove comments or join
   // pieces before decoding.
   const bytes = utf8.encode(entry.trim()).byteLength;
@@ -111,9 +108,12 @@ function extraAddressEntries(value: string, allowGroup = true): number {
   let start = 0;
   let count = 0;
   let group = false;
+  let angleStart = 0;
+  let hasAddress = false;
   const chargeEntry = (end: number) => {
     const entry = value.slice(start, end);
-    return group ? extraAddressEntries(entry, false) : encodedAddressWork(entry);
+    if (group) return extraAddressEntries(entry, false);
+    return hasAddress ? 0 : encodedAddressWork(entry);
   };
   // PostalMime first reads a group through its semicolon, then parses the
   // members. Mirror that for one RFC 5322 group; keep nested groups opaque.
@@ -123,6 +123,12 @@ function extraAddressEntries(value: string, allowGroup = true): number {
     if (expected) {
       if (expected === '"' && char === '\\') { i++; continue; }
       if (char !== expected) continue;
+      // PostalMime keeps this angle token as an address, so it won't reparse
+      // the display name as one. Nested '<' can change which text it keeps.
+      if (char === '>') {
+        const angle = value.slice(angleStart, i);
+        hasAddress ||= angle.includes('@') && !angle.includes('<');
+      }
       expected = '';
       if (char !== ';') continue;
     }
@@ -130,11 +136,16 @@ function extraAddressEntries(value: string, allowGroup = true): number {
       count += chargeEntry(i);
       start = i + 1;
       group = false;
+      hasAddress = false;
     } else {
       expected = ADDRESS_OPERATORS.get(char) ?? '';
-      if (char === ':' && allowGroup) {
-        start = i + 1;
-        group = true;
+      if (char === '<') angleStart = i + 1;
+      if (char === ':') {
+        hasAddress = false;
+        if (allowGroup) {
+          start = i + 1;
+          group = true;
+        }
       }
     }
   }
