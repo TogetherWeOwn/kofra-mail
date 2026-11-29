@@ -453,9 +453,10 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   }
   // At the bounds: accepted, as PostalMime parses them, in bounded time.
   const { lines, nodeBytes, addressHeader, addresses: total } = HEADER_LIMITS;
+  const namedAddress = '"Recipient Name" <recipient@example.test>,';
   const atBounds = [
     ['folded lines and bytes', message(`Subject: x${`\r\n ${'y'.repeat(Math.floor(nodeBytes / lines) - 1)}`.repeat(lines - 16)}\r\n`)],
-    ['two address headers', message(addresses(addressHeader - 1024, 'b@c,') + addresses(total - addressHeader - 1024, 'b@c,').replace('To:', 'Cc:'))],
+    ['two address headers', message(addresses(addressHeader - 1024, namedAddress) + addresses(total - addressHeader - 1024, namedAddress).replace('To:', 'Cc:'))],
   ] as const;
   for (const [name, raw] of atBounds) {
     const run = await cpu(() => boundedMime(raw));
@@ -465,9 +466,9 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
     await assertDefault(raw, name);
   }
   // The count, per-node bytes, per-address-field bytes, or aggregate address bytes cross their individual limits.
-  const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(addresses(addressHeader + 16, 'b@c,')),
+  const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(addresses(addressHeader + 64, namedAddress)),
     message(`Subject: ${'x'.repeat(nodeBytes + 16)}\r\n`),
-    message(addresses(addressHeader - 1024, 'b@c,') + addresses(total - addressHeader + 2048, 'b@c,').replace('To:', 'Cc:'))];
+    message(addresses(addressHeader - 1024, namedAddress) + addresses(total - addressHeader + 2048, namedAddress).replace('To:', 'Cc:'))];
   for (const raw of over) assert.equal(((await failure(() => boundedMime(raw))) as MailParseRefused | null)?.reason, 'headers');
   // A real message with 200 recipients, a long Received chain and DKIM signatures passes.
   const recipients = Array.from({ length: 200 }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
@@ -477,6 +478,32 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   await assertDefault(real, '200 recipients');
   // The 100 To recipients, after the To header of `head`.
   assert.equal((await boundedMime(real)).parsed.to?.length, 101);
+});
+
+test('short address entries stay within the CPU budget at the address-list limits', async t => {
+  const { entriesPerAddressHeader, addressEntries } = HEADER_LIMITS;
+  const handles = (count: number, separator: string) => `a${`${separator}a`.repeat(count - 1)}`;
+  const message = (to: string, cc: string, extra = '') => bytesOf(`To: ${to}\r\nCc: ${cc}\r\n${extra}\r\nHello.\r\n`);
+  const to = handles(entriesPerAddressHeader, ',');
+  const cc = handles(addressEntries - entriesPerAddressHeader, ';');
+  const accepted = message(to, cc);
+  const run = await cpu(() => boundedMime(accepted));
+  assert.equal(run.error, null);
+  assert.ok(run.ms < 2000, `${run.ms} ms of CPU at the address-list limits`);
+  t.diagnostic(`short entries at both address-list limits: ${Math.round(run.ms)} ms of CPU`);
+  const { parsed } = await boundedMime(accepted);
+  assert.equal(parsed.to?.length, entriesPerAddressHeader);
+  assert.equal(parsed.cc?.length, addressEntries - entriesPerAddressHeader);
+
+  const perFieldOver = message(`${to},\r\n a`, 'b');
+  const aggregateOver = message(to, cc, 'Bcc: a\r\n');
+  const headersOnly = bytesOf(`To: ${to}\r\nCc: ${cc}`);
+  await boundedMime(headersOnly);
+  const headersOnlyOver = bytesOf(`To: ${to}\r\nCc: ${cc};a`);
+  for (const raw of [perFieldOver, aggregateOver, headersOnlyOver]) {
+    const refused = await failure(() => boundedMime(raw));
+    assert.ok(refused instanceof MailParseRefused && refused.reason === 'headers', String(refused));
+  }
 });
 
 test('large recipient lists and inline Exchange forwards parse within the CPU budget', async t => {
