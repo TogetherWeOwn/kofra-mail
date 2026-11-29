@@ -79,7 +79,8 @@
     pending = true; error = '';
     try {
       for (const file of selected) {
-        const canUpload = draftUploads && inline.length < limits.attachmentsPerMessage && file.size <= limits.uploadBytes;
+        const canUpload = draftUploads && inline.length < limits.attachmentsPerMessage &&
+          file.size <= limits.uploadBytes && inlineBytes + file.size <= limits.outboundMessageBytes;
         if (canUpload && (!fileLinks || file.size <= budget - inlineBytes)) {
           const upload = await api.createUpload({ name: file.name, type: file.type || 'application/octet-stream', bytes: file }, { idempotencyKey: crypto.randomUUID() });
           form.attachments.push({ kind: 'upload', uploadId: upload.id, name: upload.name, type: upload.type, size: upload.size });
@@ -153,6 +154,7 @@
       : await api.createDraft(body, create.options(body));
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
     savedInput = fingerprint;
+    sendUnconfirmed = false;
     return saved;
   }
   async function save() {
@@ -190,8 +192,9 @@
       } catch (cause) {
         // The draft may already be consumed. Retry sendDraft with the same
         // revision and key before attempting to write the draft again.
-        sendUnconfirmed ||= !isMailApiError(cause) || cause.code === 'internal' ||
-          cause.code === 'idempotency_in_progress' || (cause.status >= 500 && cause.status !== 501);
+        if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
+          (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
+        else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
         failure(cause);
         if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
       }

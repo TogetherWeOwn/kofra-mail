@@ -71,6 +71,7 @@
   let recentSends = $state.raw<MailSend[]>([]);
   let sendsFailed = $state(false);
   const sendActivity = $derived(recentSends.filter(send => sendStatusLabel[send.state]));
+  const isInFlight = (state: MailSend['state'] | undefined) => state === 'pending' || state === 'sending' || state === 'delayed';
   type UndoEntry = { id: string; subject: string; deadline: number; key: string; undoing: boolean };
   let queued = $state<UndoEntry[]>([]);
   let undoFeedback = $state('');
@@ -220,6 +221,10 @@
       if (ticket !== request || !session?.features.m3) return;
       recentSends = next.items;
       sendsFailed = false;
+      const released = new Set(next.items.filter(send => send.state !== 'pending').map(send => send.id));
+      for (const item of queued) {
+        if (!item.undoing && released.has(item.id)) removeUndo(item.id);
+      }
     } catch {
       if (ticket === request && session?.features.m3) sendsFailed = true;
     }
@@ -316,7 +321,9 @@
     return () => { clearSendActivity(); forgetRetainedDraft(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
   });
   $effect(() => {
-    if (!session?.features.m3 || (view !== 'sent' && !thread?.messages.some(({ send }) => send?.state === 'sending' || send?.state === 'delayed'))) return;
+    if (!session?.features.m3) return;
+    const tracking = view === 'sent' && (sendsFailed || queued.length > 0 || recentSends.some(send => isInFlight(send.state)));
+    if (!tracking && !thread?.messages.some(({ send }) => isInFlight(send?.state))) return;
     const timer = setInterval(() => {
       if (!document.hidden) void checkForChanges();
     }, 5_000);
@@ -680,14 +687,14 @@
       </div>
       <h1 class:sr-only={view === 'inbox'} class="list-heading" tabindex="-1" data-view-heading>{heading}</h1>
       {#if view === 'sent' && session.features.m3 && (sendActivity.length || sendsFailed)}
-        <section class="send-activity" aria-labelledby="send-activity-heading" aria-live="polite">
+        <section class="send-activity" aria-labelledby="send-activity-heading">
           <h2 id="send-activity-heading">Recent send activity</h2>
           {#if sendsFailed}<p role="status">Could not load send activity. Refresh to try again.</p>{/if}
           <ul>
             {#each sendActivity as send (send.id)}
               <li>
                 <div class="send-activity-row">
-                  <span class="send-chip">{sendStatusLabel[send.state]}</span>
+                  <span class="send-chip" role="status">{sendStatusLabel[send.state]}</span>
                   <span>{send.recipients.map(({ email }) => email).join(', ')}</span>
                   <time class="muted" datetime={send.createdAt}>{sendDate.format(new Date(send.createdAt))}</time>
                 </div>
@@ -742,7 +749,7 @@
   {#if queued.length}<div class="compose-undo" role="region" aria-label="Queued messages">{@render undoNotices()}</div>{/if}
   <div class:sr-only={!undoFeedback} class="compose-feedback" role="status">{undoFeedback}</div>
 {/snippet}
-<div class:sr-only={!undoFeedback || !!draft} class="send-announcement" role="status">
+<div class="sr-only" role="status">
   {#if !draft && undoFeedback}{undoFeedback}{:else if queued.length}Message queued. Undo send available.{/if}
 </div>
 {#if draft}
@@ -753,9 +760,20 @@
     onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(); } }}
     onStatus={(message) => { if (draft === activeDraft) status = message; }}
     onSent={(send, subject, keyboard) => { if (draft === activeDraft) sent(send, subject, keyboard); }} />
-{:else if queued.length}
-  <div class="send-notices" popover="manual" bind:this={undoPopover} role="region" aria-label="Queued messages">
+{:else if queued.length || undoFeedback}
+  <div class="send-notices" popover="manual" bind:this={undoPopover} role="region" aria-label="Send notifications">
     {@render undoNotices()}
+    {#if undoFeedback}
+      <div class="send-notice">
+        <span>{undoFeedback}</span>
+        <button class="icon" aria-label="Dismiss undo notification" onclick={() => {
+          undoFeedback = '';
+          const next = queued[0];
+          const focus = next ? document.getElementById(`undo-${next.id}`) : document.querySelector<HTMLElement>('.compose-trigger');
+          focus?.focus();
+        }}>×</button>
+      </div>
+    {/if}
   </div>
 {/if}
 <dialog bind:this={labelDialog} class="modal" aria-labelledby="label-heading" oncancel={(event) => { if (labelSaving) event.preventDefault(); }}>

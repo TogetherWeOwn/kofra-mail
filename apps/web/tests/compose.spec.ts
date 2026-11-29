@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { LIMITS } from '@kofra/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -105,6 +106,20 @@ test.describe('real outbound compose', () => {
     await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
   });
 
+  test('shows transient undo feedback alongside the retry action', async ({ page }) => {
+    await page.goto('/');
+    const send = await queue(page, 'Try undo again');
+    const path = `/api/v1/sends/${send.id}/undo`;
+    await page.route(`**${path}`, route => route.fulfill({ status: 503 }), { times: 1 });
+    const notifications = page.getByRole('region', { name: 'Send notifications' });
+    const undo = notifications.getByRole('button', { name: 'Undo send' });
+    await undo.click();
+    await expect(notifications.getByText(/Undo could not be confirmed/)).toBeVisible();
+    await expect(undo).toBeEnabled();
+    await undo.click();
+    await expect(page.getByRole('dialog', { name: 'New message' }).getByLabel('Subject')).toHaveValue('Try undo again');
+  });
+
   test('uses remaining time on a skewed clock and replies from the sent copy’s sender', async ({ page }) => {
     await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
     await page.goto('/');
@@ -146,6 +161,7 @@ test.describe('real outbound compose', () => {
     await expect(activity.getByText('Delayed', { exact: true })).toBeVisible();
     await expect(activity.getByText(/Next attempt/)).toBeVisible();
     await expect(activity.getByText('Failed', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Undo send' })).toHaveCount(0);
     await noSeriousIssues(page);
     await page.getByRole('button', { name: /^Alex Morgan.*Some recipients/ }).click();
     const conversation = page.getByRole('region', { name: 'Conversation' });
@@ -158,7 +174,13 @@ test.describe('real outbound compose', () => {
     await page.goto('/');
     const compose = await editor(page);
     await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
-    await compose.getByLabel('Upload attachments').setInputFiles({
+    const picker = compose.getByLabel('Upload attachments');
+    await picker.setInputFiles({
+      name: 'over-limit.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(LIMITS.outboundMessageBytes + 1),
+    });
+    await expect(compose.getByRole('alert')).toHaveText('This file is too large to upload as an attachment.');
+    await expect(compose.getByText('over-limit.bin')).toBeHidden();
+    await picker.setInputFiles({
       name: 'large.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(4 * 1024 * 1024, 91),
     });
     const send = compose.getByRole('button', { name: 'Send', exact: true });
