@@ -152,7 +152,7 @@ function extraAddressEntries(value: string, allowGroup = true): number {
   return count + chargeEntry(value.length);
 }
 
-type HeaderField = { node: PostalNode; address: boolean; bytes: number; entries: number; lines: string[] };
+type HeaderField = { node: PostalNode; bytes: number; longestLine: number; lines: string[] };
 
 // A decoded part body: its lines in `raw` and the decoder PostalMime chose for
 // them. Replaying the lines through a new decoder yields the bytes PostalMime
@@ -768,15 +768,25 @@ class BoundedParser extends PostalMime {
   private finishHeaderField(): void {
     const field = this.field;
     this.field = null;
-    if (!field?.address) return;
-    const value = field.lines.join(' ').replace(/\s+/g, ' ');
-    this.chargeAddressEntries(field, extraAddressEntries(value));
-  }
-
-  private chargeAddressEntries(field: HeaderField, entries: number): void {
-    field.entries += entries;
-    this.context.headers.addressEntries += entries;
-    if (this.context.headers.addressEntries > HEADER_LIMITS.addressEntries || field.entries > HEADER_LIMITS.entriesPerAddressHeader) {
+    if (!field) return;
+    // PostalMime joins the folded lines before splitting at the first colon.
+    const unfolded = field.lines.join('\n').replace(/\s+/g, ' ');
+    const colon = unfolded.indexOf(':');
+    const name = (colon < 0 ? unfolded : unfolded.slice(0, colon)).trim().toLowerCase();
+    if (!ADDRESS_HEADERS.has(name)) return;
+    const { headers } = this.context;
+    headers.addresses += field.bytes;
+    if (field.longestLine > HEADER_LIMITS.addressLine || field.bytes > HEADER_LIMITS.addressHeader || headers.addresses > HEADER_LIMITS.addresses) {
+      throw new MailParseRefused('headers');
+    }
+    const value = colon < 0 ? '' : unfolded.slice(colon + 1).trim();
+    let entries = 1;
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === ',' || value[i] === ';') entries++;
+    }
+    entries += extraAddressEntries(value);
+    headers.addressEntries += entries;
+    if (entries > HEADER_LIMITS.entriesPerAddressHeader || headers.addressEntries > HEADER_LIMITS.addressEntries) {
       throw new MailParseRefused('headers');
     }
   }
@@ -785,31 +795,16 @@ class BoundedParser extends PostalMime {
     const { headers } = this.context;
     headers.lines++;
     headers.bytes += bytes;
-    if (!/^\s/.test(text) || this.field?.node !== node) {
-      this.finishHeaderField();
-      const colon = text.indexOf(':');
-      const address = ADDRESS_HEADERS.has((colon < 0 ? text : text.slice(0, colon)).trim().toLowerCase());
-      this.field = { node, address, bytes: 0, entries: 0, lines: [] };
-      if (address) {
-        this.chargeAddressEntries(this.field, 1);
-        text = colon < 0 ? '' : text.slice(colon + 1);
-      }
-    }
     if (headers.lines > HEADER_LIMITS.lines || headers.bytes > HEADER_LIMITS.bytes || node.headerSize > HEADER_LIMITS.nodeBytes) {
       throw new MailParseRefused('headers');
     }
-    if (!this.field.address) return;
+    if (!/^\s/.test(text) || this.field?.node !== node) {
+      this.finishHeaderField();
+      this.field = { node, bytes: 0, longestLine: 0, lines: [] };
+    }
     this.field.bytes += bytes;
-    headers.addresses += bytes;
-    if (bytes > HEADER_LIMITS.addressLine || headers.addresses > HEADER_LIMITS.addresses || this.field.bytes > HEADER_LIMITS.addressHeader) {
-      throw new MailParseRefused('headers');
-    }
+    this.field.longestLine = Math.max(this.field.longestLine, bytes);
     this.field.lines.push(text);
-    let entries = 0;
-    for (let i = 0; i < text.length; i++) {
-      if (text[i] === ',' || text[i] === ';') entries++;
-    }
-    this.chargeAddressEntries(this.field, entries);
   }
 
   async processNodeTree(): Promise<void> {

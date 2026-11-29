@@ -567,6 +567,20 @@ test('physical address lines and encoded address fields stay within the header w
     (error: unknown) => error instanceof MailParseRefused && error.reason === 'headers');
 });
 
+test('address budgets use the unfolded header name and value', async () => {
+  for (const field of ['To\r\n : ', ' \r\n To: ']) {
+    const message = (value: string) => bytesOf(`${field}${value}\r\n\r\nHello.\r\n`);
+    const ordinary = message('"Reader; Team" <reader@example.test>');
+    await assertViewed(ordinary, 'folded field name', await stockParse(ordinary));
+    assert.equal((await boundedMime(ordinary)).parsed.to?.length, 1);
+
+    const atLimit = shortAddressEntries(HEADER_LIMITS.entriesPerAddressHeader, ',');
+    await boundedMime(message(atLimit));
+    await assert.rejects(() => boundedMime(message(`${atLimit},\r\n reader@example.test`)),
+      (error: unknown) => error instanceof MailParseRefused && error.reason === 'headers');
+  }
+});
+
 test('large recipient lists and inline Exchange forwards parse within the CPU budget', async t => {
   const root = `From: Sender <sender@example.test>\r\nSubject: Forwarded mail\r\n${largeRecipientHeader()}\r\n`;
   const parts = Array.from({ length: EXCHANGE_FORWARD_COUNT }, (_, i) => exchangeForwardPart(i));
