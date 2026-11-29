@@ -1,4 +1,4 @@
-import { MAX_RAW_BYTES } from '../../mail-backend/src/bytes.ts';
+import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 
 type Release = () => void;
 type Claim = () => Release;
@@ -15,8 +15,9 @@ export class MimeBusy extends Error {
 export function mimeBudgetUsage() { return { inFlight: held, peak }; }
 
 function drain() {
-  // Charge an aggregate of one maximum-sized raw message during processing,
-  // not during transfer. Recheck the deadline even if a timer was delayed.
+  // Charge one parse's working set (its raw message and what its text may
+  // cost, see viewTextPool) during processing, not during transfer, across the
+  // isolate. Recheck the deadline even if a timer was delayed.
   while (waiting.length) {
     const waiter = waiting[0];
     if (Date.now() >= waiter.until) {
@@ -24,7 +25,7 @@ function drain() {
       waiter.fail(new MimeBusy());
       continue;
     }
-    if (held + waiter.bytes > MAX_RAW_BYTES) break;
+    if (held + waiter.bytes > WORKING_SET_BYTES) break;
     waiting.shift();
     held += waiter.bytes;
     peak = Math.max(peak, held);
@@ -40,10 +41,10 @@ function drain() {
 
 /** Grants queue space only; it never transfers a stream or I/O across requests. Claim immediately before reading. */
 export async function reserveMime(bytes: number, signal: AbortSignal, waitMs = mimeAdmissionMs): Promise<Claim> {
-  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > MAX_RAW_BYTES) throw new Error('invalid MIME size');
+  if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > WORKING_SET_BYTES) throw new Error('invalid MIME size');
   signal.throwIfAborted();
   // A caller that already used its wait budget may still take immediately free bytes.
-  if (waitMs === 0 && (waiting.length || held + bytes > MAX_RAW_BYTES)) throw new MimeBusy();
+  if (waitMs === 0 && (waiting.length || held + bytes > WORKING_SET_BYTES)) throw new MimeBusy();
   const { promise, resolve, reject } = Promise.withResolvers<Claim>();
   let granted: Release | undefined;
   const waiter: Waiter = {

@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { serveContent, type ContentEnv } from '../src/entry.ts';
 import { mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
-import { MAX_RAW_BYTES } from '../../mail-backend/src/bytes.ts';
+import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 import { remoteImageInFlight } from '../src/proxy.ts';
 
 let clockOffset = 0;
@@ -13,7 +13,7 @@ export default {
     if (path === '/__clock') { clockOffset = Number(await req.text()); return new Response(null); }
     if (path === '/__mime-budget') return Response.json(mimeBudgetUsage());
     if (path === '/__hold-mime') {
-      releaseHeldMime = (await reserveMime(MAX_RAW_BYTES, req.signal))();
+      releaseHeldMime = (await reserveMime(WORKING_SET_BYTES, req.signal))();
       return new Response(null);
     }
     if (path === '/__release-mime') {

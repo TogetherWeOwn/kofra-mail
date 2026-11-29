@@ -16,7 +16,8 @@ import type { ConfirmAnswer, ConfirmEntry, HoldTarget } from './sweep-ledger.ts'
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
-import { normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import type { ReadyLife } from './mailbox-recovery.ts';
+import { MailParseRefused, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
 
 export type MailboxObjects = {
   get(key: string): Promise<Uint8Array<ArrayBuffer>>;
@@ -168,7 +169,7 @@ export class MailboxIndex {
     try {
       return await parseMail(content, key, this.mailApiEnabled);
     } catch (error) {
-      throw new PermanentMailError(error instanceof Error ? error.message : 'Unparseable message');
+      throw new PermanentMailError(error instanceof Error ? error.message : 'Unparseable message', { cause: error });
     }
   }
 
@@ -300,6 +301,12 @@ export class MailboxIndex {
       if (!this.pendingReindex(id)) return; // Purged meanwhile.
       if (!(error instanceof PermanentMailError)) throw error;
       this.sql.exec('UPDATE messages SET indexed = 2 WHERE id = ? AND indexed = 0', id);
+      // A restored message the parser now refuses in bounded memory (M3-14b)
+      // is hidden like any unparseable one, and the mailbox alerts on it.
+      const life = this.lifecycle<ReadyLife>();
+      if (error.cause instanceof MailParseRefused && life?.state === 'ready') {
+        this.setLifecycle({ ...life, restoreRefused: (life.restoreRefused ?? 0) + 1 });
+      }
       return;
     }
     const kept = this.storage.transactionSync(() => {

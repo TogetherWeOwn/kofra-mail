@@ -1,112 +1,44 @@
-// Run from workers/mail-backend: node --expose-gc test/fixtures/parse-mail-memory.ts <case> [--report-only]
-// Cases: see CASES below. --report-only prints the peak without the 64 MiB assertion.
+// Run from workers/mail-backend: node --expose-gc test/fixtures/parse-mail-memory.ts <case> [--view] [--report-only]
+// Cases: see parse-mail-memory-cases.ts. --report-only prints the peak without the 64 MiB assertion.
+// Without --view it measures the index path (inbound mail and the sent copy);
+// with --view, the message-viewing path in mail-content: the parse, then each
+// attachment's bytes in turn, as a download reads them.
 import assert from 'node:assert/strict';
 import { MAX_RAW_BYTES, sha256 } from '../../src/bytes.ts';
 import { installDigestStream } from './digest-stream.ts';
+import { attachmentsMessage, CASES } from './parse-mail-memory-cases.ts';
 // A namespace import, so this also runs against a parser without the part functions.
 import * as parser from '../../src/parse-mail.ts';
+import { MailParseRefused, viewMime } from '../../src/bounded-mime.ts';
+import { probe } from '../../src/html-to-text.ts';
+import { admitView, EXTERNAL_PART_BYTES, htmlInput, proveAttachment } from '../../../mail-content/src/object-reader.ts';
+import { boundedPlainText, maxBodyHtmlBytes } from '../../../mail-content/src/sanitise.ts';
 
 assert.ok(globalThis.gc, 'run with --expose-gc');
 installDigestStream();
 const MiB = 1024 ** 2;
 const kind = process.argv[2];
 const reportOnly = process.argv.includes('--report-only');
-
-// A deterministic, incompressible-looking byte stream.
-function filler(size: number, seed: number): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(size);
-  let x = seed >>> 0 || 1;
-  for (let i = 0; i < size; i++) { x ^= x << 13; x ^= x >>> 17; x ^= x << 5; bytes[i] = x & 0xff; }
-  return bytes;
-}
-
-function base64Lines(bytes: Uint8Array, width: number): string {
-  const encoded = Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64');
-  const lines: string[] = [];
-  for (let i = 0; i < encoded.length; i += width) lines.push(encoded.slice(i, i + width));
-  return lines.join('\r\n');
-}
-
-// Base64 with CRLF every 76 characters is 4/3 of the decoded size times 78/76.
-const encodedSize = (decoded: number) => Math.ceil(decoded / 3) * 4 * 78 / 76;
-
-function attachmentsMessage(count: number, width = 76, room = 0): string {
-  const head = 'From: Sender <sender@example.test>\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\n' +
-    'Message-ID: <memory@example.test>\r\nDate: Thu, 01 Jan 2026 00:00:00 +0000\r\nMIME-Version: 1.0\r\n' +
-    'Content-Type: multipart/mixed; boundary="=_memory"\r\n\r\n--=_memory\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n' +
-    'One body and large attachments.\r\n';
-  // Leave room for the part headers and the closing boundary.
-  const each = Math.floor((MAX_RAW_BYTES - room - 4096 * count - head.length) / count * 76 / 78 / 4) * 3;
-  const parts = Array.from({ length: count }, (_, i) => `--=_memory\r\nContent-Type: application/octet-stream; name="file-${i}.bin"\r\n` +
-    `Content-Disposition: attachment; filename="file-${i}.bin"\r\nContent-Transfer-Encoding: base64\r\n\r\n` +
-    `${base64Lines(filler(each, i + 1), width)}\r\n`);
-  assert.ok(encodedSize(each) * count < MAX_RAW_BYTES);
-  return head + parts.join('') + '--=_memory--\r\n';
-}
-
-function qpMessage(): string {
-  // 1 MiB of decoded UTF-8 text, all non-ASCII, in 76-character soft-broken lines.
-  const sample = 'Grüße, café, 日本語のテキスト。';
-  const full = new TextEncoder().encode(sample.repeat(Math.ceil(MiB / new TextEncoder().encode(sample).byteLength)));
-  // Cut at a character boundary at or below 1 MiB: a UTF-8 continuation byte is 10xxxxxx.
-  let cut = MiB;
-  while ((full[cut] & 0xc0) === 0x80) cut--;
-  const utf8 = full.subarray(0, cut);
-  assert.ok(utf8.byteLength > MiB - 4 && utf8.byteLength <= MiB, `qp body ${utf8.byteLength}`);
-  let encoded = '';
-  let line = '';
-  for (const byte of utf8) {
-    const token = byte >= 0x80 || byte === 0x3d ? `=${byte.toString(16).toUpperCase().padStart(2, '0')}` : String.fromCharCode(byte);
-    if (line.length + token.length > 75) { encoded += `${line}=\r\n`; line = ''; }
-    line += token;
-  }
-  encoded += line;
-  return 'From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: QP benchmark\r\nMessage-ID: <qp@example.test>\r\n' +
-    'MIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n' + encoded + '\r\n';
-}
-
-const head = 'From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n';
-// Near-25 MiB shapes that M3-14 leaves unbounded (M3-14b): PostalMime holds
-// text bodies, calendar parts and inline message/rfc822 parts whole.
-const textBody = () => `${head}Content-Type: text/plain; charset=utf-8\r\n\r\n` +
-  'Plain text line of an enormous body.\r\n'.repeat(Math.floor((MAX_RAW_BYTES - 4096) / 38));
-const calendar = () => `${head}Content-Type: multipart/mixed; boundary=cal\r\n\r\n--cal\r\nContent-Type: text/plain\r\n\r\nInvite.\r\n` +
-  '--cal\r\nContent-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\n' +
-  `BEGIN:VCALENDAR\r\n${'DESCRIPTION:An ASCII calendar line\r\n'.repeat(Math.floor((MAX_RAW_BYTES - 8192) / 36))}END:VCALENDAR\r\n--cal--\r\n`;
-const inlineForward = () => `${head}Content-Type: multipart/mixed; boundary=fwd\r\n\r\n--fwd\r\nContent-Type: message/rfc822\r\n\r\n` +
-  `${attachmentsMessage(1, 76, 4096)}\r\n--fwd--\r\n`;
-
-// An 8-bit or quoted-printable attachment in lines of `width` bytes made of
-// `unit`, which are fed whole.
-function longLines(cte: string, unit = 'x', width = 1_000_000): string {
-  const line = unit.repeat(Math.floor(width / unit.length));
-  const body = Array.from({ length: Math.floor((MAX_RAW_BYTES - 1024 * 1024) / (line.length + 2)) }, () => line).join('\r\n');
-  return `${head}Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: application/octet-stream\r\n` +
-    `Content-Disposition: attachment; filename=o.bin\r\nContent-Transfer-Encoding: ${cte}\r\n\r\n${body}\r\n--o--\r\n`;
-}
+const view = process.argv.includes('--view');
 
 // Only the encoded message stays reachable; its source string is dropped.
 const encode = (source: string) => new Uint8Array(new TextEncoder().encode(source));
 const width = /^base64-width-(\d+)$/.exec(kind ?? '');
 assert.ok(!width || (Number.isSafeInteger(Number(width[1])) && Number(width[1]) > 0), 'base64 width must be a positive integer');
-const CASES: Record<string, () => string> = {
-  'one-attachment': () => attachmentsMessage(1),
-  'eight-attachments': () => attachmentsMessage(8),
-  'unwrapped-base64': () => attachmentsMessage(1, Number.MAX_SAFE_INTEGER),
-  'qp-body': qpMessage,
-  '8bit-long-lines': () => longLines('8bit'),
-  'qp-long-lines': () => longLines('quoted-printable'),
-  // Malformed under RFC 2045 (lines over 76 characters); M3-14b.
-  'qp-escape-dense-lines': () => longLines('quoted-printable', '=41x'),
-  'qp-single-line': () => longLines('quoted-printable', 'x', 23_000_000),
-  'plain-text-body': textBody,
-  calendar,
-  'inline-forward': inlineForward,
-};
-let raw: Uint8Array<ArrayBuffer> | null = width ? encode(attachmentsMessage(1, Number(width[1])))
-  : CASES[kind] ? encode(CASES[kind]()) : assert.fail(`unknown case ${kind}`);
-assert.ok(raw.byteLength <= MAX_RAW_BYTES, `fixture too large: ${raw.byteLength}`);
-const rawBytes = raw.byteLength;
+// concurrent-N: N messages of 25/N MiB, each with HTML that htmlToText converts
+// at the largest size its own working set allows, viewed at once.
+const concurrent = /^concurrent-([2-9])$/.exec(kind ?? '');
+assert.ok(!concurrent || view, 'concurrent cases measure the viewing path');
+// Each concurrent message is built only once its flight is admitted, as
+// mail-content reads a raw message only then.
+const concurrentSize = concurrent ? Math.floor(MAX_RAW_BYTES / Number(concurrent[1])) : 0;
+const buildConcurrent = () => encode(CASES['html-beside-plain'](concurrentSize));
+let raws: Array<Uint8Array<ArrayBuffer>> | null = concurrent
+  ? Array.from({ length: Number(concurrent[1]) }, () => new Uint8Array(0))
+  : [width ? encode(attachmentsMessage(1, Number(width[1]))) : CASES[kind] ? encode(CASES[kind]()) : assert.fail(`unknown case ${kind}`)];
+for (const message of raws) assert.ok(message.byteLength <= MAX_RAW_BYTES, `fixture too large: ${message.byteLength}`);
+let raw: Uint8Array<ArrayBuffer> | null = raws[0];
+const rawBytes = concurrent ? concurrentSize * raws.length : raws[0].byteLength;
 const rawKey = `raw/${await sha256(raw)}/01KBN8ZJ7G0000000000000000`;
 
 // External already includes ArrayBuffers. Print the components and the literal
@@ -122,7 +54,11 @@ let sumPeak = sum(baseline);
 let samples = 0;
 // Two full collections: after one, the backing stores of buffers that just
 // died (such as streamed 64 KiB blocks) can still count as external memory.
+// Building a concurrent case's message is not part of the measured path (in
+// mail-content the raw bytes are read into one buffer after admission).
+let building = false;
 const sample = () => {
+  if (building) return;
   gc();
   gc();
   samples++;
@@ -130,6 +66,8 @@ const sample = () => {
   if (used(current) > used(peak)) peak = current;
   sumPeak = Math.max(sumPeak, sum(current));
 };
+// Inside htmlToText's steps too: a step's output is collected before any later sample.
+probe.sample = sample;
 
 // The parser does not yield to timers, so sample at the allocation points a
 // MIME parser can use for a large part: Blob assembly and reads, large text
@@ -176,13 +114,91 @@ wrap(crypto.subtle, 'digest', digest => async function (this: SubtleCrypto, algo
   sample();
   return value;
 });
+// Whole-string text work (PostalMime's textToHtml, htmlToText, joins and the
+// calendar rewrite) builds each result while its input is alive: sample after
+// each large replace, split and join, while both are still reachable.
+const strings = String.prototype as unknown as Record<'replace' | 'replaceAll' | 'split', (...args: unknown[]) => unknown>;
+for (const key of ['replace', 'replaceAll', 'split'] as const) {
+  wrap(strings, key, original => function (this: string, ...args: unknown[]) {
+    const value = original.apply(this, args);
+    if (this.length >= 64 * 1024) sample();
+    return value;
+  });
+}
+wrap(Array.prototype, 'join', join => function (this: unknown[], separator?: string) {
+  const value = join.call(this, separator);
+  if (value.length >= 64 * 1024) sample();
+  return value;
+});
 
 const start = performance.now();
 let indexed = 0;
 let stored = 0;
 // Stored attachments decoded again from the raw message (digest and stream).
 let replayed = 0;
+// The viewing path: attachments whose bytes were read, and refusals by reason.
+let viewed = 0;
+const refused: string[] = [];
+const refusal = (error: unknown) => {
+  if (!(error instanceof MailParseRefused)) throw error;
+  refused.push(error.reason);
+  return null;
+};
+// The viewing path as mail-content runs it: the raw message and its text pool
+// reserved from the isolate's working set, the parse, the body page, and each
+// part as a download reads it; then the reservation is released.
+async function viewOnce(prebuilt: Uint8Array<ArrayBuffer>) {
+  const size = concurrent ? concurrentSize : prebuilt.byteLength;
+  const { textPool, claim } = await admitView(size, new AbortController().signal, 600_000);
+  const release = claim();
+  try {
+    let message = prebuilt;
+    if (concurrent) {
+      building = true;
+      try { message = buildConcurrent(); } finally { building = false; }
+      assert.ok(Math.abs(message.byteLength - size) < 64 * 1024, `concurrent message ${message.byteLength}`);
+    }
+    const mime = await viewMime(message, { textPool }).catch(refusal);
+    sample();
+    if (mime) {
+      // The body page: the plain text up to the page limit, and the HTML read
+      // through once as the sanitiser reads it (its output is capped at the same limit).
+      if (mime.parsed.text) boundedPlainText(mime.text.whole ?? mime.text.chunks(), maxBodyHtmlBytes);
+      sample();
+      const html = mime.parsed.html ? htmlInput(mime.html) : '';
+      if (typeof html !== 'string') {
+        const reader = html.getReader();
+        let size = 0;
+        for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
+          size += chunk.value.byteLength;
+          if (size % (4 * MiB) < chunk.value.byteLength) sample();
+        }
+      }
+      sample();
+      // Each part as a download reads it: small ones whole, larger ones as a block proof.
+      for (const part of mime.parts) {
+        if (part.size < EXTERNAL_PART_BYTES) part.head(part.size);
+        else {
+          const stream = new crypto.DigestStream('SHA-256');
+          const writer = stream.getWriter();
+          for (const block of part.blocks()) await writer.write(block);
+          await writer.close();
+          const digest = Array.from(new Uint8Array(await stream.digest), byte => byte.toString(16).padStart(2, '0')).join('');
+          sample();
+          const proof = await proveAttachment(`att/${digest}/01KBN8ZJ7G0000000000000000`, part);
+          assert.equal(proof.size, part.size);
+        }
+        sample();
+        viewed++;
+      }
+    }
+  } finally { release(); }
+}
+
 try {
+  if (view) {
+    await Promise.all(raws.map(viewOnce));
+  } else {
   // The inbound index path without storage: parse, then hash and stream each
   // stored attachment in turn, as holdAndStore does.
   const parsed = await parser.parseMail(raw, rawKey, true);
@@ -205,13 +221,15 @@ try {
     }
     stored++;
   }
+  }
   sample();
 } finally {
   for (const undo of restore.reverse()) undo();
 }
 raw = null;
+raws = null;
 const elapsedMs = Math.round(performance.now() - start);
-console.log(JSON.stringify({ case: kind, node: process.version, rawBytes, rawMiB: mib(rawBytes), indexed, stored, replayed, samples, elapsedMs,
+console.log(JSON.stringify({ case: kind, node: process.version, rawBytes, rawMiB: mib(rawBytes), path: view ? 'view' : 'index', indexed, stored, replayed, viewed, refused, samples, elapsedMs,
   baselineMiB: mib(used(baseline)), peakMiB: mib(used(peak)), deltaMiB: mib(used(peak) - used(baseline)),
   heapUsedMiB: mib(peak.heapUsed), externalMiB: mib(peak.external), arrayBuffersMiB: mib(peak.arrayBuffers),
   literalSumPeakMiB: mib(sumPeak), maxRssMiB: mib(process.resourceUsage().maxRSS * 1024),

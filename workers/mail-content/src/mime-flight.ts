@@ -1,3 +1,4 @@
+import { MailParseRefused } from '../../mail-backend/src/bounded-mime.ts';
 import { MimeBusy, mimeAdmissionMs } from './mime-budget.ts';
 import type { MailMime } from './object-reader.ts';
 
@@ -258,8 +259,10 @@ export async function shareMime<T>(key: string, sub: string, signal: AbortSignal
   // Use the same admission gate. Multiple recovering followers join the
   // same successor when it is open, not one replacement per requester.
   try { return await useFlight(key, sub, signal, load, prepare, purpose, keepAlive); }
-  catch {
+  catch (error) {
     signal.throwIfAborted();
+    // A refused parse answers like the first attempt would have (an empty 404).
+    if (error instanceof MailParseRefused) throw error;
     throw new MimeBusy();
   }
 }
@@ -284,7 +287,8 @@ async function useFlight<T>(key: string, sub: string, signal: AbortSignal, load:
   void parsed.promise.catch(() => {});
   void interrupted.promise.catch(() => {});
   const abort = () => interrupted.reject(signal.reason);
-  const loadError = (error: unknown) => producer ? error : new SharedLoadUnavailable();
+  // A refused parse is final for every member: no member opens another read.
+  const loadError = (error: unknown) => producer || error instanceof MailParseRefused ? error : new SharedLoadUnavailable();
   const notify = () => {
     if (flight.expired) interrupted.reject(loadError(flight.expired));
     else if (flight.outcome) {

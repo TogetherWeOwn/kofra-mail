@@ -1,6 +1,7 @@
 import { deltaRange, INCARNATION, journalPrefix, readDelta, writeDelta } from './journal-backup.ts';
 import { sha256 } from './bytes.ts';
-import { MissingMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
+import { MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
+import { MailParseRefused } from './bounded-mime.ts';
 import type { ConfirmAnswer, ConfirmEntry } from './sweep-ledger.ts';
 import type { ReplayDelivery } from './outbox.ts';
 
@@ -43,6 +44,8 @@ export type ReadyLife = {
   reindexAfter: string;
   // Completed deliveries the last restore skipped because their raw object was gone.
   restoreSkipped?: number;
+  // Restored messages the parser refused to reindex in bounded memory (M3-14b).
+  restoreRefused?: number;
   // Background reindex backoff, separate from publication failures.
   reindexFailures?: number; reindexRetryAt?: number;
   // The manifest position a restore rebuilt from; its event is not in the local journal.
@@ -60,6 +63,8 @@ export type RestoringLife = {
   confirmationAfter?: HolderConfirmationCursor;
   // Completed deliveries whose raw object was verifiably gone during replay.
   skipped: number;
+  // Completed deliveries whose stored message the parser refuses in bounded memory (M3-14b).
+  refused?: number;
   baseSeq?: number; baseChain?: string | null;
   // Times this restore restarted because its manifest was confirmed missing.
   restarts?: number;
@@ -562,7 +567,7 @@ export class MailboxRecovery {
         if (!rows.length) {
           const now = ports.now();
           const ready: ReadyLife = { ...readyLife(life.scope, life.incarnation, life.etag!, life.rev, now),
-            nextSnapshotAt: now, lastSnapshotAt: life.startedAt, restoreSkipped: life.skipped,
+            nextSnapshotAt: now, lastSnapshotAt: life.startedAt, restoreSkipped: life.skipped, restoreRefused: life.refused ?? 0,
             baseSeq: life.baseSeq, baseChain: life.baseChain, ...(life.epoch !== null && { epoch: life.epoch }), restoredAt: now };
           this.index.transaction(() => {
             this.index.setLifecycle(ready);
@@ -574,18 +579,22 @@ export class MailboxRecovery {
         for (const row of rows) {
           if (!uint(row.doneAt) || row.doneAt <= after) throw new Error('Non-monotonic mailbox delivery cursor');
           // Deduplicated by receipt and by Message-ID plus body hash.
-          let skipped = life.skipped;
+          let { skipped, refused = 0 } = life;
           try {
             // A file_sent child files the sent copy again through the conditional filing, never through ingest (M3-8).
             if (row.kind === 'file_sent') this.index.fileSent(row.id, row.fileMessageId!, row.fileFolderRev!);
             else await this.index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
           } catch (error) {
-            if (!(error instanceof MissingMailError)) throw error;
+            // A stored message the parser now refuses in bounded memory (M3-14b) is
+            // never shown; its receipt lets the replay go on, and the ready
+            // mailbox reports it (restore_refused). Other failures retry.
+            const parseRefused = error instanceof PermanentMailError && error.cause instanceof MailParseRefused;
+            if (!(error instanceof MissingMailError) && !parseRefused) throw error;
             this.index.skipMissing(row.id);
-            skipped++;
+            if (parseRefused) refused++; else skipped++;
           }
           after = row.doneAt;
-          life = save({ ...life, after, skipped });
+          life = save({ ...life, after, skipped, refused });
         }
         return life;
       }

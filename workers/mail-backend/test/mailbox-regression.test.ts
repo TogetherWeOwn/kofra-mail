@@ -434,6 +434,26 @@ test('S-M2: a reindex failure does not increase publication failures', workerdTe
   assert.ok(next !== null && next <= retryAt, 'the next alarm must wake by the reindex retry deadline');
 });
 
+test('M3-14b: a restored message the parser refuses is hidden and alerts once', workerdTest, async t => {
+  // An HTML part that PostalMime converts with htmlToText, too large to decode whole in bounded memory.
+  const refused = new TextEncoder().encode('From: sender@example.test\r\nSubject: Too large\r\nContent-Type: multipart/mixed; boundary=b\r\n\r\n' +
+    `--b\r\nContent-Type: text/plain\r\n\r\nPlain.\r\n--b\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--b--\r\n`);
+  const refusedKey = `raw/${sha256(refused)}/${id}`;
+  const { box, lifecycle, alerts } = await setup(t, path => {
+    assert.ok(path.endsWith(`/${refusedKey}`));
+    return new Response(refused, { headers: { 'content-length': String(refused.byteLength) } });
+  });
+  await box.prepare();
+  await box.seedUnindexed(id, refusedKey);
+  await box.run();
+  await box.run();
+  assert.deepEqual(alerts.filter(source => source === 'mail:restore_refused'), ['mail:restore_refused']);
+  const life = await lifecycle();
+  assert.ok(life.state === 'ready' && !life.restoreRefused, 'the report is cleared once sent');
+  await box.run();
+  assert.deepEqual(alerts.filter(source => source === 'mail:restore_refused'), ['mail:restore_refused'], 'one alert per refusal');
+});
+
 test('S-L1: explicit bootstrap unblocks a restoring mailbox stuck at takeover without a manifest', workerdTest, async t => {
   const { box, journal, manifest, manifestKey, lifecycle } = await setup(t);
   await box.prepare();

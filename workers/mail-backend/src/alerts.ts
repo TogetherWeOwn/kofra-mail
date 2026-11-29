@@ -1,10 +1,11 @@
 import { sha256 } from './bytes.ts';
 import type { AlertEvent } from './deliver.ts';
-import { sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
+import { SEND_EVENT_CODES, sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
 
 export type AlertBinding = Pick<Fetcher, 'fetch'>;
 export type MailboxAlertCode = 'backup_stale' | 'restore_blocked' | 'restore_skipped' | 'backup_conflict' |
-  'holder_confirm_stale' | 'holder_source_lost' | 'send_invariant' | 'handoff_stuck' | 'link_reported' | 'link_confirm_stale' | 'delete_failed';
+  'holder_confirm_stale' | 'holder_source_lost' | 'send_invariant' | 'handoff_stuck' | 'link_reported' | 'link_confirm_stale' | 'delete_failed' |
+  'restore_refused';
 type Event = AlertEvent | { code: MailboxAlertCode; key: string };
 type GateAlert = { code: 'send_quota_gate_hit'; key: string; environment: string; time: number };
 type SendAlert = DailySendAlert | { code: 'send_dlq'; environment: string; time: number; occurrence: string };
@@ -24,7 +25,11 @@ const TITLE: Record<Event['code'], string> = {
   link_reported: 'A file link was reported for abuse',
   link_confirm_stale: 'A file link upload is still unconfirmed',
   delete_failed: 'A file link object could not be deleted for 24 hours',
+  restore_refused: 'Mailbox restore could not reindex messages within the parser memory bounds',
 };
+
+// Every code mailAlert sends, as the source `mail:<code>`.
+export const MAIL_ALERT_CODES: readonly string[] = [...Object.keys(TITLE), ...SEND_EVENT_CODES, 'send_dlq'];
 
 export function mailAlert(binding?: AlertBinding) {
   return async (event: Event | SendAlert | GateAlert, signal?: AbortSignal): Promise<void> => {

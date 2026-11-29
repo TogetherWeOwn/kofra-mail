@@ -37,9 +37,19 @@ export function sanitisePlainText(text: string): SanitisedBody {
   return wrap(`<pre>\n${escapeText(text)}</pre>`);
 }
 
-export function boundedPlainText(text: string, maxBytes: number): string | null {
+/** The plain-text page, or null if it would exceed `maxBytes`; a long text can come in pieces that never split a character. */
+export function boundedPlainText(text: string | Iterable<string>, maxBytes: number): string | null {
   const limit = maxBytes - prefix.length - suffix.length - '<pre>\n</pre>'.length;
-  return measureHtml(text, limit, 'text') === null ? null : sanitisePlainText(text).html;
+  if (typeof text === 'string') return measureHtml(text, limit, 'text') === null ? null : sanitisePlainText(text).html;
+  const parts: string[] = [];
+  let left = limit;
+  for (const piece of text) {
+    const size = measureHtml(piece, left, 'text');
+    if (size === null) return null;
+    left -= size;
+    parts.push(piece);
+  }
+  return sanitisePlainText(parts.join('')).html;
 }
 
 type RefContext = 'h' | 'a' | 's'; // HTML src attribute, CSS attribute, raw CSS
@@ -49,7 +59,8 @@ function slot(context: RefContext, index: number): string {
   return `\0${context}${index}\0`;
 }
 
-export async function sanitise(html: string, { ri = false, verdict }: SanitiseOptions = {}): Promise<SanitisedBody> {
+/** `html` can be a stream: the rewriter reads it in chunks and stops at the output limit. */
+export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri = false, verdict }: SanitiseOptions = {}): Promise<SanitisedBody> {
   const result: string[] = [];
   const refs: ContentRef[] = [];
   const cidSlots = new Map<string, number>();

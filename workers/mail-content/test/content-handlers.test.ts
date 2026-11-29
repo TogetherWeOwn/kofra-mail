@@ -7,6 +7,9 @@ import { Miniflare } from 'miniflare';
 import { loadContentUrlKeys } from '../src/keys.ts';
 import { mint, type MintClaims, type Purpose } from '../src/tokens.ts';
 import { images } from './proxy-fixtures.ts';
+import { createRuntime, render } from './runtime.ts';
+import { boundedMime, viewMime, WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
+import { htmlInput, viewTextPool } from '../src/object-reader.ts';
 
 const origin = 'https://content.example';
 const remote = 'https://sender.example/pixel.png?private=canary';
@@ -279,6 +282,122 @@ test('oversized kept markup without CID references falls back to escaped text', 
   assert.ok(!body.includes('large attribute'));
 });
 
+test('a large HTML body is sanitised from the parse in blocks, as from the whole string', async () => {
+  const runtime = await createRuntime();
+  try {
+    // About 3.2 MiB of HTML: decoded whole it would cost more than the viewer's
+    // pool leaves (18 x 3.2 MiB > 45 MiB - 3.2 MiB), so the parse hands the
+    // sanitiser a stream of the part; its output stays under maxBodyHtmlBytes.
+    const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(34_000);
+    const whole = (await render(runtime, { html: large })).html;
+    assert.ok(Buffer.byteLength(whole) < 8 * 1024 * 1024);
+    // PostalMime ends the part's last line with a line break: the parsed HTML is `large`.
+    for (const raw of [alternative(large.slice(0, -1)), `Content-Type: text/html; charset=utf-8\r\n\r\n${large.slice(0, -1)}`]) {
+      const bytes = new Uint8Array(encode.encode(raw));
+      const mime = await viewMime(bytes, { textPool: viewTextPool(bytes.byteLength) });
+      assert.equal(mime.html.whole, undefined, 'the HTML is a token');
+      assert.ok(htmlInput(mime.html) instanceof ReadableStream, 'the sanitiser gets a stream');
+      await record(alpha, raw);
+      const res = await get(await bodyUrl());
+      assert.equal(res.status, 200);
+      assert.equal(await res.text(), whole);
+    }
+    // A large plain-text body: the escaped text, and the notice past the page limit.
+    const text = 'Plain <text> & more\n'.repeat(100_000);
+    await record(alpha, `Content-Type: text/plain; charset=utf-8\r\n\r\n${text}`);
+    const page = await get(await bodyUrl());
+    assert.equal(await page.text(), (await render(runtime, { html: text, plain: true })).html);
+    await record(alpha, `Content-Type: text/plain; charset=utf-8\r\n\r\n${text.repeat(5)}`);
+    const notice = await (await get(await bodyUrl())).text();
+    assert.ok(notice.includes('This message cannot be displayed.') && !notice.includes('Plain'));
+  } finally { await runtime.dispose(); }
+});
+
+// Quoted-printable of ASCII text: '=' escaped, lines over 75 characters soft-broken.
+function qp(text: string): string {
+  return text.split('\r\n').map(line => {
+    const escaped = line.replaceAll('=', '=3D');
+    const out: string[] = [];
+    for (let at = 0; at < escaped.length;) {
+      let end = Math.min(escaped.length, at + 75);
+      // No escape is cut by a soft break.
+      if (end < escaped.length) end = escaped.lastIndexOf('=', end - 1) > end - 3 ? escaped.lastIndexOf('=', end - 1) : end;
+      out.push(escaped.slice(at, end));
+      at = end;
+    }
+    return out.join('=\r\n');
+  }).join('\r\n');
+}
+// A quoted-printable inline forward of `message`.
+const qpForward = (message: string) => `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${qp(message)}`;
+const mixedParts = (boundary: string, parts: string[]) => `Content-Type: multipart/mixed; boundary=${boundary}\r\n\r\n` +
+  parts.map(part => `--${boundary}\r\n${part}\r\n`).join('') + `--${boundary}--\r\n`;
+
+test('the viewer accepts every message the index accepts, with quoted-printable forwards of HTML at each nesting depth', async () => {
+  const htmlMessage = (bytes: number, marker: string) => `Subject: inner\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>${marker}</p>` +
+    '<p class="news">A forwarded paragraph &amp; more.</p>\r\n'.repeat(Math.floor(bytes / 54));
+  // `depth` nested quoted-printable forwards around an HTML-only message, beside a plain part (so htmlToText is needed).
+  const nested = (bytes: number, depth: number, marker: string, plain = 'See below.') => {
+    let message = htmlMessage(bytes, marker);
+    for (let level = depth; level > 1; level--) message = `Subject: level ${level}\r\nMIME-Version: 1.0\r\n${mixedParts(`l${level}`, [qpForward(message)])}`;
+    return mixedParts('top', [`Content-Type: text/plain\r\n\r\n${plain}`, qpForward(message)]);
+  };
+  const cases: Array<[string, string]> = [
+    // The review's 821,870-byte message: outer text beside a quoted-printable HTML forward.
+    ['outer text and a QP HTML forward', nested(410_000, 1, 'marker-sol', 'An outer text line.\r\n'.repeat(18_518))],
+  ];
+  for (const size of [256 * 1024, 1024 * 1024, 2 * 1024 * 1024]) {
+    for (const depth of [1, 2, 3]) cases.push([`${size} bytes at depth ${depth}`, nested(size * 0.95, depth, `marker-${size}-${depth}`)]);
+  }
+  let accepted = 0;
+  for (const [name, raw] of cases) {
+    const bytes = encode.encode(raw);
+    const indexed = await boundedMime(new Uint8Array(bytes)).then(() => true, () => false);
+    await record(alpha, raw);
+    const res = await get(await bodyUrl());
+    const body = await res.text();
+    if (indexed) {
+      accepted++;
+      assert.equal(res.status, 200, `${name} (${bytes.byteLength} bytes): view`);
+      assert.ok(body.includes(`marker-${name.startsWith('outer') ? 'sol' : name.replace(' bytes at depth ', '-')}`), name);
+    } else assert.equal(res.status, 404, `${name}: refused as indexing refuses it`);
+  }
+  assert.ok(accepted >= 8, `${accepted} accepted`);
+  assert.ok(Math.abs(encode.encode(cases[0][1]).byteLength - 821_870) < 4096, `${encode.encode(cases[0][1]).byteLength}`);
+});
+
+test('a stored message the viewer refuses is closed with one fixed log line', async () => {
+  const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
+    `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
+  await record(alpha, raw);
+  const before = logs.length;
+  await status(await bodyUrl());
+  assert.deepEqual(logs.slice(before).filter(({ message }) => message.includes('mail_view_refused')).map(({ message }) => message),
+    [JSON.stringify({ code: 'mail_view_refused', reason: 'html_to_text' })]);
+});
+
+test('concurrent viewers of a refused message share one raw read and each get an empty 404', async () => {
+  const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
+    `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
+  const rawKey = await record(alpha, raw);
+  const path = objectPath('alpha', rawKey);
+  // Hold the storage response so that both requests join the load before it settles.
+  objectResponses.set(path, async () => {
+    await new Promise(resolve => setTimeout(resolve, 250));
+    const bytes = store.get(path)!;
+    return new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
+  });
+  const start = reads.length;
+  let first: Awaited<ReturnType<typeof get>>, second: Awaited<ReturnType<typeof get>>;
+  try { [first, second] = await Promise.all([get(await bodyUrl()), get(await bodyUrl())]); }
+  finally { objectResponses.delete(path); }
+  for (const res of [first, second]) {
+    assert.equal(res.status, 404);
+    assert.equal((await res.arrayBuffer()).byteLength, 0);
+  }
+  assert.deepEqual(reads.slice(start), [objectPath('alpha', rawKey)]);
+});
+
 test('one token cannot queue twenty MIME admissions or hold up another mailbox', async () => {
   const key = await record(alpha, alternative('<p>coalesced MIME</p>'));
   const betaKey = await record(beta, alternative('<p>independent MIME</p>'));
@@ -353,7 +472,8 @@ for (const count of [6, 3]) test(`${count} concurrent CIDs all succeed on one ${
     assert.deepEqual(reads.slice(start).filter(read => read === path), [path]);
     const budget = await (await get('/__mime-budget')).json() as { peak: number; inFlight: number };
     assert.equal(budget.inFlight, 0);
-    assert.ok(budget.peak >= Buffer.byteLength(raw) && budget.peak <= 25 * 1024 * 1024);
+    // A load charges its raw message and its text pool, within the isolate's working set.
+    assert.ok(budget.peak >= Buffer.byteLength(raw) && budget.peak <= WORKING_SET_BYTES);
   } finally { objectResponses.delete(objectPath('alpha', rawKey)); store.delete(objectPath('alpha', rawKey)); }
 });
 
@@ -693,6 +813,12 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     // A transport abort is reported by workerd, not by our application logger.
     if (level === 'error' && message.startsWith('Uncaught exception:')) continue;
     const parsed = JSON.parse(message);
+    // A message the viewer refuses to parse is logged with a fixed code and reason only.
+    if (parsed.code === 'mail_view_refused') {
+      assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
+      assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      continue;
+    }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);
     assert.match(parsed.token, /^[\da-f]{8}$/);
     if (parsed.purpose === 'body' && parsed.token === hash && parsed.bytes > 0 && parsed.status === 200) wroteBody = true;

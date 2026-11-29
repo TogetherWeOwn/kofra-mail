@@ -16,6 +16,7 @@ const TITLES = {
   send_stalled: 'An outbound send has stalled',
 } as const;
 export type SendEventCode = keyof typeof TITLES;
+export const SEND_EVENT_CODES = Object.keys(TITLES) as SendEventCode[];
 export const isSendEventCode = (value: unknown): value is SendEventCode => typeof value === 'string' && Object.hasOwn(TITLES, value);
 export const sendEventTitle = (code: SendEventCode): string => TITLES[code];
 

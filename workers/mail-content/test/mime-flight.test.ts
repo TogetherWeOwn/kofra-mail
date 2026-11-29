@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as next } from 'node:timers/promises';
-import { MAX_RAW_BYTES } from '../../mail-backend/src/bytes.ts';
+import { MailParseRefused, WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 import { MimeBusy, mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
 import { shareMime } from '../src/mime-flight.ts';
 import type { MailMime } from '../src/object-reader.ts';
 
-const mail = { html: '<p>fixture</p>' } as MailMime;
+// Only the HTML template stands in for a parsed message here.
+const fixture = (html: string) => ({ html: { template: html } }) as unknown as MailMime;
+const mail = fixture('<p>fixture</p>');
 
 for (const stage of ['load', 'prepare'] as const) test(`an abort retains the raw reservation until active ${stage} settles`, async () => {
   const abort = new AbortController();
@@ -45,14 +47,14 @@ test('an aborted leader does not discard a successful parse for a live CID membe
   const cancelled = assert.rejects(leader, { name: 'AbortError' });
   await entered.promise;
   const survivor = shareMime('workspace/raw/cancelled-leader', 'account', new AbortController().signal,
-    async () => assert.fail('the survivor must use the existing parse'), value => value.html, 'cid');
+    async () => assert.fail('the survivor must use the existing parse'), value => value.html.template, 'cid');
   void survivor.catch(() => {});
   try {
     await next();
     abort.abort();
     assert.equal(mimeBudgetUsage().inFlight, 16);
   } finally { settle.resolve(); await cancelled; }
-  assert.equal(await survivor, mail.html);
+  assert.equal(await survivor, mail.html.template);
   assert.equal(mimeBudgetUsage().inFlight, 0);
 });
 
@@ -75,7 +77,7 @@ test('a stalled flight continues for live followers when only the leader cancels
   await entered.promise;
   const followers = Promise.all(['first-account', 'other-account'].map(sub =>
     shareMime('workspace/raw/stalled-origin', sub, new AbortController().signal,
-      async () => assert.fail('a follower must not open another read'), value => value.html, 'cid')));
+      async () => assert.fail('a follower must not open another read'), value => value.html.template, 'cid')));
   void followers.catch(() => {});
   try {
     await next();
@@ -88,7 +90,33 @@ test('a stalled flight continues for live followers when only the leader cancels
     await cancelled;
     await followers.catch(() => {});
   }
-  assert.deepEqual(await followers, [mail.html, mail.html]);
+  assert.deepEqual(await followers, [mail.html.template, mail.html.template]);
+  assert.equal(mimeBudgetUsage().inFlight, 0);
+});
+
+test('a follower whose successor load is refused by the parser gets the refusal, not MimeBusy', async () => {
+  const entered = Promise.withResolvers<void>();
+  const origin = Promise.withResolvers<MailMime>();
+  const leader = shareMime('workspace/raw/refused-successor', 'account', new AbortController().signal,
+    async (install: (release: () => void) => void, _: number, signal) => {
+      install((await reserveMime(16, signal))());
+      entered.resolve();
+      return origin.promise;
+    }, () => assert.fail('the failed leader must not prepare a response'), 'cid');
+  const leaderFailed = assert.rejects(leader, /transient read failure/);
+  await entered.promise;
+  let successorLoads = 0;
+  const follower = shareMime('workspace/raw/refused-successor', 'account', new AbortController().signal,
+    async (install: (release: () => void) => void, _: number, signal) => {
+      successorLoads++;
+      install((await reserveMime(16, signal))());
+      throw new MailParseRefused('html_to_text');
+    }, () => assert.fail('a refused parse must not prepare a response'), 'cid');
+  await next();
+  origin.reject(new Error('transient read failure'));
+  await leaderFailed;
+  await assert.rejects(follower, (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
+  assert.equal(successorLoads, 1);
   assert.equal(mimeBudgetUsage().inFlight, 0);
 });
 
@@ -198,7 +226,7 @@ for (const bothFit of [true, false]) test(`a follower re-leads at 27 seconds and
   const entered = Promise.withResolvers<void>();
   const lost = Promise.withResolvers<void>();
   const key = 'workspace/raw/generations';
-  const oldBytes = bothFit ? 16 : MAX_RAW_BYTES;
+  const oldBytes = bothFit ? 16 : WORKING_SET_BYTES;
   const signal = new AbortController().signal;
   const leader = shareMime(key, 'account', signal,
     async (install: (release: () => void) => void, _: number, controller = signal) => {
@@ -216,8 +244,8 @@ for (const bothFit of [true, false]) test(`a follower re-leads at 27 seconds and
       successorAttempts++;
       install((await reserveMime(16, controller, wait))());
       heldTogether = mimeBudgetUsage().inFlight;
-      return { ...mail, html: 'fresh generation' };
-    }, parsed => parsed.html, 'cid');
+      return fixture('fresh generation');
+    }, parsed => parsed.html.template, 'cid');
   let outcome: unknown = 'pending';
   const followerDone = follower.then(value => { outcome = value; }, error => { outcome = error; });
   try {
@@ -283,7 +311,7 @@ test('a settled load keeps all bytes during prepare past 75 seconds and blocks a
   const settle = Promise.withResolvers<void>();
   const signal = new AbortController().signal;
   const preparing = shareMime('workspace/raw/long-prepare', 'account', signal, async install => {
-    install((await reserveMime(MAX_RAW_BYTES, signal))());
+    install((await reserveMime(WORKING_SET_BYTES, signal))());
     return mail;
   }, async () => { entered.resolve(); await settle.promise; return 'prepared'; });
   const observed = preparing.then(value => value, error => error);
@@ -291,17 +319,17 @@ test('a settled load keeps all bytes during prepare past 75 seconds and blocks a
     await entered.promise;
     t.mock.timers.tick(75_001);
     await next();
-    assert.equal(mimeBudgetUsage().inFlight, MAX_RAW_BYTES);
+    assert.equal(mimeBudgetUsage().inFlight, WORKING_SET_BYTES);
     assert.equal(warn.mock.callCount(), 0);
     let second: unknown = 'pending';
-    void reserveMime(MAX_RAW_BYTES, signal).then(claim => { claim()(); second = 'admitted'; }, error => { second = error; });
+    void reserveMime(WORKING_SET_BYTES, signal).then(claim => { claim()(); second = 'admitted'; }, error => { second = error; });
     t.mock.timers.tick(1_999);
     await next();
     assert.equal(second, 'pending');
     t.mock.timers.tick(1);
     await next();
     assert.ok((second as unknown) instanceof MimeBusy);
-    assert.equal(mimeBudgetUsage().inFlight, MAX_RAW_BYTES);
+    assert.equal(mimeBudgetUsage().inFlight, WORKING_SET_BYTES);
   } finally { settle.resolve(); await observed; }
   assert.equal(await observed, 'prepared');
   assert.equal(mimeBudgetUsage().inFlight, 0);

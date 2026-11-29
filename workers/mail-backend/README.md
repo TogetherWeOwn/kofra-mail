@@ -6,7 +6,10 @@ Run from this directory with Node 24:
 npm ci --ignore-scripts
 npm run typecheck
 npm test
+npm run test:memory
 ```
+
+`test:memory` measures the parser's peak memory on 25 MiB messages, each in its own process, on the index path (inbound mail and the sent copy) and the message-viewing path; CI runs it as its own job. To print the peaks without the 64 MiB assertion, run `node --expose-gc test/fixtures/parse-mail-memory.ts <case> [--view] --report-only`.
 
 This Worker is off unless `MAIL_BACKEND_ENABLED=on`. No deployment, domain, Email Routing rule or real S3 binding is part of the package. Tests use local workerd D1 and synthetic mail and storage fixtures.
 

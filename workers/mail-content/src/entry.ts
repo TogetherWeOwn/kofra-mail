@@ -5,10 +5,10 @@ import { serveImage } from './image-handler.ts';
 import { linkHosts, serveFileLink, type FileLinkEnv, type FileLinkLookup } from './file-link.ts';
 import { contentUrlKeys, type ContentUrlKeys } from './keys.ts';
 import { MimeBusy } from './mime-budget.ts';
-import { checkedRecord, decodedBytes, EXTERNAL_PART_BYTES, proveAttachment, readOnlyObjects,
+import { checkedRecord, EXTERNAL_PART_BYTES, htmlInput, proveAttachment, readOnlyObjects,
   type AttachmentProof, type ContentStoreConfig, type MailMime } from './object-reader.ts';
 import {
-  checkRemoteImageUrl, contentSecurityHeaders, isInlineImage, remoteImageConfig, remoteImageMethodAllowed, type ContentOrigins,
+  checkRemoteImageUrl, contentSecurityHeaders, isInlineImagePart, remoteImageConfig, remoteImageMethodAllowed, type ContentOrigins,
 } from './proxy.ts';
 import { boundedPlainText, fillRefs, maxBodyHtmlBytes, sanitise, sanitisePlainText } from './sanitise.ts';
 import { CONTENT_URL_SECONDS, isPurpose, mintForWeb, type ClaimsByPurpose, type Purpose, type WebPurpose } from './tokens.ts';
@@ -106,12 +106,13 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
     env: ContentEnv, keys: ContentUrlKeys, origins: ContentOrigins, headers: Headers, now: number): Promise<Uint8Array | AttachmentProof | null> {
   const { message, purpose } = verified;
   if (purpose === 'body') {
-    const output = mime.html ? await sanitise(mime.html, { ri: verified.claims.ri, verdict: message.verdict }) : null;
+    // The parsed templates are empty exactly when the text and HTML are.
+    const output = mime.parsed.html ? await sanitise(htmlInput(mime.html), { ri: verified.claims.ri, verdict: message.verdict }) : null;
     let body: string | null = null;
     if (output && !output.unsafe) {
       const cidParts = new Map<string, number | null>();
       for (const { part } of message.attachments) {
-        const contentId = mimePart(mime.attachments, part)?.contentId?.trim().replace(/^<(.*)>$/, '$1');
+        const contentId = mimePart(mime.parsed.attachments, part)?.contentId?.trim().replace(/^<(.*)>$/, '$1');
         if (contentId) cidParts.set(contentId, cidParts.has(contentId) ? null : part);
       }
       const config = proxyConfig(env, origins);
@@ -124,25 +125,27 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
         return urlFor(origins.contentOrigin, 'img', await mintFromBody(keys, verified, { purpose: 'img', u: ref.url }, now));
       }, maxBodyHtmlBytes);
     }
-    body ??= (mime.text && boundedPlainText(mime.text, maxBodyHtmlBytes)) || sanitisePlainText('This message cannot be displayed.').html;
+    body ??= (mime.parsed.text && boundedPlainText(mime.text.whole ?? mime.text.chunks(), maxBodyHtmlBytes)) ||
+      sanitisePlainText('This message cannot be displayed.').html;
     headers.set('content-type', 'text/html; charset=utf-8');
     return encoder.encode(body);
   }
   if (!entry) return null;
-  const attachment = mimePart(mime.attachments, entry.part);
+  const attachment = mimePart(mime.parsed.attachments, entry.part);
   if (!attachment) return null;
-  const bytes = decodedBytes(attachment.content);
+  // The part is decoded from the raw message as it is read, never whole.
+  const part = mime.parts[entry.part - 1];
   if (purpose === 'cid') {
     const type = attachment.mimeType.toLowerCase();
-    if (!isInlineImage(type, bytes)) return null;
+    if (!isInlineImagePart(type, part)) return null;
     headers.set('content-type', type);
     headers.set('content-disposition', 'inline');
   } else {
     headers.set('content-type', 'application/octet-stream');
     headers.set('content-disposition', attachmentDisposition(attachment.filename ?? ''));
   }
-  if (bytes.byteLength < EXTERNAL_PART_BYTES) return bytes.slice();
-  return entry.objectKey ? proveAttachment(entry.objectKey, bytes) : null;
+  if (part.size < EXTERNAL_PART_BYTES) return part.head(part.size);
+  return entry.objectKey ? proveAttachment(entry.objectKey, part) : null;
 }
 
 interface Runtime { now: () => number }
