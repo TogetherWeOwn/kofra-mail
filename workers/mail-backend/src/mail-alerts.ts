@@ -3,6 +3,9 @@ import type { RefusalReason } from './bounded-mime.ts';
 import type { HandoffStuckAlert } from './internal-handoff.ts';
 import { isDeliveryId } from './outbox.ts';
 import { isLinkId, isLinkUploadId } from './file-links.ts';
+import {
+  dailySendAlert, dailySendAlertKey, dailySendAlertPrefix, SEND_ALERT_DAY_MS, SUPPRESSION_DIGEST, type DailySendAlert, type SendEventCode,
+} from './send-alert-events.ts';
 
 export type LinkReportedAlert = { code: 'link_reported' | 'link_confirm_stale' | 'delete_failed'; key: string };
 // M3-14b: a stored message mail-content refused to parse in bounded memory.
@@ -11,7 +14,6 @@ export type ViewRefusedAlert = { code: 'view_refused'; key: string };
 export const VIEW_REFUSED_REASONS: readonly RefusalReason[] = ['html_to_text', 'qp_unsplittable', 'rfc822_encoded', 'headers', 'structure'];
 // A mail API message id (mailbox-api-input.ts isId).
 const isMessageId = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(value);
-import { dailySendAlert, dailySendAlertKey, type DailySendAlert, type SendEventCode } from './send-alert-events.ts';
 
 const DLQ_PREFIX = 'delivery_dlq:';
 const FAILED_PREFIX = 'delivery_failed:';
@@ -56,6 +58,30 @@ export class MailAlerts {
       .bind(dailySendAlertKey(environment, code, now), `mail:${code}`, now).run();
   }
 
+  // A fact has no individual notification. Its source names the digest and its
+  // stable key deduplicates mailbox outbox retries even across midnight.
+  async recordSuppression(environment: string, occurrence: string): Promise<void> {
+    const prefix = dailySendAlertPrefix(environment, SUPPRESSION_DIGEST);
+    const key = `send-suppression:${environment}:${occurrence}`;
+    // The directory clock assigns the UTC day on first intake. Creating the
+    // digest in the same batch ensures every accepted fact has a notification.
+    await this.db.batch([
+      this.db.prepare(`INSERT OR IGNORE INTO mail_alerts (key, source, created_at, sent_at)
+        SELECT ?, ? || CAST(time / ? AS INTEGER), time, time FROM (SELECT unixepoch() * 1000 AS time)`)
+        .bind(key, prefix, SEND_ALERT_DAY_MS),
+      this.db.prepare(`INSERT OR IGNORE INTO mail_alerts (key, source, created_at)
+        SELECT source, ?, (CAST(sent_at / ? AS INTEGER) + 1) * ? FROM mail_alerts WHERE key = ?`)
+        .bind(`mail:${SUPPRESSION_DIGEST}`, SEND_ALERT_DAY_MS, SEND_ALERT_DAY_MS, key),
+    ]);
+  }
+
+  async suppressionCount(event: DailySendAlert): Promise<number> {
+    const row = await this.db.withSession('first-primary').prepare(`SELECT count(*) AS count FROM mail_alerts
+      WHERE sent_at >= ? AND sent_at < ? AND source = ?`)
+      .bind(event.time, event.time + SEND_ALERT_DAY_MS, event.occurrence).first<{ count: number }>();
+    return row?.count ?? 0;
+  }
+
   // Once per message and reason, also when several readers hit the refusal.
   async recordViewRefused(reason: string, messageId: string, now: number): Promise<void> {
     await this.db.prepare('INSERT OR IGNORE INTO mail_alerts (key, source, created_at) VALUES (?, ?, ?)')
@@ -94,9 +120,10 @@ export class MailAlerts {
 
   // Concurrent cron ticks must not both take the same send alert. A lost
   // acknowledgement can still redeliver it with the same endpoint key.
-  async reserveSend(key: string, now: number): Promise<boolean> {
+  async reserveSend(key: string, now: number, dayEnd = 0): Promise<boolean> {
     const row = await this.db.prepare(`UPDATE mail_alerts SET created_at = ?
-      WHERE key = ? AND sent_at IS NULL AND created_at <= ? RETURNING key`).bind(now + 60_000, key, now).first();
+      WHERE key = ? AND sent_at IS NULL AND created_at <= ? AND ? <= unixepoch() * 1000
+      RETURNING key`).bind(now + 60_000, key, now, dayEnd).first();
     return row !== null;
   }
 
@@ -111,8 +138,11 @@ export class MailAlerts {
   }
 
   async prune(before: number): Promise<void> {
+    // Keep facts while their digest is retrying so its idempotency key retains the same count.
     await this.db.prepare(`DELETE FROM mail_alerts WHERE key IN (
-      SELECT key FROM mail_alerts WHERE sent_at < ? ORDER BY sent_at, key LIMIT ?
+      SELECT fact.key FROM mail_alerts fact WHERE fact.sent_at < ? AND NOT EXISTS (
+        SELECT 1 FROM mail_alerts digest WHERE digest.key = fact.source AND digest.sent_at IS NULL
+      ) ORDER BY fact.sent_at, fact.key LIMIT ?
     )`).bind(before, PRUNE_PAGE).run();
   }
 }

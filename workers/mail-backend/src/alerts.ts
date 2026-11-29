@@ -1,6 +1,6 @@
 import { sha256 } from './bytes.ts';
 import type { AlertEvent } from './deliver.ts';
-import { SEND_EVENT_CODES, sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
+import { SEND_EVENT_CODES, SUPPRESSION_DIGEST, sendEventTitle, type DailySendAlert } from './send-alert-events.ts';
 
 export type AlertBinding = Pick<Fetcher, 'fetch'>;
 export type MailboxAlertCode = 'backup_stale' | 'restore_blocked' | 'restore_skipped' | 'backup_conflict' |
@@ -30,7 +30,7 @@ const TITLE: Record<Event['code'], string> = {
 };
 
 // Every code mailAlert sends, as the source `mail:<code>`.
-export const MAIL_ALERT_CODES: readonly string[] = [...Object.keys(TITLE), ...SEND_EVENT_CODES, 'send_dlq'];
+export const MAIL_ALERT_CODES: readonly string[] = [...Object.keys(TITLE), ...SEND_EVENT_CODES, SUPPRESSION_DIGEST, 'send_dlq'];
 
 export function mailAlert(binding?: AlertBinding) {
   return async (event: Event | SendAlert | GateAlert, signal?: AbortSignal): Promise<void> => {
@@ -44,8 +44,9 @@ export function mailAlert(binding?: AlertBinding) {
     } else if ('environment' in event) {
       const key = await sha256(new Uint8Array(new TextEncoder().encode(event.occurrence)));
       headers['idempotency-key'] = key;
-      body = { source, key, title: event.code === 'send_dlq' ? 'Outbound mail queue message dead-lettered' : sendEventTitle(event.code),
-        environment: event.environment, count: 1, time: event.time };
+      const title = event.code === 'send_dlq' ? 'Outbound mail queue message dead-lettered'
+        : event.code === SUPPRESSION_DIGEST ? 'Outbound mail recipients suppressed' : sendEventTitle(event.code);
+      body = { source, key, title, environment: event.environment, count: 'count' in event ? event.count ?? 1 : 1, time: event.time };
     } else {
       const key = 'key' in event ? event.key
         : event.deliveryId ? (event.occurrence ? `${event.deliveryId}:${event.occurrence}` : event.deliveryId) : 'invalid-delivery';

@@ -1,7 +1,7 @@
 import type { Alert } from './deliver.ts';
 import type { MailAlerts } from './mail-alerts.ts';
 import { STUCK_RETRIES, type Outbox } from './outbox.ts';
-import type { DailySendAlert } from './send-alert-events.ts';
+import { SEND_ALERT_DAY_MS, SUPPRESSION_DIGEST, type DailySendAlert } from './send-alert-events.ts';
 import type { HandoffStuckAlert } from './internal-handoff.ts';
 import type { LinkReportedAlert, ViewRefusedAlert } from './mail-alerts.ts';
 
@@ -9,7 +9,7 @@ export const RETENTION_MS = 35 * 24 * 60 * 60 * 1000;
 
 type ReconcilePorts = {
   outbox: Pick<Outbox, 'due' | 'reserve' | 'alertDue' | 'alerted'>;
-  mailAlerts?: Pick<MailAlerts, 'pending' | 'reserveSend' | 'sent' | 'deferred' | 'prune' | 'recordFailed' | 'recordStuck'>;
+  mailAlerts?: Pick<MailAlerts, 'pending' | 'reserveSend' | 'sent' | 'deferred' | 'prune' | 'recordFailed' | 'recordStuck' | 'suppressionCount'>;
   now(): number;
   send(id: string): Promise<void>;
   alert: (event: Parameters<Alert>[0] | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert) => Promise<void>;
@@ -48,8 +48,12 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
         continue;
       }
       if ('environment' in event) {
-        if (!ports.sendAlert || !await mailAlerts.reserveSend(key, now)) continue;
-        try { await ports.sendAlert(event); }
+        const dayEnd = event.code === SUPPRESSION_DIGEST ? event.time + SEND_ALERT_DAY_MS : undefined;
+        if (!ports.sendAlert || !await mailAlerts.reserveSend(key, now, dayEnd)) continue;
+        try {
+          if (event.code === SUPPRESSION_DIGEST) event.count = await mailAlerts.suppressionCount(event);
+          await ports.sendAlert(event);
+        }
         catch { alertErrors++; continue; } // The reservation rotates the failed attempt.
       } else {
         try { await ports.alert(event); }

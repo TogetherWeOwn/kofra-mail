@@ -615,6 +615,10 @@ Contract section 5 runs rate limits in the first step of every request, before t
 
 **Acceptance:** the fake binding's dropped recipients show as `suppressed`, and the send is `partial`.
 
+The [REST API](https://developers.cloudflare.com/email-service/api/send-emails/rest-api/#response) lists dropped addresses in `suppressed_recipients`. The [Workers binding](https://developers.cloudflare.com/email-service/api/send-emails/workers-api/) documents `messageId` on success. The fake binding adds the REST field to its success response. M3-12 verifies what the live binding exposes. The `E_RECIPIENT_SUPPRESSED` error still means the provider refused the call as a whole.
+
+The operator alert counts each confirmed suppression once per mailbox, send, and recipient index, using the UTC day when the directory receives the fact. The digest carries the count and environment after that day closes. The operator alerts receiver must accept `mail:send_suppressed` for the count to reach the shared digest.
+
 **Stop rule:** never remove or add suppressions. The admin suppression list waits for a token scope.
 
 ### M3-10 Group From rewriting (gated)

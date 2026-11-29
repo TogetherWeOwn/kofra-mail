@@ -10,7 +10,7 @@ import { fenceBefore, fenceKey, sameFence, validFence, type QuotaPort, type Quot
 import { senderActive } from './mailbox-send-sender.ts';
 import { linkFloorBelow } from './file-links.ts';
 import { SendStalls } from './mailbox-send-stalls.ts';
-import { stageSendEvent, type SendEventCode } from './send-alert-events.ts';
+import { stageSendEvent, stageSendSuppression, type SendEventCode } from './send-alert-events.ts';
 import { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
 export { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
 import {
@@ -709,6 +709,7 @@ export class SendDispatcher {
             const outcome = suppressed.has(mark.idx) ? 'suppressed' : 'sent';
             m.putMark({ ...mark, outcome, providerId: outcome === 'sent' ? result.messageId : null });
             confirm(m, mark.idx, outcome);
+            if (outcome === 'suppressed') stageSendSuppression(ports.sql, id, mark.idx, ctx.now);
           }
           m.d.refusals = m.d.outages = 0;
           break;
@@ -776,6 +777,7 @@ export class SendDispatcher {
       m.putMark({ ...mark, outcome, providerId: outcome === 'sent' ? result.messageId : null });
       const before = m.recipient(mark.idx)?.state;
       if (confirm(m, mark.idx, outcome) && before === 'failed') late = true;
+      if (outcome === 'suppressed') stageSendSuppression(this.ports.sql, m.row.id, mark.idx, ctx.now);
     }
     m.putFence({ ...row, outcome: 'accepted' });
     let driveAt: number | null = null;
