@@ -3,6 +3,7 @@ import { ContentLookup } from '../../src/entry.ts';
 import { Mailbox } from '../../src/mailbox-do.ts';
 import { getThread } from '../../src/mailbox-api-messages.ts';
 import { mailboxName } from '../../src/worker.ts';
+import { MailAlerts } from '../../src/mail-alerts.ts';
 
 export { ContentLookup };
 export class LookupMailbox extends Mailbox {
@@ -34,7 +35,7 @@ export class LookupMailbox extends Mailbox {
   evict() { this.ctx.abort('fixture eviction'); }
 }
 
-type ProbeEnv = { MAIL_LOOKUP: Record<string, (...args: unknown[]) => Promise<unknown>>; MAILBOX: DurableObjectNamespace<LookupMailbox> };
+type ProbeEnv = { MAIL_LOOKUP: Record<string, (...args: unknown[]) => Promise<unknown>>; MAILBOX: DurableObjectNamespace<LookupMailbox>; DIRECTORY: D1Database };
 export default {
   async fetch(request: Request, env: ProbeEnv) {
     const [method, ...args]: [string, ...unknown[]] = await request.json();
@@ -48,6 +49,7 @@ export default {
       case 'snapshot': return Response.json(await box().snapshot());
       case 'verdict': return Response.json(await box().verdict());
       case 'expire': await box().expire(); return Response.json(null);
+      case 'alerts': return Response.json(await new MailAlerts(env.DIRECTORY).pending(Date.now() + 1000));
       case 'evict': try { await box().evict(); } catch { /* expected workerd eviction */ } return Response.json(null);
     }
     try { return Response.json({ value: await env.MAIL_LOOKUP[method](...args) }); }

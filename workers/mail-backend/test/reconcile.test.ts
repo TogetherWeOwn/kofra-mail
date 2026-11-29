@@ -3,7 +3,7 @@ import { after, before, beforeEach, test } from 'node:test';
 import { Miniflare } from 'miniflare';
 import { deliver, type AlertEvent, type MailboxOutcome } from '../src/deliver.ts';
 import type { HandoffStuckAlert } from '../src/internal-handoff.ts';
-import type { LinkReportedAlert } from '../src/mail-alerts.ts';
+import type { LinkReportedAlert, ViewRefusedAlert } from '../src/mail-alerts.ts';
 import { MailAlerts } from '../src/mail-alerts.ts';
 import { dailySendAlertKey } from '../src/send-alert-events.ts';
 import { LEASE_MS, Outbox, RECONCILE_PAGE } from '../src/outbox.ts';
@@ -30,11 +30,11 @@ async function insert(n: number, createdAt = 100) {
 }
 
 function ports(now: number) {
-  const alerts: (AlertEvent | HandoffStuckAlert | LinkReportedAlert)[] = [];
+  const alerts: (AlertEvent | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert)[] = [];
   const queued: string[] = [];
   return { alerts, queued, outbox, now: () => now,
     send: async (deliveryId: string) => { queued.push(deliveryId); },
-    alert: async (event: AlertEvent | HandoffStuckAlert | LinkReportedAlert) => { alerts.push(event); },
+    alert: async (event: AlertEvent | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert) => { alerts.push(event); },
     index: async (): Promise<MailboxOutcome> => 'indexed', release: async () => {},
   };
 }
@@ -220,6 +220,31 @@ test('a malformed daily send alert cannot pin the bounded outbox page', async ()
   await handleScheduled({} as ScheduledController, env);
   await handleScheduled({} as ScheduledController, env);
   assert.deepEqual(seen, ['mail:delivery_dlq']);
+});
+
+test('a view refusal sent again after a lost acknowledgement counts once at the receiver', async () => {
+  await new MailAlerts(db).recordViewRefused('html_to_text', '01KBN8ZJ7G0000000000000000', Date.now() - 1);
+  // The receiver counts one occurrence per idempotency key; a request without one is always new.
+  const occurrences = new Set<string>();
+  const keys: Array<string | null> = [];
+  const env = {
+    MAIL_BACKEND_ENABLED: 'on', DIRECTORY: db, DELIVERY_QUEUE_NAME: 'deliver', DEAD_LETTER_QUEUE_NAME: 'dlq',
+    ALERTS: { fetch: async (_url: string, init: RequestInit) => {
+      const key = new Headers(init.headers).get('idempotency-key');
+      const body = JSON.parse(String(init.body)) as { source: string; key: string };
+      keys.push(key);
+      occurrences.add(`${body.source}:${key ?? crypto.randomUUID()}`);
+      // The first acknowledgement is lost after the receiver recorded the alert.
+      if (keys.length === 1) throw new Error('connection reset');
+      return new Response(null, { status: 204 });
+    } },
+  } as Env;
+  await handleScheduled({} as ScheduledController, env);
+  await handleScheduled({} as ScheduledController, env);
+  assert.equal(keys.length, 2, 'sent, then sent again');
+  assert.deepEqual([...occurrences], ['mail:view_refused:html_to_text:01KBN8ZJ7G0000000000000000'], 'occurrences counted');
+  assert.deepEqual(keys, ['html_to_text:01KBN8ZJ7G0000000000000000', 'html_to_text:01KBN8ZJ7G0000000000000000']);
+  assert.ok((await db.prepare("SELECT sent_at FROM mail_alerts WHERE key LIKE 'view_refused:%'").first<{ sent_at: number | null }>())?.sent_at);
 });
 
 test('a late cron leases deliveries at run time rather than its stale scheduled time', async () => {

@@ -14,6 +14,19 @@ test('a send-invariant alert describes the release hold without assuming a regis
   });
 });
 
+test('a view-refused alert names only the reason and the message id (M3-14b)', async () => {
+  let payload: unknown;
+  const send = mailAlert({ async fetch(_request, init) {
+    payload = JSON.parse(String(init?.body));
+    return new Response(null, { status: 204 });
+  } });
+  await send({ code: 'view_refused', key: 'html_to_text:01KBN8ZJ7G0000000000000000' });
+  assert.deepEqual(payload, {
+    source: 'mail:view_refused', key: 'html_to_text:01KBN8ZJ7G0000000000000000',
+    title: 'A stored message cannot be shown within the parser memory bounds',
+  });
+});
+
 // A pinned copy of the codes the operator alerts receiver accepts as
 // `mail:<code>`: MAIL_TITLES in velmora's workers/alerts/src/index.js, at
 // velmora main d84e084da51eccf5ef8709a74748a1bace6bbdae. A code it does not
@@ -31,7 +44,7 @@ const RECEIVER_CODES = new Set([
 const NOT_YET_RECEIVED = new Set<string>();
 
 test('every mail alert code is accepted by the alerts receiver', () => {
-  assert.ok(MAIL_ALERT_CODES.includes('restore_refused'));
+  for (const code of ['restore_refused', 'view_refused']) assert.ok(MAIL_ALERT_CODES.includes(code), code);
   const missing = MAIL_ALERT_CODES.filter(code => !RECEIVER_CODES.has(code));
   assert.deepEqual(missing.sort(), [...NOT_YET_RECEIVED].sort(), 'codes the receiver refuses');
   for (const code of NOT_YET_RECEIVED) assert.ok(!RECEIVER_CODES.has(code), `${code} is received now: remove it from NOT_YET_RECEIVED`);

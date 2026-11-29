@@ -5,6 +5,7 @@ import { serveImage } from './image-handler.ts';
 import { linkHosts, serveFileLink, type FileLinkEnv, type FileLinkLookup } from './file-link.ts';
 import { contentUrlKeys, type ContentUrlKeys } from './keys.ts';
 import { MimeBusy } from './mime-budget.ts';
+import { MailParseRefused } from '../../mail-backend/src/bounded-mime.ts';
 import { checkedRecord, EXTERNAL_PART_BYTES, htmlInput, proveAttachment, readOnlyObjects,
   type AttachmentProof, type ContentStoreConfig, type MailMime } from './object-reader.ts';
 import {
@@ -18,6 +19,8 @@ export interface AccountEpochPort { credentialEpoch(sub: string): Promise<number
 export interface MailLookupPort {
   mailboxOwner(ws: string, mb: string): Promise<string | null>;
   messageRecord(ws: string, mb: string, sub: string, msg: string): Promise<unknown>;
+  /** A stored message this viewer refused to parse in bounded memory: one operator alert per message and reason. */
+  reportViewRefusal?(ws: string, mb: string, sub: string, msg: string, reason: string): Promise<boolean>;
 }
 export type ContentEnv = ContentStoreConfig & Omit<FileLinkEnv, 'MAIL_LOOKUP'> & {
   MAIL_LOOKUP: MailLookupPort & Partial<FileLinkLookup>;
@@ -91,8 +94,19 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
   const entry = purpose !== 'body' ? attachmentFor(message, verified.claims.part) : undefined;
   if (purpose !== 'body' && !entry) return null;
   const objects = readOnlyObjects(env, claims.ws, signal, ctx && (work => ctx.waitUntil(work)));
-  const prepared = await objects.withMime(message.rawKey, claims.sub, purpose,
-    mail => prepareMailbox(verified, entry, mail, env, keys, origins, headers, now));
+  let prepared: Awaited<ReturnType<typeof prepareMailbox>>;
+  try {
+    prepared = await objects.withMime(message.rawKey, claims.sub, purpose,
+      mail => prepareMailbox(verified, entry, mail, env, keys, origins, headers, now));
+  } catch (error) {
+    if (error instanceof MailParseRefused && env.MAIL_LOOKUP.reportViewRefusal) {
+      // Closed like any other failure; the operator alert goes through mail-backend's alert outbox.
+      const report = env.MAIL_LOOKUP.reportViewRefusal(claims.ws, claims.mb, claims.sub, claims.msg, error.reason)
+        .then(() => {}, () => { console.error(JSON.stringify({ code: 'mail_view_refusal_unreported' })); });
+      if (ctx) ctx.waitUntil(report); else await report;
+    }
+    throw error;
+  }
   if (!prepared) return null;
   if (prepared instanceof Uint8Array) return { response: new Response(prepared, { headers }), bytes: prepared.byteLength };
   // The parsed mail and its reservation are gone before opening a transfer.

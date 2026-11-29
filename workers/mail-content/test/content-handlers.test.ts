@@ -215,12 +215,18 @@ test('malformed raw and attachment records and nonexistent parts never reach sto
   assert.deepEqual(reads, []);
 });
 
+// The viewer refusals reported for the operator alert since the last call.
+const reportedRefusals = async () => await (await mf.dispatchFetch(`${origin}/__refusals`, { method: 'POST' })).json();
+
 test('body verifies raw MIME digest before rendering', async () => {
+  await reportedRefusals();
   const key = await record(alpha, alternative('correct'));
   const path = await bodyUrl();
   await status(path, 200);
   store.set(objectPath('alpha', key), encode.encode(alternative('wrong')));
   await status(path);
+  // A digest mismatch is not a parse refusal: nothing is reported.
+  assert.deepEqual(await reportedRefusals(), []);
 });
 
 test('an unknown verdict fails closed as phishing and strips links and remote images', async () => {
@@ -366,7 +372,8 @@ test('the viewer accepts every message the index accepts, with quoted-printable 
   assert.ok(Math.abs(encode.encode(cases[0][1]).byteLength - 821_870) < 4096, `${encode.encode(cases[0][1]).byteLength}`);
 });
 
-test('a stored message the viewer refuses is closed with one fixed log line', async () => {
+test('a stored message the viewer refuses is closed, logged and reported for the operator alert', async () => {
+  await set('refusals', null);
   const raw = `Content-Type: multipart/mixed; boundary=mix\r\n\r\n--mix\r\nContent-Type: text/plain\r\n\r\nPlain part.\r\n` +
     `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
   await record(alpha, raw);
@@ -374,6 +381,7 @@ test('a stored message the viewer refuses is closed with one fixed log line', as
   await status(await bodyUrl());
   assert.deepEqual(logs.slice(before).filter(({ message }) => message.includes('mail_view_refused')).map(({ message }) => message),
     [JSON.stringify({ code: 'mail_view_refused', reason: 'html_to_text' })]);
+  assert.deepEqual(await reportedRefusals(), [['alpha', 'a', 'user-a', 'm', 'html_to_text']]);
 });
 
 test('concurrent viewers of a refused message share one raw read and each get an empty 404', async () => {
@@ -601,6 +609,7 @@ test('an unread large CID has no MIME charge and does not delay another mailbox'
 });
 
 test('saturated raw MIME admission returns 503 with Retry-After and the complete security headers', async () => {
+  await reportedRefusals();
   await record(alpha, alternative('queued'));
   await set('hold-mime', null);
   const started = performance.now();
@@ -623,6 +632,8 @@ test('saturated raw MIME admission returns 503 with Retry-After and the complete
     await set('release-mime', null);
   }
   await status(await bodyUrl(), 200);
+  // Nor is a busy admission.
+  assert.deepEqual(await reportedRefusals(), []);
 });
 
 test('a normally consumed proxy image releases its transfer reservation', async () => {

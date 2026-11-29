@@ -28,6 +28,7 @@ export default {
       return new Response(null);
     }
     if (path === '/__owner') { ownerA = await req.json(); return new Response(null); }
+    if (path === '/__refusals') return Response.json(refusals.splice(0));
     if (path === '/__record') {
       const [key, value] = await req.json<[string, unknown]>();
       records.set(key, value);
@@ -67,12 +68,17 @@ export { ContentMint } from '../src/entry.ts';
 
 let ownerA: string | null = 'user-a';
 const records = new Map<string, unknown>();
+const refusals: unknown[][] = [];
 export class ContentLookup extends WorkerEntrypoint {
   mailboxOwner(ws: string, mb: string) {
     return ws === 'alpha' && mb === 'a' ? ownerA : ws === 'beta' && mb === 'b' ? 'user-b' : null;
   }
   messageRecord(ws: string, mb: string, sub: string, msg: string) {
     return this.mailboxOwner(ws, mb) === sub ? records.get(`${ws}/${mb}/${msg}`) ?? null : null;
+  }
+  reportViewRefusal(...args: unknown[]) {
+    refusals.push(args);
+    return true;
   }
 }
 type BridgeEnv = { MINT: Record<string, (...args: unknown[]) => Promise<unknown>> };
