@@ -26,7 +26,14 @@ function provider(overrides: Partial<FakeS3Options> = {}) {
 
 test('a private bucket with both keys passes, signed, and leaves nothing behind', async () => {
   const s3 = provider();
-  assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch }), { ok: true });
+  const signedContentTypes: string[] = [];
+  assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: request => {
+    if (new URL(request.url).searchParams.has('partNumber')) assert.equal(request.headers.has('content-type'), false);
+    const signed = request.headers.get('authorization')?.match(/SignedHeaders=([^,]+)/)?.[1].split(';');
+    if (signed?.includes('content-type')) signedContentTypes.push(request.headers.get('content-type')!);
+    return s3.fetch(request);
+  } }), { ok: true });
+  assert.deepEqual(signedContentTypes, ['application/octet-stream', 'application/octet-stream', 'application/xml']);
   assert.deepEqual(s3.calls.map(({ op, signedBy, status }) => [op, signedBy, status]), [
     ['HeadBucket', WRITE.accessKeyId, 200], ['PutObject', WRITE.accessKeyId, 200], ['GetObject', READ.accessKeyId, 200],
     ['GetObject', WRITE.accessKeyId, 200], ['PutObject', READ.accessKeyId, 403], ['DeleteObject', READ.accessKeyId, 403], ['GetObject', null, 403], ['ListObjects', null, 403],
@@ -38,6 +45,54 @@ test('a private bucket with both keys passes, signed, and leaves nothing behind'
   assert.ok(s3.calls.every(({ op, key }) => op === 'HeadBucket' || op === 'ListObjects' || op === 'ListMultipartUploads' ? key === '' : key.startsWith('riaklo/link-probe-')));
   assert.equal(s3.objects.size, 0);
   assert.equal(s3.uploads.size, 0);
+});
+
+test('R2 version IDs fall back to ordinary cleanup after read-only DELETE is refused', async () => {
+  const s3 = provider({ versionIdsOnly: true, anonymousRefusal: 400 });
+  assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch }), { ok: true });
+  assert.deepEqual(s3.calls.filter(({ op }) => op.startsWith('DeleteObject')).map(({ op, signedBy, status }) => [op, signedBy, status]),
+    [['DeleteObject', READ.accessKeyId, 403], ['DeleteObjectVersion', READ.accessKeyId, 501],
+      ['DeleteObjectVersion', WRITE.accessKeyId, 501], ['DeleteObject', WRITE.accessKeyId, 204],
+      ['DeleteObjectVersion', WRITE.accessKeyId, 501], ['DeleteObject', WRITE.accessKeyId, 204]]);
+  assert.equal(s3.objects.size, 0);
+  assert.equal(s3.uploads.size, 0);
+});
+
+test('R2 probes are cleaned up when the read key can write', async () => {
+  const s3 = provider({ versionIdsOnly: true, keys: {
+    [READ.accessKeyId]: { secret: READ.secretAccessKey, ops: new Set<S3Op>([...READ_OPS, 'PutObject']) },
+    [WRITE.accessKeyId]: { secret: WRITE.secretAccessKey, ops: new Set<S3Op>(ALL_OPS) },
+  } });
+  assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch }), { ok: false, reason: 'read_key_writable' });
+  assert.equal(s3.calls.filter(({ op, status }) => op === 'DeleteObject' && status === 204).length, 2);
+  assert.equal(s3.objects.size, 0);
+});
+
+test('R2 lists a usable alias for the exact multipart probe key', async () => {
+  const s3 = provider({ listUploadAliases: true });
+  const aborted: string[] = [];
+  assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: async request => {
+    const id = new URL(request.url).searchParams.get('uploadId');
+    if (request.method === 'DELETE' && id) aborted.push(id);
+    return s3.fetch(request);
+  } }), { ok: true });
+  assert.deepEqual(aborted, ['listed-upload-2']);
+  assert.equal(s3.uploads.size, 0);
+});
+
+test('a different 501 error does not permit an unversioned delete', async () => {
+  const s3 = provider({ versioning: true });
+  let replaced = false;
+  const result = await checkLinkLocation(fields, credentials, zones, { fetch: async request => {
+    if (!replaced && request.method === 'DELETE' && new URL(request.url).searchParams.has('versionId')) {
+      replaced = true;
+      return new Response('<Error><Code>InternalError</Code></Error>', { status: 501 });
+    }
+    return s3.fetch(request);
+  } });
+  assert.deepEqual(result, { ok: false, reason: 'bucket' });
+  assert.deepEqual(s3.versions, []);
+  assert.equal(s3.calls.filter(({ op, signedBy }) => op === 'DeleteObject' && signedBy === WRITE.accessKeyId).length, 0);
 });
 
 test('a multipart save probe recognizes the XML-encoded apostrophe in its own key', async () => {

@@ -34,7 +34,7 @@ test('Kofra S3 adapter signs a fixed bucket path and preserves bytes', async t =
   assert.equal(fake.mock.callCount(), 2);
 });
 
-test('signs the SHA-256 of the outgoing PUT body for raw, attachment and draft keys', async t => {
+test('signs the content type and SHA-256 of the outgoing PUT for raw, attachment and draft keys', async t => {
   const fake = t.mock.method(globalThis, 'fetch', async (_request: Request) => new Response(null, { status: 200 }));
   const store = kofra(config, 'workspace');
   for (const objectKey of keys) await store.put(objectKey, bytes);
@@ -45,6 +45,8 @@ test('signs the SHA-256 of the outgoing PUT body for raw, attachment and draft k
     const body = Buffer.from(await request.arrayBuffer());
     assert.equal(request.headers.get('x-amz-content-sha256'), createHash('sha256').update(body).digest('hex'));
     const signedHeaders = request.headers.get('authorization')?.match(/\bSignedHeaders=([^,]+)/)?.[1].split(';');
+    assert.equal(request.headers.get('content-type'), 'application/octet-stream');
+    assert.ok(signedHeaders?.includes('content-type'));
     assert.ok(signedHeaders?.includes('x-amz-content-sha256'));
   }
 });

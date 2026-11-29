@@ -87,7 +87,7 @@ export function kofra(config: KofraConfig, workspaceId: string) {
     // The client signs a fixed origin, bucket and validated path; never follow redirects.
     let response: Response;
     try {
-      response = await s3.fetch(`${url.origin}/${bucket}/${key}`, { method, body, headers, redirect: 'manual',
+      response = await s3.fetch(`${url.origin}/${bucket}/${key}`, { method, body, headers, redirect: 'manual', aws: { allHeaders: true },
         // A hung request must not hold a mailbox lane; an aborted one is retried.
         signal: AbortSignal.timeout(method === 'DELETE' ? 20_000 : timeoutMs) });
     } catch {

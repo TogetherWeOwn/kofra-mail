@@ -197,6 +197,7 @@ async function download(request: Request, view: FileLinkView, env: FileLinkEnv, 
     upstream = await client.fetch(objectUrl(from.fields, view.key).href, {
       method: 'GET', redirect: 'manual', signal: AbortSignal.any([request.signal, deadline.signal]),
       headers: range === 'none' ? {} : { range: `bytes=${range.start}-${range.end}` },
+      aws: { allHeaders: true },
       cf: { cacheTtlByStatus: { '100-599': -1 } },
     } as RequestInit);
   } catch {

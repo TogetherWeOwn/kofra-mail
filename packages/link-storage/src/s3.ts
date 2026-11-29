@@ -48,7 +48,7 @@ export async function s3Request(fetcher: Fetcher, fields: LinkLocationFields, cr
   const { accessKeyId, secretAccessKey } = credentials.reveal();
   const client = new AwsClient({ accessKeyId, secretAccessKey, service: 's3', region: fields.region, retries: 0 });
   // Sign metadata without inspecting the stream. aws4fetch signs S3 with UNSIGNED-PAYLOAD.
-  return fetcher(attach(await client.sign(url.href, request)));
+  return fetcher(attach(await client.sign(url.href, { ...request, aws: { allHeaders: true } })));
 }
 
 /** Reads at most `max` bytes of a body as UTF-8; undefined if larger or not text. */
