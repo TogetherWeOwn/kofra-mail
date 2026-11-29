@@ -738,6 +738,54 @@ test('try-later and our-outage codes go through their own result kinds; an outag
 
 // The request (step 3a): built by the mailbox from the send's frozen inputs, never from the sent copy.
 
+test('a structured reply to a sent copy threads by the delivered parent ID', () => withConsumer(async (h, mail, from) => {
+  const parent = await queued(h, mail, from, 'parent');
+  const localParentId = (await h.sentHeaders(parent))['message-id'];
+  // The sent copy exists before the provider result, so this draft captures the local ID.
+  const reply = await mail.createDraft(draftInput(from, { subject: 'Re: Hello', body: 'First reply', inReplyTo: parent }), key('reply'));
+  const deliveredParentId = '<provider-parent@example.net>';
+  const deliveredReplyId = '<provider-reply@example.net>';
+  await script(h, { result: 'accept', value: { messageId: deliveredParentId.slice(1, -1) } },
+    { result: 'accept', value: { messageId: deliveredReplyId } });
+  assert.equal(step(await consume(h, parent)), 'recorded');
+  assert.notEqual(localParentId, deliveredParentId);
+
+  const { id } = await mail.sendDraft(reply.id, { ...key('send-reply'), ifMatch: reply.revision });
+  await h.advance(UNDO);
+  assert.equal(step(await consume(h, id)), 'recorded');
+  const request = await h.consumer<{ headers: Record<string, string> }>('emailRequest', 2);
+  assert.deepEqual(request.headers, { 'In-Reply-To': deliveredParentId, References: deliveredParentId });
+  assert.equal((await h.sentHeaders(id))['in-reply-to'], localParentId);
+  assert.deepEqual((await mail.getThread(parent)).messages.map(message => message.id).sort(), [parent, id].sort());
+
+  const received = async (subject: string, messageId: string, headers: Record<string, string> = {}) => {
+    const mime = [`From: <${from}>`, 'To: <other@example.com>', `Subject: ${subject}`, `Message-ID: ${messageId}`,
+      ...Object.entries(headers).map(([name, value]) => `${name}: ${value}`), '', subject].join('\r\n');
+    return h.deliverRaw(mime, 'other', from);
+  };
+  const receivedParent = await received('Hello', deliveredParentId);
+  assert.equal((await received('Re: Hello', deliveredReplyId, request.headers)).threadId, receivedParent.threadId);
+
+  await restore(h);
+  const next = await queued(h, mail, from, 'next-reply', { subject: 'Re: Hello', inReplyTo: id });
+  assert.equal(step(await consume(h, next)), 'recorded');
+  assert.deepEqual((await h.consumer<{ headers: Record<string, string> }>('emailRequest', 3)).headers, {
+    'In-Reply-To': deliveredReplyId, References: `${deliveredParentId} ${deliveredReplyId}`,
+  });
+}));
+
+test('a receipt with no usable Message-ID leaves the sent copy reply headers intact', () => withConsumer(async (h, mail, from) => {
+  const parent = await queued(h, mail, from, 'opaque-parent');
+  const localParentId = (await h.sentHeaders(parent))['message-id'];
+  await script(h, { result: 'accept', value: { messageId: 'opaque-receipt' } });
+  assert.equal(step(await consume(h, parent)), 'recorded');
+  const reply = await queued(h, mail, from, 'opaque-reply', { subject: 'Re: Hello', inReplyTo: parent });
+  assert.equal(step(await consume(h, reply)), 'recorded');
+  assert.deepEqual((await h.consumer<{ headers: Record<string, string> }>('emailRequest', 2)).headers, {
+    'In-Reply-To': localParentId, References: localParentId,
+  });
+}));
+
 test('the send() request equals buildSendRequest over the frozen inputs of the stored sent copy, for the claimed recipients in their fields', () => withConsumer(async (h, mail, from) => {
   await h.sends.setReplyTo([{ email: 'replies@example.com', name: 'Replies' }]);
   const parent = await h.deliver({ from: { name: 'Mira Chen', email: 'mira@example.net' }, to: [{ name: 'Jordan Member', email: from }], subject: 'Plans', text: 'See attached',

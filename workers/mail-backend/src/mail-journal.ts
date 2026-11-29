@@ -1,3 +1,4 @@
+import type { ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import type { SendLink } from './file-links.ts';
 
 export const JOURNAL_PAGE_SIZE = 64;
@@ -17,6 +18,9 @@ export type SendRecord = {
   id: string; draftId: string; createdAt: number; undoUntil: number; dateAt: number; undoSeconds: number;
   boundary: string; messageId: string;
   ownerUserId: string; from: { email: string; name: string }; replyTo: [] | [SendAddress]; builderVersion: number;
+  // External replies use the provider's Message-ID. The stored draft supplies
+  // the local threading headers for the sent copy and internal deliveries.
+  providerReplyHeaders?: Required<ThreadingHeaders>;
   draft: { rawKey: string; holder: string; revision: string; updatedAt: number };
   attachmentKeys: string[]; uploadIds: string[]; recipients: SendRecipient[];
   // Each small forwarded part's decoded digest and size, fixed when it was attached.

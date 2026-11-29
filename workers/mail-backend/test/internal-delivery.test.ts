@@ -91,6 +91,30 @@ test('mixed internal and external recipients each reach a terminal state', () =>
   assert.deepEqual((await mail.getSend(id)).recipients.map(({ state: s }) => s), ['sent', 'sent']);
 }));
 
+test('a mixed reply to a sent copy uses the parent ID delivered on each route', () => withInternal(async (h, mail, from) => {
+  const parent = await released(h, mail, from, 'thread-parent', [OTHER, OUTSIDE]);
+  const providerId = '<external-parent@example.net>';
+  await h.consumer('scriptEmail', [{ result: 'accept', value: { messageId: providerId } }]);
+  await h.consumer('drain', WS, 'mailbox-a');
+  await h.runDeliveries();
+  const [parentCopy] = await messages(h, 'other');
+  const localId = (await h.sentHeaders(parent))['message-id'];
+  assert.ok((await h.box<string>('other', 'rawText', parentCopy.id)).includes(`Message-ID: ${localId}\r\n`));
+
+  await released(h, mail, from, 'thread-reply', [OTHER, OUTSIDE], { subject: 'Re: Internal hello', body: 'Reply', inReplyTo: parent });
+  await h.consumer('drain', WS, 'mailbox-a');
+  const request = await h.consumer<{ headers: Record<string, string> }>('emailRequest', 2);
+  assert.deepEqual(request.headers, { 'In-Reply-To': providerId, References: providerId });
+  await h.runDeliveries();
+  const replyCopy = (await messages(h, 'other')).find(copy => copy.id !== parentCopy.id)!;
+  const replyRaw = await h.box<string>('other', 'rawText', replyCopy.id);
+  assert.ok(replyRaw.includes(`In-Reply-To: ${localId}\r\n`));
+  assert.ok(replyRaw.includes(`References: ${localId}\r\n`));
+  const recipient = h.as('other');
+  const [thread] = (await recipient.listThreads({ view: 'inbox' })).items;
+  assert.deepEqual((await recipient.getThread(thread.id)).messages.map(message => message.id).sort(), [parentCopy.id, replyCopy.id].sort());
+}));
+
 test('sending to oneself and to an alias of oneself leaves one copy, the sent copy, and no delivery', () => withInternal(async (h, mail, from) => {
   await addAlias(h, 'me2@example.com', 'mailbox-a');
   const id = await released(h, mail, from, 'self', [MEMBER, 'me2@example.com']);

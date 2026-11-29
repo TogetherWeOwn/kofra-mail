@@ -17,12 +17,12 @@ import { canonical, cursorPosition, fail, invalid, isId, makeCursor, need, pageL
 import { SENT_COPY_FLAGS } from './mailbox-api-messages.ts';
 import { mailboxState } from './mailbox-api.ts';
 import type { MailboxIndex } from './mailbox-index.ts';
-import type { SendMimeBuilders, SendMimeMessage, SendMimeParts } from './mailbox-send-mime.ts';
+import type { SendMimeBuilder, SendMimeBuilders, SendMimeMessage, SendMimeParts } from './mailbox-send-mime.ts';
 import type { SendRequest } from './send-mime.ts';
 import { senderActive, senderState } from './mailbox-send-sender.ts';
 import { LINK_SEND_MIME_VERSION, SendMimeError, SendMimeInvariantError, sendMimeBoundary, sendMimeMessageId } from './send-mime.ts';
 import {
-  dispatchRow, unpublishedProgress, DRIVE_BACKOFF_MAX_MS, DRIVE_BACKOFF_MS, ledger, SEND_DRIVE, sendPage, sendRawHolder, sendRow, sentCopyId,
+  dispatchRow, unpublishedProgress, DRIVE_BACKOFF_MAX_MS, DRIVE_BACKOFF_MS, ledger, providerReplyHeaders, SEND_DRIVE, sendPage, sendRawHolder, sendRow, sentCopyId,
   TERMINAL, validSendId, wireSend, type SendRow, type SendRowState,
 } from './mailbox-send-store.ts';
 import type { TimerKind, TimerRun, TimerTable } from './mailbox-timers.ts';
@@ -99,10 +99,11 @@ const files = (draft: DraftObject) => (draft.attachments ?? []).flatMap(attachme
   attachment.wire.kind === 'link' || !('key' in attachment) ? [] : [{ wire: attachment.wire, key: attachment.key }]);
 
 // The MIME inputs, all from the frozen record and the immutable draft revision.
-export function mimeMessage(record: SendRecord, draft: DraftObject): SendMimeMessage {
+export function mimeMessage(record: SendRecord, draft: DraftObject, external = false): SendMimeMessage {
   const field = (name: SendRecipient['field']) => record.recipients.filter(r => r.field === name).map(({ email, name: display }) =>
     ({ email, ...(display ? { name: display } : {}) }));
   const links = (draft.attachments ?? []).flatMap(({ wire }) => wire.kind === 'link' ? [`${wire.name}: ${wire.url}`] : []);
+  const replyHeaders = (external ? record.providerReplyHeaders : undefined) ?? draft.replyHeaders;
   return {
     messageId: record.messageId, boundary: record.boundary, date: record.dateAt,
     from: { email: record.from.email, ...(record.from.name ? { name: record.from.name } : {}) }, replyTo: record.replyTo,
@@ -112,9 +113,14 @@ export function mimeMessage(record: SendRecord, draft: DraftObject): SendMimeMes
     ...(record.builderVersion === LINK_SEND_MIME_VERSION && record.links?.length &&
       { html: linkedBodyHtml([draft.fields.body, ...links].join('\r\n'), record.links) }),
     attachments: files(draft).map(({ wire }) => ({ name: wire.name, type: wire.type, size: wire.size })),
-    ...(draft.replyHeaders?.inReplyTo ? { inReplyTo: draft.replyHeaders.inReplyTo } : {}),
-    ...(draft.replyHeaders?.references ? { references: draft.replyHeaders.references } : {}),
+    ...(replyHeaders?.inReplyTo ? { inReplyTo: replyHeaders.inReplyTo } : {}),
+    ...(replyHeaders?.references ? { references: replyHeaders.references } : {}),
   };
+}
+
+function fitsMime(record: SendRecord, draft: DraftObject, builder: SendMimeBuilder): boolean {
+  return builder.encodedSize(mimeMessage(record, draft)) <= LIMITS.outboundMessageBytes &&
+    (!record.providerReplyHeaders || builder.encodedSize(mimeMessage(record, draft, true)) <= LIMITS.outboundMessageBytes);
 }
 
 // Contract section 8.3's sendDraft checks, shared with release step 2's limits.
@@ -240,6 +246,8 @@ export class SendApi {
     const minted = fileLinks.map(() => ({ id: newLinkId(), token: newLinkToken() }));
     const linksAt = (dateAt: number): SendLink[] => fileLinks.map(({ wire, link }, i) => ({ ...minted[i], host: this.linkHost!, name: wire.name,
       size: wire.size, expiresAt: linkExpiresAt(dateAt, wire.expiry, this.testLinkSeconds ?? undefined), ...link }));
+    const externalReply = draft.fields.inReplyTo && draft.replyHeaders
+      ? providerReplyHeaders(this.sql, draft.fields.inReplyTo, draft.replyHeaders) : undefined;
     const frozen = (at: number, source: Pick<DraftObjectRef, 'rawKey' | 'revision' | 'updatedAt'> & { holder: string }): SendRecord => {
       const id = ulid(at);
       const mimeId = id.toLowerCase();
@@ -247,12 +255,13 @@ export class SendApi {
         id, draftId: ref.id, createdAt: at, undoUntil: at + undoSeconds * 1000, dateAt: at + undoSeconds * 1000, undoSeconds,
         messageId: sendMimeMessageId(mimeId, { email: from }), boundary: sendMimeBoundary(mimeId),
         ownerUserId: options.userId!, from: { email: from, name }, replyTo, builderVersion: builder.version,
+        ...(externalReply && { providerReplyHeaders: externalReply }),
         draft: { rawKey: source.rawKey, holder: source.holder, revision: source.revision, updatedAt: source.updatedAt },
         attachmentKeys, uploadIds, recipients, parts, ...(fileLinks.length && { links: linksAt(at + undoSeconds * 1000) }),
       };
     };
     const tooLarge = (record: SendRecord) => {
-      try { return builder.encodedSize(mimeMessage(record, draft)) > LIMITS.outboundMessageBytes; }
+      try { return !fitsMime(record, draft, builder); }
       catch (error) {
         if (!(error instanceof SendMimeError)) throw error;
         const { code, ...extra } = error.problem;
@@ -455,7 +464,7 @@ export async function sendRequestFor(sources: SendSourceIndex, mime: SendMimeBui
   const draft = await sendDraftObject(sources, record);
   const forwarded = draft && await sendForwardedParts(sources, record, draft);
   if (!draft || !forwarded) return null;
-  const message = mimeMessage({ ...record, recipients: record.recipients.filter((_, idx) => wanted.has(idx)) }, draft);
+  const message = mimeMessage({ ...record, recipients: record.recipients.filter((_, idx) => wanted.has(idx)) }, draft, true);
   try { return await builder.request(message, sendParts(sources, draft, forwarded)); }
   catch (error) {
     if (error instanceof SourceMismatch || error instanceof SendMimeError || error instanceof SendMimeInvariantError) return null;
@@ -898,7 +907,7 @@ export class SendDriver {
   private withinLimits(record: SendRecord, draft: DraftObject): boolean {
     const builder = this.ports.mime.get(record.builderVersion);
     return record.recipients.length <= LIMITS.recipientsPerMessage && files(draft).length <= LIMITS.attachmentsPerMessage &&
-      !!builder && builder.encodedSize(mimeMessage(record, draft)) <= LIMITS.outboundMessageBytes;
+      !!builder && fitsMime(record, draft, builder);
   }
 
   private sourceLost(record: SendRecord): Promise<boolean> {

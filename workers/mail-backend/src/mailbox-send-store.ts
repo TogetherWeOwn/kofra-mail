@@ -1,4 +1,4 @@
-import { hasHeaderControl, isSafeMessageId } from '../../../contracts/mail-api/src/headers.ts';
+import { hasHeaderControl, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { RecipientStatus, Send, SendState, SendSummaryState } from '../../../contracts/mail-api/src/wire.ts';
 import { iso } from './mailbox-api-input.ts';
@@ -42,6 +42,24 @@ export function sendRow(sql: SqlStorage, id: string): SendRow | undefined {
 export function sendByMessage(sql: SqlStorage, messageId: string): SendRow | undefined {
   const row = sql.exec<StoredSendRow>(`SELECT ${columns} FROM mailbox_sends WHERE message_id = ?`, messageId).toArray()[0];
   return row && decode(row);
+}
+
+export function providerReplyHeaders(sql: SqlStorage, parentId: string, local: ThreadingHeaders): SendRecord['providerReplyHeaders'] {
+  const parent = sendByMessage(sql, parentId);
+  if (!parent || local.inReplyTo !== parent.record.messageId) return;
+  // An ambiguous retry may have produced two copies. Pick the latest fence
+  // with a usable ID from a successful delivery, ordered independently of
+  // when each result was recorded.
+  const receipts = sql.exec<{ id: string }>(`SELECT provider_id AS id FROM mailbox_send_marks
+    WHERE send_id = ? AND outcome = 'sent' AND provider_id IS NOT NULL ORDER BY epoch DESC, attempt DESC, idx DESC`, parent.id);
+  for (const { id } of receipts) {
+    const candidate = id.startsWith('<') ? id : `<${id}>`;
+    if (!/^<[^<>@]+@[^<>@]+>$/.test(candidate) || !isSafeMessageId(candidate)) continue;
+    const ancestors = parent.record.providerReplyHeaders?.references ?? local.references;
+    const chain = ancestors?.split(' ').filter(ref => ref !== local.inReplyTo && ref !== candidate) ?? [];
+    const { inReplyTo, references } = threadingHeaders([...chain, candidate], LIMITS);
+    if (inReplyTo && references) return { inReplyTo, references };
+  }
 }
 
 // Active means reported as pending, sending or delayed; an unpublished terminal state still reports as active.
@@ -205,6 +223,13 @@ function validPart(value: unknown): boolean {
     typeof entry.digest === 'string' && /^[0-9a-f]{64}$/.test(entry.digest) && count(entry.size);
 }
 
+function validProviderReplyHeaders(value: Required<ThreadingHeaders>): boolean {
+  if (!value || typeof value.inReplyTo !== 'string' || !isSafeMessageId(value.inReplyTo) ||
+      !bounded(value.references, LIMITS.headerValueBytes)) return false;
+  const boundedHeaders = threadingHeaders(value.references.split(' '), LIMITS);
+  return value.inReplyTo === boundedHeaders.inReplyTo && value.references === boundedHeaders.references;
+}
+
 // Refuses a malformed record before it can enter the state or a replay.
 export function checkSendRecord(record: SendRecord): void {
   const r = record as Partial<SendRecord>;
@@ -212,6 +237,7 @@ export function checkSendRecord(record: SendRecord): void {
   if (!isSendId(r.id) || !bounded(r.draftId, 64) || !epochMs(r.createdAt) || !epochMs(r.undoUntil) || !epochMs(r.dateAt) ||
       !bounded(r.messageId, LIMITS.headerValueBytes) || !isSafeMessageId(r.messageId) || hasHeaderControl(r.messageId) ||
       !bounded(r.boundary, 70) || !isSendMimeBoundary(r.boundary) ||
+      (r.providerReplyHeaders !== undefined && !validProviderReplyHeaders(r.providerReplyHeaders)) ||
       r.dateAt !== r.undoUntil || !count(r.undoSeconds) || !bounded(r.ownerUserId, 256) || !validAddress(r.from) ||
       typeof r.from?.name !== 'string' || !Array.isArray(r.replyTo) || r.replyTo.length > 1 ||
       !r.replyTo.every(value => validAddress(value)) || !count(r.builderVersion) || r.builderVersion < 1 ||
