@@ -14,6 +14,7 @@ export class RecoveryMailbox extends Mailbox {
     return this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => seedLegacyDraft(index, legacyFixtureObjects(this.env, ws), id, bytes));
   }
   protected override restoreSliceMs = 0;
+  private resetOnDelivery = false;
   private readonly manifestPut: { fail: boolean; refused: number; pause: boolean };
   private readonly snapshotPut: { fail: boolean };
 
@@ -46,6 +47,13 @@ export class RecoveryMailbox extends Mailbox {
   async pauseNextManifestPut() { this.manifestPut.pause = true; }
   async refusedManifestPuts() { return this.manifestPut.refused; }
   async alarmAt() { return this.ctx.storage.getAlarm(); }
+
+  async resetOnNextDelivery() { this.resetOnDelivery = true; }
+
+  override async deliver(id: string) {
+    if (this.resetOnDelivery) this.ctx.abort();
+    return super.deliver(id);
+  }
 
   async wipe() {
     await this.ctx.storage.deleteAlarm();

@@ -166,6 +166,147 @@ test('the eighth rejection rolls back if its alert obligation cannot be written,
   assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, [{ key: `delivery_failed:${id(10)}` }]);
 });
 
+const fiveDays = 5 * 24 * 60 * 60 * 1000;
+const resetMailbox = async (): Promise<never> => {
+  throw Object.assign(new Error('Mailbox reset'), { durableObjectReset: true });
+};
+const resetSince = (n: number) => db.prepare('SELECT reset_since FROM deliveries WHERE id = ?').bind(id(n)).first<number>('reset_since');
+
+test('repeated inbound mailbox resets expire at five days without spending processing attempts', async () => {
+  const deadline = fiveDays + 100;
+  await insert(11);
+  await db.prepare('UPDATE deliveries SET attempts = 2 WHERE id = ?').bind(id(11)).run();
+  const p = { ...ports(100), index: resetMailbox, release: async () => assert.fail('failed delivery released') };
+  await deliver(id(11), p, 'first-reset');
+  assert.equal(await resetSince(11), 100);
+  const cron = ports(deadline - 1);
+  await reconcile(cron);
+  assert.deepEqual(cron.queued, [id(11)]);
+  p.now = () => deadline - 1;
+  await deliver(id(11), p, 'reset-before-deadline');
+  const pending = await outbox.get(id(11));
+  assert.deepEqual([pending?.state, pending?.attempts, pending?.retries], ['pending', 2, 2]);
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+
+  // Make the retry due exactly at the boundary, as if its backoff ended then.
+  await db.prepare('UPDATE deliveries SET next_attempt_at = ? WHERE id = ?').bind(deadline, id(11)).run();
+  p.now = () => deadline;
+  await deliver(id(11), p, 'reset-at-deadline');
+  const failed = await outbox.get(id(11));
+  assert.deepEqual([failed?.state, failed?.attempts, failed?.rawKey], ['failed', 2, pending?.rawKey]);
+  await deliver(id(11), { ...p, index: async () => assert.fail('failed delivery retried') }, 'duplicate');
+  assert.deepEqual((await db.prepare('SELECT key, source FROM mail_alerts').all()).results,
+    [{ key: `delivery_failed:${id(11)}`, source: 'mail:delivery_failed' }]);
+
+  assert.equal(await outbox.redrive(id(11), deadline), true);
+  assert.equal(await resetSince(11), null);
+  await deliver(id(11), p, 'redrive-reset');
+  assert.equal((await outbox.get(id(11)))?.state, 'pending');
+  assert.equal(await resetSince(11), deadline);
+  p.now = () => deadline + fiveDays;
+  await deliver(id(11), p, 'redrive-expiry');
+  assert.equal((await outbox.get(id(11)))?.state, 'failed');
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts ORDER BY key').all()).results,
+    [{ key: `delivery_failed:${id(11)}` }, { key: `delivery_failed:${id(11)}:1` }]);
+});
+
+test('the cutoff leaves initial, internal and ordinary transient failures pending and permits late success', async () => {
+  const now = fiveDays + 101;
+  for (const n of [12, 13, 14, 15, 16]) await insert(n);
+  // The reconciler may increment retries before the mailbox has ever been called.
+  await reconcile(ports(now));
+  await db.prepare("UPDATE deliveries SET source = 'internal' WHERE id = ?").bind(id(13)).run();
+  await deliver(id(12), { ...ports(now), index: resetMailbox }, 'initial');
+  await deliver(id(13), { ...ports(now), index: resetMailbox }, 'internal');
+  await deliver(id(14), { ...ports(now), index: async () => { throw new Error('Object storage unavailable'); } }, 'outage');
+  await deliver(id(15), { ...ports(now), index: async () => 'deferred' }, 'not-ready');
+  await deliver(id(16), ports(now), 'late-success');
+  for (const n of [12, 13, 14, 15]) {
+    const row = await outbox.get(id(n));
+    assert.deepEqual([row?.state, row?.attempts], ['pending', 0]);
+    assert.ok(row && row.nextAttemptAt > now);
+  }
+  assert.equal(await resetSince(12), now);
+  assert.equal(await resetSince(13), null);
+  assert.equal((await outbox.get(id(16)))?.state, 'done');
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+});
+
+test('an ordinary failure or an unreported lease breaks the run of mailbox resets', async () => {
+  await insert(18);
+  await insert(19);
+  const first = { ...ports(100), index: resetMailbox };
+  await deliver(id(18), first, 'first-reset');
+  await deliver(id(19), first, 'first-reset');
+  const now = 100 + fiveDays;
+  const transient = { ...ports(now), index: async () => { throw new Error('Object storage unavailable'); } };
+  await deliver(id(18), transient, 'storage-unavailable');
+  assert.equal(await resetSince(18), null);
+
+  const interrupted = await outbox.claim(id(19), now, 'stopped-mid-claim');
+  assert.ok(interrupted);
+  await reconcile(ports(interrupted.nextAttemptAt));
+  assert.equal(await resetSince(19), null);
+
+  const retry = { ...first, now: () => now + 2 * LEASE_MS };
+  for (const n of [18, 19]) {
+    await deliver(id(n), retry, 'fresh-reset');
+    assert.equal((await outbox.get(id(n)))?.state, 'pending');
+    assert.equal(await resetSince(n), retry.now());
+  }
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+});
+
+test('a queued retry arriving after its reservation expired must start a fresh reset window', async () => {
+  await insert(20);
+  await deliver(id(20), { ...ports(100), index: resetMailbox }, 'first-reset');
+  const firstRetry = await outbox.get(id(20));
+  assert.ok(firstRetry);
+  const cron = ports(firstRetry.nextAttemptAt);
+  await reconcile(cron);
+  assert.deepEqual(cron.queued, [id(20)]);
+  const reserved = await outbox.get(id(20));
+  assert.ok(reserved && reserved.nextAttemptAt < fiveDays + 100);
+
+  const now = fiveDays + 100;
+  await deliver(id(20), { ...ports(now), index: resetMailbox }, 'delayed-queue-copy');
+  assert.equal((await outbox.get(id(20)))?.state, 'pending');
+  assert.equal(await resetSince(20), now);
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+});
+
+test('expiry is fenced by lease and recovery epoch, and rolls back if its alert write fails', async () => {
+  const now = fiveDays + 100;
+  await insert(17);
+  await deliver(id(17), { ...ports(100), index: resetMailbox }, 'first-reset');
+  const stale = await outbox.claim(id(17), now, 'stale-owner');
+  assert.ok(stale);
+  const claimAt = stale.nextAttemptAt;
+  const current = await outbox.claim(id(17), claimAt, 'old-epoch');
+  assert.ok(current);
+  assert.equal(await resetSince(17), null, 'taking over an unreported lease clears the window');
+  await outbox.deferReset(id(17), stale.lease, 'stale-owner', claimAt);
+  await outbox.bumpRecoveryEpoch('workspace', 'mailbox');
+  await outbox.deferReset(id(17), current.lease, 'old-epoch', claimAt);
+  assert.equal(await resetSince(17), null);
+  assert.equal((await outbox.get(id(17)))?.state, 'pending');
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
+
+  const p = { ...ports(current.nextAttemptAt), index: resetMailbox };
+  await deliver(id(17), p, 'new-epoch-reset');
+  p.now = () => current.nextAttemptAt + fiveDays;
+  await db.prepare("CREATE TRIGGER fixture_refuse_alert BEFORE INSERT ON mail_alerts BEGIN SELECT RAISE(ABORT, 'fixture refused alert'); END").run();
+  try {
+    await assert.rejects(deliver(id(17), p, 'current-owner'), /fixture refused alert/);
+  } finally {
+    await db.prepare('DROP TRIGGER fixture_refuse_alert').run();
+  }
+  assert.equal((await outbox.get(id(17)))?.state, 'pending');
+  await deliver(id(17), p, 'current-owner');
+  assert.equal((await outbox.get(id(17)))?.state, 'failed');
+  assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, [{ key: `delivery_failed:${id(17)}` }]);
+});
+
 test('a cron holding an older re-drive generation cannot stamp a later failure as alerted', async () => {
   await insert(9);
   await db.prepare("UPDATE deliveries SET state = 'failed', redrives = 1, alerted_at = NULL WHERE id = ?").bind(id(9)).run();
@@ -335,7 +476,7 @@ test('the same queue message can resume an active lease after a D1 completion fa
     ...p,
     outbox: {
       claim: outbox.claim.bind(outbox), get: outbox.get.bind(outbox),
-      defer: outbox.defer.bind(outbox), reject: outbox.reject.bind(outbox),
+      defer: outbox.defer.bind(outbox), deferReset: outbox.deferReset.bind(outbox), reject: outbox.reject.bind(outbox),
       complete: async (...args: Parameters<Outbox['complete']>) => {
         if (fail) { fail = false; throw new Error('D1 completion unavailable'); }
         return outbox.complete(...args);

@@ -23,7 +23,7 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
   let alertErrors = 0;
   for (const row of await outbox.due(now)) {
     if (row.retries >= STUCK_RETRIES) await ports.mailAlerts?.recordStuck(row.id, row.redrives, now);
-    // Only rejected processing makes a delivery terminal; a due row is always re-driven.
+    // The consumer decides terminal outcomes after calling the mailbox.
     if (await outbox.reserve(row.id, row.lease, now)) {
       try { await ports.send(row.id); } catch { enqueueErrors++; }
       // Failed or ambiguous sends retain their reservation and become due again at the next deadline.
