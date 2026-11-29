@@ -221,7 +221,6 @@ export class ChunkedHtmlParser extends Parser {
       for (const [element, count] of this.dropped) for (let i = 0; i < count; i++) self.cbs.onclosetag?.(element, true);
       for (let i = 0; i < own; i++) self.cbs.onclosetag?.(name, i < own - 1);
       this.dropped.clear();
-      this.droppedAny = false;
       self.startIndex = endIndex + 1;
       return;
     }

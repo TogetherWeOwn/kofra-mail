@@ -463,9 +463,10 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
     assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
     await assertDefault(raw, name);
   }
-  // One line or address byte over: refused.
+  // One line, header byte or address byte over: refused (the last, three address headers each within 64 KiB, over 128 KiB together).
   const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(addresses(addressHeader + 16, 'b@c,')),
-    message(`Subject: ${'x'.repeat(bytes + 16)}\r\n`)];
+    message(`Subject: ${'x'.repeat(bytes + 16)}\r\n`),
+    message(addresses(addressHeader - 1024, 'b@c,') + addresses(addressHeader - 1024, 'b@c,').replace('To:', 'Cc:') + addresses(4096, 'b@c,').replace('To:', 'Bcc:'))];
   for (const raw of over) assert.equal(((await failure(() => boundedMime(raw))) as MailParseRefused | null)?.reason, 'headers');
   // A real message with 200 recipients, a long Received chain and DKIM signatures passes.
   const recipients = Array.from({ length: 200 }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
@@ -475,6 +476,18 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   await assertDefault(real, '200 recipients');
   // The 100 To recipients, after the To header of `head`.
   assert.equal((await boundedMime(real)).parsed.to?.length, 101);
+});
+
+test('an HTML part dense with <<b>hr> is charged for the <hr> matches htmlToText makes of it', async () => {
+  // htmlToText's inline-tag step turns '<<b>hr>' into '<hr>'. Sized at 18 B per
+  // decoded byte, as if no <hr> were charged (computed here, not with the
+  // fixtures' rule), the part is decoded whole only if the charge misses them.
+  // A 65-byte line decodes to 64 bytes: 18 x 64 per line beside the raw message's 65 fit 45 MiB.
+  const lines = Math.floor((45 * MiB - 4096) / (18 * 64 + 65));
+  const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${`${'<<b>hr>'.repeat(9)}\r\n`.repeat(lines)}`]));
+  assert.ok(18 * 64 * lines <= 45 * MiB - raw.byteLength, 'fits at 18 B per decoded byte');
+  const refused = await failure(() => boundedMime(raw));
+  assert.ok(refused instanceof MailParseRefused && refused.reason === 'html_to_text', String(refused));
 });
 
 test('the viewer pool covers a sub-MiB <hr>-dense message the index accepts', async () => {
