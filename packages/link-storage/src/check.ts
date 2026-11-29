@@ -166,7 +166,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
       : call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString())).then(discard));
     // A string body makes fetch add a Content-Type after signing.
     const part = expect(await call(credentials.write, 'PUT', objectAt(multipartKey, new URLSearchParams({ partNumber: '1', uploadId }).toString()),
-      new TextEncoder().encode(PROBE_BYTES)), [200], 'multipart', 'multipart');
+      Uint8Array.of(PROBE_BYTES.charCodeAt(0))), [200], 'multipart', 'multipart');
     discard(part);
     const etag = part.headers.get('etag');
     if (!etag || !/^"?[\x21\x23-\x7e]{1,128}"?$/.test(etag)) throw new CheckFailure('multipart');
