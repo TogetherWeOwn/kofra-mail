@@ -83,7 +83,7 @@ export const MAX_TEXT_COST = WHOLE_TEXT_COST + Math.ceil(TEXT_COSTS.hr / 3);
 // message past these limits is refused with 'headers'. The aggregate byte
 // limit accommodates header-heavy inline forwards, and the per-node limit
 // still caps a single MIME header block at 256 KiB.
-export const HEADER_LIMITS = { lines: 8192, bytes: 384 * 1024, nodeBytes: 256 * 1024, addressHeader: 96 * 1024, addresses: 128 * 1024 } as const;
+export const HEADER_LIMITS = { lines: 8192, bytes: 448 * 1024, nodeBytes: 256 * 1024, addressHeader: 124 * 1024, addresses: 128 * 1024 } as const;
 // The headers PostalMime parses addresses from.
 const ADDRESS_HEADERS = new Set(['from', 'sender', 'delivered-to', 'return-path', 'to', 'cc', 'bcc', 'reply-to']);
 

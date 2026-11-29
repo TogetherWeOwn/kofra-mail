@@ -87,7 +87,8 @@ export const LARGE_RECIPIENT_COUNT = 1700;
 export const EXCHANGE_FORWARD_COUNT = 20;
 
 export function largeRecipientHeader(): string {
-  const recipients = Array.from({ length: LARGE_RECIPIENT_COUNT }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
+  const recipients = Array.from({ length: LARGE_RECIPIENT_COUNT }, (_, i) =>
+    `"Lastname, Firstname ${i}" <firstname.lastname.${i}@example-company.test>`);
   return `To: ${recipients.join(',\r\n ')}`;
 }
 
