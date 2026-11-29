@@ -196,7 +196,8 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const mailbox = await directory.byUser(principal.userId);
     if (route.access !== 'admin' && op !== 'getSession' && !mailbox) fail('forbidden');
     const sendEnabled = env.MAIL_SEND_ENABLED === 'on';
-    if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && env.MAIL_DRAFT_UPLOADS_ENABLED !== 'on')) fail('not_implemented');
+    const draftUploadsEnabled = env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
+    if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && !draftUploadsEnabled)) fail('not_implemented');
     const linkOp = LINK_UPLOAD_OPS.has(op);
     if (drive.has(op)) fail('feature_unavailable');
     const linkDb = (env.DIRECTORY.withSession?.('first-primary') ?? env.DIRECTORY) as unknown as LinkDatabase;
@@ -271,7 +272,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
           user: { id: principal.userId, name: principal.name }, mailbox: mailbox ? { id: mailbox.id, primaryAddress: mailbox.primary_address } : undefined,
           workspace: { id: principal.workspaceId, role: principal.role }, csrfToken: principal.csrfToken,
           authTime: new Date(principal.authTime).toISOString(), limits: { ...LIMITS, linkFileBytes: workspaceLinkLimits(env, principal.workspaceId).file },
-          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, fileLinks: fileLinksAvailable },
+          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, draftUploads: draftUploadsEnabled, fileLinks: fileLinksAvailable },
           state: (result.body as { state: string }).state,
         };
         result = { body: session };

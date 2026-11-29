@@ -14,9 +14,11 @@
 
   import { SvelteMap } from 'svelte/reactivity';
   import MessageContent from './MessageContent.svelte';
+  import SuppressedRecipients from './SuppressedRecipients.svelte';
+  import { sendStatusLabel } from './send-status';
 
-  let { conversation, view, labels, api, contentOrigin, drive, onBack, onUpdate, onDownload, onSaveToDrive, onCompose }: {
-    api: MailService; contentOrigin?: string; drive: boolean;
+  let { conversation, view, labels, api, contentOrigin, drive, m3, onBack, onUpdate, onDownload, onSaveToDrive, onCompose }: {
+    api: MailService; contentOrigin?: string; drive: boolean; m3: boolean;
     conversation: Conversation; view: View; labels: Label[]; onBack: () => void;
     onUpdate: (update: ThreadChange) => void; onDownload: (messageId: string, file: MessageAttachment) => void;
     onSaveToDrive: (messageId: string, file: MessageAttachment) => void;
@@ -55,14 +57,22 @@
     {#each conversation.messages as message, i (message.id)}
       {@const open = expanded.get(message.id) ?? i === conversation.messages.length - 1}
       {@const unsafeFolder = message.folder === 'spam' || message.folder === 'trash'}
+      {@const send = message.send}
+      {@const chip = send && sendStatusLabel[send.state]}
       <details class="message" {open} ontoggle={(event) => expanded.set(message.id, event.currentTarget.open)}>
         <summary class="message-head">
           <span class="avatar large" aria-hidden="true">{message.from.name.split(' ').slice(0, 2).map((word) => word[0]).join('')}</span>
           <span class="message-address"><strong>{message.from.name}</strong> <span class="muted address">&lt;{message.from.email}&gt;</span><span class="muted to">{#if message.to.length}To {message.to.map((address) => address.email).join(', ')}{/if}{#if message.cc?.length}<span class="to">Cc {message.cc.map((address) => address.email).join(', ')}</span>{/if}{#if message.bcc?.length}<span class="to">Bcc {message.bcc.map((address) => address.email).join(', ')}</span>{/if}</span></span>
-          <time datetime={message.date}>{date.format(new Date(message.date))}</time>
+          <span class="message-meta">
+            {#if chip}<span class="send-chip">{chip}</span>{/if}
+            <time datetime={message.date}>{date.format(new Date(message.date))}</time>
+          </span>
         </summary>
         <div class="message-body">
           {#if message.verdict.level === 'phishing'}<p class="notice warning"><OctagonAlert size={20} />This message may be phishing. Do not follow links or share personal information.</p>{/if}
+          {#if open && m3 && send && (send.state === 'partial' || send.state === 'failed')}
+            {#await api.getSend(send.id) then result}<SuppressedRecipients recipients={result.recipients} />{:catch}{/await}
+          {/if}
           {#if open}<MessageContent {message} {api} origin={unsafeFolder ? undefined : contentOrigin} />{/if}
           {#if message.attachments.length}
             <ul class="files" aria-label="Attachments">

@@ -37,8 +37,10 @@ export interface Features {
   drive: boolean;
   /** Formatted (HTML) bodies through the content origin. */
   htmlContent: boolean;
-  /** Outbound sends, undo and draft attachments. Omitted by older implementations. */
+  /** Outbound sends and undo. Omitted by older implementations. */
   m3?: boolean;
+  /** Inline draft uploads. Omitted by older implementations. */
+  draftUploads?: boolean;
   /** Link uploads and `file_link` attachments (section 8.8). Omitted by older implementations. */
   fileLinks?: boolean;
 }

@@ -22,13 +22,15 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@kofra/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@kofra/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '$lib/Compose.svelte';
   import MailSettings from '$lib/MailSettings.svelte';
   import MailAdmin from '$lib/MailAdmin.svelte';
   import ThreadView from '$lib/ThreadView.svelte';
+  import SuppressedRecipients from '$lib/SuppressedRecipients.svelte';
   import { contentFrameUrl } from '$lib/content-origin';
   import { mailAction } from '$lib/mail-action';
+  import { sendStatusLabel } from '$lib/send-status';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -66,6 +68,14 @@
   const savingToDrive = new Set<string>();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
+  let recentSends = $state.raw<MailSend[]>([]);
+  let sendsFailed = $state(false);
+  const sendActivity = $derived(recentSends.filter(send => sendStatusLabel[send.state]));
+  type UndoEntry = { id: string; subject: string; deadline: number; key: string; undoing: boolean };
+  let queued = $state<UndoEntry[]>([]);
+  let undoFeedback = $state('');
+  let undoPopover = $state<HTMLElement>();
+  const sendTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let settings = $state<Settings>();
   let admin = $state(false);
   let draft = $state.raw<ComposeDraft>();
@@ -89,6 +99,7 @@
   const canAdmin = $derived(session?.workspace.role === 'admin');
   const heading = $derived(view === 'label' ? labels.find((label) => label.id === labelId)?.name ?? 'Label' : view === 'search' ? 'Search results' : links.find((item) => item.key === view)?.text ?? 'Inbox');
   const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
+  const sendDate = new Intl.DateTimeFormat('en', { dateStyle: 'medium', timeStyle: 'short' });
   const initials = (name: string) => name.split(' ').slice(0, 2).map((word) => word[0]).join('');
   const account = $derived(session ? { name: session.user.name, email: session.mailbox?.primaryAddress ?? '' } : undefined);
   const apps = [{ id: 'mail', label: 'Mail', href: '#mail', icon: 'mail' }] as const;
@@ -114,6 +125,7 @@
     if (next && !matchingDraft(next)) forgetRetainedDraft();
     const changed = session?.user.id !== next?.user.id || session?.workspace.id !== next?.workspace.id ||
       session?.mailbox?.id !== next?.mailbox?.id;
+    if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
     if (changed) {
       // Invalidate in-flight mailbox work before dropping its data from the UI.
       access++; request++; threadRequest++;
@@ -186,6 +198,7 @@
         isDrafts ? undefined : readPages((cursor) => api.listThreads({ ...filter, cursor })),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
         api.listLabels(), api.listViews(),
+        view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
       ]);
       if (ticket !== request) return;
       const result = threadResult ?? draftResult;
@@ -200,6 +213,16 @@
       cursor = result?.next.nextCursor ?? null;
     } catch (cause) { if (ticket === request) showError(cause); }
     finally { if (ticket === request) busy = false; }
+  }
+  async function refreshSends(ticket: number) {
+    try {
+      const next = await api.listSends({});
+      if (ticket !== request || !session?.features.m3) return;
+      recentSends = next.items;
+      sendsFailed = false;
+    } catch {
+      if (ticket === request && session?.features.m3) sendsFailed = true;
+    }
   }
   function appendUnique<T extends { id: string }>(current: T[], more: T[]): T[] {
     return [...new Map([...current, ...more].map((item) => [item.id, item])).values()];
@@ -260,6 +283,7 @@
     try {
       const next = await api.getSession();
       if (scope !== access) return;
+      const sendEnabled = !session?.features.m3 && next.features.m3;
       const changed = applySession(next);
       if (!next.mailbox) return;
       if (changed) {
@@ -273,6 +297,7 @@
       if (listState === latest.state) views = latest;
       await Promise.all([
         listState !== latest.state ? refresh(true) : undefined,
+        listState === latest.state && (sendsFailed || sendEnabled) && view === 'sent' && next.features.m3 ? refreshSends(ticket) : undefined,
         thread && thread.state !== latest.state ? refreshOpenThread() : undefined,
       ]);
     } catch (cause) { showError(cause); }
@@ -288,8 +313,16 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { forgetRetainedDraft(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => { clearSendActivity(); forgetRetainedDraft(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
   });
+  $effect(() => {
+    if (!session?.features.m3 || (view !== 'sent' && !thread?.messages.some(({ send }) => send?.state === 'sending' || send?.state === 'delayed'))) return;
+    const timer = setInterval(() => {
+      if (!document.hidden) void checkForChanges();
+    }, 5_000);
+    return () => clearInterval(timer);
+  });
+  $effect(() => { undoPopover?.showPopover?.(); });
 
   async function openSettings() {
     const scope = access;
@@ -321,7 +354,7 @@
   }
   async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
     if (openingCompose || draft || !canUseMail) return;
-    error = ''; navOpen = false;
+    error = ''; undoFeedback = ''; navOpen = false;
     openingCompose = true;
     const scope = access;
     try {
@@ -382,6 +415,73 @@
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (scope === access) openingCompose = false; }
   }
+  function clearSendActivity() {
+    for (const timer of sendTimers.values()) clearTimeout(timer);
+    sendTimers.clear();
+    queued = []; recentSends = []; sendsFailed = false; undoFeedback = '';
+  }
+  function sent(send: MailSend, subject: string, keyboard: boolean) {
+    status = ''; undoFeedback = '';
+    if (!session?.features.m3 || send.state !== 'pending' || send.undoRemainingMs <= 0) {
+      status = send.state === 'sent' ? 'Message sent.' : sendStatusLabel[send.state] ?? 'Send undone.';
+      void refreshOpenThread();
+      return;
+    }
+    if (queued.some(item => item.id === send.id)) return;
+    queued.unshift({ id: send.id, subject, deadline: performance.now() + send.undoRemainingMs, key: crypto.randomUUID(), undoing: false });
+    sendTimers.set(send.id, setTimeout(() => {
+      const item = queued.find(item => item.id === send.id);
+      if (item && !item.undoing) removeUndo(item.id);
+      void refreshOpenThread();
+      if (view === 'sent' && session?.features.m3) void refresh(true);
+    }, send.undoRemainingMs));
+    // The composer returns focus to its opener when closing. Give keyboard
+    // users the short-lived action directly instead of requiring a full tab cycle.
+    if (keyboard) void tick().then(() => document.getElementById(`undo-${send.id}`)?.focus());
+  }
+  function removeUndo(id: string) {
+    const button = document.getElementById(`undo-${id}`);
+    const hadFocus = button === document.activeElement;
+    clearTimeout(sendTimers.get(id));
+    sendTimers.delete(id);
+    queued = queued.filter(item => item.id !== id);
+    if (hadFocus) {
+      const fallback = draft ? document.querySelector<HTMLElement>('.compose input[inputmode="email"]')
+        : document.querySelector<HTMLElement>('.compose-trigger');
+      const next = queued[0];
+      (next && document.getElementById(`undo-${next.id}`) || fallback)?.focus();
+    }
+  }
+  async function undo(item: UndoEntry) {
+    if (item.undoing) return;
+    if (performance.now() >= item.deadline) {
+      removeUndo(item.id);
+      undoFeedback = 'The undo window has ended.';
+      return;
+    }
+    const scope = access;
+    item.undoing = true;
+    undoFeedback = '';
+    try {
+      const restored = await api.undoSend(item.id, { idempotencyKey: item.key });
+      if (scope !== access) return;
+      removeUndo(item.id);
+      if (draft || openingCompose) undoFeedback = 'Send undone. Saved to Drafts.';
+      else { restoredEdits = undefined; draft = restored; }
+      void refresh(true);
+    } catch (cause) {
+      if (scope !== access) return;
+      if (isMailApiError(cause, 'send_not_pending')) {
+        removeUndo(item.id);
+        undoFeedback = 'The undo window has ended.';
+        void refreshOpenThread();
+        if (view === 'sent') void refresh(true);
+      } else {
+        if (performance.now() >= item.deadline) removeUndo(item.id);
+        undoFeedback = 'Undo could not be confirmed. Check Drafts or try again while Undo send is available.';
+      }
+    } finally { item.undoing = false; }
+  }
   async function refreshOpenThread() {
     const id = thread?.thread.id;
     if (!id) return;
@@ -406,6 +506,7 @@
     threadRequest++;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
     rows = []; drafts = []; cursor = null;
+    recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
   }
   function submitSearch(event: SubmitEvent) {
@@ -560,7 +661,7 @@
       <MailSettings value={settings} {identities} limits={session.limits} onBack={returnToMail} onSave={(patch) => api.updateSettings(patch)} />
     {:else if thread}
       {#key thread.thread.id}
-        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
+        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
       {/key}
     {:else if view === 'drafts'}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Drafts</h1>
@@ -578,6 +679,27 @@
         <span class="toolbar-spacer"></span><span class="muted tally">{rows.length} {rows.length === 1 ? 'conversation' : 'conversations'}</span>
       </div>
       <h1 class:sr-only={view === 'inbox'} class="list-heading" tabindex="-1" data-view-heading>{heading}</h1>
+      {#if view === 'sent' && session.features.m3 && (sendActivity.length || sendsFailed)}
+        <section class="send-activity" aria-labelledby="send-activity-heading" aria-live="polite">
+          <h2 id="send-activity-heading">Recent send activity</h2>
+          {#if sendsFailed}<p role="status">Could not load send activity. Refresh to try again.</p>{/if}
+          <ul>
+            {#each sendActivity as send (send.id)}
+              <li>
+                <div class="send-activity-row">
+                  <span class="send-chip">{sendStatusLabel[send.state]}</span>
+                  <span>{send.recipients.map(({ email }) => email).join(', ')}</span>
+                  <time class="muted" datetime={send.createdAt}>{sendDate.format(new Date(send.createdAt))}</time>
+                </div>
+                {#if send.state === 'delayed' && send.delayedUntil}
+                  <p>Next attempt <time datetime={send.delayedUntil}>{sendDate.format(new Date(send.delayedUntil))}</time></p>
+                {/if}
+                <SuppressedRecipients recipients={send.recipients} />
+              </li>
+            {/each}
+          </ul>
+        </section>
+      {/if}
       {#if view === 'search'}
         <div class="filters" aria-label="Search filters">
           <button class="pill" onclick={() => addSearchFilter('from:')}>From</button><button class="pill" onclick={() => addSearchFilter('to:')}>To</button><button class="pill" onclick={() => addSearchFilter('subject:')}>Subject</button><button class="pill" onclick={() => addSearchFilter('has:attachment')}><Paperclip size={15} /> Has attachment</button><button class="pill" onclick={() => addSearchFilter('before:')}>Date</button>
@@ -607,13 +729,34 @@
     {#if canUseMail && !thread && !settings && !admin && cursor}<div class="toolbar"><button class="pill" disabled={busy || moreBusy} onclick={loadMore}>{moreBusy ? 'Loading…' : 'Load more'}</button></div>{/if}
   </main>
 </div>
-<div class="status" class:sr-only={!status} aria-live="polite">{status}{#if status}<button class="icon" aria-label="Dismiss notification" onclick={() => status = ''}>×</button>{/if}</div>
+<div class="status" class:sr-only={!status}><span role="status">{status}</span>{#if status}<button class="icon" aria-label="Dismiss notification" onclick={() => status = ''}>×</button>{/if}</div>
+{#snippet undoNotices()}
+  {#each queued as item (item.id)}
+    <div class="send-notice">
+      <span id={`queued-${item.id}`}>Message queued{#if item.subject}<small>{item.subject}</small>{/if}</span>
+      <button class="pill" type="button" id={`undo-${item.id}`} aria-describedby={`queued-${item.id}`} aria-disabled={item.undoing} onclick={() => undo(item)}>Undo send</button>
+    </div>
+  {/each}
+{/snippet}
+{#snippet composeNotices()}
+  {#if queued.length}<div class="compose-undo" role="region" aria-label="Queued messages">{@render undoNotices()}</div>{/if}
+  <div class:sr-only={!undoFeedback} class="compose-feedback" role="status">{undoFeedback}</div>
+{/snippet}
+<div class:sr-only={!undoFeedback || !!draft} class="send-announcement" role="status">
+  {#if !draft && undoFeedback}{undoFeedback}{:else if queued.length}Message queued. Undo send available.{/if}
+</div>
 {#if draft}
   {@const activeDraft = draft}
   <Compose bind:this={composer} initial={activeDraft} {restoredEdits} {identities} {api} m3={session?.features.m3 === true}
-    fileLinks={session?.features.fileLinks === true} limits={session?.limits}
+    draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
+    fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}
     onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(); } }}
-    onStatus={(message) => { if (draft === activeDraft) status = message; }} />
+    onStatus={(message) => { if (draft === activeDraft) status = message; }}
+    onSent={(send, subject, keyboard) => { if (draft === activeDraft) sent(send, subject, keyboard); }} />
+{:else if queued.length}
+  <div class="send-notices" popover="manual" bind:this={undoPopover} role="region" aria-label="Queued messages">
+    {@render undoNotices()}
+  </div>
 {/if}
 <dialog bind:this={labelDialog} class="modal" aria-labelledby="label-heading" oncancel={(event) => { if (labelSaving) event.preventDefault(); }}>
   <form onsubmit={createLabel}>

@@ -6,11 +6,213 @@ async function noSeriousIssues(page: Page) {
   expect((await new AxeBuilder({ page }).exclude('iframe').analyze()).violations.filter((item) => item.impact === 'serious' || item.impact === 'critical')).toEqual([]);
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(page.viewportSize()!.width);
 }
-async function drafts(page: Page) {
-  const button = page.getByRole('button', { name: 'Drafts', exact: true });
+async function folder(page: Page, name: 'Drafts' | 'Sent') {
+  const button = page.getByRole('button', { name, exact: true });
   if (!(await button.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
   await button.click();
 }
+const drafts = (page: Page) => folder(page, 'Drafts');
+
+async function editor(page: Page) {
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  return page.getByRole('dialog', { name: 'New message' });
+}
+
+async function queue(page: Page, subject: string, to = 'friend@example.net') {
+  const compose = await editor(page);
+  await compose.getByLabel('To', { exact: true }).fill(to);
+  await compose.getByLabel('Subject').fill(subject);
+  return submit(page);
+}
+
+async function submit(page: Page, keyboard = false) {
+  const response = page.waitForResponse(res => /\/api\/v1\/drafts\/[^/]+\/send$/.test(new URL(res.url()).pathname));
+  const button = page.getByRole('button', { name: 'Send', exact: true });
+  if (keyboard) await button.press('Enter');
+  else await button.click();
+  const sent = await response;
+  expect(sent.status()).toBe(202);
+  await expect(page.getByRole('dialog', { name: 'New message' })).toBeHidden();
+  return sent.json();
+}
+
+async function release(page: Page, id: string, outcome: 'sending' | 'sent' | 'delayed' | 'partial' | 'failed') {
+  const response = await page.request.post('/__fixture/release-send', { data: { id, outcome } });
+  expect(response.ok(), await response.text()).toBe(true);
+  const send = await response.json();
+  expect(send.state).toBe(outcome);
+}
+
+test.describe('real outbound compose', () => {
+  test.use({ sending: true });
+
+  test('sends an edited alias draft and undoes with its attachments and new revision', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByRole('combobox', { name: 'From', exact: true }).selectOption('hello@example.com');
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Alias message');
+    await compose.getByLabel('Subject').press('Enter');
+    await expect(compose).toBeVisible();
+    await compose.getByLabel('Upload attachments').setInputFiles({
+      name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('restore this attachment'),
+    });
+    await expect(compose.getByText('notes.txt')).toBeVisible();
+    await noSeriousIssues(page);
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    await drafts(page);
+    await page.getByRole('button', { name: 'Open draft Alias message' }).click();
+    await compose.getByLabel('Message body').fill('An edit before sending.');
+    const replacing = page.waitForResponse(res => res.request().method() === 'PUT' && /\/api\/v1\/drafts\//.test(res.url()));
+    const sending = page.waitForRequest(req => /\/api\/v1\/drafts\/[^/]+\/send$/.test(new URL(req.url()).pathname));
+    const sent = await submit(page, true);
+    const saved = await (await replacing).json();
+    expect(sent.draftId).toBe(saved.id);
+    expect((await sending).headers()['if-match']).toContain(saved.revision);
+    expect((await sending).headers()['idempotency-key']).toBeTruthy();
+    await expect(page.getByText('No drafts.')).toBeVisible();
+    const undoButton = page.getByRole('button', { name: 'Undo send' });
+    await expect(undoButton).toBeFocused();
+    await noSeriousIssues(page);
+    const undoResponse = page.waitForResponse(res => res.url().endsWith(`/sends/${sent.id}/undo`));
+    await undoButton.press('Enter');
+    const undone = await undoResponse;
+    expect(undone.status()).toBe(200);
+    expect(undone.request().headers()['idempotency-key']).toBeTruthy();
+    const restored = await undone.json();
+    expect(restored.id).toBe(saved.id);
+    expect(restored.revision).not.toBe(saved.revision);
+    await expect(compose.getByRole('combobox', { name: 'From', exact: true })).toHaveValue('hello@example.com');
+    await expect(compose.getByLabel('Message body')).toHaveValue('An edit before sending.');
+    await expect(compose.getByText('notes.txt')).toBeVisible();
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    await expect(page.getByRole('button', { name: 'Open draft Alias message' })).toBeVisible();
+  });
+
+  test('undo is available in the next composer and preserves the open draft', async ({ page }) => {
+    await page.goto('/');
+    await queue(page, 'First draft');
+    const compose = await editor(page);
+    await compose.getByLabel('Subject').fill('Second draft');
+    await compose.getByRole('button', { name: 'Undo send' }).click();
+    await expect(compose.getByText('Send undone. Saved to Drafts.')).toBeVisible();
+    await expect(compose.getByLabel('Subject')).toHaveValue('Second draft');
+    await compose.getByRole('button', { name: 'Discard draft' }).click();
+    await drafts(page);
+    await page.getByRole('button', { name: 'Open draft First draft' }).click();
+    await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
+  });
+
+  test('uses remaining time on a skewed clock and replies from the sent copy’s sender', async ({ page }) => {
+    await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByRole('button', { name: 'Cc and Bcc' }).click();
+    await compose.getByLabel('Cc', { exact: true }).fill('copied@example.net');
+    await compose.getByLabel('Subject').fill('Follow up');
+    const sent = await submit(page);
+    const undoButton = page.getByRole('button', { name: 'Undo send' });
+    await expect(undoButton).toBeVisible();
+    await page.clock.fastForward(sent.undoRemainingMs + 100);
+    await expect(undoButton).toBeHidden();
+    await release(page, sent.id, 'sent');
+    await folder(page, 'Sent');
+    await page.getByRole('button', { name: /^Alex Morgan.*Follow up/ }).click();
+    await expect(page.getByText('Cc copied@example.net')).toBeVisible();
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await expect(compose.getByRole('combobox', { name: 'From', exact: true })).toHaveValue('alex@example.com');
+    await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
+  });
+
+  test('reports sending, delayed, partly sent and failed with suppressed recipient details', async ({ page }) => {
+    await page.goto('/');
+    const partial = await queue(page, 'Some recipients', 'friend@example.net, blocked@example.net');
+    await release(page, partial.id, 'sending');
+    await folder(page, 'Sent');
+    const activity = page.getByRole('region', { name: 'Recent send activity' });
+    await expect(activity.getByText('Sending', { exact: true })).toBeVisible();
+    await release(page, partial.id, 'partial');
+    // The visible Sent view picks up published progress without reloading the page.
+    await expect(activity.getByText('Partly sent', { exact: true })).toBeVisible({ timeout: 12_000 });
+    await expect(activity.getByText(/Delivery was blocked for blocked@example.net/)).toBeVisible();
+    const delayed = await queue(page, 'Waiting for quota', 'later@example.net');
+    await release(page, delayed.id, 'delayed');
+    const failed = await queue(page, 'Provider rejected', 'rejected@example.net');
+    await release(page, failed.id, 'failed');
+    await page.getByRole('button', { name: 'Refresh mail' }).click();
+    await expect(activity.getByText('Delayed', { exact: true })).toBeVisible();
+    await expect(activity.getByText(/Next attempt/)).toBeVisible();
+    await expect(activity.getByText('Failed', { exact: true })).toBeVisible();
+    await noSeriousIssues(page);
+    await page.getByRole('button', { name: /^Alex Morgan.*Some recipients/ }).click();
+    const conversation = page.getByRole('region', { name: 'Conversation' });
+    await expect(conversation.getByText('Partly sent', { exact: true })).toBeVisible();
+    await expect(conversation.getByText(/Delivery was blocked for blocked@example.net/)).toBeVisible();
+    await noSeriousIssues(page);
+  });
+
+  test('warns about the inline budget and keeps the saved draft when the server refuses it', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Upload attachments').setInputFiles({
+      name: 'large.bin', mimeType: 'application/octet-stream', buffer: Buffer.alloc(4 * 1024 * 1024, 91),
+    });
+    const send = compose.getByRole('button', { name: 'Send', exact: true });
+    await expect(send).toHaveAccessibleDescription(/may be too large/);
+    await send.click();
+    await expect(compose.getByRole('alert')).toHaveText(/too large to send/);
+    await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
+    await expect(compose.getByText('large.bin')).toBeVisible();
+    await noSeriousIssues(page);
+    await compose.getByRole('button', { name: 'Remove large.bin' }).click();
+    await expect(compose.getByText(/may be too large/)).toBeHidden();
+    await submit(page);
+  });
+
+  test('retries a lost send response without replacing the consumed draft or queuing again', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    let id: string;
+    let key: string;
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      const committed = await route.fetch();
+      expect(committed.status()).toBe(202);
+      id = (await committed.json()).id;
+      key = route.request().headers()['idempotency-key'];
+      await route.abort();
+    }, { times: 1 });
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    const retry = compose.getByRole('button', { name: 'Retry send' });
+    await expect(retry).toBeEnabled();
+    await release(page, id!, 'sent');
+    const replay = page.waitForResponse(res => res.url().endsWith('/send') && res.status() === 202);
+    await retry.click();
+    const result = await replay;
+    expect(result.headers()['idempotency-replayed']).toBe('true');
+    expect(result.request().headers()['idempotency-key']).toBe(key!);
+    expect((await result.json()).id).toBe(id!);
+    await expect(page.getByText('Message sent.', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Undo send' })).toBeHidden();
+  });
+});
+
+test.describe('independent upload flag', () => {
+  test.use({ draftUploads: true });
+  test('allows inline uploads with sending off', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await expect(compose.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
+    const picker = compose.getByLabel('Upload attachments');
+    await expect(picker).toBeEnabled();
+    await picker.setInputFiles({ name: 'draft.txt', mimeType: 'text/plain', buffer: Buffer.from('draft attachment') });
+    await expect(compose.getByText('draft.txt')).toBeVisible();
+  });
+});
 
 test('creates a draft with an idempotency key, replaces it with If-Match and discards it', async ({ page }) => {
   await page.goto('/');

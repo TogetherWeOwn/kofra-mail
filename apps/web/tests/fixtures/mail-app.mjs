@@ -19,6 +19,24 @@ let contentHttp;
 
 const { DEPLOYMENT_LOCATION } = await import(fixture.href);
 const { locationFingerprint } = await import(new URL('../../../../packages/link-storage/src/location.ts', import.meta.url).href);
+const sending = process.argv.includes('--sending');
+
+async function releaseSend(backend, sendId, outcome) {
+  const mail = backend.as('demo');
+  const send = await mail.getSend(sendId);
+  if (send.state === 'pending') await backend.advance(send.undoRemainingMs, 'all-mailboxes');
+  if (outcome === 'sending') return mail.getSend(send.id);
+  const { mailbox, workspace } = await mail.getSession();
+  if (outcome === 'delayed') await backend.quota('setExhausted', true);
+  if (outcome === 'partial') await backend.consumer('suppressNextResult', [1]);
+  if (outcome === 'failed') await backend.consumer('scriptEmail', [{ result: 'reject', code: 'E_VALIDATION_ERROR' }]);
+  try {
+    await backend.consumer('consume', { kind: 'dispatch', ws: workspace.id, mb: mailbox.id, sendId: send.id });
+    return mail.getSend(send.id);
+  } finally {
+    if (outcome === 'delayed') await backend.quota('setExhausted', false);
+  }
+}
 
 // A file link (M3-13) sent from the demo mailbox, with a hostile file name and
 // sender name, released so its page is live on the content bridge's host.
@@ -71,6 +89,16 @@ process.once('SIGTERM', terminate);
 process.once('SIGINT', terminate);
 try {
   http = createHttpServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/__fixture/release-send' && sending && backend) {
+      try {
+        const { id, outcome } = JSON.parse(await new Response(Readable.toWeb(req)).text());
+        const send = await releaseSend(backend, id, outcome);
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(send));
+      } catch (cause) {
+        res.writeHead(500).end(String(cause));
+      }
+      return;
+    }
     if (req.method === 'POST' && req.url === '/__fixture/release-upload' && process.argv.includes('--file-links') && backend) {
       try {
         const mail = backend.as('demo');
@@ -115,7 +143,12 @@ try {
     realContent = { appOrigin, contentOrigin: `http://localhost:${addr.port}` };
   }
   const fileLinks = realContent && process.argv.includes('--file-links') ? { hosts: [new URL(realContent.contentOrigin).host], uploads: true } : undefined;
-  backend = await startMailHttpFixture({ demo: true, realContent, inlineCids, ...(fileLinks && { send: true, fileLinks }) });
+  backend = await startMailHttpFixture({ demo: true, realContent, inlineCids, send: sending || !!fileLinks,
+    draftsUploads: process.argv.includes('--draft-uploads'), fileLinks });
+  if (sending) {
+    const { mailbox } = await backend.as('demo').getSession();
+    await backend.activatePrimary(mailbox.primaryAddress);
+  }
   const fileLink = fileLinks ? await sendFileLink(backend) : undefined;
   process.env.MAIL_DEV_API_ORIGIN = backend.origin;
   process.env.MAIL_DEMO_CONTENT_ORIGIN = process.argv.includes('--plain') ? '' : backend.contentOrigin;

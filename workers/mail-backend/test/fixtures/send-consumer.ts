@@ -94,6 +94,8 @@ export function sendConsumerFixture(mailboxNow: (env: never) => number) {
     forgeNextAuthorization() { this.forgedAuthorization = true; }
     private recordAnswer?: 'stale' | 'gone';
     answerNextRecord(status: 'stale' | 'gone') { this.recordAnswer = status; }
+    private suppressed?: number[];
+    suppressNextResult(indexes: number[]) { this.suppressed = indexes; }
     // An environment without the send_email binding.
     private bindingMissing = false;
     removeBinding(missing: boolean) { this.bindingMissing = missing; }
@@ -165,10 +167,16 @@ export function sendConsumerFixture(mailboxNow: (env: never) => number) {
           if (answer.status === 'ok') run.auth = { fence: args[3], deadline: t0 + answer.remainingMs, lead, forged };
           return answer;
         },
-        recordResult: (...args) => this.step(run, 'recordResult', () => {
+        recordResult: (ws, mb, id, fence, result) => this.step(run, 'recordResult', () => {
           const status = this.recordAnswer;
           this.recordAnswer = undefined;
-          return status ? Promise.resolve({ status }) : box.recordResult(...args);
+          if (status) return Promise.resolve({ status });
+          // Exercise the published ledger with a classified suppression result.
+          if (result.kind === 'accepted' && this.suppressed) {
+            result = { ...result, suppressed: this.suppressed };
+            this.suppressed = undefined;
+          }
+          return box.recordResult(ws, mb, id, fence, result);
         }),
         delaySend: (...args) => this.step(run, 'delaySend', () => box.delaySend(...args)),
         abandonClaim: (...args) => this.step(run, 'abandonClaim', () => box.abandonClaim(...args)),
