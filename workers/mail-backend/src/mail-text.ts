@@ -2,7 +2,7 @@ import type { Handler } from 'htmlparser2';
 import { ChunkedHtmlParser } from './html-chunks.ts';
 
 type HtmlReader = { write(chunk: string): void; end(): void; pause(): void };
-const chunked = (cbs: Partial<Handler>): HtmlReader => new ChunkedHtmlParser(cbs, () => 'none', INDEX_BODY_BYTES, TRACKED);
+const chunked = (cbs: Partial<Handler>): HtmlReader => new ChunkedHtmlParser(cbs, () => 'none', INDEX_BODY_BYTES, TRACKED, BREAK);
 
 const INDEX_BODY_BYTES = 64 * 1024;
 // A mail author can omit </head>; skip head-only elements, not the optional container.

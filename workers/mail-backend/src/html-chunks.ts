@@ -101,16 +101,21 @@ export class ChunkedHtmlParser extends Parser {
   private readonly tracked: ReadonlySet<string>;
   private readonly dropped = new Map<string, number>();
   private droppedAny = false;
-  // Tracked elements a forced close has closed that the stock parser may still have open.
-  private readonly ghosts = new Set<string>();
+  // A separating element a forced close has closed that the stock parser may
+  // still have open: one is enough for the separator its later close gives.
+  private readonly separating: ReadonlySet<string>;
+  private ghost: string | null = null;
   // `textChars`: what a reader of text reads of a text at most, as characters
   // after its leading whitespace (trimStart's); a reader without ontext reads none.
-  // `tracked`: the element names whose close events the reader uses.
-  constructor(cbs: Partial<Handler>, use: (name: string, tag: string) => AttributeUse, textChars = Infinity, tracked: ReadonlySet<string> = new Set()) {
+  // `tracked`: the element names whose close events the reader uses;
+  // `separating`: those whose close separates the text around it.
+  constructor(cbs: Partial<Handler>, use: (name: string, tag: string) => AttributeUse, textChars = Infinity,
+    tracked: ReadonlySet<string> = new Set(), separating: ReadonlySet<string> = new Set()) {
     super(cbs, { decodeEntities: true });
     this.use = use;
     this.textChars = textChars;
     this.tracked = tracked;
+    this.separating = separating;
     this.comments = !!(cbs.oncomment || cbs.oncommentend);
     this.instructions = !!cbs.onprocessinginstruction;
     this.text = cbs.ontext;
@@ -217,21 +222,21 @@ export class ChunkedHtmlParser extends Parser {
     const name = self.readTagName(start, endIndex);
     self.endIndex = endIndex;
     if (this.droppedAny && !self.isVoidElement(name) && !self.stack.includes(name)) {
-      const ghosts = [...this.ghosts];
+      const { ghost } = this;
       while (self.stack.length) {
-        if (this.tracked.has(self.stack[0])) this.ghosts.add(self.stack[0]);
+        if (this.separating.has(self.stack[0])) this.ghost = self.stack[0];
         self.popElement(true);
       }
       const own = this.dropped.get(name) ?? 0;
       this.dropped.delete(name);
       for (const [element, count] of this.dropped) {
-        this.ghosts.add(element);
+        if (this.separating.has(element)) this.ghost = element;
         for (let i = 0; i < count; i++) self.cbs.onclosetag?.(element, true);
       }
       for (let i = 0; i < own; i++) self.cbs.onclosetag?.(name, i < own - 1);
-      if (own) this.ghosts.add(name);
+      if (own && this.separating.has(name)) this.ghost = name;
       this.dropped.clear();
-      for (const element of ghosts) self.cbs.onclosetag?.(element, true);
+      if (ghost) self.cbs.onclosetag?.(ghost, true);
       closeTag.call(this, name, endIndex);
       return;
     }

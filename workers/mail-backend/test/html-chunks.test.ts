@@ -193,6 +193,17 @@ test('a tracked element dropped below STACK_DEPTH still closes on its end tag, a
   }
 });
 
+test('stray end tags after a forced close stay linear with every separating element open', () => {
+  // The scoped check's shape: every non-void BREAK name and <template> open, <b> nested past STACK_DEPTH, then 8 MiB of stray </q>.
+  const breaks = ['p', 'div', 'pre', 'ul', 'ol', 'li', 'dl', 'dt', 'dd', 'table', 'tr', 'td', 'th', 'blockquote', 'section', 'article',
+    'header', 'footer', 'main', 'aside', 'nav', 'figure', 'figcaption', 'address', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'];
+  const html = `${breaks.map(name => `<${name}>`).join('')}<template>${'<b>'.repeat(STACK_DEPTH + 1)}${'</q>'.repeat(2 * 1024 * 1024)}`;
+  const started = process.cpuUsage();
+  bodyForIndex(undefined, html);
+  const { user, system } = process.cpuUsage(started);
+  assert.ok(user + system < 1_000_000, `${(user + system) / 1000} ms of CPU for 8 MiB`);
+});
+
 test('a long non-ASCII name is reported the same wherever a write splits it', () => {
   for (const name of [`aİ${'a'.repeat(70)}`, `${'a'.repeat(60)}Σab${'b'.repeat(10)}`, `Aİ${'Bc'.repeat(40)}`]) {
     const html = `<${name}><template>x</${name}>y<img src=x>`;
