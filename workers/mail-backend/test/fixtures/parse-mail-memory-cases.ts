@@ -75,13 +75,38 @@ const inlineForward = (size: number) => `${head}Content-Type: multipart/mixed; b
 // text, just under the largest that is decoded whole beside a message of this
 // size ((45 MiB - size) / WHOLE_TEXT_COST), beside a plain part; a base64 attachment fills
 // the message.
-const besideParts = (size: number, first: string) => {
-  const head = `From: sender@example.test\r\nTo: rcpt@example.test\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
+const besideParts = (size: number, first: string, toHeader = 'To: rcpt@example.test') => {
+  const head = `From: sender@example.test\r\n${toHeader}\r\nSubject: Memory benchmark\r\nMIME-Version: 1.0\r\n` +
     `Content-Type: multipart/mixed; boundary=v\r\n\r\n--v\r\n${first}\r\n`;
   const each = Math.floor((size - new TextEncoder().encode(head).byteLength - 8192) * 76 / 78 / 4) * 3;
   return `${head}--v\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=f.bin\r\n` +
     `Content-Transfer-Encoding: base64\r\n\r\n${base64Lines(filler(each, 9), 76)}\r\n--v--\r\n`;
 };
+
+export const LARGE_RECIPIENT_COUNT = 1700;
+export const EXCHANGE_FORWARD_COUNT = 20;
+
+export function largeRecipientHeader(): string {
+  const recipients = Array.from({ length: LARGE_RECIPIENT_COUNT }, (_, i) =>
+    `"Lastname, Firstname ${i}" <firstname.lastname.${i}@example-company.test>`);
+  return `To: ${recipients.join(',\r\n ')}`;
+}
+
+export function exchangeForwardPart(index: number): string {
+  // Synthetic Exchange/ARC-shaped headers, about 15 KiB per forwarded message.
+  const trace = Array.from({ length: 72 }, (_, hop) =>
+    `Received: from exchange-${hop}.example.test (exchange-${hop}.example.test [192.0.2.${hop + 1}])\r\n` +
+    `\tby exchange-${hop + 1}.example.test with ESMTPS id synthetic-trace-${index}-${hop}\r\n` +
+    '\tfor <recipient@example.test>; Thu, 01 Jan 2026 00:00:00 +0000\r\n').join('');
+  const signature = `ARC-Message-Signature: i=1; a=rsa-sha256; d=example.test; s=arc;\r\n\tb=${'A'.repeat(76)}\r\n\t${'B'.repeat(76)}\r\n`;
+  return `Content-Type: message/rfc822\r\n\r\n${trace}${signature}` +
+    `From: Sender <sender@example.test>\r\nTo: recipient@example.test\r\nSubject: Forward ${index}\r\n` +
+    `Date: Thu, 01 Jan 2026 00:00:00 +0000\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nForwarded body ${index}.`;
+}
+
+const headerHeavy = (size: number) => besideParts(size,
+  Array.from({ length: EXCHANGE_FORWARD_COUNT }, (_, i) => exchangeForwardPart(i)).join('\r\n--v\r\n'), largeRecipientHeader());
+
 const textBesideHtml = (size: number) => besideParts(size, `Content-Type: text/plain\r\n\r\n${'A line of plain text beside an HTML part.\r\n'.repeat(Math.floor(5 * MiB / 42))}\r\n` +
   '--v\r\nContent-Type: multipart/alternative; boundary=a\r\n\r\n--a\r\nContent-Type: text/plain\r\n\r\nshort\r\n' +
   '--a\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--a--');
@@ -172,6 +197,7 @@ export const CASES: Record<string, (size?: number) => string> = {
   'plain-text-body': (size = MAX_RAW_BYTES) => textBody(size),
   calendar: (size = MAX_RAW_BYTES) => calendar(size),
   'inline-forward': (size = MAX_RAW_BYTES) => inlineForward(size),
+  'header-heavy': (size = MAX_RAW_BYTES) => headerHeavy(size),
   'text-beside-html': (size = MAX_RAW_BYTES) => textBesideHtml(size),
   'html-beside-plain': (size = MAX_RAW_BYTES) => htmlBesidePlain(size),
   'html-beside-plain-non-ascii': (size = MAX_RAW_BYTES) => htmlBesidePlain(size, '<p class="x">A paragraph of <b>HTML</b> beside a plain part, cost €.</p>\r\n'),

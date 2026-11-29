@@ -34,12 +34,13 @@ type PostalNode = {
   contentDisposition?: { parsed?: { value?: string | false } };
   parentNode?: PostalNode;
   getTextContent(): string;
-  headerLines?: string[];
+  headerLines?: string[]; headerSize: number;
 };
 type PostalInternals = {
   currentNode: PostalNode; readPos: number; buf: ArrayBuffer; av: Uint8Array; options: PostalMimeOptions; rfc822NestingDepth: number;
   started: boolean; textMap?: Map<unknown, { plain?: TextEntry[]; html?: TextEntry[] }>; textContent?: Record<string, unknown>;
   processLine(line: Uint8Array, isFinal: boolean): Promise<void>; readLine(): { bytes: Uint8Array; done: boolean };
+  finalize(): Promise<void>;
   processNodeTree(): Promise<void>; parse(buf: unknown): Promise<Email>;
 };
 const stock = PostalMime.prototype as unknown as PostalInternals;
@@ -80,11 +81,78 @@ export const TEXT_COSTS = { hr: 110 } as const;
 export const MAX_TEXT_COST = WHOLE_TEXT_COST + Math.ceil(TEXT_COSTS.hr / 3);
 // PostalMime's header handling takes time quadratic in a node's folded lines
 // (MimeNode.processHeaders) and in a header's addresses (addressParser). A
-// message past these, over all its nodes and inline forwards, is refused with
-// 'headers' (measured: under 0.5 s of CPU at the bounds; parse-mail-text-equivalence.test.ts).
-export const HEADER_LIMITS = { lines: 8192, bytes: 256 * 1024, addressHeader: 64 * 1024, addresses: 128 * 1024 } as const;
+// message past these limits is refused with 'headers'. The aggregate byte
+// limit accommodates header-heavy inline forwards, and the per-node limit
+// still caps a single MIME header block at 256 KiB.
+export const HEADER_LIMITS = {
+  lines: 8192, bytes: 448 * 1024, nodeBytes: 256 * 1024,
+  addressLine: 1024, addressHeader: 124 * 1024, addresses: 128 * 1024,
+  entriesPerAddressHeader: 4096, addressEntries: 8192,
+} as const;
 // The headers PostalMime parses addresses from.
 const ADDRESS_HEADERS = new Set(['from', 'sender', 'delivered-to', 'return-path', 'to', 'cc', 'bcc', 'reply-to']);
+const ADDRESS_OPERATORS = new Map([['"', '"'], ['(', ')'], ['<', '>'], [':', ';']]);
+
+function encodedAddressWork(entry: string): number {
+  if (!entry.includes('=') || !entry.includes('?')) return 0;
+  // Charge the whole entry because tokenizing may remove comments or join
+  // pieces before decoding.
+  const bytes = utf8.encode(entry.trim()).byteLength;
+  if (bytes > HEADER_LIMITS.addressLine) throw new MailParseRefused('headers');
+  return bytes;
+}
+
+function extraAddressEntries(value: string, allowGroup = true): number {
+  if (!value.includes('=') || !value.includes('?')) return 0;
+  let expected = '';
+  let start = 0;
+  let count = 0;
+  let group = false;
+  let angleStart = 0;
+  let hasAddress = false;
+  const chargeEntry = (end: number) => {
+    const entry = value.slice(start, end);
+    if (group) return extraAddressEntries(entry, false);
+    return hasAddress ? 0 : encodedAddressWork(entry);
+  };
+  // PostalMime first reads a group through its semicolon, then parses the
+  // members. Mirror that for one RFC 5322 group; keep nested groups opaque.
+  // Separators inside quotes, comments and angle addresses stay in the entry.
+  for (let i = 0; i < value.length; i++) {
+    const char = value[i];
+    if (expected) {
+      if (expected === '"' && char === '\\') { i++; continue; }
+      if (char !== expected) continue;
+      // PostalMime keeps this angle token as an address, so it won't reparse
+      // the display name as one. Nested '<' can change which text it keeps.
+      if (char === '>') {
+        const angle = value.slice(angleStart, i);
+        hasAddress ||= angle.includes('@') && !angle.includes('<');
+      }
+      expected = '';
+      if (char !== ';') continue;
+    }
+    if (char === ',' || char === ';') {
+      count += chargeEntry(i);
+      start = i + 1;
+      group = false;
+      hasAddress = false;
+    } else {
+      expected = ADDRESS_OPERATORS.get(char) ?? '';
+      if (char === '<') angleStart = i + 1;
+      if (char === ':') {
+        hasAddress = false;
+        if (allowGroup) {
+          start = i + 1;
+          group = true;
+        }
+      }
+    }
+  }
+  return count + chargeEntry(value.length);
+}
+
+type HeaderField = { node: PostalNode; bytes: number; longestLine: number; lines: string[] };
 
 // A decoded part body: its lines in `raw` and the decoder PostalMime chose for
 // them. Replaying the lines through a new decoder yields the bytes PostalMime
@@ -114,7 +182,7 @@ type Context = {
   html: HtmlText[];
   // Plain text decoded whole whose textToHtml PostalMime builds whole, and the header bytes, lines and address bytes read.
   plainHtml: number;
-  headers: { lines: number; bytes: number; addresses: number };
+  headers: { lines: number; bytes: number; addresses: number; addressEntries: number };
 };
 
 const utf8 = new TextEncoder();
@@ -674,9 +742,17 @@ class BoundedParser extends PostalMime {
   async processLine(line: Uint8Array, isFinal: boolean): Promise<void> {
     const before = (this as unknown as PostalInternals).currentNode;
     const lines = before.state === 'header' ? before.headerLines?.length ?? 0 : -1;
-    await stock.processLine.call(this, line, isFinal);
+    // PostalMime finalizes the header block at EOF even without a blank line.
+    // Allow our check to count the last line before that finalization.
+    const finalHeader = isFinal && lines >= 0 && line.length > 0;
+    if (lines >= 0 && (!line.length || (line[0] === 0x2d && line[1] === 0x2d))) this.finishHeaderField();
+    await stock.processLine.call(this, line, isFinal && !finalHeader);
     // A header line was added: bound what PostalMime's header handling will do with it.
-    if (lines >= 0 && before.state === 'header' && (before.headerLines?.length ?? 0) > lines) this.headerLine(line.length, before.headerLines![lines]);
+    if (lines >= 0 && before.state === 'header' && (before.headerLines?.length ?? 0) > lines) this.headerLine(before, line.length, before.headerLines![lines]);
+    if (finalHeader) {
+      this.finishHeaderField();
+      await stock.finalize.call(this);
+    }
     // A part's decoder is created when its header block ends, before its first body line.
     const node = (this as unknown as PostalInternals).currentNode;
     if (node === this.last || node.state !== 'body') return;
@@ -687,23 +763,48 @@ class BoundedParser extends PostalMime {
       : new MeasuringDecoder(this, node, decoder, kindOf(node))) as unknown as PostalDecoder;
   }
 
-  // The header field being read (its node, whether PostalMime parses addresses from it, and its bytes).
-  private field: { node: PostalNode; address: boolean; bytes: number } | null = null;
-  private headerLine(bytes: number, text: string): void {
+  private field: HeaderField | null = null;
+
+  private finishHeaderField(): void {
+    const field = this.field;
+    this.field = null;
+    if (!field) return;
+    // PostalMime joins the folded lines before splitting at the first colon.
+    const unfolded = field.lines.join('\n').replace(/\s+/g, ' ');
+    const colon = unfolded.indexOf(':');
+    const name = (colon < 0 ? unfolded : unfolded.slice(0, colon)).trim().toLowerCase();
+    if (!ADDRESS_HEADERS.has(name)) return;
     const { headers } = this.context;
-    const node = (this as unknown as PostalInternals).currentNode;
+    headers.addresses += field.bytes;
+    if (field.longestLine > HEADER_LIMITS.addressLine || field.bytes > HEADER_LIMITS.addressHeader || headers.addresses > HEADER_LIMITS.addresses) {
+      throw new MailParseRefused('headers');
+    }
+    const value = colon < 0 ? '' : unfolded.slice(colon + 1).trim();
+    let entries = 1;
+    for (let i = 0; i < value.length; i++) {
+      if (value[i] === ',' || value[i] === ';') entries++;
+    }
+    entries += extraAddressEntries(value);
+    headers.addressEntries += entries;
+    if (entries > HEADER_LIMITS.entriesPerAddressHeader || headers.addressEntries > HEADER_LIMITS.addressEntries) {
+      throw new MailParseRefused('headers');
+    }
+  }
+
+  private headerLine(node: PostalNode, bytes: number, text: string): void {
+    const { headers } = this.context;
     headers.lines++;
     headers.bytes += bytes;
+    if (headers.lines > HEADER_LIMITS.lines || headers.bytes > HEADER_LIMITS.bytes || node.headerSize > HEADER_LIMITS.nodeBytes) {
+      throw new MailParseRefused('headers');
+    }
     if (!/^\s/.test(text) || this.field?.node !== node) {
-      const colon = text.indexOf(':');
-      this.field = { node, address: ADDRESS_HEADERS.has((colon < 0 ? text : text.slice(0, colon)).trim().toLowerCase()), bytes: 0 };
+      this.finishHeaderField();
+      this.field = { node, bytes: 0, longestLine: 0, lines: [] };
     }
-    if (this.field.address) {
-      this.field.bytes += bytes;
-      headers.addresses += bytes;
-    }
-    if (headers.lines > HEADER_LIMITS.lines || headers.bytes > HEADER_LIMITS.bytes || headers.addresses > HEADER_LIMITS.addresses ||
-      this.field.bytes > HEADER_LIMITS.addressHeader) throw new MailParseRefused('headers');
+    this.field.bytes += bytes;
+    this.field.longestLine = Math.max(this.field.longestLine, bytes);
+    this.field.lines.push(text);
   }
 
   async processNodeTree(): Promise<void> {
@@ -847,7 +948,7 @@ export async function boundedMime(raw: Uint8Array<ArrayBuffer>, options = indexO
 async function boundedParse(raw: Uint8Array<ArrayBuffer>, pool: number, wholeTextCost: number, whole: ReadonlySet<number>): Promise<BoundedMime> {
   const nonce = Array.from(crypto.getRandomValues(new Uint8Array(8)), byte => byte.toString(16).padStart(2, '0')).join('');
   const context: Context = { parts: new Map(), nonce, texts: [], pool, wholeTextCost, ordinal: 0, whole, html: [],
-    plainHtml: 0, headers: { lines: 0, bytes: 0, addresses: 0 } };
+    plainHtml: 0, headers: { lines: 0, bytes: 0, addresses: 0, addressEntries: 0 } };
   const parser = new BoundedParser(context, raw);
   // A whole-buffer view is parsed in place; PostalMime copies any other view.
   const input = raw.byteOffset === 0 && raw.byteLength === raw.buffer.byteLength ? raw.buffer : raw;
