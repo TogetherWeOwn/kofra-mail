@@ -5,6 +5,21 @@ before changing outbound mail. Use synthetic mail and test identities. Keep cred
 configuration values, private paths, internal identifiers, and personal names and addresses out of
 public files, commits, pull requests, comments, and logs.
 
+## Production facts
+
+Ground truth for measuring, optimizing or changing infra in this repo. Read this before any climb, cost/perf work or deploy change. Each fact cites the file and line on `main` it comes from; `t3-prodfacts` (server, hourly + before every climb/codepass) fails when a cited snippet no longer matches. If you change a cited config, update the fact in the same PR.
+
+- **Hosting/runtime:** four Cloudflare Workers: mail-backend, mail-send, mail-content and the SvelteKit app kofra-mail-web. [`workers/mail-backend/wrangler.jsonc:3`] `"name": "mail-backend"` [`workers/mail-send/wrangler.jsonc:3`] `"name": "mail-send"` [`workers/mail-content/wrangler.jsonc:4`] `"name": "mail-content"` [`apps/web/wrangler.jsonc:3`] `"name": "kofra-mail-web"`
+- **Config source:** checked-in wrangler.jsonc files are templates; production configs are generated (tools/production-config) and refuse placeholders; *.local.jsonc are local emulation only. [`tools/production-config/generate.mjs:354`] `unresolved placeholder` [`workers/mail-backend/wrangler.local.jsonc:2`] `Local emulation only.`
+- **Databases:** D1 mail-directory (binding DIRECTORY, migrations in workers/mail-backend/migrations) shared by backend, send and web; per-mailbox data lives in SQLite-backed Durable Objects. No Postgres/Hyperdrive. [`workers/mail-backend/wrangler.jsonc:23`] `"database_name": "mail-directory"` [`workers/mail-backend/wrangler.jsonc:34`] `"new_sqlite_classes": ["Mailbox", "Sweeper"]` [`workers/mail-backend/wrangler.jsonc`] !`hyperdrive`
+- **Durable Objects:** Mailbox, Sweeper, SendQuota are hosted by mail-backend; send and web bind them by script_name. [`workers/mail-backend/wrangler.jsonc:31`] `{ "name": "SEND_QUOTA", "class_name": "SendQuota" }` [`apps/web/wrangler.jsonc:24`] `"script_name": "mail-backend"`
+- **R2 and queues:** R2 mail-state; queues mail-deliver (+dlq) consumed by backend, send (+dlq) consumed by mail-send. [`workers/mail-backend/wrangler.jsonc:26`] `"bucket_name": "mail-state"` [`workers/mail-backend/wrangler.jsonc:43`] `"dead_letter_queue": "mail-deliver-dlq"` [`workers/mail-send/wrangler.jsonc:27`] `"dead_letter_queue": "send-dlq"`
+- **Service bindings:** mail-content calls kofra-api CredentialEpoch and mail-backend ContentLookup; backend/send call mail-alerts. [`workers/mail-content/wrangler.jsonc:13`] `"entrypoint": "CredentialEpoch"` [`workers/mail-backend/wrangler.jsonc:27`] `"service": "mail-alerts"`
+- **Costs:** per-minute backend cron, DO requests/duration, queue ops per delivery, D1 directory rows and R2 ops; launch features are off in the templates. [`workers/mail-backend/wrangler.jsonc:47`] `"triggers": { "crons": ["* * * * *"] }` [`workers/mail-backend/wrangler.jsonc:9`] `"MAIL_BACKEND_ENABLED": "off"`
+- **Deploy path:** every push to main deploys backend, web (and content in S3 phases) via ci.yml when repo var MAIL_DEPLOY=on, after D1 migrations apply. [`tools/production-config/check-deploy-gate.sh:3`] `MAIL_DEPLOY:-}" = on` [`.github/workflows/ci.yml:290`] `node tools/production-deploy/cli.mjs apply` [`tools/production-deploy/deploy.mjs:76`] `'d1', 'migrations', 'apply', 'DIRECTORY', '--remote'`
+- **mail-send deploy:** only via the dispatched Sender allow-list workflow in deploy mode. [`.github/workflows/sender-allowlist.yml:11`] `- deploy` [`AGENTS.md:40`] `is the only path that deploys`
+- **Environments:** single GitHub environment production; MAIL_S3_PHASE selects s2/bootstrap/verified. [`.github/workflows/ci.yml:205`] `environment: production` [`tools/production-deploy/check-s3-phase.sh:4`] `'') phase=s2 ;;`
+
 ## Local verification
 
 Use Node.js 24 or later. Install the root and backend dependencies when needed.
