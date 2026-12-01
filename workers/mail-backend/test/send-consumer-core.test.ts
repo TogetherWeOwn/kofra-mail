@@ -100,9 +100,14 @@ function stubPorts(overrides: Partial<ConsumerPorts> = {}, mailbox: Partial<Cons
 const message = { kind: 'dispatch', ws: 'w1', mb: 'mailbox-a', sendId: '01KBN8ZJ7G0000000000000000' };
 
 test('a synchronous throw from the call is folded into the settled promise, and the deadline check has no await before the call', async () => {
-  const { ports, events } = stubPorts({ email: () => ({ send: () => { events.push('send'); throw coded('E_RATE_LIMIT_EXCEEDED'); } }) });
+  const counts: string[] = [];
+  const { ports, events } = stubPorts({
+    email: () => ({ send: () => { events.push('send'); throw coded('E_RATE_LIMIT_EXCEEDED'); } }),
+    countError: code => counts.push(code),
+  });
   assert.equal((await dispatchSend(message, ports)).step, 'recorded');
   assert.deepEqual(events, ['authorize', 'send', 'record:try_later']);
+  assert.deepEqual(counts, ['send_provider_failed']);
 
   // The clock passes the deadline while the authorization answer is in flight: no call.
   const late = stubPorts({}, { authorizeDispatch: async () => { late.advance(10_000); return { status: 'ok', remainingMs: 10_000 }; } });

@@ -136,6 +136,9 @@ test('preserves sender observability and keeps raw web paths out of Cloudflare t
     logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
     traces: { enabled: true, head_sampling_rate: 1 },
   });
+  assert.deepEqual(configs.send.analytics_engine_datasets, [
+    { binding: 'MAIL_SEND_ERROR_METRICS', dataset: 'kofra_mail_send_errors' },
+  ]);
 });
 
 test('enabled content keeps its bindings and reuses the checked origin; link-domain override produces a names-only warning', () => {

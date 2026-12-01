@@ -28,6 +28,7 @@
       { "queue": "send-dlq", "max_batch_size": 10, "max_retries": 100, "retry_delay": 3600 }
     ]
   },
+  "analytics_engine_datasets": [{ "binding": "MAIL_SEND_ERROR_METRICS", "dataset": "kofra_mail_send_errors" }],
   "observability": {
     "enabled": true,
     "redact_query_string": true,
