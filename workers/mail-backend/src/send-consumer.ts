@@ -56,6 +56,7 @@ export type ConsumerPorts = {
   email(): EmailBinding | undefined;
   storeResult(row: StoredResult): Promise<void>;
   notify(notice: ResultNotice): Promise<void>;
+  countError?(code: string): void;
   now(): number;
 };
 
@@ -139,8 +140,10 @@ export function classifySend(settled: SettledSend, recipients: readonly ClaimedR
   return { kind: 'ambiguous', code: raw };
 }
 
-const log = (code: string, error?: unknown) =>
+const log = (ports: ConsumerPorts, code: string, error?: unknown) => {
+  ports.countError?.(code);
   console.error({ code, ...(error !== undefined && { errorType: typeof error }) });
+};
 
 function isDispatch(value: unknown): value is SendDispatch {
   const message = value as Partial<SendDispatch> | null;
@@ -152,7 +155,7 @@ function isDispatch(value: unknown): value is SendDispatch {
 // authorize, send, then record, delay or abandon (section 2.4, steps 1 to 6).
 export async function dispatchSend(message: unknown, ports: ConsumerPorts): Promise<DispatchOutcome> {
   if (!isDispatch(message)) {
-    log('send_message_invalid');
+    log(ports, 'send_message_invalid');
     return { ack: true, step: 'invalid' };
   }
   const { ws, mb, sendId } = message;
@@ -161,7 +164,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   let claim: ClaimAnswer;
   try { claim = await mailbox.claimSend(ws, mb, sendId); }
   catch (error) {
-    log('send_claim_failed', error);
+    log(ports, 'send_claim_failed', error);
     return { ack: false, step: 'claim_failed' };
   }
   // "Not now" (including the release paging), refused and gone are acknowledged: the drive row re-drives.
@@ -174,7 +177,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   // its charge goes. A failed abandon leaves the lease to expire; the drive row re-drives.
   const abandon = async (cause: string, retryAt = ports.now() + ABANDON_RETRY_MS): Promise<DispatchOutcome> => {
     try { await mailbox.abandonClaim(ws, mb, sendId, fence, retryAt); }
-    catch (error) { log('send_abandon_failed', error); }
+    catch (error) { log(ports, 'send_abandon_failed', error); }
     return { ack: true, step: 'abandoned', fence, cause };
   };
   // A closed gate before send(): delayed until the refusing gate's reset (the mailbox adds clockSkew).
@@ -182,7 +185,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
     let delayed: DelayAnswer;
     try { delayed = await mailbox.delaySend(ws, mb, sendId, fence, 'gate', resetAt); }
     catch (error) {
-      log('send_delay_failed', error);
+      log(ports, 'send_delay_failed', error);
       return abandon('delay');
     }
     return delayed.status === 'delayed' ? { ack: true, step: 'delayed', fence } : stale();
@@ -194,7 +197,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   let reserved: QuotaAnswer;
   try { reserved = await quota.reserve(scope, fence, recipients, claim.release, claim.leaseUntil + RESERVATION_GRACE_MS); }
   catch (error) {
-    log('send_quota_failed', error);
+    log(ports, 'send_quota_failed', error);
     return abandon('quota');
   }
   if (reserved.status === 'exhausted') return delayForGate(reserved.resetAt);
@@ -204,7 +207,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   let marked: MarkAnswer;
   try { marked = await mailbox.markSend(ws, mb, sendId, fence, recipients, claim.release); }
   catch (error) {
-    log('send_mark_failed', error);
+    log(ports, 'send_mark_failed', error);
     return abandon('mark');
   }
   if (marked.status !== 'ok') return stale();
@@ -214,20 +217,20 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   let confirmed: QuotaAnswer;
   try { confirmed = await quota.confirm(scope, fence, recipients); }
   catch (error) {
-    log('send_quota_failed', error);
+    log(ports, 'send_quota_failed', error);
     return abandon('quota');
   }
   if (confirmed.status === 'exhausted') return delayForGate(confirmed.resetAt);
   if (confirmed.status !== 'ok') return abandon('quota_stale');
   const email = ports.email();
   if (!email) {
-    log('send_binding_missing');
+    log(ports, 'send_binding_missing');
     return abandon('binding');
   }
   let built: RequestAnswer;
   try { built = await ports.request(message, fence); }
   catch (error) {
-    log('send_request_failed', error);
+    log(ports, 'send_request_failed', error);
     return abandon('request');
   }
   // A stale answer (for example a lease that ran out during the reads): no send(), and the
@@ -243,7 +246,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   let authorized: AuthorizeAnswer;
   try { authorized = await mailbox.authorizeDispatch(ws, mb, sendId, fence, recipients, confirmed.dayEnd); }
   catch (error) {
-    log('send_authorize_failed', error);
+    log(ports, 'send_authorize_failed', error);
     return abandon('authorize');
   }
   // Close to the quota day's end: wait for the reset instead of retrying at once.
@@ -254,13 +257,14 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   // the settled promise is classified; a synchronous throw becomes a rejection.
   const deadline = t0 + authorized.remainingMs;
   if (!(ports.now() < deadline)) {
-    log('send_deadline_missed');
+    log(ports, 'send_deadline_missed');
     return abandon('deadline');
   }
   let call: Promise<unknown>;
   try { call = email.send(built.request); }
   catch (error) { call = Promise.reject(error); }
   const settled = await call.then((value): SettledSend => ({ ok: true, value }), (error: unknown): SettledSend => ({ ok: false, error }));
+  if (!settled.ok) ports.countError?.('send_provider_failed');
   const classified = classifySend(settled, claim.recipients);
 
   // Step 6. After the authorization only the missed deadline abandons: the
@@ -271,7 +275,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
       return delayed.status === 'delayed' ? { ack: true, step: 'delayed', fence } : stale();
     } catch (error) {
       // The lease runs out; the next claim treats the call as an ambiguous event of our own.
-      log('send_delay_failed', error);
+      log(ports, 'send_delay_failed', error);
       return stale();
     }
   }
@@ -285,7 +289,7 @@ async function record(message: SendDispatch, ports: ConsumerPorts, mailbox: Cons
   const { ws, mb, sendId } = message;
   let answer: ReportAnswer | undefined;
   try { answer = await mailbox.recordResult(ws, mb, sendId, fence, result); }
-  catch (error) { log('send_record_failed', error); }
+  catch (error) { log(ports, 'send_record_failed', error); }
   if (answer?.status === 'recorded') return { ack: true, step: 'recorded', fence };
   const final = answer?.status === 'stale' || answer?.status === 'gone';
   if (final && (result.kind === 'try_later' || result.kind === 'outage' || result.kind === 'rejected')) {
@@ -293,7 +297,7 @@ async function record(message: SendDispatch, ports: ConsumerPorts, mailbox: Cons
     // reservation, which never touches a newer fence's charge. A failure keeps
     // the charge, as an ambiguous result's is kept.
     try { await ports.quota().release({ workspaceId: ws, mailboxId: mb, sendId }, [fence]); }
-    catch (error) { log('send_stale_release_failed', error); }
+    catch (error) { log(ports, 'send_stale_release_failed', error); }
     return { ack: true, step: 'unrecorded', fence };
   }
   // A stale or gone ambiguous result changes nothing. A stale or gone
@@ -303,12 +307,12 @@ async function record(message: SendDispatch, ports: ConsumerPorts, mailbox: Cons
   try { await ports.storeResult({ workspaceId: ws, mailboxId: mb, sendId, fence, result, createdAt: ports.now() }); }
   catch (error) {
     // Not acknowledged: the queue retries the message. A result lost this way is an ambiguous event.
-    log('send_result_store_failed', error);
+    log(ports, 'send_result_store_failed', error);
     return { ack: false, step: 'store_failed', fence };
   }
   // The stored row carries the fact; a lost notice is recovered by the reconciler.
   try { await ports.notify({ kind: 'result', ws, mb, sendId, fence }); }
-  catch (error) { log('send_notice_failed', error); }
+  catch (error) { log(ports, 'send_notice_failed', error); }
   return { ack: true, step: 'stored', fence };
 }
 

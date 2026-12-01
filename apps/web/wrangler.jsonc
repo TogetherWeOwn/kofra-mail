@@ -35,5 +35,7 @@
     { "name": "MAIL_RATE_UNDO", "namespace_id": "__MAIL_RATE_UNDO__", "simple": { "limit": 10, "period": 60 } },
     { "name": "MAIL_RATE_UNDO_FLOOD", "namespace_id": "__MAIL_RATE_UNDO_FLOOD__", "simple": { "limit": 600, "period": 60 } },
     { "name": "MAIL_RATE_ADMIN_WRITES", "namespace_id": "__MAIL_RATE_ADMIN_WRITES__", "simple": { "limit": 60, "period": 60 } }
-  ]
+  ],
+  // Cloudflare adds raw request paths to telemetry, including the alias address on DELETE.
+  "observability": { "enabled": false, "redact_query_string": true }
 }

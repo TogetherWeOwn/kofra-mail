@@ -127,6 +127,20 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
+test('preserves sender observability and keeps raw web paths out of Cloudflare telemetry', () => {
+  const { configs } = generateProductionConfigs(templates(), inputs);
+  assert.deepEqual(configs.web.observability, { enabled: false, redact_query_string: true });
+  assert.deepEqual(configs.send.observability, {
+    enabled: true,
+    redact_query_string: true,
+    logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+    traces: { enabled: true, head_sampling_rate: 1 },
+  });
+  assert.deepEqual(configs.send.analytics_engine_datasets, [
+    { binding: 'MAIL_SEND_ERROR_METRICS', dataset: 'kofra_mail_send_errors' },
+  ]);
+});
+
 test('enabled content keeps its bindings and reuses the checked origin; link-domain override produces a names-only warning', () => {
   const { configs, warnings } = generateProductionConfigs(templates(), {
     ...inputs, ...content, ...quota, MAIL_BACKEND_ENABLED: 'on', MAIL_SEND_ENABLED: 'on', MAIL_CONTENT_ENABLED: 'on',

@@ -24,6 +24,7 @@ export type Env = {
   // A missing binding refuses dispatch even if both flags are on.
   SEND_QUOTA?: SendQuotaBinding;
   EMAIL?: EmailBinding;
+  MAIL_SEND_ERROR_METRICS?: AnalyticsEngineDataset;
 };
 
 function isNotice(value: unknown): value is ResultNotice {
@@ -31,6 +32,17 @@ function isNotice(value: unknown): value is ResultNotice {
   const { kind, ws, mb, sendId, fence } = value as Partial<ResultNotice>;
   return kind === 'result' && typeof ws === 'string' && ws.length > 0 && typeof mb === 'string' && mb.length > 0 &&
     validSendId(sendId) && validFence(fence);
+}
+
+function countError(env: Env, code: string): void {
+  // A metrics failure must not change queue acknowledgements or retries.
+  try { env.MAIL_SEND_ERROR_METRICS?.writeDataPoint({ indexes: [code], blobs: [code], doubles: [1] }); }
+  catch { /* Analytics Engine writes are best effort. */ }
+}
+
+function logError(env: Env, code: string): void {
+  countError(env, code);
+  console.error({ code });
 }
 
 function quotaPort(env: Env, mailbox: (ws: string, mb: string) => SendMailbox): QuotaPort {
@@ -43,7 +55,7 @@ function quotaPort(env: Env, mailbox: (ws: string, mb: string) => SendMailbox): 
     catch (error) {
       const { workspaceId, mailboxId } = scope;
       try { await mailbox(workspaceId, mailboxId).recordSendEvent(workspaceId, mailboxId, code); }
-      catch { console.error({ code: 'send_alert_store_failed' }); }
+      catch { logError(env, 'send_alert_store_failed'); }
       throw error;
     }
   };
@@ -64,12 +76,15 @@ export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 
         await mailAlert(env.ALERTS)({ code: 'send_dlq', environment, time: message.timestamp.getTime(),
           occurrence: JSON.stringify(['send-dlq', environment, message.id]) });
         message.ack();
-      } catch { message.retry(); }
+      } catch {
+        logError(env, 'send_dlq_alert_failed');
+        message.retry();
+      }
     } else if (batch.queue === env.SEND_QUEUE_NAME) {
       const value = message.body;
       if (isNotice(value)) {
         try { await mailbox(value.ws, value.mb).recordStoredResults(value.ws, value.mb, value.sendId, value.fence); }
-        catch { console.error({ code: 'send_notice_rpc_failed' }); }
+        catch { logError(env, 'send_notice_rpc_failed'); }
         // A notice is only a hint. The mailbox may back off its row while
         // restoring; a failed RPC still leaves the durable row for the cron.
         message.ack();
@@ -83,19 +98,28 @@ export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 
             email: () => env.EMAIL,
             storeResult: row => storeSendResult(env.DIRECTORY, row),
             notify: async notice => { await env.SEND.send(notice); },
+            countError: code => countError(env, code),
           });
           if (outcome.ack) message.ack();
           else message.retry();
         } catch {
-          console.error({ code: 'send_dispatch_failed' });
+          logError(env, 'send_dispatch_failed');
           message.retry();
         }
       }
     } else {
-      console.error({ code: 'send_queue_unexpected' });
+      logError(env, 'send_queue_unexpected');
       message.retry();
     }
   }
 }
 
-export default { queue: (batch: MessageBatch<unknown>, env: Env) => consumeBatch(batch, env) };
+export default {
+  async queue(batch: MessageBatch<unknown>, env: Env) {
+    try { await consumeBatch(batch, env); }
+    catch {
+      countError(env, 'send_worker_failed');
+      throw new Error('Mail sender queue handler failed');
+    }
+  },
+};
