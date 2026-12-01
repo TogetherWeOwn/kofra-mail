@@ -127,16 +127,15 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
-test('preserves web and send observability with request query redaction', () => {
+test('preserves sender observability and keeps raw web paths out of Cloudflare telemetry', () => {
   const { configs } = generateProductionConfigs(templates(), inputs);
-  for (const [role, invocationLogs] of [['web', false], ['send', true]]) {
-    assert.deepEqual(configs[role].observability, {
-      enabled: true,
-      redact_query_string: true,
-      logs: { enabled: true, invocation_logs: invocationLogs, head_sampling_rate: 1 },
-      traces: { enabled: true, head_sampling_rate: 1 },
-    });
-  }
+  assert.deepEqual(configs.web.observability, { enabled: false, redact_query_string: true });
+  assert.deepEqual(configs.send.observability, {
+    enabled: true,
+    redact_query_string: true,
+    logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
+    traces: { enabled: true, head_sampling_rate: 1 },
+  });
 });
 
 test('enabled content keeps its bindings and reuses the checked origin; link-domain override produces a names-only warning', () => {
