@@ -127,6 +127,18 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
+test('preserves web and send observability with request query redaction', () => {
+  const { configs } = generateProductionConfigs(templates(), inputs);
+  for (const [role, invocationLogs] of [['web', false], ['send', true]]) {
+    assert.deepEqual(configs[role].observability, {
+      enabled: true,
+      redact_query_string: true,
+      logs: { enabled: true, invocation_logs: invocationLogs, head_sampling_rate: 1 },
+      traces: { enabled: true, head_sampling_rate: 1 },
+    });
+  }
+});
+
 test('enabled content keeps its bindings and reuses the checked origin; link-domain override produces a names-only warning', () => {
   const { configs, warnings } = generateProductionConfigs(templates(), {
     ...inputs, ...content, ...quota, MAIL_BACKEND_ENABLED: 'on', MAIL_SEND_ENABLED: 'on', MAIL_CONTENT_ENABLED: 'on',
