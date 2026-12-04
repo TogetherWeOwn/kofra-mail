@@ -11,6 +11,7 @@ import { prepareMigrations, ensureDirectory, deployProduction, rollbackProductio
 import { parse } from 'yaml';
 import { workflowFixture } from './workflow-fixture.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
+import { runtime } from './cli.mjs';
 
 const entries = [['0001_directory.sql', 'CREATE TABLE directory (id TEXT);'], ['0002_results.sql', 'CREATE TABLE results (id TEXT);']];
 const names = entries.map(([name]) => name);
@@ -70,7 +71,7 @@ function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = bef
       ownsVersion: async (role, version, annotation) => owned.get(role) === annotation && version === next,
       ensureTriggers: async () => {},
       verifyClasses: async () => { events.push('classes'); if (badClasses) throw new Error('fixture namespace failure'); },
-      verifyDomainMappings: async () => { events.push('mappings'); if (badMapping) throw new Error('fixture mapping failure'); },
+      verifyRoutePreflight: async () => { events.push('preflight'); if (badMapping) throw new Error('fixture mapping failure'); },
       verifyRoutes: async () => { events.push('routes'); },
       rollback: async (role, version) => { events.push(`rollback:${role}`); active.set(role, version); },
       log: (value) => events.push(value),
@@ -131,7 +132,7 @@ test('S3 uploads backend, content, web only after the directory is confirmed; S2
     const f = fixture({ stage });
     await deployProduction(f.options, f.ports);
     assert.deepEqual(f.events.filter(event => !event.includes(' PASS') && !event.includes(' target')), [
-      ...(stage ? ['mappings'] : []), 'ledger', 'apply', 'ledger', 'upload:backend', ...(stage ? ['upload:content'] : []), 'upload:web', 'classes', ...(stage ? ['routes'] : []),
+      ...(stage ? ['preflight'] : []), 'ledger', 'apply', 'ledger', 'upload:backend', ...(stage ? ['upload:content'] : []), 'upload:web', 'classes', ...(stage ? ['routes'] : []),
     ]);
   }
 });
@@ -141,10 +142,79 @@ test('S3 bootstrap records that probes are skipped; verified phase refuses missi
   await deployProduction(first.options, first.ports);
   assert.ok(first.events.includes('Unrouted S3 bootstrap: host mapping and health probes intentionally skipped'));
   assert.ok(first.events.includes('upload:content'));
-  assert.ok(!first.events.includes('mappings') && !first.events.includes('routes'));
+  assert.ok(!first.events.includes('preflight') && !first.events.includes('routes'));
   const routed = fixture({ badMapping: true });
   await assert.rejects(deployProduction(routed.options, routed.ports), /fixture mapping failure/);
-  assert.deepEqual(routed.events, ['mappings']);
+  assert.deepEqual(routed.events, ['preflight']);
+});
+
+test('verified release requires the Cloudflare mappings and public DNS before D1 or upload', async t => {
+  const domains = { 'content.example.net': 'mail-content', 'mail.example.com': 'kofra-mail-web', 'files.example.com': 'mail-content' };
+  const mailHost = 'mail.example.com';
+  const a = { type: 1, data: '192.0.2.1' };
+  const aaaa = { type: 28, data: '2001:db8:1::1' };
+  const answer = (...Answer) => ({ Status: 0, TC: false, Answer });
+  const ranges = { success: true, result: { ipv4_cidrs: ['192.0.2.0/24'], ipv6_cidrs: ['2001:db8:1::/48'] } };
+  const cases = [
+    { name: 'missing mapping', mapping: [], error: /mapping not verified/ },
+    { name: 'wrong mapping', mapping: [{ hostname: mailHost, service: 'mail-content', environment: 'production', enabled: true }], error: /mapping not verified/ },
+    { name: 'NXDOMAIN', ipv4: { Status: 3 }, error: /missing from public DNS/ },
+    { name: 'no addresses in either family', ipv4: answer(), ipv6: answer(), error: /no A or AAAA records/ },
+    { name: 'wrong IPv4 mixed with an edge record', ipv4: answer(a, { ...a, data: '198.51.100.1' }), error: /outside Cloudflare edge ranges/ },
+    { name: 'wrong IPv6 alongside healthy IPv4', ipv6: answer({ ...aaaa, data: '2001:db8:2::1' }), error: /outside Cloudflare edge ranges/ },
+    { name: 'IPv4-mapped IPv6 outside the IPv6 ranges', ipv6: answer({ ...aaaa, data: '::ffff:192.0.2.1' }), error: /outside Cloudflare edge ranges/ },
+    { name: 'resolver failure', ipv4: { Status: 2 }, error: /invalid or unsuccessful answer/ },
+    { name: 'truncated response', ipv6: { ...answer(aaaa), TC: true }, error: /invalid or unsuccessful answer/ },
+    { name: 'malformed ranges', ranges: { success: true, result: { ...ranges.result, ipv6_cidrs: ['2001:db8::/129'] } }, error: /IP ranges could not be verified/ },
+    { name: 'healthy IPv4 only', ipv6: answer() },
+    { name: 'healthy IPv6 only', ipv4: answer() },
+    { name: 'healthy dual stack' },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async t => {
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (input, options) => {
+      const url = new URL(input);
+      const hostname = url.searchParams.get('hostname');
+      if (url.pathname.endsWith('/workers/domains')) {
+        calls.push(`mapping:${hostname}`);
+        assert.ok(Object.hasOwn(domains, hostname));
+        assert.equal(options.headers.authorization, 'Bearer synthetic-fixture-token');
+        const reply = (hostname === mailHost && scenario.mapping) ||
+          [{ hostname, service: domains[hostname], environment: 'production', enabled: true }];
+        return Response.json({ success: true, result: reply });
+      }
+      assert.equal(options.headers.authorization, undefined);
+      assert.equal(options.redirect, 'error');
+      if (url.href === 'https://api.cloudflare.com/client/v4/ips') {
+        calls.push('ranges');
+        return Response.json(scenario.ranges ?? ranges);
+      }
+      assert.equal(url.origin + url.pathname, 'https://cloudflare-dns.com/dns-query');
+      assert.equal(url.searchParams.get('name'), mailHost);
+      const type = url.searchParams.get('type');
+      calls.push(type);
+      assert.ok(type === 'A' || type === 'AAAA');
+      assert.equal(options.headers.accept, 'application/dns-json');
+      return Response.json(type === 'A' ? scenario.ipv4 ?? answer(a) : scenario.ipv6 ?? answer(aaaa));
+    });
+    const f = fixture();
+    f.ports.verifyRoutePreflight = runtime(tmpdir(), domains, undefined, { environment: {
+      CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_API_TOKEN: 'synthetic-fixture-token',
+    } }).verifyRoutePreflight;
+    if (scenario.error) {
+      await assert.rejects(deployProduction(f.options, f.ports), scenario.error);
+      assert.deepEqual(f.events, []);
+      assert.equal(f.state(), undefined);
+    } else {
+      await deployProduction(f.options, f.ports);
+      assert.ok(f.events.includes('apply') && f.events.includes('routes'));
+    }
+    if (scenario.mapping) {
+      assert.deepEqual(calls, ['mapping:content.example.net', 'mapping:mail.example.com']);
+    } else {
+      assert.deepEqual(calls.slice(0, 5), [...Object.keys(domains).map(host => `mapping:${host}`), 'A', 'AAAA']);
+    }
+  });
 });
 
 test('domain mapping verification rejects another Worker, a preview environment and an absent attachment', async () => {
