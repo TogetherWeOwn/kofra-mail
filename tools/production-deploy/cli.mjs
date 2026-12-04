@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' with { type: 'json' };
 import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
 import { reconcileTriggers } from './triggers.mjs';
+import { verifyMailWebDns } from './web-dns.mjs';
 import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
   verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
 
@@ -96,7 +97,13 @@ export function runtime(work, domains = {}, directoryId, {
       if (check.status === 1) throw new StaleTipError('Current main advanced; this run will not deploy another commit');
       if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
-    verifyDomainMappings: verifyMappings,
+    async verifyRoutePreflight() {
+      await verifyMappings();
+      const webHost = Object.keys(domains).find(host => domains[host] === WORKERS.web);
+      if (!webHost) throw new DeployError('Mail-web custom-domain mapping is missing from the release');
+      await verifyMailWebDns(webHost);
+      console.log('Mail-web public DNS: PASS');
+    },
     directory: args => run('backend', args),
     async snapshot(role) {
       // This is the same service metadata Wrangler consults before applying DO migrations.

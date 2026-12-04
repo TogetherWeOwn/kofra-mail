@@ -126,7 +126,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   for (const role of roles) previous[role] = validSnapshot(await ports.snapshot(role), role);
   const priorTag = previous.backend.tag;
   if (priorTag !== null && !baseline.some(entry => entry.tag === priorTag)) refuse('Unknown active Durable Object migration tag');
-  if (phase === 'verified') await ports.verifyDomainMappings();
+  if (phase === 'verified') await ports.verifyRoutePreflight();
   for (const role of roles) ports.log(`${role}: rollback target ${previous[role].version ?? 'none'}`);
   const state = { roles, previous, attempted: [], message, target };
   const annotation = `${target} ${message}`;
