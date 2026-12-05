@@ -22,6 +22,7 @@ const inputs = {
 };
 const staff = {
   MAIL_BACKEND_ENABLED: 'on', MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'fixture',
+  MAIL_SWEEP_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on',
   MAIL_STAFF_MAILBOX_ID: 'intake', MAIL_ACCESS_ISSUER: 'https://fixture.cloudflareaccess.com', MAIL_ACCESS_AUDIENCE: 'a'.repeat(64),
 };
 
@@ -38,6 +39,7 @@ test('staff inbox requires an explicit scope and stays inbound only', () => {
   }
   assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_ACCESS_AUDIENCE: 'wrong' }), /requires an Access issuer and audience/);
   assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_STAFF_MAILBOX_ID: undefined }), /requires a valid workspace and mailbox ID/);
+  assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_SWEEP_ENABLED: 'off' }), /requires case cleanup and recovery/);
   const inactive = generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_STAFF_INBOX_ENABLED: 'off' }).configs;
   assert.equal(inactive.backend.vars.MAIL_STAFF_WORKSPACE_ID, 'fixture');
   assert.equal(inactive.web.vars.MAIL_ACCESS_AUDIENCE, undefined);

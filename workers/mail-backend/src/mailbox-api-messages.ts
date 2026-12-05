@@ -4,6 +4,7 @@ import { VIEWS, type Address, type Conversation, type Folder, type Label, type M
   type ThreadSummary, type Verdict, type View, type ViewList } from '../../../contracts/mail-api/src/wire.ts';
 import type { JournalEvent } from './mail-journal.ts';
 import { fail, invalid, iso, isId, need, object, requireId, text } from './mailbox-api-input.ts';
+import { caseClosure } from './mailbox-cases.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY } from './mailbox-schema.ts';
 import { normalizeSearch, type MessageDisplay } from './parse-mail.ts';
 import { sendByMessage, summaryState, unpublishedProgress, UnpublishedSend } from './mailbox-send-store.ts';
@@ -37,8 +38,9 @@ export function displayOf(row: MessageRow): MessageDisplay | undefined {
   return row.display ? JSON.parse(row.display) as MessageDisplay : undefined;
 }
 
-const active = (alias: string) => `${alias}.indexed = 1 AND NOT EXISTS (SELECT 1 FROM mailbox_api_expiry e
-  WHERE e.id = ${alias}.id AND e.expires_at <= ?)`;
+const active = (alias: string) => `${alias}.indexed = 1 AND min(
+  coalesce((SELECT e.expires_at FROM mailbox_api_expiry e WHERE e.id = ${alias}.id), 9223372036854775807),
+  coalesce((SELECT c.delete_at FROM mailbox_closed_cases c WHERE c.thread_id = ${alias}.thread_id), 9223372036854775807)) > ?`;
 const folderBits = (alias: string) => `(${alias}.flags & ${FOLDER_MASK})`;
 function viewWhere(alias: string, view: View, values: SqlStorageValue[], now: number) {
   const bits = folderBits(alias);
@@ -107,8 +109,9 @@ function qualifies(row: MessageRow, view: View): boolean {
 }
 const fallbackAddress = (email: string): Address => ({ name: '', email });
 const from = (row: MessageRow) => displayOf(row)?.from ?? fallbackAddress(row.sender.split(', ')[0]);
-function summarize(all: MessageRow[], selected: MessageRow[], view?: View): ThreadSummary {
+function summarize(sql: SqlStorage, all: MessageRow[], selected: MessageRow[], view?: View): ThreadSummary {
   const latest = need(selected.at(-1));
+  const closure = caseClosure(sql, latest.thread_id);
   const expiresAt = view === 'trash' || view === 'spam' ? Math.min(...selected.map(row => row.expires_at ?? Infinity)) : Infinity;
   return {
     id: latest.thread_id, subject: latest.subject, snippet: [...latest.snippet.replace(/\s+/g, ' ').trim()].slice(0, 200).join(''),
@@ -117,6 +120,7 @@ function summarize(all: MessageRow[], selected: MessageRow[], view?: View): Thre
     folders: FOLDERS.filter(folder => all.some(row => folderOf(row.flags) === folder)),
     labelIds: [...new Set(selected.flatMap(row => idList(row.labels)))], hasAttachments: selected.some(row => row.attachment === 1),
     ...(Number.isFinite(expiresAt) && { expiresAt: iso(expiresAt) }),
+    ...(closure && { caseClosedAt: iso(closure.closed_at), caseDeleteAt: iso(closure.delete_at) }),
   };
 }
 
@@ -156,7 +160,7 @@ export function getThread(sql: SqlStorage, id: string, now: number, state: strin
       ...(send ? { send: { id: send.id, state: summaryState(send, flushed) } } : {}),
     };
   });
-  return { thread: summarize(rows, rows), messages, state };
+  return { thread: summarize(sql, rows, rows), messages, state };
 }
 
 export function listViews(sql: SqlStorage, now: number, state: string): ViewList {
@@ -305,7 +309,7 @@ export function threadPage(sql: SqlStorage, params: Record<string, string>, now:
     ORDER BY m.internal_date DESC, m.thread_id DESC, m.id DESC LIMIT ?`, ...values, limit).toArray();
   return hits.map(hit => {
     const all = threadRows(sql, hit.id, now);
-    return summarize(all, all.filter(row => qualifies(row, view)), view);
+    return summarize(sql, all, all.filter(row => qualifies(row, view)), view);
   });
 }
 

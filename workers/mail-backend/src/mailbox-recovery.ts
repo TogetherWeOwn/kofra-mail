@@ -41,6 +41,7 @@ export type InitLife = { state: 'init'; scope: Scope; incarnation: string };
 export type ReadyLife = {
   state: 'ready'; scope: Scope; incarnation: string; etag: string; rev: number;
   nextSnapshotAt: number; lastPublishedAt: number; lastSnapshotAt: number; failures: number; upload: Upload | null;
+  caseCompactedSeq?: number;
   reindexAfter: string;
   // Completed deliveries the last restore skipped because their raw object was gone.
   restoreSkipped?: number;
@@ -345,10 +346,13 @@ export class MailboxRecovery {
     let next: ReadyLife = { ...life, etag, rev: manifest.rev, lastPublishedAt: now, conflict: undefined };
     const switched = life.upload?.done === true && manifest.snapshot_key === life.upload.key;
     if (switched) next = { ...next, upload: null, nextSnapshotAt: now + SNAPSHOT_INTERVAL_MS, lastSnapshotAt: now, failures: 0 };
+    const compact = switched && this.index.keepsCaseRetention && !!manifest.last_chain;
+    if (compact) next = { ...next, baseSeq: manifest.last_seq, baseChain: manifest.last_chain, caseCompactedSeq: life.upload!.seq };
     this.index.transaction(() => {
       this.index.journal.checkpoint(manifest.last_seq);
       this.index.coverConfirmations(manifest.last_seq, Date.now());
       if (switched) this.index.clearSnapshot();
+      if (compact) this.index.journal.discardThrough(life.upload!.seq);
       this.index.setLifecycle(next);
     });
     return next;
