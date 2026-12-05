@@ -78,7 +78,7 @@ function trappingModule(): WebAssembly.Module {
     ...section(3, [7, 0, 1, 2, 2, 0, 0, 3]),
     ...section(5, [1, 0, 1]),
     ...section(7, [exports.length, ...exports.flatMap(([name, kind, index]) => [...str(name), kind, index])]),
-    ...section(10, [7, ...funcBody(0x41, 1), ...funcBody(0x41, 0), ...funcBody(0x01), ...funcBody(0x00), ...funcBody(0x41, 0), ...funcBody(0x41, 0), ...funcBody(0x01)]),
+    ...section(10, [7, ...funcBody(0x41, 2), ...funcBody(0x41, 0), ...funcBody(0x01), ...funcBody(0x00), ...funcBody(0x41, 0), ...funcBody(0x41, 0), ...funcBody(0x01)]),
   ];
   const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
   return new Module(new Uint8Array(bytes));

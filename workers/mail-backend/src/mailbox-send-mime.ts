@@ -6,9 +6,10 @@
 
 import { hasHeaderControl, indexedAttachmentName, isSafeMessageId } from '../../../contracts/mail-api/src/headers.ts';
 import {
-  buildSendRequest, buildSentCopyFromParts, encodedSentCopySize, LINK_SEND_MIME_VERSION, SEND_MIME_VERSION, SendMimeInvariantError,
-  type SendMimeAttachment as SendMimeBuiltAttachment, type SendRequest,
+  buildSendRequest, buildSentCopyFromParts, encodedSentCopySize, fillRustParts, LINK_SEND_MIME_VERSION, planInRust, rustHeaders, SEND_MIME_VERSION, SendMimeInvariantError,
+  sendRequestOf, type SendMimeAttachment as SendMimeBuiltAttachment, type SendRequest,
 } from './send-mime.ts';
+import { rustSendMimeEnabled, type RustPlan, type RustRequest } from './rust-send-mime.ts';
 
 export type SendMimeAddress = { email: string; name?: string };
 export type SendMimeAttachment = { name: string; type: string; size: number };
@@ -106,17 +107,46 @@ function inputFor(message: SendMimeMessage, version: number) {
   };
 }
 
+// The Rust module (MAIL_RUST_SEND_MIME) does the cleaning above and the planning below in one call;
+// undefined means the flag is off or the module cannot answer, and the TypeScript runs.
+const rustPlanFor = (raw: SendMimeMessage, version: number, mode: 0 | 1 | 2): RustPlan | undefined => planInRust((): RustRequest => ({
+  mode, clean: true, version, dateAt: raw.date, messageId: raw.messageId, boundary: raw.boundary,
+  from: raw.from, to: raw.to, cc: raw.cc, bcc: raw.bcc, replyTo: raw.replyTo, subject: raw.subject, text: raw.text, html: raw.html,
+  inReplyTo: raw.inReplyTo, references: raw.references, attachments: raw.attachments,
+}));
+
 const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
   version,
   encodedSize(raw) {
+    const rust = rustPlanFor(raw, version, 0);
+    if (rust) return rust.encodedSize;
     const message = cleanMimeMessageV1(raw);
     return encodedSentCopySize({ ...inputFor(message, version), attachments: message.attachments });
   },
   async build(raw, parts) {
+    const rust = rustPlanFor(raw, version, 1);
+    if (rust) return fillRustParts(rust, parts);
     const message = cleanMimeMessageV1(raw);
     return buildSentCopyFromParts({ ...inputFor(message, version), attachments: message.attachments }, parts);
   },
   async request(raw, parts) {
+    // The same order as below: inputFor's check, then the parts, then the plan's checks.
+    if (rustSendMimeEnabled()) {
+      if (raw.replyTo.length > 1) throw new SendMimeInvariantError('More than one frozen Reply-To address');
+      const contents: Uint8Array<ArrayBuffer>[] = [];
+      for (const [index, attachment] of raw.attachments.entries()) {
+        const data = await parts(index);
+        if (data.byteLength !== attachment.size) throw new SendMimeInvariantError('Send attachment size changed');
+        contents.push(data);
+      }
+      const rust = rustPlanFor(raw, version, 2);
+      if (rust) {
+        const { to, cc, bcc, from, text } = raw;
+        const input = { from, to, cc, bcc, text, subject: raw.subject.toWellFormed(), builderVersion: version,
+          ...(raw.replyTo[0] && { frozenReplyTo: raw.replyTo[0] }), ...(version === LINK_SEND_MIME_VERSION && { html: raw.html }) };
+        return sendRequestOf(input, rust.files, contents, rustHeaders(rust));
+      }
+    }
     const message = cleanMimeMessageV1(raw);
     return buildSendRequest({ ...inputFor(message, version), attachments: await attachmentsOf(message, parts) });
   },
