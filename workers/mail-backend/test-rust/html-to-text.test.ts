@@ -31,7 +31,7 @@ test('rust htmlToText gives PostalMime\'s result on fuzzed HTML', () => {
   const atoms = ['<', '>', '<!--', '-->', '--', '-', '!', '<br', '<BR', '<br/>', '<bR >', '<brx', '<p', '</p', '<P>', '<pre>', '<div', '</DIV>', '<table', '<tr',
     '<td', '<th', '<thead', '<script', '<SCRIPT>', '<scripts', '</script', '</script>', '</SCRIPT >', '<body', '<BODY>', '</body', '</body>', '</BODY>', '<head>',
     '</head', '</head>', '<!doctype', '<!DOCTYPE html>', '</html', '</html>', '<a', '<A ', '<abbr', '<a>', ' href', 'HREF', 'hReF', '=', ' = ', '"', "'", 'x',
-    'http://e.test/a', ' ', '  ', '\t', '\n', '\r', '\r\n', ' ', ' ', ' ', '﻿', '\u0001', '\v', '<span', '</span>', '<em>', '<i', '</i>', '<strong',
+    'http://e.test/a', ' ', '  ', '\t', '\n', '\r', '\r\n', ' ', ' ', ' ', '﻿', '\u0001', '\v', '\f', '\u1680', '\u2003', '\u200a', '\u202f', '\u205f', '\u3000', '\u2028', '\u2029', '\u00a0', '<span', '</span>', '<em>', '<i', '</i>', '<strong',
     '<b>', '<u', '</a>', '<li', '<LI>', '<li >', '<hr', '<HR>', '<hr/>', '&amp;', '&#65;', '&lt', '&#x41;', '&nbsp;', '&', '&AElig', '&zwnj;', '&#57344;', '&#xD800;', '&#1114112;', '&#x1F600;', '&aaa;', ';', '#',
     'é', '_', '0', '/', 'text', '😀', '\ud83d', '\ude00', '&#X41;', '&#x;', '&#99999999999999999999;'];
   const r = rng(77);

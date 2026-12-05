@@ -142,8 +142,12 @@ Sub-slices, because the whole layer exceeds one PR:
 
 The compiled module is committed at `workers/mail-backend/src/rust/riaklo_mail_parse.wasm`, so the
 production deploy job needs no Rust toolchain. `tools/rust-mime/build-wasm.sh` rebuilds and copies it;
-the `rust-mime` CI job rebuilds from source and fails if the committed file differs (the build is
-reproducible across checkout paths). The flag is read in the Mailbox constructor and is not in
+the `rust-mime` CI job runs the same script and fails if the committed file changes. The script remaps
+the std library source path, which otherwise differs between a machine with `rust-src` and one
+without, so the output is the same on every machine. Wasm memory never shrinks and the module's peak
+is up to about 21 times its input, so a part over 128 Ki code units stays on the TypeScript path; a
+trap in the module also falls back to it and retires the instance. Raising the cap needs the memory
+harness run with the flag on. The flag is read in the Mailbox constructor and is not in
 `tools/production-config/generate.mjs`, so production leaves it unset (off) until a later change
 sets it.
 

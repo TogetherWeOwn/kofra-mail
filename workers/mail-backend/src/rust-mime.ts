@@ -16,13 +16,15 @@ type Exports = {
 
 // The ABI this file is written for (crates/riaklo-mail-parse/src/lib.rs, ABI_VERSION).
 const ABI_VERSION = 1;
-// Wasm memory never shrinks, so a part larger than this stays on the TypeScript path.
-export const RUST_MAX_UNITS = 1 << 20;
+// Wasm memory never shrinks, and the module's peak is up to about 21 times the input (an
+// all-`<hr>` part measured 43.7 MiB at 1 Mi units), so a part larger than this stays on the
+// TypeScript path. At 128 Ki units the worst peak that stays in the isolate is about 6 MiB.
+export const RUST_MAX_UNITS = 1 << 17;
 const CHUNK = 8192;
 
 // Calls answered by the Rust module, for the tests that prove the flag reaches it.
 // `failure` is a fixed code when the module could not be used.
-export const rustStats: { calls: number; failure?: 'no-module' | 'abi' | 'instantiate' } = { calls: 0 };
+export const rustStats: { calls: number; failure?: 'no-module' | 'abi' | 'instantiate' | 'trap' } = { calls: 0 };
 
 let compiled: WebAssembly.Module | undefined;
 let instance: Exports | null | undefined;
@@ -60,18 +62,26 @@ export function rustHtmlToText(html: string): string | undefined {
   const rust = load();
   if (!rust) return undefined;
   const units = html.length;
-  const input = rust.rmp_alloc(units);
   try {
-    const view = new Uint16Array(rust.memory.buffer, input, units);
-    for (let i = 0; i < units; i++) view[i] = html.charCodeAt(i);
-    rust.rmp_html_to_text(input, units);
-  } finally {
-    rust.rmp_free(input, units);
+    const input = rust.rmp_alloc(units);
+    try {
+      const view = new Uint16Array(rust.memory.buffer, input, units);
+      for (let i = 0; i < units; i++) view[i] = html.charCodeAt(i);
+      rust.rmp_html_to_text(input, units);
+    } finally {
+      rust.rmp_free(input, units);
+    }
+    const out = new Uint16Array(rust.memory.buffer, rust.rmp_result_ptr(), rust.rmp_result_len());
+    let text = '';
+    for (let i = 0; i < out.length; i += CHUNK) text += String.fromCharCode(...out.subarray(i, i + CHUNK));
+    rust.rmp_release();
+    rustStats.calls++;
+    return text;
+  } catch {
+    // A trap (panic = abort, or memory that cannot grow) leaves the module's state undefined, so
+    // it is not used again and this message takes the TypeScript path.
+    instance = null;
+    rustStats.failure = 'trap';
+    return undefined;
   }
-  const out = new Uint16Array(rust.memory.buffer, rust.rmp_result_ptr(), rust.rmp_result_len());
-  let text = '';
-  for (let i = 0; i < out.length; i += CHUNK) text += String.fromCharCode(...out.subarray(i, i + CHUNK));
-  rust.rmp_release();
-  rustStats.calls++;
-  return text;
 }

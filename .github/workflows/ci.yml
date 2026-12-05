@@ -352,10 +352,11 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - run: cargo build --locked --release --target wasm32-unknown-unknown -p riaklo-mail-parse
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-wasm.sh
       - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
       - name: Check the committed wasm is the one this source builds
-        run: cmp target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm workers/mail-backend/src/rust/riaklo_mail_parse.wasm
+        run: git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
       - name: Run the wasm module against the TypeScript parsers

@@ -20,6 +20,11 @@ fn main() {
             continue;
         };
         let (name, rest) = rest.split_once("': '").expect("entity line shape");
+        // The name is written into generated Rust source below, so it must not need escaping.
+        assert!(
+            name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b';'),
+            "entity names are alphanumeric, with an optional ;"
+        );
         let value = rest
             .strip_suffix("',")
             .or_else(|| rest.strip_suffix('\''))
