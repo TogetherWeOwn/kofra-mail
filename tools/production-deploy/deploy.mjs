@@ -133,10 +133,8 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   ports.save(state);
   ensureDirectory(migrations, ports.directory, ports.assertCurrent);
   ports.log('Directory migrations: PASS');
-  if (staff) {
-    ports.assertCurrent('staff directory');
-    await ports.provisionStaffDirectory();
-  }
+  ports.assertCurrent('staff directory');
+  await ports.provisionStaffDirectory();
   for (const role of roles) {
     ports.assertCurrent(role);
     const snapshot = validSnapshot(await ports.snapshot(role), role);

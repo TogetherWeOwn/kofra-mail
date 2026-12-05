@@ -72,6 +72,7 @@ function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = bef
       },
       ownsVersion: async (role, version, annotation) => owned.get(role) === annotation && version === next,
       ensureTriggers: async () => {},
+      provisionStaffDirectory: async () => {},
       verifyClasses: async () => { events.push('classes'); if (badClasses) throw new Error('fixture namespace failure'); },
       verifyRoutePreflight: async () => { events.push('preflight'); if (badMapping) throw new Error('fixture mapping failure'); },
       verifyRoutes: async () => { events.push('routes'); },
@@ -167,10 +168,11 @@ test('staff directory provisions two inbound aliases and replaces only the selec
   for (const migration of ['0001_directory.sql', '0016_staff_mailbox_access.sql']) {
     db.exec(readFileSync(new URL(`../../workers/mail-backend/migrations/${migration}`, import.meta.url), 'utf8'));
   }
-  const scope = { MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'intake' };
+  const scope = { MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'intake', MAIL_STAFF_INBOX_ENABLED: 'on' };
+  const inactive = { ...scope, MAIL_STAFF_INBOX_ENABLED: 'off' };
   const input = subject => JSON.stringify({ domain: 'example.test', roster: [{ subject, email: 'staff@example.test', displayName: 'Test staff' }] });
   const apply = config => {
-    const batch = staffDirectoryBatch(config, input('staff-subject'));
+    const batch = staffDirectoryBatch(config, config.MAIL_STAFF_INBOX_ENABLED === 'on' ? input('staff-subject') : undefined);
     db.exec('BEGIN');
     try {
       for (const { sql, params } of batch) db.prepare(sql).run(...params);
@@ -178,18 +180,35 @@ test('staff directory provisions two inbound aliases and replaces only the selec
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   };
   try {
+    apply({});
+    apply(inactive);
+    db.exec("INSERT INTO mailboxes VALUES ('intake', 'fixture', 'old-user', 'privacy@example.test')");
+    assert.throws(() => apply(inactive), /constraint/i);
+    assert.throws(() => apply(scope), /constraint/i);
+    db.exec("DELETE FROM mailboxes WHERE id = 'intake'");
     apply(scope);
     db.exec("UPDATE staff_mailbox_access SET access_subject = 'previous-staff'");
     apply(scope);
     assert.deepEqual(db.prepare('SELECT address_norm FROM addresses ORDER BY address_norm').all().map(row => row.address_norm),
       ['privacy@example.test', 'support@example.test']);
     assert.equal(db.prepare('SELECT access_subject FROM staff_mailbox_access').get().access_subject, 'staff-subject');
+    apply(inactive);
+    assert.throws(() => apply({}), /constraint/i);
+    assert.throws(() => apply({ ...inactive, MAIL_STAFF_MAILBOX_ID: 'other' }), /constraint/i);
     assert.throws(() => apply({ ...scope, MAIL_STAFF_WORKSPACE_ID: 'foreign' }), /constraint/i);
     db.exec("INSERT INTO mailboxes VALUES ('other', 'fixture', 'other-user', 'other@example.test')");
     assert.throws(() => apply(scope), /constraint/i);
+    assert.throws(() => apply(inactive), /constraint/i);
     assert.equal(db.prepare('SELECT count(*) AS n FROM domains').get().n, 1);
     assert.throws(() => staffDirectoryBatch(scope, '{"domain":"example.test","roster":[]}'), /invalid staff directory roster/i);
   } finally { db.close(); }
+});
+
+test('an inactive staff scope must pass the placement guard before any upload', async () => {
+  const inactive = fixture({ stage: false });
+  inactive.ports.provisionStaffDirectory = async () => { throw new Error('fixture placement conflict'); };
+  await assert.rejects(deployProduction(inactive.options, inactive.ports), /placement conflict/);
+  assert.ok(!inactive.events.some(entry => entry.startsWith('upload:')));
 });
 
 test('verified release requires the Cloudflare mappings and public DNS before D1 or upload', async t => {

@@ -4,7 +4,23 @@ import { DeployError } from './deploy.mjs';
 // supplies it replaces assignments atomically so removed staff lose access.
 export function staffDirectoryBatch(scope, input) {
   const { MAIL_STAFF_WORKSPACE_ID: workspace, MAIL_STAFF_MAILBOX_ID: mailbox } = scope;
-  if (!input || input.length > 32_768 || !workspace || !mailbox) throw new DeployError('Staff directory settings unavailable');
+  const enabled = scope.MAIL_STAFF_INBOX_ENABLED === 'on';
+  if ((enabled || workspace !== undefined || mailbox !== undefined) && (!workspace || !mailbox)) {
+    throw new DeployError('Staff mailbox scope is incomplete');
+  }
+  const query = (sql, ...params) => ({ sql, params });
+  // Placement stays in effect with access disabled. Reject a change to an
+  // existing staff scope or selection of a mailbox provisioned outside it.
+  const guard = query(`INSERT INTO staff_mailbox_access (workspace_id, mailbox_id, access_subject, email, display_name)
+    SELECT '', '', NULL, '', '' WHERE
+      EXISTS (SELECT 1 FROM staff_mailbox_access WHERE workspace_id <> ? OR mailbox_id <> ?)
+      OR EXISTS (
+        SELECT 1 FROM mailboxes AS m WHERE (m.workspace_id = ? OR m.id = ?)
+          AND NOT EXISTS (SELECT 1 FROM staff_mailbox_access AS s
+            WHERE s.workspace_id = m.workspace_id AND s.mailbox_id = m.id))`,
+  workspace ?? '', mailbox ?? '', workspace ?? '', mailbox ?? '');
+  if (!enabled) return [guard];
+  if (!input || input.length > 32_768) throw new DeployError('Staff directory settings unavailable');
   let settings;
   try { settings = JSON.parse(input); } catch { throw new DeployError('Invalid staff directory settings'); }
   const { domain, roster } = settings ?? {};
@@ -26,13 +42,8 @@ export function staffDirectoryBatch(scope, input) {
   }
   // Match row ownership on retry. A conflicting existing row aborts the
   // transaction rather than transferring a domain or mailbox between workspaces.
-  const query = (sql, ...params) => ({ sql, params });
   return [
-    // The staff workspace selects a separate object store and DO jurisdiction.
-    // Force the D1 batch to fail if selecting it would also move another mailbox.
-    query(`INSERT INTO staff_mailbox_access (workspace_id, mailbox_id, access_subject, email, display_name)
-      SELECT ?, ?, NULL, '', '' WHERE EXISTS (SELECT 1 FROM mailboxes WHERE workspace_id = ? AND id <> ?)`,
-    workspace, mailbox, workspace, mailbox),
+    guard,
     query(`INSERT INTO domains (id, workspace_id, name, kind, routing_state, sending_state)
       SELECT ?, ?, ?, 'primary', 'ready', 'off' WHERE NOT EXISTS (
         SELECT 1 FROM domains WHERE workspace_id = ? AND name = ? AND kind = 'primary' AND sending_state = 'off')`,

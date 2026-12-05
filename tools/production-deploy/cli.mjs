@@ -38,7 +38,9 @@ export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readCo
   }
   const domains = {};
   const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
-  if (staff !== (configs.backend.vars?.MAIL_STAFF_INBOX_ENABLED === 'on') || (staff && phase !== 's2')) {
+  const scope = ['MAIL_STAFF_WORKSPACE_ID', 'MAIL_STAFF_MAILBOX_ID'];
+  if (staff !== (configs.backend.vars?.MAIL_STAFF_INBOX_ENABLED === 'on') || (staff && phase !== 's2') ||
+      scope.some(name => configs.backend.vars?.[name] !== configs.web.vars[name])) {
     throw new DeployError('Staff inbox requires matching inbound-only deployment configs');
   }
   if (phase === 's2') {
@@ -131,7 +133,7 @@ export function runtime(work, domains = {}, directoryId, {
       const reply = await response.json();
       if (!response.ok || reply?.success !== true || !Array.isArray(reply.result) || reply.result.length !== staffBatch.length ||
           reply.result.some(entry => entry.success !== true)) throw new DeployError('Staff directory provisioning failed');
-      console.log('Staff directory provisioning: PASS');
+      console.log('Staff directory placement: PASS');
     },
     async snapshot(role) {
       // This is the same service metadata Wrangler consults before applying DO migrations.
@@ -230,7 +232,7 @@ if (import.meta.main) {
         if (mode === 'apply') {
           const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
           const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
-          const staffBatch = staff ? staffDirectoryBatch(configs.backend.vars, process.env.MAIL_STAFF_DIRECTORY) : undefined;
+          const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, process.env.MAIL_STAFF_DIRECTORY);
           const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
           const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
           await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff },
