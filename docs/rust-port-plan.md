@@ -152,8 +152,8 @@ Rollback: flag `off`.
 ### Slice 3: wire contract and small pure helpers
 
 `contracts/mail-api` wire types and limits as Rust types with serde, checked against the TypeScript
-types by round-tripping the shared JSON fixtures; `bytes`, `object-key`, `mailbox-name`,
-`link-values`, `auth-verdict`, `result backoff`. Spec: `contracts/mail-api/src/*.test.ts` and the
+types by round-tripping fixtures written in that slice (`contracts/mail-api/src` has none yet); `bytes`, `object-key`, `mailbox-name`,
+`link-values`, `auth-verdict`, `send-result-backoff`. Spec: `contracts/mail-api/src/*.test.ts` and the
 matching backend unit tests. Flag `MAIL_RUST_CONTRACT`.
 
 ### Slice 4: content origin helpers
@@ -167,7 +167,11 @@ security review. Flag `MAIL_RUST_CONTENT`.
 `mailbox-schema`, `mailbox-index`, `mailbox-recovery`, `mail-objects`, and the S3 calls through the
 core `kofra-s3` crate instead of `kofra.ts`. Spec: `mailbox*.test.ts`, `mail-http*.test.ts`,
 `internal-delivery*.test.ts`, `recovery-worker.test.ts`. Runs inside the existing Durable Object
-classes, which stay TypeScript shells that call the wasm module. Needs a data and member-content
+classes, which stay TypeScript shells that call the wasm module. The core `kofra-s3` crate's
+`workers` feature is built on workers-rs and needs wasm-bindgen glue and async `fetch`, which the raw
+C ABI module of approach 1 cannot provide. When this slice is scoped it picks one of: keep the S3 I/O
+in TypeScript and move only request building and signing into Rust; do this slice on approach 2
+(workers-rs); or accept wasm-bindgen for this module and re-set its size budget. Needs a data and member-content
 check from the Privacy & Legal Officer before the flag is turned on. Flag `MAIL_RUST_INDEX`.
 
 ### Slice 6: send path
@@ -204,6 +208,6 @@ no Durable Object change.
 
 ## Privacy
 
-Parsing handles member mail content. In slice 1 it does so only on flag-off paths, so no new
+Parsing handles member mail content. In slice 1 Rust touches member mail only when `MAIL_RUST_PARSE` is `on`, and production leaves it off, so no new
 Privacy & Legal Officer check is needed beyond this note in the queue row. The check is needed
 before any flag that moves member data through Rust is turned on in production.
