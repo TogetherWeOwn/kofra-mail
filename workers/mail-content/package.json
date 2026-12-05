@@ -6,6 +6,7 @@
   "engines": { "node": ">=24" },
   "scripts": {
     "test": "node --test test/*.test.ts",
+    "test:rust": "node --test test-rust/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

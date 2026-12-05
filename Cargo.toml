@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/riaklo-mail-parse"]
+members = ["crates/riaklo-mail-parse", "crates/riaklo-mail-content"]
 
 [profile.release]
 opt-level = "z"

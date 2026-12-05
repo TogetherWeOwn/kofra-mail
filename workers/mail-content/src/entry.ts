@@ -1,10 +1,12 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { attachmentDisposition } from '../../../contracts/mail-api/src/headers.ts';
 import { sha256 } from '../../mail-backend/src/bytes.ts';
+import rustContentModule from './rust/riaklo_mail_content.wasm';
 import { serveImage } from './image-handler.ts';
 import { linkHosts, serveFileLink, type FileLinkEnv, type FileLinkLookup } from './file-link.ts';
 import { contentUrlKeys, type ContentUrlKeys } from './keys.ts';
 import { MimeBusy } from './mime-budget.ts';
+import { enableRustContent, installRustContent } from './rust-content.ts';
 import { MailParseRefused } from '../../mail-backend/src/bounded-mime.ts';
 import { checkedRecord, EXTERNAL_PART_BYTES, htmlInput, proveAttachment, readOnlyObjects,
   type AttachmentProof, type ContentStoreConfig, type MailMime } from './object-reader.ts';
@@ -14,6 +16,9 @@ import {
 import { boundedPlainText, fillRefs, maxBodyHtmlBytes, sanitise, sanitisePlainText } from './sanitise.ts';
 import { CONTENT_URL_SECONDS, isPurpose, mintForWeb, type ClaimsByPurpose, type Purpose, type WebPurpose } from './tokens.ts';
 import { attachmentFor, createVerifier, EpochCache, mintFromBody, type MessageAttachment, type Verified } from './verify.ts';
+
+// The compiled Rust module, called only while MAIL_RUST_CONTENT is 'on' (docs/rust-port-plan.md, slice 4).
+installRustContent(rustContentModule);
 
 export interface AccountEpochPort { credentialEpoch(sub: string): Promise<number | null> }
 export interface MailLookupPort {
@@ -26,6 +31,8 @@ export type ContentEnv = ContentStoreConfig & Omit<FileLinkEnv, 'MAIL_LOOKUP'> &
   MAIL_LOOKUP: MailLookupPort & Partial<FileLinkLookup>;
   ACCOUNT_EPOCH: AccountEpochPort;
   MAIL_CONTENT_ENABLED?: string;
+  /** Only the exact value `on` runs the Rust content module; unset in every environment until a later production change. */
+  MAIL_RUST_CONTENT?: string;
   CONTENT_LOCAL_LOOPBACK?: string;
   CONTENT_URL_KEYS?: string;
   CONTENT_ORIGIN?: string;
@@ -62,6 +69,7 @@ type WebClaims<P extends WebPurpose> = Omit<ClaimsByPurpose[P], 'v' | 'iat' | 'e
 export class ContentMint extends WorkerEntrypoint<ContentEnv> {
   async mintForWeb<P extends WebPurpose>(purpose: P, claims: WebClaims<P>) {
     if (this.env.MAIL_CONTENT_ENABLED !== 'on') throw new Error('mail content is disabled');
+    enableRustContent(this.env.MAIL_RUST_CONTENT);
     const origins = originsFor(this.env);
     contentSecurityHeaders(origins); // Validate trusted origins before signing.
     const keys = await contentUrlKeys(this.env.CONTENT_URL_KEYS ?? '');
@@ -217,6 +225,7 @@ function linkRequest(request: Request, env: ContentEnv): boolean {
 
 export async function serveContent(request: Request, env: ContentEnv, io: Runtime = runtime,
     ctx?: Pick<ExecutionContext, 'waitUntil'>): Promise<Response> {
+  enableRustContent(env.MAIL_RUST_CONTENT);
   const response = linkRequest(request, env) ? await serveFileLink(request, env) : await handleContent(request, env, io, ctx);
   response.headers.set('strict-transport-security', 'max-age=31536000; includeSubDomains');
   return response;
