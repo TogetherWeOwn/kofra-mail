@@ -1,0 +1,12 @@
+[package]
+name = "riaklo-mail-parse"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure, stateless Riaklo Mail parsing helpers, compiled to wasm for the Mail Worker."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

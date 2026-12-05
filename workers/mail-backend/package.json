@@ -6,6 +6,7 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "test:memory": "node --test test/memory/*.test.ts",
+    "test:rust": "node --test test-rust/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
