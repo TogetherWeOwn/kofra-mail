@@ -28,6 +28,7 @@ export type ObjectReferences = {
 // The Sweeper Durable Object's RPC surface, including provisional holders
 // (docs/m3-outbound-plan.md, section 2.7).
 export type SweeperReferences = ObjectReferences & {
+  release(key: string, holder: string, caseRetention?: boolean): Promise<void>;
   holdProvisional(target: HoldTarget, holder: string): Promise<string>;
   confirm(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]>;
   // The send registration of section 2.4, release step 3 (M3-3).

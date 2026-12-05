@@ -6,6 +6,7 @@ import { checkReplayInput, createQuery, readMailboxJson, type HttpMailboxWrite }
 import { ApiFault, canonical, cursorPosition, fail, isId, makeCursor, pageLimit, utf8 } from './mailbox-api-input.ts';
 import { apiKey, clearApiKey, fingerprintOf, ownsApiKey, replayApiKey, reserveApiKey, resultEvent, scheduleResult } from './mailbox-api-idempotency.ts';
 import { idemExpiry, uploadExpiry } from './mailbox-expiry.ts';
+import { CASE_EXPIRY, caseExpiry } from './mailbox-cases.ts';
 import { IDEM_EXPIRY, IN_PROGRESS_TTL_MS, UPLOAD_EXPIRY, UPLOAD_TTL_MS, readUpload, uploadMediaType, uploadName, wireUpload, type UploadBody } from './mailbox-upload.ts';
 import { contentRecord, type MailboxContentRecord } from './mailbox-api-messages.ts';
 import { ObjectMissingError } from './object-errors.ts';
@@ -116,6 +117,7 @@ export class Mailbox extends DurableObject<Env> {
     });
     register(UPLOAD_EXPIRY, uploadExpiry(ports));
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
+    this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
     // The send path holds its due drive rows, like other outbound kinds, while it is off,
     // and marks a held pending send for a fresh undo window when the path is on again.
     const sending = env.MAIL_SEND_ENABLED === 'on';
@@ -805,7 +807,13 @@ export class Mailbox extends DurableObject<Env> {
       if (http && (operation === 'createDraft' || operation === 'createLabel')) {
         return await this.createJsonWrite(scope, operation, http, options, now);
       }
-      try { return await this.executeMailApi(scope, operation, params, input, options); }
+      try {
+        const { publishCaseThrough, ...result } = await this.executeMailApi(scope, operation, params, input, options);
+        if (publishCaseThrough !== undefined && !await this.publishThrough(publishCaseThrough)) {
+          return { error: { code: 'unavailable', retryAfterSeconds: 1 } };
+        }
+        return result;
+      }
       catch (error) {
         // A thread whose sent copy reports an unpublished send state: publish, then read once more.
         if (!(error instanceof UnpublishedSend)) throw error;
@@ -894,13 +902,15 @@ export class Mailbox extends DurableObject<Env> {
       if (life?.state !== 'ready' || index.unindexed('', 1).length) return fail('mailbox_restoring', { retryAfterSeconds: 1 });
       if (!preparedKey && isIdempotentCreate(operation) && linkUploadGate(this.env)) await this.assertNoLinkUploadKey(scope, apiKey(options.idempotencyKey));
       const mutation = mailApiMutation(operation);
-      if (mutation) await this.armFor(operation === 'updateThreads' ? FLAGS_FLUSH_MS : SETTINGS_FLUSH_MS);
+      const staff = staffInboxScope(this.env);
+      const staffMailbox = staff?.workspaceId === scope.workspaceId && staff.mailboxId === scope.mailboxId;
+      if (mutation) await this.armFor(operation === 'updateThreads' && !staffMailbox ? FLAGS_FLUSH_MS : SETTINGS_FLUSH_MS);
       const timers = mutation ? this.timerTable() : undefined;
       try {
         return await new MailboxApi(index, this.ctx.storage.sql, scope.workspaceId, scope.mailboxId, life.incarnation, this.mailApiNow(),
           timers, preparedKey, () => this.mailApiNow(), this.env.MAIL_DRAFT_UPLOADS_ENABLED === 'on',
           linkUploadGate(this.env) ? (draftId, uploadId) => this.resolveLinkUpload(scope, draftId, uploadId) : undefined,
-          ids => this.rescheduleLinkObjects(scope, ids)).call(operation, params, input, options);
+          ids => this.rescheduleLinkObjects(scope, ids), staffMailbox).call(operation, params, input, options);
       } finally {
         if (timers) { timers.revoke(); await this.rearm(); }
       }
@@ -1038,7 +1048,8 @@ export class Mailbox extends DurableObject<Env> {
       register: (kind, digest, holder) => refs.register(kind, digest, holder),
       holdProvisional: (target, holder) => refs.holdProvisional(target, holder),
       hold: (key, holder) => refs.hold(key, holder), release: (key, holder) => refs.release(key, holder),
-    }, this.ctx.id.toString(), this.env.MAIL_LOCAL_API === 'on' || staffInboxScope(this.env)?.workspaceId === workspaceId);
+    }, this.ctx.id.toString(), this.env.MAIL_LOCAL_API === 'on' || staffInboxScope(this.env)?.workspaceId === workspaceId,
+    this.env.MAIL_STAFF_WORKSPACE_ID === workspaceId);
   }
 
   private recovery(index: MailboxIndex): MailboxRecovery {
@@ -1663,7 +1674,7 @@ export class Mailbox extends DurableObject<Env> {
         }));
         if (Date.now() >= journalDeadline) break;
         const acks = Promise.allSettled(batch.map(async ({ seq, key, holder }) => {
-          await sweeper.release(key, holder);
+          await sweeper.release(key, holder, this.env.MAIL_STAFF_WORKSPACE_ID === workspaceId && holder.startsWith('message:'));
           // Preserve each independent acknowledgement even if its sibling is
           // still running when the tail runs out of time.
           await this.work.run(async () => {
@@ -1691,7 +1702,8 @@ export class Mailbox extends DurableObject<Env> {
         // A barrier may have published since this run read the lifecycle.
         const stored = index.lifecycle<Lifecycle>();
         if (stored?.state !== 'ready' || stored.incarnation !== life.incarnation) throw new Error('Mailbox lifecycle changed');
-        life = stored;
+        life = !stored.upload && index.casePurgeSequence() > (stored.caseCompactedSeq ?? 0)
+          ? { ...stored, nextSnapshotAt: now } : stored;
         return recovery.publish(life, now, () => this.work.run(async () => {
           // Every done row at or below the cursor is present in the capture.
           const deliveryCursor = await outbox.deliveryCursor(workspaceId, mailboxId);
@@ -1764,7 +1776,8 @@ export class Mailbox extends DurableObject<Env> {
     const soon = Date.now() + 1000;
     const reindexAt = reindexRetryAt ? Math.max(reindexRetryAt, soon) : Infinity;
     const next = Math.min(Math.max(current.nextSnapshotAt, soon), reindexAt, cleanupRetry ? Date.now() + 60_000 : Infinity);
-    const more = published.more || cleanupPending || prunedPage || (reindexDue && !reindexError && pending.length > 0);
+    const more = published.more || cleanupPending || prunedPage || index.casePurgeSequence() > (current.caseCompactedSeq ?? 0) ||
+      (reindexDue && !reindexError && pending.length > 0);
     // Deltas were still published; retry only the snapshot, with backoff.
     const deadline = published.snapshotError ? Math.min(Date.now() + backoff(current.failures), reindexAt) : more ? soon : next;
     const armed = this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);

@@ -2,6 +2,7 @@ import { handleEmail, handleQueue, mailboxName, type Env } from '../../src/worke
 import { Mailbox, Sweeper } from '../../src/entry.ts';
 import { mailNamespace } from '../../src/staff-inbox.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
+import { JOURNAL_FLUSH, JOURNAL_FLUSH_REF } from '../../src/mailbox-timers.ts';
 
 export class QueueFixtureSweeper extends Sweeper {
   async alarmTime() { return this.ctx.storage.getAlarm(); }
@@ -37,7 +38,31 @@ function localNamespaces(env: FixtureEnv): FixtureEnv {
 }
 
 export class QueueFixtureMailbox extends Mailbox {
+  private clock: number | undefined;
   constructor(ctx: DurableObjectState, env: FixtureEnv) { super(ctx, localNamespaces(env)); }
+  protected override mailApiNow() { return this.clock ?? super.mailApiNow(); }
+  protected override timerNow() { return this.clock ?? super.timerNow(); }
+  async setCaseClock(now?: number) { this.clock = now; }
+  async runCaseAlarm() { await super.alarm(); }
+  async runBackupAlarm() {
+    this.clock = undefined;
+    this.ctx.storage.sql.exec('UPDATE timers SET due_at = ?, claim = NULL WHERE kind = ? AND ref = ?', Date.now(), JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
+    await super.alarm();
+  }
+  async restoreCaseMailbox(ws: string, mb: string) {
+    this.ctx.storage.sql.exec('DELETE FROM lifecycle');
+    let phase = await this.restoreFromBackup(ws, mb);
+    for (let attempt = 0; phase === 'restoring' && attempt < 8; attempt++) {
+      await this.runBackupAlarm();
+      phase = this.ctx.storage.sql.exec<{ state: typeof phase }>(
+        "SELECT json_extract(value, '$.state') AS state FROM lifecycle WHERE id = 1").one().state;
+    }
+    if (phase !== 'ready') throw new Error(`Fixture restore ended in ${phase}`);
+    await this.runBackupAlarm();
+  }
+  async caseRows() {
+    return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM messages ORDER BY id').toArray().map(row => row.id);
+  }
   async alarmTime() { return this.ctx.storage.getAlarm(); }
   async runArmedAlarmSoon() {
     if (await this.ctx.storage.getAlarm() === null) throw new Error('Delivery did not arm a journal alarm');
@@ -56,7 +81,16 @@ export default {
     if (url.pathname === '/read' && env.MAIL_STAFF_WORKSPACE_ID && env.MAIL_STAFF_MAILBOX_ID) {
       const ws = env.MAIL_STAFF_WORKSPACE_ID;
       const mb = env.MAIL_STAFF_MAILBOX_ID;
-      const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as Pick<Mailbox, 'mailApi' | 'mailContent'>;
+      const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as QueueFixtureMailbox;
+      if (request.method === 'POST') {
+        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown };
+        await mailbox.setCaseClock(command.now);
+        if (command.update) return Response.json(await mailbox.mailApi(ws, mb, 'updateThreads', {}, command.update, { canSendAs: [] }));
+        if (command.expires) await mailbox.runCaseAlarm();
+        if (command.backup) await mailbox.runBackupAlarm();
+        if (command.restore) await mailbox.restoreCaseMailbox(ws, mb);
+        return Response.json(await mailbox.caseRows());
+      }
       const id = url.searchParams.get('attachment');
       if (id) {
         const content = await mailbox.mailContent(ws, mb, id, 1);

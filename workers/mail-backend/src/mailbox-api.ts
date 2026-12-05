@@ -9,6 +9,7 @@ import { unusableSource, uploadReferenced, uploadRow, UPLOAD_EXPIRY } from './ma
 import type { TimerTable } from './mailbox-timers.ts';
 import { attachmentRow, displayOf, getThread, labels, listViews, messageRow, missingThreadDisplay, partNumber, threadChanges, threadPage } from './mailbox-api-messages.ts';
 import { canonical, cursorPosition, fail, invalid, isId, makeCursor, need, object, pageLimit, text, utf8, type MailboxApiError } from './mailbox-api-input.ts';
+import { changeCase, scheduleCase } from './mailbox-cases.ts';
 import type { MailboxIndex } from './mailbox-index.ts';
 import type { JournalEvent } from './mail-journal.ts';
 import { parseObjectKey } from './object-key.ts';
@@ -18,7 +19,7 @@ import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, readMailMime } from './parse-
 export type MailboxApiOptions = { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; pendingPrimary?: string;
   cursorScope?: string; userId?: string; httpWrite?: HttpMailboxWrite };
 export type PreparedApiKey = { token: string; fingerprint: string };
-export type MailboxApiResult = { body?: unknown; status?: number; replayed?: boolean; error?: MailboxApiError };
+export type MailboxApiResult = { body?: unknown; status?: number; replayed?: boolean; error?: MailboxApiError; publishCaseThrough?: number };
 export type MailContentBody = { html?: string; text?: string; auth: string };
 export type MailContentAttachment = { stream: ReadableStream<Uint8Array>, name: string; mediaType: string; sizeBytes: number };
 export type MailContentResult = { body?: MailContentBody | MailContentAttachment; error?: MailboxApiError };
@@ -37,7 +38,8 @@ export class MailboxApi {
     private readonly mailboxId: string, private readonly incarnation: string, private readonly now: number,
     private readonly timers?: TimerTable, private readonly preparedKey?: PreparedApiKey,
     private readonly clock: () => number = () => now, private readonly uploadsEnabled = false,
-    private readonly resolveLink?: ResolveLinkUpload, private readonly rescheduleLinks?: (ids: string[]) => Promise<void>) {}
+    private readonly resolveLink?: ResolveLinkUpload, private readonly rescheduleLinks?: (ids: string[]) => Promise<void>,
+    private readonly caseRetention = false) {}
 
   // The published position is part of the state: what a send reports changes when a publish covers it.
   private state() { return mailboxState(this.incarnation, this.index.journal.revision(), this.index.journal.flushed()); }
@@ -135,6 +137,14 @@ export class MailboxApi {
         return { body: getThread(this.sql, params.threadId, this.now, this.state()) };
       }
       case 'updateThreads': {
+        const { ids, set } = object(input, ['ids', 'set']);
+        if (set && typeof set === 'object' && 'caseClosed' in set) {
+          if (!this.caseRetention || !this.timers) return fail('not_implemented');
+          const change = object(set, ['caseClosed'], '/set');
+          const events = changeCase(this.sql, ids, change.caseClosed, this.now);
+          this.index.changeMany(events, () => events.forEach(event => scheduleCase(this.timers!, event)));
+          return { body: { state: this.state() }, publishCaseThrough: this.index.journal.revision() };
+        }
         this.index.changeMany(threadChanges(this.sql, input, this.now));
         return { body: { state: this.state() } };
       }

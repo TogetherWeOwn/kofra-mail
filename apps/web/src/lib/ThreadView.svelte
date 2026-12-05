@@ -41,6 +41,11 @@
       <button class="icon" aria-label="Report spam" onclick={() => onUpdate({ folder: 'spam' })}><OctagonAlert size={20} /></button>
     {/if}
     <button class="icon" aria-label="Manage labels" aria-expanded={showLabels} onclick={() => showLabels = !showLabels}><Tag size={20} /></button>
+    {#if staffInbox}
+      <button class="pill" onclick={() => onUpdate({ caseClosed: !thread.caseClosedAt })}>
+        {thread.caseClosedAt ? 'Reopen case' : 'Close case'}
+      </button>
+    {/if}
   </div>
   {#if showLabels}
     <div class="labels-panel">
@@ -51,6 +56,9 @@
   {/if}
   <div class="thread-body">
     <div class="thread-title"><h1 tabindex="-1" data-view-heading>{thread.subject}</h1>{#each labels.filter((label) => thread.labelIds.includes(label.id)) as label (label.id)}<span class="label-chip"><i></i>{label.name}</span>{/each}</div>
+    {#if thread.caseDeleteAt}
+      <p class="muted">Case closed. Scheduled for deletion <time datetime={thread.caseDeleteAt}>{date.format(new Date(thread.caseDeleteAt))}</time>.</p>
+    {/if}
     {#if view === 'spam' || thread.folders.includes('spam')}
       <div class="notice warning"><OctagonAlert size={20} /><div><strong>Why is this message in Spam?</strong><p>It resembles messages identified as spam. Don’t open links or attachments unless you trust the sender.</p></div><button class="pill" onclick={() => onUpdate({ folder: 'inbox' })}>Not spam</button></div>
     {/if}

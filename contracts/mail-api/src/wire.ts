@@ -105,6 +105,8 @@ export interface ThreadSummary {
   hasAttachments: boolean;
   /** Spam and Trash views only: the earliest time a qualifying message expires. */
   expiresAt?: UTCDate;
+  caseClosedAt?: UTCDate;
+  caseDeleteAt?: UTCDate;
 }
 
 export type VerdictLevel = 'none' | 'spam' | 'suspicious' | 'phishing';
@@ -168,6 +170,7 @@ export interface Conversation { thread: ThreadSummary; messages: Message[]; stat
 
 /** Set semantics, never toggles, so a repeated call has the same effect. */
 export interface ThreadChange {
+  caseClosed?: boolean;
   folder?: Folder;
   unread?: boolean;
   starred?: boolean;

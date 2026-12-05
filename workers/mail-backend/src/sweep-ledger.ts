@@ -328,7 +328,7 @@ export class SweepLedger {
     this.storage.transactionSync(() => this.tombstone(key, holder, now));
   }
 
-  release(key: string, holder: string, now: number): void {
+  release(key: string, holder: string, now: number, caseRetention = false): void {
     this.validate(holder, now);
     if (!isObjectKey(key)) throw new Error('Invalid sweeper reference');
     this.storage.transactionSync(() => {
@@ -336,6 +336,8 @@ export class SweepLedger {
       const removed = this.sql.exec<{ state: HolderState }>(`DELETE FROM generation_holders
         WHERE key = ? AND holder = ? AND state != 'tombstone' RETURNING state`, key, holder).toArray()[0]?.state;
       if (removed === 'held' || removed === 'provisional') this.count(key, -1, now);
+      if (caseRetention && removed) this.sql.exec(`UPDATE generations SET last_ref_at = ?
+        WHERE key = ? AND holder_count = 0 AND retry_at IS NULL`, now - RETENTION_MS, key);
     });
   }
 

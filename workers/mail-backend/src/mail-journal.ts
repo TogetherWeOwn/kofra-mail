@@ -74,7 +74,8 @@ export type JournalEvent =
   | { type: 'api_result'; key: string; fingerprint: string; expiresAt: number; result: string }
   | { type: 'api_result_expire'; key: string; expiresAt: number }
   | { type: 'bayes'; token: string; ham: number; spam: number }
-  | { type: 'purge'; id: string }
+  | { type: 'case_state'; threadId: string; closedAt: number | null }
+  | { type: 'purge'; id: string; caseRetention?: true }
   // The send state machine (M3-3). sendDraft: the pending send replaces the
   // draft, with the idempotency result, in one event.
   | { type: 'send_create'; send: SendRecord; result: JournalResult }
@@ -127,6 +128,8 @@ export class MailJournal {
   checkpoint(seq: number): void {
     this.sql.exec('UPDATE state SET flushed = max(flushed, ?) WHERE id = 1 AND modseq >= ?', seq, seq);
   }
+
+  discardThrough(seq: number): void { this.sql.exec('DELETE FROM journal WHERE seq <= ?', seq); }
 
   // The latest stored chain position at or before `seq`.
   chainedAtOrBefore(seq: number): { seq: number; chain: string } | null {

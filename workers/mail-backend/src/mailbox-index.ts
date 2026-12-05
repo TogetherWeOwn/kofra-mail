@@ -14,6 +14,7 @@ import { JOURNAL_FLUSH } from './mailbox-timers.ts';
 import { IDEM_EXPIRY } from './mailbox-upload.ts';
 import type { ConfirmAnswer, ConfirmEntry, HoldTarget } from './sweep-ledger.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
@@ -83,7 +84,8 @@ export class MailboxIndex {
   private readonly sql: SqlStorage;
   readonly journal: MailJournal;
 
-  constructor(storage: DurableObjectStorage, objects: MailboxObjects, holderScope: string, private readonly mailApiEnabled = false) {
+  constructor(storage: DurableObjectStorage, objects: MailboxObjects, holderScope: string, private readonly mailApiEnabled = false,
+    readonly keepsCaseRetention = false) {
     this.storage = storage;
     this.objects = objects;
     this.holderScope = holderScope;
@@ -214,6 +216,7 @@ export class MailboxIndex {
     for (const ref of parsed.refs) {
       const matches = this.sql.exec<{ threadId: string }>(`SELECT m.thread_id AS threadId FROM messages m
         JOIN threads t ON t.id = m.thread_id WHERE m.message_id = ? AND t.subject_key = ? AND t.assigned < 100
+        AND NOT EXISTS (SELECT 1 FROM mailbox_closed_cases c WHERE c.thread_id = t.id)
         ORDER BY m.internal_date DESC, m.id DESC LIMIT 1`, ref, parsed.subjectKey).toArray();
       if (matches.length) { threadId = matches[0].threadId; break; }
     }
@@ -429,6 +432,10 @@ export class MailboxIndex {
   enqueueRelease(seq: number, key: string, holder: string): void {
     if (!count(seq) || seq === 0 || !isObjectKey(key) || !bounded(holder, 256)) throw new Error('Invalid pending holder release');
     this.sql.exec('INSERT OR IGNORE INTO mailbox_pending_releases(seq, object_key, holder) VALUES (?, ?, ?)', seq, key, holder);
+  }
+
+  casePurgeSequence(): number {
+    return this.sql.exec<{ seq: number }>('SELECT seq FROM mailbox_case_purge_checkpoint WHERE id = 1').toArray()[0]?.seq ?? 0;
   }
 
   private enqueueConfirmation(seq: number, key: string, holder: string, publishedAt: number | null = null): PendingConfirmation {
@@ -682,14 +689,28 @@ export class MailboxIndex {
         this.sql.exec('INSERT INTO bayes VALUES (?, ?, ?) ON CONFLICT(token) DO UPDATE SET ham=excluded.ham, spam=excluded.spam',
           event.token, event.ham, event.spam);
         break;
+      case 'case_state': {
+        if (!isDeliveryId(event.threadId)) throw new Error('Invalid case ID');
+        if (event.closedAt === null) this.sql.exec('DELETE FROM mailbox_closed_cases WHERE thread_id = ?', event.threadId);
+        else this.sql.exec('INSERT INTO mailbox_closed_cases VALUES (?, ?, ?)', event.threadId, event.closedAt, caseDeadline(event.closedAt));
+        break;
+      }
       case 'purge': {
-        const row = this.sql.exec<{ rowid: number; threadId: string }>('SELECT rowid, thread_id AS threadId FROM messages WHERE id = ?', event.id).one();
+        const row = this.sql.exec<{ rowid: number; threadId: string; fingerprint: string }>(
+          'SELECT rowid, thread_id AS threadId, dedupe_key AS fingerprint FROM messages WHERE id = ?', event.id).one();
+        if (event.caseRetention && !snapshot) {
+          const seq = this.journal.revision() + 1;
+          for (const key of this.messageObjectKeys(event.id)) this.enqueueRelease(seq, key, this.referenceFor(event.id));
+          this.sql.exec('DELETE FROM fingerprints WHERE key = ?', row.fingerprint);
+          this.sql.exec('INSERT OR REPLACE INTO mailbox_case_purge_checkpoint VALUES (1, ?)', seq);
+        }
         this.sql.exec('DELETE FROM fts WHERE rowid = ?', row.rowid);
         this.sql.exec('DELETE FROM message_labels WHERE message_id = ?', event.id);
         this.sql.exec('DELETE FROM attachments WHERE message_id = ?', event.id);
         this.sql.exec('DELETE FROM messages WHERE id = ?', event.id);
         this.sql.exec('UPDATE threads SET count = count - 1 WHERE id = ?', row.threadId);
-        // Receipts and fingerprints survive deletion: stale queue retries cannot resurrect it.
+        if (event.caseRetention) this.sql.exec('DELETE FROM threads WHERE id = ? AND count = 0', row.threadId);
+        // Receipts survive deletion so pending queue retries cannot resurrect it.
         break;
       }
       case 'file_sent': {
@@ -946,6 +967,8 @@ export class MailboxIndex {
         SELECT 'thread', json_object('id', id, 'assigned', assigned, 'lastDate', last_date, 'count', count, 'subjectKey', subject_key)
         FROM threads WHERE count > 0;
         INSERT INTO backup_capture(kind, value)
+        SELECT 'case_state', json_object('threadId', thread_id, 'closedAt', closed_at) FROM mailbox_closed_cases;
+        INSERT INTO backup_capture(kind, value)
         SELECT 'api_upload', json_object('id', id, 'objectKey', object_key, 'name', name, 'mediaType', media_type,
           'size', size, 'expiresAt', expires_at, 'holder', holder) FROM mailbox_api_uploads;
         INSERT INTO backup_capture(kind, value)
@@ -1014,8 +1037,9 @@ export class MailboxIndex {
   // the restore's own schedule and stays. Each kind rebuilds its rows when the
   // restore finishes.
   resetForRestore() {
-    this.sql.exec(`DELETE FROM fts; DELETE FROM message_labels; DELETE FROM attachments; DELETE FROM messages; DELETE FROM threads;
+    this.sql.exec(`DELETE FROM fts; DELETE FROM message_labels; DELETE FROM attachments; DELETE FROM messages; DELETE FROM mailbox_closed_cases; DELETE FROM threads;
       DELETE FROM receipts; DELETE FROM fingerprints; DELETE FROM labels; DELETE FROM drafts; DELETE FROM bayes;
+      DELETE FROM mailbox_case_purge_checkpoint;
       DELETE FROM mailbox_api_uploads; DELETE FROM mailbox_pending_releases; DELETE FROM mailbox_pending_confirmations;
       DELETE FROM mailbox_unusable_sources;
       DELETE FROM mailbox_send_marks; DELETE FROM mailbox_send_fences; DELETE FROM mailbox_send_release_list; DELETE FROM mailbox_send_dispatch;
@@ -1053,6 +1077,9 @@ export class MailboxIndex {
       }
       this.sql.exec(`INSERT INTO threads (id, subject_norm, last_date, count, assigned, subject_key) VALUES (?, '', ?, ?, ?, ?)`,
         thread.id, thread.lastDate, thread.count, thread.assigned, thread.subjectKey);
+    } else if (row.kind === 'case_state') {
+      const { threadId, closedAt } = value as { threadId: string; closedAt: number };
+      this.apply({ type: 'case_state', threadId, closedAt });
     } else if (row.kind === 'receipt' || row.kind === 'fingerprint') {
       if (!bounded(value, 2048)) throw new Error('Invalid snapshot key');
       this.sql.exec(`INSERT OR IGNORE INTO ${row.kind === 'receipt' ? 'receipts' : 'fingerprints'} VALUES (?)`, value);
@@ -1145,7 +1172,7 @@ export class MailboxIndex {
       this.upsertThread(event.threadId, '', event.subjectKey, event.createdAt);
       this.insertRestoredMessage(event);
     } else {
-      if (event.type === 'purge') releases = this.messageObjectKeys(event.id).map(key => ({ key, holder: this.referenceFor(event.id) }));
+      if (event.type === 'purge' && !event.caseRetention) releases = this.messageObjectKeys(event.id).map(key => ({ key, holder: this.referenceFor(event.id) }));
       this.apply(event);
     }
     this.journal.appendEncoded(row.seq, row.event);

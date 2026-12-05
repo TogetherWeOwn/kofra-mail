@@ -195,6 +195,12 @@ CREATE TABLE IF NOT EXISTS mailbox_alerts (code TEXT PRIMARY KEY, since INTEGER 
 CREATE TABLE IF NOT EXISTS mailbox_api_settings (id INTEGER PRIMARY KEY CHECK(id=1), definition TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS mailbox_api_expiry (id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, expires_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS mailbox_api_expiry_time ON mailbox_api_expiry(expires_at, id);
+CREATE TABLE IF NOT EXISTS mailbox_closed_cases (
+  thread_id TEXT PRIMARY KEY REFERENCES threads(id) ON DELETE CASCADE,
+  closed_at INTEGER NOT NULL,
+  delete_at INTEGER NOT NULL CHECK (delete_at > closed_at)
+);
+CREATE TABLE IF NOT EXISTS mailbox_case_purge_checkpoint (id INTEGER PRIMARY KEY CHECK(id = 1), seq INTEGER NOT NULL);
 -- Derived from the digest-verified raw MIME; never copied into snapshots or journal.
 CREATE TABLE IF NOT EXISTS mailbox_api_display (
   id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, data TEXT NOT NULL, body_override TEXT

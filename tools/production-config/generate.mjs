@@ -176,6 +176,9 @@ function readInputs(input, roles) {
   if (staff && ['MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED'].some(name => flags[name] === 'on')) {
     refuse('MAIL_STAFF_INBOX_ENABLED: requires inbound-only mode');
   }
+  if (staff && (flags.MAIL_SWEEP_ENABLED !== 'on' || flags.MAIL_RECOVERY_ENABLED !== 'on')) {
+    refuse('MAIL_STAFF_INBOX_ENABLED: requires case cleanup and recovery');
+  }
   if (staff || STAFF_SCOPE.some(name => input[name] !== undefined)) {
     if (!/^[a-z0-9][a-z0-9-]{0,57}$/.test(input.MAIL_STAFF_WORKSPACE_ID ?? '') ||
         !/^[a-zA-Z0-9_-]{1,64}$/.test(input.MAIL_STAFF_MAILBOX_ID ?? '')) {

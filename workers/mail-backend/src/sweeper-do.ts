@@ -43,18 +43,21 @@ export class Sweeper extends DurableObject<Env> {
   }
   // Only adds protection, so it needs no wake-up.
   async confirm(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]> { return this.ledger().confirm(entries, Date.now()); }
-  async release(key: string, holder: string): Promise<void> {
+  async release(key: string, holder: string, caseRetention = false): Promise<void> {
+    if (caseRetention && (this.ctx.id.name !== this.env.MAIL_STAFF_WORKSPACE_ID || !holder.startsWith('message:'))) {
+      throw new Error('Invalid case retention release');
+    }
     const ledger = this.ledger();
     await this.alarms.run(async () => {
       const now = Date.now();
       if (parseObjectKey(key)) {
         // Arm before committing a release; a crash can cause an unnecessary wake-up
         // but cannot drop the sole wake-up for an eligible generation.
-        const due = Math.min(now + RETENTION_MS, ledger.nextSweepAt() ?? Infinity);
+        const due = Math.min(caseRetention ? now : now + RETENTION_MS, ledger.nextSweepAt() ?? Infinity);
         // While deletes are off an overdue ledger needs only the daily check, not a wake-up per release.
         await this.arm(this.env.MAIL_SWEEP_ENABLED === 'on' ? due : Math.max(due, now + DISABLED_RECHECK_MS));
       }
-      ledger.release(key, holder, now);
+      ledger.release(key, holder, now, caseRetention);
     });
   }
 
