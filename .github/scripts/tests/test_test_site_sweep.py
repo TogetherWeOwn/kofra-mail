@@ -2,6 +2,9 @@ import datetime as dt, io, contextlib, json, unittest
 import test_site_sweep as S
 
 NOW = dt.datetime(2026, 12, 4, 15, 0, tzinfo=dt.timezone.utc)
+QUEUE_ONE = "1" * 32
+QUEUE_SIX = "6" * 32
+CONSUMER = "c" * 32
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
@@ -10,10 +13,15 @@ class FakeCF:
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
                      "queues": list(queues), "storage/kv/namespaces": list(kv), "hyperdrive/configs": list(hyperdrive), "workers/domains": list(domains)}
         self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
-        self.http = lambda *a, **k: (200, {})
+    def http(self, method, url, token, body=None, ctype=None):
+        if method == "GET" and "/queues/" in url:
+            queue = next(item for item in self.data["queues"] if item["queue_id"] == url.rsplit("/", 1)[-1])
+            consumers = queue.get("consumers", [])
+            return 200, {"result": {**queue, "consumers": consumers, "consumers_total_count": len(consumers)}}
+        return 200, {}
     def get_all(self, path, key=None): return self.data[path]
-    def kv_seen(self, ns_id, now):
-        return self.kv_marks.setdefault(ns_id, now)
+    def kv_seen(self, ns_id, now, *, mark=True):
+        return self.kv_marks.setdefault(ns_id, now) if mark else self.kv_marks.get(ns_id)
     def delete(self, path):
         self.deleted.append(path)
         if path.startswith("r2/buckets/") and path.split("/")[-1] in self.r2_full:
@@ -38,20 +46,39 @@ class T(unittest.TestCase):
         cf = FakeCF(scripts=[{"id": "ts-kofra-mail-pr6-api", "created_on": iso(1), "modified_on": iso(1)}],
                     d1=[{"name": "ts-kofra-mail-pr6-db", "uuid": "u6", "created_at": iso(1)}],
                     r2=[{"name": "ts-kofra-mail-pr6-files", "creation_date": iso(1)}],
-                    queues=[{"queue_name": "ts-kofra-mail-pr6-jobs", "queue_id": "q6", "created_on": iso(1), "modified_on": iso(1)},
+                    queues=[{"queue_name": "ts-kofra-mail-pr6-jobs", "queue_id": QUEUE_SIX, "created_on": iso(1), "modified_on": iso(1)},
                             {"queue_name": "sonari-jobs", "queue_id": "qreal", "created_on": iso(900)}],
                     kv=[{"title": "ts-kofra-mail-pr6-kv", "id": "k6"}],
                     hyperdrive=[{"name": "ts-kofra-mail-pr6-pg", "id": "h6", "created_on": iso(1)},
                                 {"name": "sonari-pg", "id": "hreal", "created_on": iso(900)}])
         rc, out = run(cf, "--apply", prs={6: "merged"})
         self.assertEqual(rc, 0)
-        self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-mail-pr6-api?force=true", "queues/q6", "hyperdrive/configs/h6",
+        self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-mail-pr6-api?force=true", f"queues/{QUEUE_SIX}", "hyperdrive/configs/h6",
                                       "storage/kv/namespaces/k6", "d1/database/u6", "r2/buckets/ts-kofra-mail-pr6-files"])
     def test_queue_and_hyperdrive_only_site_deleted_when_old(self):
-        cf = FakeCF(queues=[{"queue_name": "ts-kofra-mail-load-jobs", "queue_id": "q1", "created_on": iso(80), "modified_on": iso(80)}],
+        cf = FakeCF(queues=[{"queue_name": "ts-kofra-mail-load-jobs", "queue_id": QUEUE_ONE, "created_on": iso(80), "modified_on": iso(80)}],
                     hyperdrive=[{"name": "ts-kofra-mail-load-pg", "id": "h1", "created_on": iso(80)}])
         run(cf, "--apply")
-        self.assertEqual(cf.deleted, ["queues/q1", "hyperdrive/configs/h1"])
+        self.assertEqual(cf.deleted, [f"queues/{QUEUE_ONE}", "hyperdrive/configs/h1"])
+    def test_queue_consumer_detached_before_worker_and_queue(self):
+        worker = "ts-kofra-mail-pr1-api"
+        cf = FakeCF(scripts=[{"id": worker, "created_on": iso(2)}],
+                    queues=[{"queue_name": "ts-kofra-mail-pr1-jobs", "queue_id": QUEUE_ONE,
+                             "consumers": [{"script": worker, "consumer_id": CONSUMER}]}])
+        rc, _ = run(cf, "--apply", prs={1: "closed"})
+        self.assertEqual(rc, 0)
+        self.assertEqual(cf.deleted, [f"queues/{QUEUE_ONE}/consumers/{CONSUMER}",
+                                      f"workers/scripts/{worker}?force=true", f"queues/{QUEUE_ONE}"])
+    def test_other_sites_consumer_blocks_all_mutations(self):
+        worker = "ts-kofra-mail-pr1-api"
+        cf = FakeCF(scripts=[{"id": worker, "created_on": iso(2)}],
+                    queues=[{"queue_name": "ts-kofra-mail-pr1-jobs", "queue_id": QUEUE_ONE,
+                             "consumers": [{"script": worker, "consumer_id": CONSUMER}]},
+                            {"queue_name": "ts-kofra-mail-pr1-other", "queue_id": QUEUE_SIX,
+                             "consumers": [{"script": "ts-kofra-mail-pr2-api", "consumer_id": CONSUMER}]}])
+        rc, _ = run(cf, "--apply", prs={1: "closed"})
+        self.assertEqual(rc, 1)
+        self.assertEqual(cf.deleted, [])
     def test_open_recent_pr_kept(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-mail-pr7-api", "created_on": iso(2), "modified_on": iso(1)}])
         rc, out = run(cf, "--apply")
@@ -86,6 +113,11 @@ class T(unittest.TestCase):
         self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-mail-pr1-api?force=true"])
 
 class KV(unittest.TestCase):
+    def test_inventory_leaves_kv_unmodified(self):
+        cf = FakeCF(kv=[{"title": "ts-kofra-mail-cache-kv", "id": "k1"}])
+        run(cf)
+        self.assertEqual(cf.kv_marks, {})
+
     def test_kv_only_site_marked_then_deleted_when_old(self):
         cf = FakeCF(kv=[{"title": "ts-kofra-mail-cache-kv", "id": "k1"}])
         rc, out = run(cf, "--apply")  # first sight: marker written, kept

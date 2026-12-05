@@ -20,8 +20,8 @@ A key is deleted when ANY of:
 A test site with a custom domain stops the sweep before any resource changes.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply (a dry run still writes the
-first-seen marker key `__ts_sweep_seen` into ts- KV namespaces).
+GITHUB_REPOSITORY. Dry run unless --apply. Apply writes the first-seen
+marker key `__ts_sweep_seen` into test KV namespaces.
 """
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 
@@ -81,7 +81,7 @@ class Cloudflare:
             if len(res) < 100 or (info.get("total_count") is not None and len(out) >= info["total_count"]):
                 return out
             page += 1
-    def kv_seen(self, ns_id, now):
+    def kv_seen(self, ns_id, now, *, mark=True):
         """KV namespaces carry no timestamps: keep a first-seen marker inside the
         namespace itself, so age and idle rules apply to it with no outside state."""
         url = f"{CF}/accounts/{self.a}/storage/kv/namespaces/{ns_id}/values/__ts_sweep_seen"
@@ -93,13 +93,15 @@ class Cloudflare:
                 pass  # unreadable marker: rewrite it below
         elif code != 404:
             return None  # cannot read: age unknown, keep it this run
+        if not mark:
+            return None
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
         return now if c == 200 else None
     def delete(self, path):
         code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
         return code in (200, 204, 404), code, body
 
-def inventory(cf, prefix, now=None):
+def inventory(cf, prefix, now=None, *, mark_kv=False):
     """All ts- resources: list of dicts kind/name/id/time."""
     items = []
     for w in cf.get_all("workers/scripts"):
@@ -118,7 +120,7 @@ def inventory(cf, prefix, now=None):
                           "created": ts(q.get("created_on")), "modified": ts(q.get("modified_on"))})
     for k in cf.get_all("storage/kv/namespaces"):
         if k["title"].startswith(prefix):
-            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc))
+            seen = cf.kv_seen(k["id"], now or dt.datetime.now(dt.timezone.utc), mark=mark_kv)
             items.append({"kind": "kv", "name": k["title"], "id": k["id"], "created": seen, "modified": None})
     for h in cf.get_all("hyperdrive/configs"):
         if h["name"].startswith(prefix):
@@ -154,6 +156,36 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
     return out
 
 ORDER = {"worker": 0, "queue": 1, "hyperdrive": 2, "kv": 3, "d1": 4, "r2": 5}
+
+def detach_queue_consumers(cf, items):
+    """Unlink only push consumers owned by this site, before deleting its Workers."""
+    workers = {item["id"] for item in items if item["kind"] == "worker"}
+    queues = [item for item in items if item["kind"] == "queue"]
+    paths = []
+    for queue in queues:
+        queue_id = queue["id"]
+        if not re.fullmatch(r"[a-f0-9]{32}", queue_id):
+            return False
+        path = f"queues/{queue_id}"
+        status, body = cf.http("GET", f"{CF}/accounts/{cf.a}/{path}", cf.t)
+        if status == 404:
+            continue
+        value = body.get("result")
+        if status != 200 or not isinstance(value, dict) or value.get("queue_name") != queue["name"]:
+            return False
+        count = value.get("consumers_total_count")
+        consumers = value.get("consumers", [] if count == 0 else None)
+        if not isinstance(consumers, list) or len(consumers) != count:
+            return False
+        for consumer in consumers:
+            if not isinstance(consumer, dict):
+                return False
+            ident = consumer.get("consumer_id")
+            owner = consumer.get("script") or consumer.get("service")
+            if not isinstance(owner, str) or owner not in workers or not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+                return False
+            paths.append(f"{path}/consumers/{ident}")
+    return all(cf.delete(path)[0] for path in paths)
 
 def remove(cf, item):
     k = item["kind"]
@@ -203,7 +235,7 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
             continue
         print("A test Worker has a custom domain. Sweep stopped before cleanup.")
         return 2
-    items = inventory(cf, prefix, now)
+    items = inventory(cf, prefix, now, mark_kv=a.apply)
     groups = {}
     for i in items:
         groups.setdefault(site_key(i["name"], prefix), []).append(i)
@@ -212,6 +244,10 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
         print(f"{key}: {len(groups[key])} resources, " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
     deleted = failed = 0
     for key, reason in doomed.items():
+        if a.apply and not detach_queue_consumers(cf, groups[key]):
+            print(f"{key}: FAILED to verify and detach this site's queue consumers")
+            failed += 1
+            continue
         for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
             if not a.apply:
                 print(f"  would delete {it['kind']} {it['name']}")

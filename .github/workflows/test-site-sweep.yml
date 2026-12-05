@@ -29,9 +29,13 @@ jobs:
         env:
           PYTHONPATH: .github/scripts
         run: python3 -m unittest discover -s .github/scripts/tests -p test_test_site_sweep.py
-      - name: Delete expired test sites
+      - name: Inventory test sites and sweep when enabled
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           GITHUB_TOKEN: ${{ github.token }}
-        run: python3 .github/scripts/test_site_sweep.py --project kofra-mail --apply
+          TEST_SITE_SWEEP_APPLY: ${{ vars.TEST_SITE_SWEEP_APPLY }}
+        run: |
+          args=(--project kofra-mail)
+          if [[ "$TEST_SITE_SWEEP_APPLY" == on ]]; then args+=(--apply); fi
+          python3 .github/scripts/test_site_sweep.py "${args[@]}"
