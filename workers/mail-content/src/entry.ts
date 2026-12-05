@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
+import { attachmentDisposition } from '../../../contracts/mail-api/src/headers.ts';
 import { sha256 } from '../../mail-backend/src/bytes.ts';
 import { serveImage } from './image-handler.ts';
 import { linkHosts, serveFileLink, type FileLinkEnv, type FileLinkLookup } from './file-link.ts';
@@ -69,13 +69,6 @@ export class ContentMint extends WorkerEntrypoint<ContentEnv> {
     const token = await mintForWeb(keys, purpose, claims, now);
     return { url: urlFor(origins.contentOrigin, purpose, token), expiresAt: new Date((Math.floor(now) + CONTENT_URL_SECONDS) * 1000).toISOString() };
   }
-}
-
-function attachmentDisposition(filename: string) {
-  const name = indexedAttachmentName(filename.toWellFormed());
-  const fallback = name.replace(/[";\\]|[^\x20-\x7e]/gu, '_');
-  const encoded = encodeURIComponent(name).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
-  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
 }
 
 function mimePart<T>(parts: readonly T[], part: number): T | undefined {

@@ -133,6 +133,7 @@ jobs:
         timeout-minutes: 3
         env:
           DEPLOY_PHASE: ${{ needs.gate.outputs.phase }}
+          MAIL_STAFF_INBOX_ENABLED: ${{ vars.MAIL_STAFF_INBOX_ENABLED }}
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
           MAIL_RATE_NAMESPACE_IDS: ${{ vars.MAIL_RATE_NAMESPACE_IDS }}
           LINK_FLOOD_NAMESPACE_ID: ${{ vars.LINK_FLOOD_NAMESPACE_ID }}
@@ -161,7 +162,12 @@ jobs:
           LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
           LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
           WRANGLER_SEND_METRICS: 'false'
-        run: bash tools/production-deploy/configure.sh
+        run: |
+          if [[ "$MAIL_STAFF_INBOX_ENABLED" == on ]]; then
+            echo 'Sender deployment is disabled while the staff inbox is active.' >&2
+            exit 1
+          fi
+          bash tools/production-deploy/configure.sh
       - id: build
         if: steps.tip.outputs.current == 'true' && inputs.mode == 'deploy'
         timeout-minutes: 8

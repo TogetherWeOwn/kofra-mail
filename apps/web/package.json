@@ -17,6 +17,7 @@
     "@kofra/link-storage": "0.0.0",
     "@kofra/mail-contract": "0.0.0",
     "@lucide/svelte": "1.77.0",
+    "jose": "6.2.19",
     "suite-shell": "https://codeload.github.com/TogetherWeOwn/suite-shell/tar.gz/refs/tags/v0.1.0",
     "tldts": "7.5.5"
   },

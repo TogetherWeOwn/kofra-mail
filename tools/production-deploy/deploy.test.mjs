@@ -12,6 +12,7 @@ import { parse } from 'yaml';
 import { workflowFixture } from './workflow-fixture.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
 import { runtime } from './cli.mjs';
+import { staffDirectoryBatch } from './staff-inbox.mjs';
 
 const entries = [['0001_directory.sql', 'CREATE TABLE directory (id TEXT);'], ['0002_results.sql', 'CREATE TABLE results (id TEXT);']];
 const names = entries.map(([name]) => name);
@@ -41,7 +42,7 @@ function directory({ current = [], initialError, tables = [], after = names } = 
   } };
 }
 
-function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = before, afterTag = 'send-quota-v1', badClasses, foreignRole, staleAt, phase, badMapping, activeTarget } = {}) {
+function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = before, afterTag = 'send-quota-v1', badClasses, foreignRole, staleAt, phase, badMapping, activeTarget, staffPlacement = true } = {}) {
   const events = [];
   const dir = directory({ current: activeTarget === target ? names : [names[0]] });
   const roles = stage ? ['observability', 'backend', 'content', 'web'] : ['observability', 'backend', 'web'];
@@ -55,7 +56,8 @@ function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = bef
     ports: {
       assertCurrent(phase) { if (phase === staleAt) throw new StaleTipError('fixture checkout is stale'); },
       directory(args) { events.push(args.includes('--command') ? 'ledger' : 'apply'); return dir.run(args); },
-      snapshot: async role => ({ version: active.get(role), tag: role === 'backend' ? liveTag : undefined, annotation: owned.get(role) }),
+      snapshot: async role => ({ version: active.get(role), tag: role === 'backend' ? liveTag : undefined,
+        annotation: owned.get(role), ...(role === 'backend' ? { staffPlacement } : {}) }),
       save(value) { state = structuredClone(value); },
       upload: async (role, annotation) => {
         events.push(`upload:${role}`);
@@ -71,6 +73,7 @@ function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = bef
       },
       ownsVersion: async (role, version, annotation) => owned.get(role) === annotation && version === next,
       ensureTriggers: async () => {},
+      provisionStaffDirectory: async () => {},
       verifyClasses: async () => { events.push('classes'); if (badClasses) throw new Error('fixture namespace failure'); },
       verifyRoutePreflight: async () => { events.push('preflight'); if (badMapping) throw new Error('fixture mapping failure'); },
       verifyRoutes: async () => { events.push('routes'); },
@@ -148,6 +151,89 @@ test('S3 bootstrap records that probes are skipped; verified phase refuses missi
   const routed = fixture({ badMapping: true });
   await assert.rejects(deployProduction(routed.options, routed.ports), /fixture mapping failure/);
   assert.deepEqual(routed.events, ['preflight']);
+});
+
+test('staff inbox requires Access routing before writes and verifies it after deploy', async () => {
+  const unstaged = fixture({ stage: false, staffPlacement: false });
+  await assert.rejects(deployProduction({ ...unstaged.options, staff: true }, unstaged.ports), /stage staff mailbox storage/i);
+  assert.deepEqual(unstaged.events, []);
+  const missing = fixture({ stage: false, badMapping: true });
+  await assert.rejects(deployProduction({ ...missing.options, staff: true }, missing.ports), /mapping failure/);
+  assert.deepEqual(missing.events, ['preflight']);
+  const routed = fixture({ stage: false });
+  routed.ports.provisionStaffDirectory = async () => { routed.events.push('staff'); };
+  await deployProduction({ ...routed.options, staff: true }, routed.ports);
+  assert.deepEqual(routed.events.filter(entry => !entry.includes('PASS') && !entry.includes('target')),
+    ['preflight', 'ledger', 'apply', 'ledger', 'staff', 'upload:observability', 'upload:backend', 'upload:web', 'classes', 'routes']);
+});
+
+test('staff directory provisions two inbound aliases and replaces only the selected roster', () => {
+  const db = new DatabaseSync(':memory:');
+  for (const migration of ['0001_directory.sql', '0016_staff_mailbox_access.sql']) {
+    db.exec(readFileSync(new URL(`../../workers/mail-backend/migrations/${migration}`, import.meta.url), 'utf8'));
+  }
+  const scope = { MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'intake', MAIL_STAFF_INBOX_ENABLED: 'on' };
+  const inactive = { ...scope, MAIL_STAFF_INBOX_ENABLED: 'off' };
+  const input = subject => JSON.stringify({ domain: 'example.test', roster: [{ subject, email: 'staff@example.test', displayName: 'Test staff' }] });
+  const apply = config => {
+    const batch = staffDirectoryBatch(config, config.MAIL_STAFF_INBOX_ENABLED === 'on' ? input('staff-subject') : undefined);
+    db.exec('BEGIN');
+    try {
+      for (const { sql, params } of batch) db.prepare(sql).run(...params);
+      db.exec('COMMIT');
+    } catch (error) { db.exec('ROLLBACK'); throw error; }
+  };
+  try {
+    apply({});
+    apply(inactive);
+    db.exec("INSERT INTO mailboxes VALUES ('intake', 'fixture', 'old-user', 'privacy@example.test')");
+    assert.throws(() => apply(inactive), /constraint/i);
+    assert.throws(() => apply(scope), /constraint/i);
+    db.exec("DELETE FROM mailboxes WHERE id = 'intake'");
+    apply(scope);
+    db.exec("UPDATE staff_mailbox_access SET access_subject = 'previous-staff'");
+    apply(scope);
+    assert.deepEqual(db.prepare('SELECT address_norm FROM addresses ORDER BY address_norm').all().map(row => row.address_norm),
+      ['privacy@example.test', 'support@example.test']);
+    assert.equal(db.prepare('SELECT access_subject FROM staff_mailbox_access').get().access_subject, 'staff-subject');
+    apply(inactive);
+    assert.throws(() => apply({}), /constraint/i);
+    assert.throws(() => apply({ ...inactive, MAIL_STAFF_MAILBOX_ID: 'other' }), /constraint/i);
+    assert.throws(() => apply({ ...scope, MAIL_STAFF_WORKSPACE_ID: 'foreign' }), /constraint/i);
+    db.exec("INSERT INTO mailboxes VALUES ('other', 'fixture', 'other-user', 'other@example.test')");
+    assert.throws(() => apply(scope), /constraint/i);
+    assert.throws(() => apply(inactive), /constraint/i);
+    assert.equal(db.prepare('SELECT count(*) AS n FROM domains').get().n, 1);
+    assert.throws(() => staffDirectoryBatch(scope, '{"domain":"example.test","roster":[]}'), /invalid staff directory roster/i);
+  } finally { db.close(); }
+});
+
+test('an inactive staff scope must pass the placement guard before any upload', async () => {
+  const inactive = fixture({ stage: false });
+  inactive.ports.provisionStaffDirectory = async () => { throw new Error('fixture placement conflict'); };
+  await assert.rejects(deployProduction(inactive.options, inactive.ports), /placement conflict/);
+  assert.ok(!inactive.events.some(entry => entry.startsWith('upload:')));
+});
+
+test('staff placement is verified against the active backend version bindings', async t => {
+  const staffScope = { MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'intake' };
+  const bindings = Object.entries(staffScope).map(([name, text]) => ({ name, type: 'plain_text', text }));
+  let versionBindings = bindings;
+  t.mock.method(globalThis, 'fetch', async input => {
+    const path = new URL(input).pathname;
+    const result = path.endsWith('/deployments') ? { deployments: [{ versions: [{ version_id: before, percentage: 100 }] }] }
+      : path.endsWith(`/versions/${before}`) ? { resources: { bindings: versionBindings } }
+      : { default_environment: { script: { migration_tag: 'send-quota-v1' } } };
+    return Response.json({ success: true, result });
+  });
+  const ports = runtime(tmpdir(), {}, undefined, {
+    staffScope, environment: { CLOUDFLARE_ACCOUNT_ID: 'a'.repeat(32), CLOUDFLARE_API_TOKEN: 'synthetic-fixture-token' },
+  });
+  assert.equal((await ports.snapshot('backend')).staffPlacement, true);
+  for (const invalid of [[], [bindings[0]], [...bindings, bindings[0]], [bindings[0], { ...bindings[1], text: 'wrong' }]]) {
+    versionBindings = invalid;
+    assert.equal((await ports.snapshot('backend')).staffPlacement, false);
+  }
 });
 
 test('verified release requires the Cloudflare mappings and public DNS before D1 or upload', async t => {

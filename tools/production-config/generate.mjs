@@ -30,12 +30,14 @@ const telemetrySettings = enabled => ({
 });
 const FLAGS = {
   backend: ['MAIL_BACKEND_ENABLED', 'MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED',
-    'MAIL_RECOVERY_ENABLED', 'MAIL_SWEEP_ENABLED'],
+    'MAIL_RECOVERY_ENABLED', 'MAIL_SWEEP_ENABLED', 'MAIL_STAFF_INBOX_ENABLED'],
   send: ['MAIL_SEND_ENABLED'],
-  web: ['MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED'],
+  web: ['MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED', 'MAIL_STAFF_INBOX_ENABLED'],
   content: ['MAIL_CONTENT_ENABLED'],
 };
 const QUOTAS = ['MAIL_SEND_DAILY_QUOTA', 'MAIL_SEND_MONTHLY_CEILING', 'MAIL_SEND_DAILY_RESET_UTC'];
+const STAFF_SCOPE = ['MAIL_STAFF_WORKSPACE_ID', 'MAIL_STAFF_MAILBOX_ID'];
+const ACCESS_CONFIG = ['MAIL_ACCESS_ISSUER', 'MAIL_ACCESS_AUDIENCE'];
 const CONTENT_HOSTS = ['CONTENT_ZONE', 'CONTENT_SUITE_DOMAIN', 'CONTENT_STORAGE_DOMAIN',
   'CONTENT_ACCOUNT_DOMAIN', 'CONTENT_WORKERS_DEV_DOMAIN'];
 // These values are provided to Workers out of band. The OIDC client-secret
@@ -168,6 +170,21 @@ function readInputs(input, roles) {
     const value = input[name] ?? 'off';
     if (value !== 'on' && value !== 'off') refuse(`${name}: expected on or off`);
     flags[name] = value;
+  }
+  const staff = flags.MAIL_STAFF_INBOX_ENABLED === 'on';
+  if (staff && flags.MAIL_BACKEND_ENABLED !== 'on') refuse('MAIL_STAFF_INBOX_ENABLED: requires MAIL_BACKEND_ENABLED');
+  if (staff && ['MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED'].some(name => flags[name] === 'on')) {
+    refuse('MAIL_STAFF_INBOX_ENABLED: requires inbound-only mode');
+  }
+  if (staff || STAFF_SCOPE.some(name => input[name] !== undefined)) {
+    if (!/^[a-z0-9][a-z0-9-]{0,57}$/.test(input.MAIL_STAFF_WORKSPACE_ID ?? '') ||
+        !/^[a-zA-Z0-9_-]{1,64}$/.test(input.MAIL_STAFF_MAILBOX_ID ?? '')) {
+      refuse('Staff inbox: requires a valid workspace and mailbox ID');
+    }
+  }
+  if (staff && roles.includes('web') && (!/^https:\/\/[a-z0-9-]+\.cloudflareaccess\.com$/.test(input.MAIL_ACCESS_ISSUER ?? '') ||
+      !/^[a-f0-9]{64}$/.test(input.MAIL_ACCESS_AUDIENCE ?? ''))) {
+    refuse('Staff inbox: requires an Access issuer and audience');
   }
   for (const name of QUOTAS) {
     const value = input[name];
@@ -336,6 +353,9 @@ function render(role, config, input, settings) {
   }
   const vars = Object.fromEntries(FLAGS[role].map(name => [name, flags[name]]));
   vars.MAIL_ENVIRONMENT = 'production';
+  if (role === 'backend' || role === 'web') {
+    for (const name of STAFF_SCOPE) put(vars, name, input[name]);
+  }
   if (role !== 'content') doBinding(config, 'MAILBOX', 'Mailbox', role === 'backend' ? undefined : 'mail-backend');
   if (role === 'backend' || role === 'send') doBinding(config, 'SEND_QUOTA', 'SendQuota', role === 'backend' ? undefined : 'mail-backend');
   if (role === 'backend') {
@@ -357,6 +377,7 @@ function render(role, config, input, settings) {
     vars.SEND_DLQ_NAME = 'send-dlq';
   } else if (role === 'web') {
     vars.MAIL_LOCAL_API = 'off';
+    if (flags.MAIL_STAFF_INBOX_ENABLED === 'on') for (const name of ACCESS_CONFIG) put(vars, name, input[name]);
     for (const rate of WEB_RATES) limitBinding(config, rate, ids[rate.binding]);
     if (flags.MAIL_CONTENT_ENABLED === 'on') service(config, 'MAIL_CONTENT', 'mail-content', 'ContentMint');
     else config.services = list(config.services).filter(entry => entry?.binding !== 'MAIL_CONTENT');

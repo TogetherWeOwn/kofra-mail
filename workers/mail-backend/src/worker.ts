@@ -5,7 +5,8 @@ import type { ConfirmAnswer, ConfirmEntry, HoldTarget, SendHolders, SendRegistra
 import { deliver, dlq } from './deliver.ts';
 import { lookupRecipient } from './directory.ts';
 import { receive, type InboundMail } from './inbound.ts';
-import { kofra, type KofraConfig } from './kofra.ts';
+import type { KofraConfig } from './kofra.ts';
+import { mailObjects } from './mail-objects.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { mailboxName } from './mailbox-name.ts';
 import type { SendQuotaBinding } from './mailbox-send-quota.ts';
@@ -17,6 +18,7 @@ import { sendAlertEnvironment } from './send-alert-events.ts';
 import { sweepLinkObjects, type LinkDisposition } from './link-sweep.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { observeMailInvocation, type MailObservationEnv, type MailOutcome } from '../../../packages/mail-core/src/observability.ts';
+import { mailNamespace, staffInboxScope, type StaffInboxEnvironment } from './staff-inbox.ts';
 
 export type ObjectReferences = {
   register(kind: ObjectKind, digest: string, holder: string): Promise<string>;
@@ -40,7 +42,7 @@ export type MailboxDelivery = { deliver(id: string): Promise<'indexed' | 'deferr
   linkObjectDisposition?(ws: string, mb: string, upload: string): Promise<LinkDisposition> };
 type Namespace<T> = { getByName(name: string): T };
 
-export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & MailObservationEnv & {
+export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & MailObservationEnv & StaffInboxEnvironment & {
   MAIL_BACKEND_ENABLED?: string;
   MAIL_LOCAL_API?: string;
   MAIL_DRAFT_UPLOADS_ENABLED?: string;
@@ -67,10 +69,11 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
   DELIVERY_QUEUE_NAME: string;
   DEAD_LETTER_QUEUE_NAME: string;
   ALERTS?: AlertBinding;
-  SWEEPER: Namespace<SweeperReferences>;
-  MAILBOX: Namespace<MailboxDelivery> & { idFromName(name: string): DurableObjectId };
+  SWEEPER: Namespace<SweeperReferences> & { jurisdiction?(region: 'eu'): Namespace<SweeperReferences> };
+  MAILBOX: MailboxNamespace & { jurisdiction?(region: 'eu'): MailboxNamespace };
   MAIL_STATE: R2Bucket;
 };
+type MailboxNamespace = Namespace<MailboxDelivery> & { idFromName(name: string): DurableObjectId };
 
 export { mailboxName } from './mailbox-name.ts';
 
@@ -98,10 +101,15 @@ export async function handleEmail(message: InboundMail, env: Partial<Env>): Prom
   if (!DIRECTORY || !DELIVER || !SWEEPER || !MAILBOX || !MAIL_STATE) throw new Error('Mail ingress bindings missing');
   queueNames(env);
   const outbox = new Outbox(DIRECTORY);
+  const staff = staffInboxScope(env);
   return receive(message, {
-    lookup: to => lookupRecipient(DIRECTORY, to),
-    register: (workspaceId, digest, id) => SWEEPER.getByName(workspaceId).register('raw', digest, `delivery:${id}`),
-    put: (workspaceId, key, bytes) => kofra(env, workspaceId).put(key, bytes),
+    lookup: async to => {
+      const target = await lookupRecipient(DIRECTORY, to);
+      if (env.MAIL_STAFF_INBOX_ENABLED !== 'on') return target?.workspaceId === env.MAIL_STAFF_WORKSPACE_ID ? null : target;
+      return target && staff && target.workspaceId === staff.workspaceId && target.mailboxId === staff.mailboxId ? target : null;
+    },
+    register: (workspaceId, digest, id) => mailNamespace(env, workspaceId, SWEEPER).getByName(workspaceId).register('raw', digest, `delivery:${id}`),
+    put: (workspaceId, key, bytes) => mailObjects(env, workspaceId).put(key, bytes),
     insert: row => outbox.insert(row),
     send: async id => { await DELIVER.send(id); },
     newId: now => ulid(now),
@@ -125,8 +133,8 @@ export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promi
       } else {
         await deliver(message.body, {
           outbox,
-          index: (workspaceId, mailboxId, id) => env.MAILBOX.getByName(mailboxName(workspaceId, mailboxId)).deliver(id),
-          release: (workspaceId, key, id, source) => releaseDeliveryHolder(env.SWEEPER.getByName(workspaceId), key, id, source),
+          index: (workspaceId, mailboxId, id) => mailNamespace(env, workspaceId, env.MAILBOX).getByName(mailboxName(workspaceId, mailboxId)).deliver(id),
+          release: (workspaceId, key, id, source) => releaseDeliveryHolder(mailNamespace(env, workspaceId, env.SWEEPER).getByName(workspaceId), key, id, source),
           now: Date.now,
         }, message.id);
       }
@@ -143,8 +151,8 @@ export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promi
 export function handoffPorts(env: Env): HandoffPorts {
   return {
     db: env.DIRECTORY,
-    sweeper: workspaceId => env.SWEEPER.getByName(workspaceId),
-    put: (workspaceId, key, bytes) => kofra(env, workspaceId).put(key, bytes),
+    sweeper: workspaceId => mailNamespace(env, workspaceId, env.SWEEPER).getByName(workspaceId),
+    put: (workspaceId, key, bytes) => mailObjects(env, workspaceId).put(key, bytes),
     enqueue: async id => { await env.DELIVER.send(id); },
   };
 }

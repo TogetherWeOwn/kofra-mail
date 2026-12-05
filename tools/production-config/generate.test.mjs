@@ -20,6 +20,28 @@ const inputs = {
   CLOUDFLARE_D1_DATABASE_ID: directoryId,
   MAIL_RATE_NAMESPACE_IDS: JSON.stringify(rates),
 };
+const staff = {
+  MAIL_BACKEND_ENABLED: 'on', MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'fixture',
+  MAIL_STAFF_MAILBOX_ID: 'intake', MAIL_ACCESS_ISSUER: 'https://fixture.cloudflareaccess.com', MAIL_ACCESS_AUDIENCE: 'a'.repeat(64),
+};
+
+test('staff inbox requires an explicit scope and stays inbound only', () => {
+  const { backend, web } = generateProductionConfigs(templates(), { ...inputs, ...staff }).configs;
+  assert.equal(backend.vars.MAIL_STAFF_INBOX_ENABLED, 'on');
+  assert.equal(web.vars.MAIL_STAFF_MAILBOX_ID, 'intake');
+  assert.equal(web.vars.MAIL_ACCESS_AUDIENCE, staff.MAIL_ACCESS_AUDIENCE);
+  assert.equal(web.vars.MAIL_LOCAL_API, 'off');
+  assert.equal(backend.vars.MAIL_SEND_ENABLED, 'off');
+  assert.equal(web.vars.MAIL_CONTENT_ENABLED, 'off');
+  for (const flag of ['MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED']) {
+    assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, [flag]: 'on' }), /requires inbound-only mode/);
+  }
+  assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_ACCESS_AUDIENCE: 'wrong' }), /requires an Access issuer and audience/);
+  assert.throws(() => generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_STAFF_MAILBOX_ID: undefined }), /requires a valid workspace and mailbox ID/);
+  const inactive = generateProductionConfigs(templates(), { ...inputs, ...staff, MAIL_STAFF_INBOX_ENABLED: 'off' }).configs;
+  assert.equal(inactive.backend.vars.MAIL_STAFF_WORKSPACE_ID, 'fixture');
+  assert.equal(inactive.web.vars.MAIL_ACCESS_AUDIENCE, undefined);
+});
 const quota = {
   MAIL_SEND_DAILY_QUOTA: '1000', MAIL_SEND_MONTHLY_CEILING: '17000', MAIL_SEND_DAILY_RESET_UTC: '07:15',
 };

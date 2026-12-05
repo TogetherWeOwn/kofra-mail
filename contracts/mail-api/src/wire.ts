@@ -43,6 +43,8 @@ export interface Features {
   draftUploads?: boolean;
   /** Link uploads and `file_link` attachments (section 8.8). Omitted by older implementations. */
   fileLinks?: boolean;
+  /** Shared staff intake with case-based retention and inbound-only controls. */
+  staffInbox?: boolean;
 }
 
 // ---------------------------------------------------------------- views, threads, messages

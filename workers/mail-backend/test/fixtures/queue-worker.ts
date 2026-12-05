@@ -1,5 +1,6 @@
-import { handleEmail, handleQueue, type Env } from '../../src/worker.ts';
+import { handleEmail, handleQueue, mailboxName, type Env } from '../../src/worker.ts';
 import { Mailbox, Sweeper } from '../../src/entry.ts';
+import { mailNamespace } from '../../src/staff-inbox.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
 
 export class QueueFixtureSweeper extends Sweeper {
@@ -22,7 +23,21 @@ export class QueueFixtureSweeper extends Sweeper {
 
 interface FixtureEnv extends Env { NOTIFY: Fetcher; }
 
+// Cloudflare applies jurisdiction placement in the hosted runtime. Workerd
+// exposes the method but cannot create a jurisdiction-restricted namespace.
+function localNamespaces(env: FixtureEnv): FixtureEnv {
+  if (!env.MAIL_STAFF_WORKSPACE_ID) return env;
+  const emulate = <T extends object>(binding: T) => Object.assign(Object.create(binding) as T, {
+    jurisdiction(region: string) {
+      if (region !== 'eu') throw new Error('Unexpected staff inbox jurisdiction');
+      return binding;
+    },
+  });
+  return { ...env, MAILBOX: emulate(env.MAILBOX), SWEEPER: emulate(env.SWEEPER) };
+}
+
 export class QueueFixtureMailbox extends Mailbox {
+  constructor(ctx: DurableObjectState, env: FixtureEnv) { super(ctx, localNamespaces(env)); }
   async alarmTime() { return this.ctx.storage.getAlarm(); }
   async runArmedAlarmSoon() {
     if (await this.ctx.storage.getAlarm() === null) throw new Error('Delivery did not arm a journal alarm');
@@ -36,16 +51,31 @@ export class QueueFixtureMailbox extends Mailbox {
 
 export default {
   async fetch(request: Request, env: FixtureEnv): Promise<Response> {
+    env = localNamespaces(env);
+    const url = new URL(request.url);
+    if (url.pathname === '/read' && env.MAIL_STAFF_WORKSPACE_ID && env.MAIL_STAFF_MAILBOX_ID) {
+      const ws = env.MAIL_STAFF_WORKSPACE_ID;
+      const mb = env.MAIL_STAFF_MAILBOX_ID;
+      const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as Pick<Mailbox, 'mailApi' | 'mailContent'>;
+      const id = url.searchParams.get('attachment');
+      if (id) {
+        const content = await mailbox.mailContent(ws, mb, id, 1);
+        if (!content.body || !('stream' in content.body)) return Response.json(content, { status: 404 });
+        return new Response(content.body.stream);
+      }
+      return Response.json(await mailbox.mailApi(ws, mb, 'listThreads', { view: 'all' }, undefined, { canSendAs: [] }));
+    }
     if (!request.body) return new Response(null, { status: 400 });
     let reject = false;
     await handleEmail({
-      from: 'sender@example.test', to: 'reader@example.test', raw: request.body,
+      from: 'sender@example.test', to: url.searchParams.get('to') ?? 'reader@example.test', raw: request.body,
       rawSize: Number(request.headers.get('content-length')),
       setReject() { reject = true; },
-    }, env);
+    }, url.pathname === '/disabled' ? { ...env, MAIL_STAFF_INBOX_ENABLED: 'off' } : env);
     return new Response(null, { status: reject ? 422 : 202 });
   },
   async queue(batch: MessageBatch<unknown>, env: FixtureEnv) {
+    env = localNamespaces(env);
     const message = batch.messages[0];
     if (!message || typeof message.body !== 'string') throw new Error('Expected a queued delivery ID');
     const id = message.body;

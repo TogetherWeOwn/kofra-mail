@@ -115,7 +115,7 @@ function validSnapshot(snapshot, role) {
   }
   return snapshot;
 }
-export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target }, ports) {
+export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target, staff = false }, ports) {
   if (!validRoles(roles) || !['s2', 'bootstrap', 'verified'].includes(phase) ||
       (phase === 's2') === roles.includes('content') || !runPattern.test(message) || !targetPattern.test(target) ||
       `${target} ${message}`.length > 120) refuse('Invalid deployment plan');
@@ -126,13 +126,16 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   for (const role of roles) previous[role] = validSnapshot(await ports.snapshot(role), role);
   const priorTag = previous.backend.tag;
   if (priorTag !== null && !baseline.some(entry => entry.tag === priorTag)) refuse('Unknown active Durable Object migration tag');
-  if (phase === 'verified') await ports.verifyRoutePreflight();
+  if (staff && previous.backend.staffPlacement !== true) refuse('Stage staff mailbox storage with access off before activation');
+  if (phase === 'verified' || staff) await ports.verifyRoutePreflight();
   for (const role of roles) ports.log(`${role}: rollback target ${previous[role].version ?? 'none'}`);
   const state = { roles, previous, attempted: [], message, target };
   const annotation = `${target} ${message}`;
   ports.save(state);
   ensureDirectory(migrations, ports.directory, ports.assertCurrent);
   ports.log('Directory migrations: PASS');
+  ports.assertCurrent('staff directory');
+  await ports.provisionStaffDirectory();
   for (const role of roles) {
     ports.assertCurrent(role);
     const snapshot = validSnapshot(await ports.snapshot(role), role);
@@ -157,7 +160,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
     ports.log(`${role}: active version PASS`);
   }
   await ports.verifyClasses();
-  if (phase === 'verified') await ports.verifyRoutes();
+  if (phase === 'verified' || staff) await ports.verifyRoutes();
   if (phase === 'bootstrap') ports.log('Unrouted S3 bootstrap: host mapping and health probes intentionally skipped');
 }
 

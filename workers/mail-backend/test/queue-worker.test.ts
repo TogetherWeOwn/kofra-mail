@@ -20,6 +20,64 @@ function completed<T>(promise: Promise<T>, event: string): Promise<T> {
   })]);
 }
 
+test('staff inbox accepts both aliases and stores mail and attachments in R2', { timeout: 15_000 }, async () => {
+  const compiled = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/queue-worker.ts', import.meta.url))],
+    bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
+  let delivery = Promise.withResolvers<string>();
+  const mf = new Miniflare({
+    modules: [{ type: 'ESModule', path: 'queue-fixture.mjs', contents: compiled.outputFiles[0].text }], compatibilityDate: '2025-06-01',
+    bindings: { MAIL_BACKEND_ENABLED: 'on', MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'workspace',
+      MAIL_STAFF_MAILBOX_ID: 'intake', DELIVERY_QUEUE_NAME: 'staff-delivery', DEAD_LETTER_QUEUE_NAME: 'staff-dlq' },
+    d1Databases: ['DIRECTORY'], r2Buckets: ['MAIL_STATE'],
+    durableObjects: { MAILBOX: { className: 'QueueFixtureMailbox', useSQLite: true }, SWEEPER: { className: 'QueueFixtureSweeper', useSQLite: true } },
+    queueProducers: { DELIVER: 'staff-delivery' },
+    queueConsumers: { 'staff-delivery': { maxBatchSize: 1, maxBatchTimeout: 0, deadLetterQueue: 'staff-dlq' } },
+    serviceBindings: { NOTIFY: async (request: Request) => {
+      if (new URL(request.url).pathname === '/after-queue') delivery.resolve((await request.json() as QueueReport).id);
+      return new Response(null, { status: 204 });
+    } },
+  });
+  try {
+    const db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
+    await migrateDirectory(db);
+    await seedDirectory(db, 'workspace', ['intake', 'other']);
+    await db.batch(['privacy', 'support'].map(local => db.prepare("INSERT INTO addresses VALUES (?, 'workspace', 'mailbox', 'intake', 'alias', 'denied')")
+      .bind(`${local}@example.test`)));
+    const state = await mf.getR2Bucket('MAIL_STATE');
+    const mime = (local: string) => [
+      `Message-ID: <${local}@example.test>`, 'From: sender@example.test', `To: ${local}@example.test`, `Subject: ${local} case`,
+      'Content-Type: multipart/mixed; boundary=fixture', '', '--fixture', 'Content-Type: text/plain', '', 'Synthetic mail',
+      '--fixture', 'Content-Type: text/plain; name=proof.txt', 'Content-Disposition: attachment; filename=proof.txt',
+      'Content-Transfer-Encoding: base64', '', 'c3ludGhldGljIGF0dGFjaG1lbnQ=', '--fixture--', '',
+    ].join('\r\n');
+    const send = (local: string, path = 'email') => {
+      const body = mime(local);
+      return mf.dispatchFetch(`http://fixture.local/${path}?to=${local}@example.test`, { method: 'POST', body,
+        headers: { 'content-length': Buffer.byteLength(body).toString() } });
+    };
+    for (const local of ['privacy', 'support']) {
+      delivery = Promise.withResolvers<string>();
+      const accepted = await send(local);
+      assert.equal(accepted.status, 202, await accepted.text());
+      const id = await completed(delivery.promise, 'Staff delivery');
+      const row = await new Outbox(db).get(id);
+      assert.equal(row?.state, 'done');
+      assert.deepEqual(row.mailboxIds, ['intake']);
+      assert.equal(await (await state.get(`mail-objects/mail-workspace/${row.rawKey}`))?.text(), mime(local));
+      const response = await mf.dispatchFetch(`http://fixture.local/read?attachment=${id}`);
+      assert.equal(response.status, 200);
+      assert.equal(await response.text(), 'synthetic attachment');
+    }
+    const response = await mf.dispatchFetch('http://fixture.local/read');
+    const result = await response.json() as { body: { items: { subject: string }[] } };
+    assert.deepEqual(result.body.items.map(item => item.subject).sort(), ['privacy case', 'support case']);
+    assert.equal((await send('other')).status, 422);
+    assert.equal((await send('privacy', 'disabled')).status, 422);
+  } finally {
+    await mf.dispose();
+  }
+});
+
 test('workerd queues the ID and indexes accepted mail through the real mailbox and sweeper bindings', { timeout: 15_000 }, async t => {
   const compiled = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/queue-worker.ts', import.meta.url))],
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });

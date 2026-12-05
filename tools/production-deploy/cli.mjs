@@ -6,6 +6,7 @@ import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' wi
 import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
 import { reconcileTriggers } from './triggers.mjs';
 import { verifyMailWebDns } from './web-dns.mjs';
+import { staffDirectoryBatch } from './staff-inbox.mjs';
 import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
   verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
 
@@ -14,6 +15,7 @@ const configDirs = { observability: 'workers/mail-observability', backend: 'work
   content: 'workers/mail-content', web: 'apps/web' };
 const configPath = role => fileURLToPath(new URL(`${configDirs[role]}/wrangler.production.generated.json`, root));
 const readConfig = role => JSON.parse(readFileSync(configPath(role), 'utf8'));
+const staffScopeKeys = ['MAIL_STAFF_WORKSPACE_ID', 'MAIL_STAFF_MAILBOX_ID'];
 const appHost = 'mail.riaklo.com';
 const contentHost = 'content.watchmy.movie';
 const migrationsDir = new URL('workers/mail-backend/migrations/', root);
@@ -36,10 +38,16 @@ export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readCo
     throw new DeployError('Unexpected deployment migration settings');
   }
   const domains = {};
+  const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
+  if (staff !== (configs.backend.vars?.MAIL_STAFF_INBOX_ENABLED === 'on') || (staff && phase !== 's2') ||
+      staffScopeKeys.some(name => configs.backend.vars?.[name] !== configs.web.vars[name])) {
+    throw new DeployError('Staff inbox requires matching inbound-only deployment configs');
+  }
   if (phase === 's2') {
     if (configs.web.vars.MAIL_CONTENT_ORIGIN !== undefined || configs.web.vars.MAIL_CONTENT_ENABLED !== 'off') {
       throw new DeployError('Content must stay off before an S3 phase');
     }
+    if (staff) domains[appHost] = WORKERS.web;
   } else {
     const { web, content } = configs;
     if (web.vars.MAIL_CONTENT_ORIGIN !== `https://${contentHost}` || content.vars.CONTENT_ORIGIN !== `https://${contentHost}` ||
@@ -55,6 +63,7 @@ export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readCo
 
 export function runtime(work, domains = {}, directoryId, {
   environment = process.env, wrangler = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root)),
+  accessIssuer, staffBatch, staffScope,
 } = {}) {
   const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = environment;
   if (!/^[a-f0-9]{32}$/i.test(account ?? '') || !token || !/^[\w-]{20,256}$/.test(token)) throw new DeployError('Cloudflare credentials unavailable');
@@ -90,6 +99,15 @@ export function runtime(work, domains = {}, directoryId, {
   const mainCheck = fileURLToPath(new URL('tools/sender-allowlist/check-main.sh', root));
   const verifyMappings = () => verifyDomainMappings(domains, hostname =>
     get(`/workers/domains?${new URLSearchParams({ hostname })}`));
+  async function verifyStaffAccess() {
+    const response = await fetch(`https://${appHost}/api/v1/session`, { redirect: 'manual', signal: AbortSignal.timeout(15_000) });
+    const redirect = URL.parse(response.headers.get('location') ?? '');
+    await response.body?.cancel();
+    if (response.status !== 302 || redirect?.origin !== accessIssuer || !redirect.pathname.startsWith('/cdn-cgi/access/login/')) {
+      throw new DeployError('Mail-web Access sign-in redirect not verified');
+    }
+    console.log('Mail-web Access sign-in redirect: PASS');
+  }
   const ports = {
     statePath,
     assertCurrent() {
@@ -104,8 +122,19 @@ export function runtime(work, domains = {}, directoryId, {
       if (!webHost) throw new DeployError('Mail-web custom-domain mapping is missing from the release');
       await verifyMailWebDns(webHost);
       console.log('Mail-web public DNS: PASS');
+      if (accessIssuer) await verifyStaffAccess();
     },
     directory: args => run('backend', args),
+    async provisionStaffDirectory() {
+      const response = await fetch(`${base}/d1/database/${directoryId}/query`, {
+        method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ batch: staffBatch }), redirect: 'error', signal: AbortSignal.timeout(15_000),
+      });
+      const reply = await response.json();
+      if (!response.ok || reply?.success !== true || !Array.isArray(reply.result) || reply.result.length !== staffBatch.length ||
+          reply.result.some(entry => entry.success !== true)) throw new DeployError('Staff directory provisioning failed');
+      console.log('Staff directory placement: PASS');
+    },
     async snapshot(role) {
       // This is the same service metadata Wrangler consults before applying DO migrations.
       const service = await get(`/workers/services/${WORKERS[role]}`, true);
@@ -118,14 +147,19 @@ export function runtime(work, domains = {}, directoryId, {
           !versionId.test(versions[0]?.version_id)) throw new DeployError(`${role}: expected one active version at 100%`);
       const version = versions[0].version_id;
       const detail = await get(`${script(role)}/versions/${version}`);
+      const bindings = detail.resources?.bindings;
       if (directoryId && (role === 'backend' || role === 'web')) {
-        const bindings = detail.resources?.bindings;
         const directories = Array.isArray(bindings) ? bindings.filter(binding => binding?.name === 'DIRECTORY') : [];
         if (directories.length !== 1 || directories[0].type !== 'd1' || directories[0].id !== directoryId) {
           throw new DeployError(`${role}: existing directory binding does not match the release`);
         }
       }
-      return { version, annotation: detail.annotations?.['workers/message'], ...(role === 'backend' ? { tag: metadata.migration_tag } : {}) };
+      const staffPlacement = role === 'backend' && staffScope && Array.isArray(bindings) && staffScopeKeys.every(name => {
+        const [binding, duplicate] = bindings.filter(entry => entry?.name === name);
+        return staffScope[name] && !duplicate && binding?.type === 'plain_text' && binding.text === staffScope[name];
+      });
+      return { version, annotation: detail.annotations?.['workers/message'],
+        ...(role === 'backend' ? { tag: metadata.migration_tag, staffPlacement: staffPlacement === true } : {}) };
     },
     save(state) {
       const temporary = `${statePath}.next`;
@@ -161,6 +195,7 @@ export function runtime(work, domains = {}, directoryId, {
     },
     async verifyRoutes() {
       await verifyMappings();
+      if (accessIssuer) return verifyStaffAccess();
       const probe = path => fetch(path, { redirect: 'error', signal: AbortSignal.timeout(15_000) });
       const web = await probe(`https://${appHost}/api/v1/session`);
       if (web.status !== 401 || !web.headers.get('content-type')?.startsWith('application/problem+json') ||
@@ -201,10 +236,13 @@ if (import.meta.main) {
         const message = `mail-ci-${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}`;
         if (mode === 'apply') {
           const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
+          const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
+          const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, process.env.MAIL_STAFF_DIRECTORY);
           const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
           const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
-          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target },
-            runtime(work, domains, directoryId));
+          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff },
+            runtime(work, domains, directoryId, { staffBatch, staffScope: staff ? configs.backend.vars : undefined,
+              accessIssuer: staff ? configs.web.vars.MAIL_ACCESS_ISSUER : undefined }));
         } else {
           const ports = runtime(work);
           const state = JSON.parse(readFileSync(ports.statePath, 'utf8'));
