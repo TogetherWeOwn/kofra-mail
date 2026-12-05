@@ -105,7 +105,7 @@ rollback is: set the slice flag to `off` (a Worker variable, one production conf
 TypeScript path runs again, since it was never removed. Slice 0 and slice 1 have been scoped to the
 detail below; later slices are re-scoped when they start.
 
-### Slice 0: plan and scaffold (this PR)
+### Slice 0: plan and scaffold (PR 1)
 
 Cargo workspace, `riaklo-mail-parse` crate with the ABI only, the `rust-mime` CI job
 (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, wasm build, size budget, TypeScript
@@ -124,10 +124,14 @@ Flag: `MAIL_RUST_PARSE` (`off` by default; only `on` enables it).
 
 Sub-slices, because the whole layer exceeds one PR:
 
-- **1a: `postal-mime-entities` + `html-to-text`** (pure string functions). The Rust entity table is
-  generated from the TypeScript table at build time, so there is one source of truth. Differential
-  tests: the fuzzers in `html-to-text.test.ts` run through both implementations, with identical output
-  required.
+- **1a: `postal-mime-entities` + `html-to-text`** (pure string functions; implemented in PR 2, with
+  the flag wiring). The Rust entity table is generated from the TypeScript table at build time
+  (`build.rs`), so there is one source of truth. Differential tests (`test-rust/html-to-text.test.ts`):
+  seeded fuzzers run through Rust, PostalMime 2.7.6 and the TypeScript port, with identical output
+  required (about 809,000 cases, all 2,231 entity names in four forms, plus linear-time checks on
+  2 MiB inputs). `test-rust/parse-mail.test.ts` runs the 23 edge cases and the 200-message corpus
+  through `parseMail` with the flag on and off, and `test-rust/workerd.test.ts` runs the bundled Worker
+  in workerd and checks the module is called only when `MAIL_RUST_PARSE=on`.
 - **1b: `html-chunks` + `mail-text`** (a streaming HTML tokenizer with htmlparser2 12.0.0's event
   stream for the events the readers use, and the 64 KiB index-body cap). Differential tests:
   `html-chunks.test.ts` and `mail-text.test.ts` cases through both.
@@ -135,6 +139,17 @@ Sub-slices, because the whole layer exceeds one PR:
   multipart bounds, the address checks, attachment measuring). Differential tests:
   `parse-mail-equivalence`, the text-equivalence corpus and `parser-bounds` through both, plus the
   memory harness limits. This is the largest part and may split again by header, structure and body.
+
+The compiled module is committed at `workers/mail-backend/src/rust/riaklo_mail_parse.wasm`, so the
+production deploy job needs no Rust toolchain. `tools/rust-mime/build-wasm.sh` rebuilds and copies it;
+the `rust-mime` CI job runs the same script and fails if the committed file changes. The script remaps
+the std library source path, which otherwise differs between a machine with `rust-src` and one
+without, so the output is the same on every machine. Wasm memory never shrinks and the module's peak
+is up to about 21 times its input, so a part over 128 Ki code units stays on the TypeScript path; a
+trap in the module also falls back to it and retires the instance. Raising the cap needs the memory
+harness run with the flag on. The flag is read in the Mailbox constructor and is not in
+`tools/production-config/generate.mjs`, so production leaves it unset (off) until a later change
+sets it.
 
 Wiring (in the first sub-slice that is called from the Worker): the TypeScript calls the Rust function
 only when `MAIL_RUST_PARSE === 'on'`; otherwise it runs the same TypeScript as today. This touches the

@@ -16,11 +16,14 @@ type Exports = {
   [name: string]: unknown;
 };
 
-export async function loadRust(): Promise<Exports> {
+export async function loadModule(): Promise<WebAssembly.Module> {
   // workers-types declares WebAssembly.Module abstract; Node's is constructible.
   const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
-  const module = new Module(await readFile(WASM));
-  return new WebAssembly.Instance(module, {}).exports as unknown as Exports;
+  return new Module(await readFile(WASM));
+}
+
+export async function loadRust(): Promise<Exports> {
+  return new WebAssembly.Instance(await loadModule(), {}).exports as unknown as Exports;
 }
 
 // Calls an export of the shape (ptr, units) -> void that publishes a result, with a JS string

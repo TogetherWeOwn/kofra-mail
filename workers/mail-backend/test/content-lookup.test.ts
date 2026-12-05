@@ -18,7 +18,7 @@ let mf: Miniflare;
 before(async () => {
   const { outputFiles } = await build({
     entryPoints: [fileURLToPath(new URL('./fixtures/content-lookup-worker.ts', import.meta.url))],
-    bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+    bundle: true, loader: { '.wasm': 'empty' }, write: false, format: 'esm', external: ['cloudflare:workers'],
   });
   mf = new Miniflare({ workers: [{
     name: 'lookup', compatibilityDate: '2026-06-25',

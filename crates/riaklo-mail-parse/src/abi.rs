@@ -73,3 +73,27 @@ pub unsafe fn input<'a>(ptr: *const u16, units: usize) -> &'a [u16] {
     // SAFETY: the caller upholds the contract above.
     unsafe { std::slice::from_raw_parts(ptr, units) }
 }
+
+/// `htmlToText` (PostalMime 2.7.6) of `units` code units at `ptr`; the result is published.
+///
+/// # Safety
+/// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn rmp_html_to_text(ptr: *const u16, units: usize) {
+    // SAFETY: the caller upholds the contract above.
+    publish(crate::html_to_text::html_to_text(unsafe {
+        input(ptr, units)
+    }));
+}
+
+/// `decodeHTMLEntities` (PostalMime 2.7.6) of `units` code units at `ptr`; the result is published.
+///
+/// # Safety
+/// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn rmp_decode_html_entities(ptr: *const u16, units: usize) {
+    // SAFETY: the caller upholds the contract above.
+    publish(crate::entities::decode_html_entities(unsafe {
+        input(ptr, units)
+    }));
+}

@@ -22,7 +22,7 @@ function completed<T>(promise: Promise<T>, event: string): Promise<T> {
 
 test('staff inbox accepts both aliases and stores mail and attachments in R2', { timeout: 15_000 }, async t => {
   const compiled = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/queue-worker.ts', import.meta.url))],
-    bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
+    bundle: true, loader: { '.wasm': 'empty' }, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   let delivery = Promise.withResolvers<string>();
   let swept = Promise.withResolvers<void>();
   const mf = new Miniflare({
@@ -136,7 +136,7 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
 
 test('workerd queues the ID and indexes accepted mail through the real mailbox and sweeper bindings', { timeout: 15_000 }, async t => {
   const compiled = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/queue-worker.ts', import.meta.url))],
-    bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
+    bundle: true, loader: { '.wasm': 'empty' }, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   const delivery = Promise.withResolvers<string>();
   const alarm = Promise.withResolvers<void>();
   const swept = Promise.withResolvers<void>();
