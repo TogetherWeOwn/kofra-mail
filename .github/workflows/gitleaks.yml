@@ -6,8 +6,6 @@ on:
   merge_group:
   push:
     branches: [main]
-  schedule:
-    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
