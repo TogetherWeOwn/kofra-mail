@@ -57,18 +57,23 @@ export type RustPlan = {
 export type RustOutcome = { plan: RustPlan; failure?: undefined } | { failure: RustFailure; plan?: undefined };
 
 // Wasm memory never shrinks, and the module holds the message text several times beside its
-// encodings: its peak was measured at about 8 times the request (a 1 MiB body with a 1 MiB HTML
-// copy, 2 MiB of request, peaked at 15.75 MiB). A request above this many bytes stays on the
-// TypeScript path, so the isolate never keeps more than about 16 MiB for it.
-export const RUST_MAX_SEND_BYTES = 1 << 21;
+// encodings: its peak was measured at about 11 times the request (a 2 MiB request left 21.6 MiB
+// resident). A request above this many bytes stays on the TypeScript path, so the isolate never
+// keeps more than about 12 MiB for the module. A typical message is a few KiB.
+export const RUST_MAX_SEND_BYTES = 1 << 20;
 // 57 bytes make one 76-column line, so a chunk of whole lines encodes to the same bytes as the
 // whole attachment would. 2048 lines are 114 KiB in and 154 KiB out.
 export const CHUNK_BYTES = 57 * 2048;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Keep a leading U+FEFF: a file name may start with one, and the default decoder would drop it.
+const decoder = new TextDecoder('utf-8', { fatal: false, ignoreBOM: true });
 
 class Unsupported extends Error {}
+class OutputAllocation extends Error {
+  readonly error: unknown;
+  constructor(error: unknown) { super('output allocation'); this.error = error; }
+}
 
 // A growing buffer the request is written into, little endian.
 class Writer {
@@ -77,6 +82,8 @@ class Writer {
   pos = 0;
   private room(n: number): void {
     if (this.pos + n <= this.buf.length) return;
+    // A request this large is declined anyway, so stop before growing the buffer to hold it.
+    if (this.pos + n > 3 * RUST_MAX_SEND_BYTES + 4096) throw new Unsupported();
     const next = new Uint8Array(Math.max(this.buf.length * 2, this.pos + n));
     next.set(this.buf.subarray(0, this.pos));
     this.buf = next;
@@ -145,6 +152,12 @@ function encode(request: RustRequest): Writer {
   return w;
 }
 
+/** The bytes of a request, for a test that feeds the module's ABI directly. */
+export function encodeRequest(request: RustRequest): Uint8Array {
+  const w = encode(request);
+  return w.buf.slice(0, w.pos);
+}
+
 class Reader {
   pos = 0;
   readonly bytes: Uint8Array;
@@ -198,7 +211,13 @@ function decode(rust: RustExports, request: RustRequest): RustOutcome | undefine
   if (request.mode !== 1) return { plan };
   // The skeleton goes straight into the output, leaving a hole for each attachment.
   const literal = reader.bytes.subarray(reader.pos, reader.pos + literalLength);
-  const out = new Uint8Array(encodedSize);
+  let out: Uint8Array<ArrayBuffer>;
+  try {
+    out = new Uint8Array(encodedSize);
+  } catch (error) {
+    // The TypeScript throws this too, from the same call; it is not a trap in the module.
+    throw new OutputAllocation(error);
+  }
   let from = 0;
   let to = 0;
   for (const part of parts) {
@@ -249,7 +268,11 @@ export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
     rust.rmp_release();
     if (outcome) rustStats.mimeCalls++;
     return outcome;
-  } catch {
+  } catch (error) {
+    if (error instanceof OutputAllocation) {
+      rust.rmp_release();
+      throw error.error;
+    }
     retireRust();
     return undefined;
   }
@@ -260,6 +283,8 @@ export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
  * undefined when the module cannot be used and the caller writes it itself.
  */
 export function rustWriteBase64(source: Uint8Array, out: Uint8Array, at: number): number | undefined {
+  // Only a Uint8Array (or a Buffer) is copied byte for byte; another view takes the TypeScript's own reading.
+  if (!(source instanceof Uint8Array)) return undefined;
   const rust = rustSendMimeModule();
   if (!rust) return undefined;
   try {

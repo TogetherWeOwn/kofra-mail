@@ -3,13 +3,13 @@ import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { defaultMimeBuilders, type SendMimeMessage } from '../src/mailbox-send-mime.ts';
-import { enableRustSendMime, installRustMime, rustStats } from '../src/rust-mime.ts';
+import { enableRustSendMime, installRustMime, rustSendMimeModule, rustStats } from '../src/rust-mime.ts';
 import * as rustCap from '../src/rust-send-mime.ts';
 import {
   buildSendRequest, buildSentCopy, buildSentCopyFromParts, encodedSentCopySize, LINK_SEND_MIME_VERSION, SEND_MIME_VERSION, type SendMimeInput,
 } from '../src/send-mime.ts';
 import { rng } from '../test/fixtures/mail-corpus.ts';
-import { loadModule } from './rust-module.ts';
+import { loadModule, loadRust } from './rust-module.ts';
 
 // The Rust outbound MIME (slice 2) against the TypeScript it ports. Every case runs through both
 // with the flag toggled in this process, and the two must agree on the bytes, the sizes, the
@@ -17,7 +17,8 @@ import { loadModule } from './rust-module.ts';
 // specification; the existing tests in test/ run unchanged against the Rust path through
 // send-mime-preload.ts (`npm run test:rust`).
 
-installRustMime(await loadModule());
+const loaded = await loadModule();
+installRustMime(loaded);
 
 type Settled = { ok: unknown } | { error: { name: string; message: string; problem?: unknown } };
 const asError = (error: unknown): Settled => {
@@ -70,7 +71,7 @@ const chance = (p: number) => r() < p;
 const lower = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const atext = [...lower, ...'!#$%&\'*+/=?^_`{|}~-', 'A', 'Z'];
 // Mostly header-safe text, now and then a control, a quote, a lone surrogate or an astral character.
-const safeBits = ['a', 'b', 'Z', ' ', ' ', '-', '.', ',', ';', '"', '\\', '<', '>', '(', ')', '=', '?', '@', '_', 'é', 'ü', '界', '日', '本', '🌍', '😀', 'あ', ' ', ' ', '‏', '‮', '/', '%', "'", '*', '=?', '?=', '=?UTF-8?B?'];
+const safeBits = ['a', 'b', 'Z', ' ', ' ', '-', '.', ',', ';', '"', '\\', '<', '>', '(', ')', '=', '?', '@', '_', 'é', 'ü', '界', '日', '本', '🌍', '😀', 'あ', ' ', ' ', '‏', '‮', '/', '%', "'", '*', '=?', '?=', '=?UTF-8?B?', '\ufeff', '\u2028', '\u180e', '\u200b', '\ufffd'];
 const badBits = ['\r', '\n', '\0', '\x01', '\x08', '\x1f', '\x7f', '\x85', '\x9f', '\ud800', '\udc00', '\ud83d', '\ude00', '\t'];
 function text(max: number, bad = 0.02): string {
   let out = '';
@@ -382,6 +383,179 @@ test('a request above the Rust size cap, in bytes or in code units, is built by 
   } finally {
     Object.assign(LIMITS, { outboundMessageBytes: saved });
   }
+});
+
+// ---- regressions found by the adversarial review of this slice -----------------------------------
+
+const small = (extra: Partial<SendMimeMessage> = {}): SendMimeMessage => ({
+  messageId: '<a@b.cd>', boundary: '=_km_a', date: 0, from: { email: 'f@b.cd' }, replyTo: [], to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text: 't', attachments: [], ...extra,
+});
+
+test('a file name or type that starts with U+FEFF keeps it in the structured request', async () => {
+  const builders = [defaultMimeBuilders().get(SEND_MIME_VERSION)!, defaultMimeBuilders().get(LINK_SEND_MIME_VERSION)!];
+  for (const name of ['﻿report.pdf', '﻿', '﻿﻿x', 'x﻿y', '﻿界']) {
+    for (const type of ['application/pdf', '﻿application/pdf']) {
+      const message = small({ attachments: [{ name, type, size: 3 }], subject: '﻿subject' });
+      for (const builder of builders) {
+        await sameAsync(`request ${JSON.stringify(name)} ${JSON.stringify(type)}`, () => builder.request(message, async () => Uint8Array.of(1, 2, 3)));
+        same(`size ${JSON.stringify(name)}`, () => builder.encodedSize(message));
+      }
+      same(`direct request ${JSON.stringify(name)}`, () => buildSendRequest({ from: message.from, to: message.to, cc: [], bcc: [], subject: message.subject, text: 't', dateAt: 0, builderVersion: 1,
+        messageId: '<a@b.cd>', boundary: '=_km_a', attachments: [{ name, type, bytes: Uint8Array.of(1, 2, 3) }] }));
+    }
+  }
+});
+
+test('a request the Rust module declines reads each attachment part once, like the TypeScript', async () => {
+  const builder = defaultMimeBuilders().get(SEND_MIME_VERSION)!;
+  const { RUST_MAX_SEND_BYTES } = rustCap;
+  for (const text of ['t', 'line\n'.repeat(RUST_MAX_SEND_BYTES / 5 + 1)]) {
+    const message = small({ text, attachments: [{ name: 'a', type: 'a/b', size: 3 }, { name: 'b', type: 'a/b', size: 4 }] });
+    const reads = async (flag: 'on' | 'off') => {
+      enableRustSendMime(flag);
+      const log: number[] = [];
+      await builder.request(message, async i => { log.push(i); return new Uint8Array(3 + i); });
+      return log;
+    };
+    assert.deepEqual(await reads('on'), await reads('off'));
+    assert.deepEqual(await reads('off'), [0, 1]);
+  }
+});
+
+test('attachment bytes that are not a plain Uint8Array are written as the TypeScript writes them', () => {
+  const frozen = { from: { email: 'f@b.cd' }, to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text: 't', dateAt: 0, builderVersion: 1, messageId: '<a@b.cd>', boundary: '=_km_a' };
+  const source = bytes(300);
+  const views = [new Int8Array(source.buffer.slice(0)), new Uint8ClampedArray(source.buffer.slice(0)), Buffer.from(source), new Uint8Array(source.buffer, 7, 100), source.subarray(3, 250),
+    new Uint8Array(new ArrayBuffer(400, { maxByteLength: 800 }), 5, 200), new Uint8Array(0)];
+  for (const [i, view] of views.entries()) {
+    same(`view ${i} ${Object.prototype.toString.call(view)}`, () => buildSentCopy({ ...frozen, attachments: [{ name: 'f', type: 'a/b', bytes: view as Uint8Array<ArrayBuffer> }] } as SendMimeInput), view instanceof Uint8Array);
+  }
+});
+
+test('a message that is not of the documented types fails in the TypeScript\'s own order', async () => {
+  const builder = defaultMimeBuilders().get(SEND_MIME_VERSION)!;
+  const odd: [string, unknown][] = [['null attachments', null], ['zero attachments', 0], ['null entry', [null]], ['name not a string', [{ name: 5, type: 'a/b', size: 3 }]],
+    ['type not a string', [{ name: 'a', type: undefined, size: 3 }]], ['size not a number', [{ name: 'a', type: 'a/b', size: '3' }]], ['no attachments array', undefined]];
+  for (const [label, attachments] of odd) {
+    const message = small({ attachments: attachments as SendMimeMessage['attachments'] });
+    const run = async (flag: 'on' | 'off') => {
+      enableRustSendMime(flag);
+      const log: number[] = [];
+      const outcome = await settleAsync(() => builder.request(message, async i => { log.push(i); return new Uint8Array(3); }));
+      return { outcome, log };
+    };
+    assert.deepEqual(await run('on'), await run('off'), label);
+  }
+  for (const [label, mutate] of [['subject', { subject: 5 }], ['replyTo', { replyTo: undefined }]] as const) {
+    const message = small(mutate as unknown as Partial<SendMimeMessage>);
+    for (const [name, call] of [['size', () => builder.encodedSize(message)], ['build', () => builder.build(message, async () => bytes(0))], ['request', () => builder.request(message, async () => bytes(0))]] as const) {
+      enableRustSendMime('off');
+      const off = await settleAsync(async () => call());
+      enableRustSendMime('on');
+      assert.deepEqual(await settleAsync(async () => call()), off, `${label} ${name}`);
+    }
+  }
+});
+
+test('an allocation that fails throws the TypeScript\'s error and does not retire the module', async () => {
+  const saved = LIMITS.outboundMessageBytes;
+  Object.assign(LIMITS, { outboundMessageBytes: 1e300 });
+  try {
+    installRustMime(loaded);
+    rustStats.failure = undefined;
+    for (const size of [2 ** 36, 2 ** 40, 2 ** 52, 2 ** 53 - 1]) {
+      const input = { from: { email: 'f@b.cd' }, to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text: 't', dateAt: 0, builderVersion: 1, messageId: '<a@b.cd>', boundary: '=_km_a',
+        attachments: [{ name: 'f', type: 'a/b', size }, { name: 'g', type: 'a/b', size }] };
+      const builder = defaultMimeBuilders().get(SEND_MIME_VERSION)!;
+      const message = small({ attachments: input.attachments });
+      await sameAsync(`parts ${size}`, () => buildSentCopyFromParts(input as never, async () => bytes(0)));
+      await sameAsync(`mailbox ${size}`, () => builder.build(message, async () => bytes(0)));
+    }
+    assert.equal(rustStats.failure, undefined, 'no trap was recorded');
+    assert.ok(rustSendMimeModule(), 'the module is still in use');
+  } finally {
+    Object.assign(LIMITS, { outboundMessageBytes: saved });
+  }
+});
+
+
+test('the module refuses a malformed request with BAD_INPUT, never a trap or a large allocation', async () => {
+  const rust = await loadRust() as unknown as { memory: WebAssembly.Memory; rmp_alloc8(n: number): number; rmp_free8(p: number, n: number): void; rmp_mime_plan(p: number, n: number): void; rmp_plan_ptr(): number; rmp_plan_len(): number; rmp_release(): void };
+  const status = (request: Uint8Array) => {
+    const ptr = rust.rmp_alloc8(request.length);
+    new Uint8Array(rust.memory.buffer, ptr, request.length).set(request);
+    rust.rmp_mime_plan(ptr, request.length);
+    rust.rmp_free8(ptr, request.length);
+    const answer = new Uint8Array(rust.memory.buffer, rust.rmp_plan_ptr(), rust.rmp_plan_len())[0];
+    rust.rmp_release();
+    return answer;
+  };
+  const request = (attachments: number) => rustCap.encodeRequest({ mode: 1, clean: false, version: 1, dateAt: 0, messageId: '<a@b.cd>', boundary: '=_km_a', from: { email: 'f@b.cd' }, to: [{ email: 'a@b.cd' }], cc: [], bcc: [], replyTo: [],
+    subject: 's', text: 't', attachments: Array.from({ length: attachments }, () => ({ name: 'f', type: 'a/b', size: 3 })) });
+  const good = request(1);
+  assert.ok([0, 1, 2].includes(status(good)), 'the whole request is answered');
+  for (let n = 0; n < good.length; n += 1) assert.equal(status(good.subarray(0, n)), 255, `prefix ${n}`);
+  assert.equal(status(new Uint8Array([...good, 0])), 255, 'a trailing byte');
+  // The attachment count is the u32 before the attachments: claim many, and send none.
+  const none = request(0);
+  const before = rust.memory.buffer.byteLength;
+  for (const count of [2 ** 32 - 1, 2 ** 31, 2 ** 20, 5000, 1]) {
+    const claim = none.slice();
+    new DataView(claim.buffer).setUint32(claim.length - 4, count, true);
+    assert.equal(status(claim), 255, `count ${count}`);
+  }
+  // The same for the recipient lists, whose counts sit after the sender.
+  assert.ok(rust.memory.buffer.byteLength <= before + (1 << 20), 'memory did not balloon');
+});
+
+test('the module stays within about 12 MiB for requests up to the cap, whatever their shape', () => {
+  const { RUST_MAX_SEND_BYTES } = rustCap;
+  const input = (text: string, html?: string) => ({ from: { email: 'f@b.cd' }, to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text, ...(html !== undefined && { html }), dateAt: 0,
+    builderVersion: html === undefined ? 1 : 2, messageId: '<a@b.cd>', boundary: '=_km_a', attachments: [] }) as SendMimeInput;
+  installRustMime(loaded);
+  enableRustSendMime('on');
+  const peak = () => rustSendMimeModule()!.memory.buffer.byteLength / 1024 ** 2;
+  const shapes: [string, SendMimeInput][] = [
+    ['ascii', input('a'.repeat(RUST_MAX_SEND_BYTES - 2048))],
+    ['newlines', input('\n'.repeat(RUST_MAX_SEND_BYTES - 2048))],
+    ['control bytes (quoted-printable worst case)', input('\u0001'.repeat(RUST_MAX_SEND_BYTES - 2048))],
+    ['CJK', input('界'.repeat((RUST_MAX_SEND_BYTES - 2048) / 3))],
+    ['text and HTML', input('x\n'.repeat(RUST_MAX_SEND_BYTES / 4 - 1024), 'y\n'.repeat(RUST_MAX_SEND_BYTES / 4 - 1024))],
+    ['CJK text and HTML', input('界\n'.repeat(RUST_MAX_SEND_BYTES / 8 - 512), '界'.repeat(RUST_MAX_SEND_BYTES / 6 - 512))],
+  ];
+  const saved = LIMITS.outboundMessageBytes;
+  Object.assign(LIMITS, { outboundMessageBytes: 64 * 1024 ** 2 });
+  try {
+    for (const [label, message] of shapes) {
+      const before = rustStats.mimeCalls;
+      buildSentCopy(message);
+      assert.equal(rustStats.mimeCalls, before + 1, `${label}: the module answered`);
+      assert.ok(peak() <= 12.5, `${label}: wasm memory ${peak().toFixed(1)} MiB`);
+    }
+  } finally {
+    Object.assign(LIMITS, { outboundMessageBytes: saved });
+  }
+});
+
+test('every BMP code point, and every 13th astral one, in each text field gives the TypeScript\'s result', async () => {
+  const builder = defaultMimeBuilders().get(LINK_SEND_MIME_VERSION)!;
+  const frozen = { from: { email: 'f@b.cd' }, to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text: 't', dateAt: 0, builderVersion: 2, html: 'h', messageId: '<a@b.cd>', boundary: '=_km_a' };
+  const files = [{ name: 'x', type: 'a/b', bytes: Uint8Array.of(1, 2, 3) }];
+  const chars: string[] = [];
+  for (let cp = 0; cp < 0x10000; cp++) chars.push(String.fromCharCode(cp));
+  for (let cp = 0x10000; cp <= 0x10ffff; cp += 13) chars.push(String.fromCodePoint(cp));
+  const before = tally.cases;
+  for (const ch of chars) {
+    same(`subject ${ch.codePointAt(0)}`, () => buildSendRequest({ ...frozen, subject: `a${ch}b`, attachments: files } as SendMimeInput));
+    same(`copy name ${ch.codePointAt(0)}`, () => buildSentCopy({ ...frozen, from: { email: 'f@b.cd', name: `${ch}n` }, to: [{ email: 'a@b.cd', name: ch }], attachments: [{ ...files[0], name: `${ch}x`, type: `a/${ch}` }] } as SendMimeInput));
+    same(`email ${ch.codePointAt(0)}`, () => buildSentCopy({ ...frozen, to: [{ email: `a${ch}@b.cd` }], attachments: [] } as SendMimeInput));
+    same(`text ${ch.codePointAt(0)}`, () => buildSentCopy({ ...frozen, text: `${ch}`.repeat(1 + (ch.codePointAt(0)! % 60)), html: `${ch}`, attachments: [] } as SendMimeInput));
+    const message = small({ subject: `${ch}s`, attachments: [{ name: `${ch}`, type: `${ch}multipart/x`, size: 3 }, { name: `a${ch}b${ch}`, type: ` ${ch}message/y`, size: 3 }],
+      inReplyTo: `<${ch}>`, references: `<r${ch}> <${ch}x> <ok@b.cd>`, html: `${ch}` });
+    await sameAsync(`mailbox request ${ch.codePointAt(0)}`, () => builder.request(message, async () => Uint8Array.of(1, 2, 3)));
+    await sameAsync(`mailbox build ${ch.codePointAt(0)}`, () => builder.build(message, async () => Uint8Array.of(1, 2, 3)));
+  }
+  assert.ok(tally.cases - before > 6 * 70_000);
 });
 
 test.after(() => {

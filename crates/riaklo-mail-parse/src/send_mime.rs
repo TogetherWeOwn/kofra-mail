@@ -1083,7 +1083,10 @@ pub fn plan(mut input: Input) -> Res<Plan> {
             .parts
             .iter()
             .fold(0.0, |sum, part| sum + base64_size(part.2));
-        if p.literal.len() as f64 + parts != encoded_size {
+        // Above 2^53 an f64 sum depends on the order it is taken in; the caller's own allocation
+        // fails first, as the TypeScript's does.
+        if encoded_size <= 9_007_199_254_740_991.0 && p.literal.len() as f64 + parts != encoded_size
+        {
             return Err(Failure::Invariant("MIME size plan mismatch"));
         }
     }
@@ -1160,7 +1163,7 @@ impl<'a> Reader<'a> {
     fn addrs(&mut self) -> Option<Vec<Addr<'a>>> {
         let n = self.u32()? as usize;
         // Every address takes at least five bytes.
-        if n > self.buf.len() {
+        if n > self.buf.len().saturating_sub(self.pos) / 5 {
             return None;
         }
         (0..n).map(|_| self.addr()).collect()
@@ -1214,7 +1217,8 @@ pub fn parse_input(buf: &[u8]) -> Option<Input<'_>> {
     let in_reply_to = r.opt_str()?;
     let references = r.opt_str()?;
     let count = r.u32()? as usize;
-    if count > buf.len() {
+    // Each attachment is at least two string lengths and a size: 16 bytes.
+    if count > buf.len().saturating_sub(r.pos) / 16 {
         return None;
     }
     let mut attachments = Vec::with_capacity(count);

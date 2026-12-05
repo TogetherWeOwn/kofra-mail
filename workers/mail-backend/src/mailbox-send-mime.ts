@@ -115,6 +115,10 @@ const rustPlanFor = (raw: SendMimeMessage, version: number, mode: 0 | 1 | 2): Ru
   inReplyTo: raw.inReplyTo, references: raw.references, attachments: raw.attachments,
 }));
 
+// The shape the Rust path reads. Anything else (a legacy record of another type) is the TypeScript's to reject.
+const typed = (raw: SendMimeMessage): boolean => typeof raw.subject === 'string' && Array.isArray(raw.attachments) && Array.isArray(raw.replyTo) &&
+  raw.attachments.every(attachment => typeof attachment?.name === 'string' && typeof attachment.type === 'string' && typeof attachment.size === 'number');
+
 const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
   version,
   encodedSize(raw) {
@@ -130,10 +134,13 @@ const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
     return buildSentCopyFromParts({ ...inputFor(message, version), attachments: message.attachments }, parts);
   },
   async request(raw, parts) {
-    // The same order as below: inputFor's check, then the parts, then the plan's checks.
-    if (rustSendMimeEnabled()) {
+    // The parts, once read, are kept: a request the Rust module declines is built from them too.
+    let contents: Uint8Array<ArrayBuffer>[] | undefined;
+    // The same order as the TypeScript below: inputFor's check, then the parts, then the plan's checks.
+    // A message that is not of the documented types is left to the TypeScript, which fails in its own order.
+    if (rustSendMimeEnabled() && typed(raw)) {
       if (raw.replyTo.length > 1) throw new SendMimeInvariantError('More than one frozen Reply-To address');
-      const contents: Uint8Array<ArrayBuffer>[] = [];
+      contents = [];
       for (const [index, attachment] of raw.attachments.entries()) {
         const data = await parts(index);
         if (data.byteLength !== attachment.size) throw new SendMimeInvariantError('Send attachment size changed');
@@ -148,7 +155,8 @@ const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
       }
     }
     const message = cleanMimeMessageV1(raw);
-    return buildSendRequest({ ...inputFor(message, version), attachments: await attachmentsOf(message, parts) });
+    const attachments = contents ? message.attachments.map((attachment, index) => ({ ...attachment, bytes: contents[index] })) : await attachmentsOf(message, parts);
+    return buildSendRequest({ ...inputFor(message, version), attachments });
   },
 });
 
