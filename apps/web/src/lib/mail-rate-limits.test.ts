@@ -4,8 +4,8 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
-import { API_PREFIX, LIMITS, ROUTES, createHttpMailService } from '@kofra/mail-contract';
-import type { Draft, DraftInput, Operation, Upload } from '@kofra/mail-contract';
+import { API_PREFIX, LIMITS, ROUTES, createHttpMailService } from '@riaklo/mail-contract';
+import type { Draft, DraftInput, Operation, Upload } from '@riaklo/mail-contract';
 import { handleMailApi, type LocalPrincipal, type MailApiEnvironment } from './server/mail-api.ts';
 
 const origin = 'http://127.0.0.1:4178';

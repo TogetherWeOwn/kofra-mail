@@ -1,8 +1,8 @@
 {
-  "name": "@kofra/mail-core",
+  "name": "@riaklo/mail-core",
   "version": "0.0.0",
   "private": true,
   "type": "module",
   "scripts": { "check": "tsc --noEmit" },
-  "dependencies": { "@kofra/mail-contract": "0.0.0" }
+  "dependencies": { "@riaklo/mail-contract": "0.0.0" }
 }

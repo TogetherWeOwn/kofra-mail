@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@kofra/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';

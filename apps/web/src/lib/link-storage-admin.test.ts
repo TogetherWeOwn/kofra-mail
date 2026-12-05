@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test, { type TestContext } from 'node:test';
-import { API_PREFIX, ROUTES } from '@kofra/mail-contract';
-import type { LinkLocation, Operation } from '@kofra/mail-contract';
-import { linkKek, LinkStorageStore, type LinkLocationUsage } from '@kofra/link-storage';
+import { API_PREFIX, ROUTES } from '@riaklo/mail-contract';
+import type { LinkLocation, Operation } from '@riaklo/mail-contract';
+import { linkKek, LinkStorageStore, type LinkLocationUsage } from '@riaklo/mail-link-storage';
 import { testDatabase } from '../../../../packages/link-storage/test/d1.ts';
 import { ALL_OPS, fakeS3, READ_OPS, type FakeS3Options, type S3Op } from '../../../../packages/link-storage/test/fake-s3.ts';
 import { handleMailApi, type LocalPrincipal, type MailApiEnvironment } from './server/mail-api.ts';

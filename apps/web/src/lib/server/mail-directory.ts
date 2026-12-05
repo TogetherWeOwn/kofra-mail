@@ -1,5 +1,5 @@
-import { hasHeaderControl, LIMITS, MailApiError, problem } from '@kofra/mail-contract';
-import type { AdminMailbox, Alias, Domain, Identity, MailErrorCode, Member, Operation, Problem, ServiceState } from '@kofra/mail-contract';
+import { hasHeaderControl, LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
+import type { AdminMailbox, Alias, Domain, Identity, MailErrorCode, Member, Operation, Problem, ServiceState } from '@riaklo/mail-contract';
 import type { OperationResult } from './mail-api.ts';
 
 interface Statement {

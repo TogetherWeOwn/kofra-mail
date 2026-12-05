@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { RecipientStatus } from '@kofra/mail-contract';
+  import type { RecipientStatus } from '@riaklo/mail-contract';
 
   let { recipients }: { recipients: RecipientStatus[] } = $props();
   const suppressed = $derived(recipients.filter(({ state }) => state === 'suppressed').map(({ email }) => email));
