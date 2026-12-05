@@ -49,6 +49,17 @@ export class QueueFixtureMailbox extends Mailbox {
     this.ctx.storage.sql.exec('UPDATE timers SET due_at = ?, claim = NULL WHERE kind = ? AND ref = ?', Date.now(), JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
     await super.alarm();
   }
+  async restoreCaseMailbox(ws: string, mb: string) {
+    this.ctx.storage.sql.exec('DELETE FROM lifecycle');
+    let phase = await this.restoreFromBackup(ws, mb);
+    for (let attempt = 0; phase === 'restoring' && attempt < 8; attempt++) {
+      await this.runBackupAlarm();
+      phase = this.ctx.storage.sql.exec<{ state: typeof phase }>(
+        "SELECT json_extract(value, '$.state') AS state FROM lifecycle WHERE id = 1").one().state;
+    }
+    if (phase !== 'ready') throw new Error(`Fixture restore ended in ${phase}`);
+    await this.runBackupAlarm();
+  }
   async caseRows() {
     return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM messages ORDER BY id').toArray().map(row => row.id);
   }
@@ -71,12 +82,13 @@ export default {
       const ws = env.MAIL_STAFF_WORKSPACE_ID;
       const mb = env.MAIL_STAFF_MAILBOX_ID;
       const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as QueueFixtureMailbox;
-      if (url.pathname === '/read' && request.method === 'POST') {
-        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; update?: unknown };
+      if (request.method === 'POST') {
+        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown };
         await mailbox.setCaseClock(command.now);
         if (command.update) return Response.json(await mailbox.mailApi(ws, mb, 'updateThreads', {}, command.update, { canSendAs: [] }));
         if (command.expires) await mailbox.runCaseAlarm();
         if (command.backup) await mailbox.runBackupAlarm();
+        if (command.restore) await mailbox.restoreCaseMailbox(ws, mb);
         return Response.json(await mailbox.caseRows());
       }
       const id = url.searchParams.get('attachment');

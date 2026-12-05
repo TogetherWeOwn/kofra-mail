@@ -1022,8 +1022,6 @@ export class MailboxIndex {
         SELECT 'receipt', json_quote(id) FROM receipts;
         INSERT INTO backup_capture(kind, value)
         SELECT 'fingerprint', json_quote(key) FROM fingerprints;`);
-      if (this.keepsCaseRetention) this.sql.exec(`INSERT INTO backup_capture(kind, value)
-        SELECT 'case_release', json_object('seq', seq, 'key', object_key, 'holder', holder) FROM mailbox_pending_releases`);
       return this.journal.revision();
     });
   }
@@ -1082,9 +1080,6 @@ export class MailboxIndex {
     } else if (row.kind === 'case_state') {
       const { threadId, closedAt } = value as { threadId: string; closedAt: number };
       this.apply({ type: 'case_state', threadId, closedAt });
-    } else if (row.kind === 'case_release') {
-      const { seq, key, holder } = value as { seq: number; key: string; holder: string };
-      this.enqueueRelease(seq, key, holder);
     } else if (row.kind === 'receipt' || row.kind === 'fingerprint') {
       if (!bounded(value, 2048)) throw new Error('Invalid snapshot key');
       this.sql.exec(`INSERT OR IGNORE INTO ${row.kind === 'receipt' ? 'receipts' : 'fingerprints'} VALUES (?)`, value);

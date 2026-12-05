@@ -1674,7 +1674,7 @@ export class Mailbox extends DurableObject<Env> {
         }));
         if (Date.now() >= journalDeadline) break;
         const acks = Promise.allSettled(batch.map(async ({ seq, key, holder }) => {
-          await sweeper.release(key, holder, this.env.MAIL_STAFF_WORKSPACE_ID === workspaceId);
+          await sweeper.release(key, holder, this.env.MAIL_STAFF_WORKSPACE_ID === workspaceId && holder.startsWith('message:'));
           // Preserve each independent acknowledgement even if its sibling is
           // still running when the tail runs out of time.
           await this.work.run(async () => {

@@ -59,7 +59,7 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       return mf.dispatchFetch(`http://fixture.local/${path}?to=${local}@example.test`, { method: 'POST', body,
         headers: { 'content-length': Buffer.byteLength(body).toString() } });
     };
-    const stored = [];
+    const stored: { id: string; key: string }[] = [];
     for (const local of ['privacy', 'support']) {
       delivery = Promise.withResolvers<string>();
       const accepted = await send(local);
@@ -105,6 +105,8 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       await change(true, closed.getTime());
       await change(true, closed.getTime() + 2_000);
       assert.equal((await list()).find(item => item.id === privacy.id)?.caseDeleteAt, new Date(expiredAt).toISOString());
+      await control({ restore: true });
+      assert.equal((await list()).find(item => item.id === privacy.id)?.caseDeleteAt, new Date(expiredAt).toISOString());
       delivery = Promise.withResolvers<string>();
       assert.equal((await send('privacy', 'email', mime('privacy').replace('Message-ID: <privacy@example.test>',
         'Message-ID: <reply@example.test>\r\nIn-Reply-To: <privacy@example.test>'))).status, 202);
@@ -121,6 +123,11 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       assert.ok(await state.get(support.key));
       const retained = await state.list({ prefix: 'mail-objects/mail-workspace/att/' });
       assert.equal(retained.objects.length, 1);
+      const journal = await state.list({ prefix: 'journal/' });
+      assert.equal(journal.objects.filter(({ key }) => key.endsWith('/head.json')).length, 1);
+      assert.equal(journal.objects.filter(({ key }) => key.includes('/deltas/')).length, 0);
+      await control({ restore: true });
+      assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort());
     });
   } finally {
     await mf.dispose();
