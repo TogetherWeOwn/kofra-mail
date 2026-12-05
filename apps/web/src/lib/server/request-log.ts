@@ -1,21 +1,11 @@
-import type { RequestEvent } from '@sveltejs/kit';
-import type { HandleServerError } from '@sveltejs/kit/hooks';
+import { publishMailObservation, type MailObservationEnv } from '../../../../../packages/mail-core/src/observability.ts';
 
-type RequestLocation = Pick<RequestEvent, 'route' | 'url'>;
-type RequestError = { event: RequestLocation; kind: Parameters<HandleServerError>[0]['kind'] };
-
-function safeTarget({ route, url }: RequestLocation) {
-  return { path: route.id, ...(url.search && { query: '[redacted]' }) };
-}
-
-export function logRequestOutcome(event: RequestLocation, status: number): void {
-  const entry = { code: 'mail_web_request', ...safeTarget(event), status };
-  if (status >= 500) console.error(entry);
-  else console.info(entry);
-}
-
-export function logRequestError({ event, kind }: RequestError): void {
-  if (kind === 'unknown' || kind === 'validation') {
-    console.error({ code: 'mail_web_error', ...safeTarget(event), kind });
-  }
+export function reportWebRequest(env: MailObservationEnv, waitUntil: (task: Promise<unknown>) => void,
+  routeId: string | null, requestId: string, start: number, status: number, cfRay: string | null): void {
+  const operation = routeId === '/' ? 'page' : routeId === '/api/v1/[...operation]' ? 'api' : 'unrouted';
+  publishMailObservation({ waitUntil }, env, {
+    source: 'kofra-mail-web', operation, requestId, status, cfRay: cfRay ?? undefined,
+    durationMs: Math.max(0, Date.now() - start),
+    outcome: status >= 500 ? 'failed' : status >= 400 ? 'rejected' : 'ok',
+  });
 }

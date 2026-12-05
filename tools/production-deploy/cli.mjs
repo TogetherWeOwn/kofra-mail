@@ -10,7 +10,8 @@ import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWr
   verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
-const configDirs = { backend: 'workers/mail-backend', content: 'workers/mail-content', web: 'apps/web' };
+const configDirs = { observability: 'workers/mail-observability', backend: 'workers/mail-backend',
+  content: 'workers/mail-content', web: 'apps/web' };
 const configPath = role => fileURLToPath(new URL(`${configDirs[role]}/wrangler.production.generated.json`, root));
 const readConfig = role => JSON.parse(readFileSync(configPath(role), 'utf8'));
 const appHost = 'mail.riaklo.com';
@@ -19,7 +20,7 @@ const migrationsDir = new URL('workers/mail-backend/migrations/', root);
 
 export function deploymentInputs(phase = process.env.DEPLOY_PHASE, read = readConfig) {
   if (!['s2', 'bootstrap', 'verified'].includes(phase)) throw new DeployError('Invalid deployment phase');
-  const roles = phase === 's2' ? ['backend', 'web'] : ['backend', 'content', 'web'];
+  const roles = phase === 's2' ? ['observability', 'backend', 'web'] : ['observability', 'backend', 'content', 'web'];
   const configs = Object.fromEntries(roles.map(role => [role, read(role)]));
   for (const [role, config] of Object.entries(configs)) {
     if (config.name !== WORKERS[role] || config.workers_dev !== false || config.preview_urls !== false ||
@@ -117,7 +118,7 @@ export function runtime(work, domains = {}, directoryId, {
           !versionId.test(versions[0]?.version_id)) throw new DeployError(`${role}: expected one active version at 100%`);
       const version = versions[0].version_id;
       const detail = await get(`${script(role)}/versions/${version}`);
-      if (directoryId && role !== 'content') {
+      if (directoryId && (role === 'backend' || role === 'web')) {
         const bindings = detail.resources?.bindings;
         const directories = Array.isArray(bindings) ? bindings.filter(binding => binding?.name === 'DIRECTORY') : [];
         if (directories.length !== 1 || directories[0].type !== 'd1' || directories[0].id !== directoryId) {

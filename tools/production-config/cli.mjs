@@ -4,7 +4,7 @@ import { ConfigError, generateProductionConfigs, inputsFromEnvironment, TEMPLATE
 const roles = process.argv.slice(2);
 try {
   if (!roles.length || new Set(roles).size !== roles.length || roles.some(role => !Object.hasOwn(TEMPLATE_PATHS, role))) {
-    throw new ConfigError('Expected one or more distinct roles: backend send web content');
+    throw new ConfigError('Expected one or more distinct roles: backend send web content observability');
   }
   const paths = roles.map(role => new URL(`../../${TEMPLATE_PATHS[role]}`, import.meta.url));
   const templates = Object.fromEntries(roles.map((role, i) => [role, readFileSync(paths[i], 'utf8')]));

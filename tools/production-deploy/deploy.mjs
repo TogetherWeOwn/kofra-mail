@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto';
 
-const S2 = ['backend', 'web'];
-const S3 = ['backend', 'content', 'web'];
+const S2 = ['observability', 'backend', 'web'];
+const S3 = ['observability', 'backend', 'content', 'web'];
 const same = (a, b) => a.length === b.length && a.every((item, i) => item === b[i]);
-export const WORKERS = Object.freeze({ backend: 'mail-backend', content: 'mail-content', web: 'kofra-mail-web' });
+export const WORKERS = Object.freeze({ observability: 'mail-observability', backend: 'mail-backend', content: 'mail-content', web: 'kofra-mail-web' });
 export const versionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const LEDGER_SQL = 'SELECT name FROM d1_migrations ORDER BY id';
 export const EMPTY_DATABASE_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
