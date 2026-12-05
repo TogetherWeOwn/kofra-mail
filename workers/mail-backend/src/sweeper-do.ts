@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { workspaceMailBucket } from './directory.ts';
-import { kofra } from './kofra.ts';
+import { mailObjects } from './mail-objects.ts';
 import { MailboxWork } from './mailbox-work.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { RETENTION_MS } from './reconcile.ts';
@@ -116,7 +116,7 @@ export class Sweeper extends DurableObject<Env> {
     if (!workspace) return;
     const now = Date.now();
     await this.alarms.run(() => this.ctx.storage.setAlarm(now + 60_000));
-    await ledger.sweep(now, kofra(this.env, workspace).deleteGeneration, Date.now);
+    await ledger.sweep(now, mailObjects(this.env, workspace).deleteGeneration, Date.now);
     await this.alarms.run(async () => {
       const next = ledger.nextSweepAt();
       if (next === null) await this.ctx.storage.deleteAlarm();

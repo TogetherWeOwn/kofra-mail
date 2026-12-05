@@ -98,3 +98,9 @@ export function threadingHeaders(input: readonly string[], limits: Pick<Limits, 
     ...(references && { references }),
   };
 }
+export function attachmentDisposition(filename: string): string {
+  const name = indexedAttachmentName(filename.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'));
+  const fallback = name.replace(/[";\\]|[^\x20-\x7e]/gu, '_');
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`;
+}

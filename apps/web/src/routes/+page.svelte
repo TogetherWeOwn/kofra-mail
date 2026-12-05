@@ -97,6 +97,8 @@
   let checkingForChanges = false;
   let recoveringAccess = false;
   const canUseMail = $derived(!!session?.mailbox && !initializing);
+  const staffInbox = $derived(session?.features.staffInbox === true);
+  const availableLinks = $derived(staffInbox ? links.filter(({ key }) => key === 'inbox' || key === 'starred' || key === 'all') : links);
   const canAdmin = $derived(session?.workspace.role === 'admin');
   const heading = $derived(view === 'label' ? labels.find((label) => label.id === labelId)?.name ?? 'Label' : view === 'search' ? 'Search results' : links.find((item) => item.key === view)?.text ?? 'Inbox');
   const shortDate = new Intl.DateTimeFormat('en', { month: 'short', day: 'numeric' });
@@ -332,6 +334,7 @@
   $effect(() => { undoPopover?.showPopover?.(); });
 
   async function openSettings() {
+    if (staffInbox) return;
     const scope = access;
     try {
       const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
@@ -360,7 +363,7 @@
     void focusHeading();
   }
   async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
-    if (openingCompose || draft || !canUseMail) return;
+    if (openingCompose || draft || !canUseMail || staffInbox) return;
     error = ''; undoFeedback = ''; navOpen = false;
     openingCompose = true;
     const scope = access;
@@ -627,7 +630,7 @@
 <svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={forgetRetainedDraft} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
-<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail ? '#mail-settings' : undefined}>
+<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
   {#snippet search()}
     <form class="search" role="search" onsubmit={submitSearch}>
       <Search size={20} /><input id="mail-search" type="search" aria-label="Search mail" placeholder="Search mail" disabled={!canUseMail} bind:value={searchText} />
@@ -636,10 +639,10 @@
 </TopBar>
 <div class="frame" class:nav-collapsed={navCollapsed}>
   {#if navOpen}<button class="backdrop" aria-label="Close mail navigation" onclick={() => navOpen = false}></button>{/if}
-  <button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => compose()}><Pencil size={19} /> Compose</button>
+  {#if !staffInbox}<button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => compose()}><Pencil size={19} /> Compose</button>{/if}
   <nav id="mail-nav" class:mobile-open={navOpen} aria-label="Mail navigation">
     <ul>
-      {#each links as item (item.key)}
+      {#each availableLinks as item (item.key)}
         {@const count = item.key === 'drafts' ? views?.drafts : views?.items.find((entry) => entry.view === item.key)?.unreadThreads}
         <li><button disabled={!canUseMail} aria-current={view === item.key ? 'page' : undefined} aria-describedby={count ? `count-${item.key}` : undefined} onclick={() => navigate(item.key)}><item.icon size={20} /><span>{item.text}</span>{#if count}<b aria-hidden="true">{count}</b>{/if}</button>{#if count}<span hidden id={`count-${item.key}`}>{count} {item.key === 'drafts' ? 'drafts' : 'unread'}</span>{/if}</li>
       {/each}
@@ -668,7 +671,7 @@
       <MailSettings value={settings} {identities} limits={session.limits} onBack={returnToMail} onSave={(patch) => api.updateSettings(patch)} />
     {:else if thread}
       {#key thread.thread.id}
-        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
+        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} {staffInbox} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
       {/key}
     {:else if view === 'drafts'}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Drafts</h1>
@@ -681,7 +684,7 @@
         <button class="icon" aria-label="Refresh mail" disabled={busy} onclick={() => refresh()}><RefreshCw size={19} /></button>
         {#if selected.length}
           {#if view === 'trash' || view === 'spam'}<button class="icon" aria-label="Move selected to Inbox" disabled={mutating} onclick={() => update(selected, { folder: 'inbox' })}><Inbox size={19} /></button>
-          {:else}<button class="icon" aria-label="Archive selected" disabled={mutating} onclick={() => update(selected, { folder: 'archive' })}><Archive size={19} /></button><button class="icon" aria-label="Delete selected" disabled={mutating} onclick={() => update(selected, { folder: 'trash' })}><Trash2 size={19} /></button>{/if}
+          {:else}<button class="icon" aria-label="Archive selected" disabled={mutating} onclick={() => update(selected, { folder: 'archive' })}><Archive size={19} /></button>{#if !staffInbox}<button class="icon" aria-label="Delete selected" disabled={mutating} onclick={() => update(selected, { folder: 'trash' })}><Trash2 size={19} /></button>{/if}{/if}
         {/if}
         <span class="toolbar-spacer"></span><span class="muted tally">{rows.length} {rows.length === 1 ? 'conversation' : 'conversations'}</span>
       </div>

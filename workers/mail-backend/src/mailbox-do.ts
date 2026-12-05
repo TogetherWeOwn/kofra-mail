@@ -13,7 +13,7 @@ import { MailParseRefused } from './bounded-mime.ts';
 import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
-import { kofra } from './kofra.ts';
+import { mailObjects } from './mail-objects.ts';
 import { MailboxIndex, PermanentMailError, storedLifecycle } from './mailbox-index.ts';
 import {
   BackupConflict, FLAGS_FLUSH_MS, MailboxRecovery, PUBLISH_BUDGET_MS, readyLife, restoringLife, SETTINGS_FLUSH_MS, SNAPSHOT_INTERVAL_MS,
@@ -42,6 +42,7 @@ import { chargeLink, fileLink, linkBudget, linkPage, linkRow, linkStateEvent, li
 import type { LinkDisposition } from './link-sweep.ts';
 import { sha256 } from './bytes.ts';
 import { RETENTION_MS } from './reconcile.ts';
+import { mailNamespace, staffInboxOperation, staffInboxScope, staffInboxThreadChange } from './staff-inbox.ts';
 import { enabled, mailboxName, type Env } from './worker.ts';
 
 // `deferred`: the mailbox is not ready (first initialization or restore) and the
@@ -167,11 +168,11 @@ export class Mailbox extends DurableObject<Env> {
       local: this.local,
       publishThrough: seq => this.publishThrough(seq),
       journalDue: timers => this.journalDue(timers),
-      sweeper: workspaceId => this.env.SWEEPER.getByName(workspaceId),
+      sweeper: workspaceId => this.sweeper(workspaceId),
       get directory() { return self.env.DIRECTORY; },
       get queue() { return self.env.SEND; },
       get mime() { return self.sendMime; },
-      put: (workspaceId, key, bytes) => kofra(this.env, workspaceId).put(key, bytes),
+      put: (workspaceId, key, bytes) => mailObjects(this.env, workspaceId).put(key, bytes),
       get dispatcher() { return self.sendDispatcher(); },
       quota: () => this.sendQuota(),
       alert: code => this.sendOperatorEvent(code),
@@ -201,8 +202,8 @@ export class Mailbox extends DurableObject<Env> {
   protected handoffPorts(): HandoffPorts {
     return {
       db: this.handoffDatabase(),
-      sweeper: workspaceId => this.env.SWEEPER.getByName(workspaceId),
-      put: (workspaceId, key, bytes) => kofra(this.env, workspaceId).put(key, bytes),
+      sweeper: workspaceId => this.sweeper(workspaceId),
+      put: (workspaceId, key, bytes) => mailObjects(this.env, workspaceId).put(key, bytes),
       enqueue: async id => { await this.env.DELIVER?.send(id); },
       checkpoint: step => this.handoffCheckpoint(step),
       callMs: this.handoffCallMs,
@@ -757,7 +758,8 @@ export class Mailbox extends DurableObject<Env> {
   }
 
   private scoped(scope: Scope): boolean {
-    return this.ctx.id.equals(this.env.MAILBOX.idFromName(mailboxName(scope.workspaceId, scope.mailboxId)));
+    const namespace = mailNamespace(this.env, scope.workspaceId, this.env.MAILBOX);
+    return this.ctx.id.equals(namespace.idFromName(mailboxName(scope.workspaceId, scope.mailboxId)));
   }
 
   private verifyScope(scope: Scope): void {
@@ -770,7 +772,14 @@ export class Mailbox extends DurableObject<Env> {
     options: MailboxApiOptions): Promise<MailboxApiResult> {
     const scope = { workspaceId, mailboxId };
     if (!this.scoped(scope)) return { error: { code: 'not_found' } };
-    if (!enabled(this.env) || this.env.MAIL_LOCAL_API !== 'on') return { error: { code: 'not_implemented' } };
+    if (!enabled(this.env)) return { error: { code: 'not_implemented' } };
+    if (this.env.MAIL_LOCAL_API !== 'on') {
+      const staff = staffInboxScope(this.env);
+      if (staff?.workspaceId !== workspaceId || staff.mailboxId !== mailboxId || !staffInboxOperation(operation)) {
+        return { error: { code: 'not_implemented' } };
+      }
+      if (operation === 'updateThreads' && !staffInboxThreadChange(input)) return { error: { code: 'forbidden' } };
+    }
     const now = this.mailApiNow();
     const outbound = this.env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     if (!outbound && (operation === 'createUpload' || operation === 'deleteUpload')) return { error: { code: 'not_implemented' } };
@@ -996,14 +1005,20 @@ export class Mailbox extends DurableObject<Env> {
 
   async mailContent(workspaceId: string, mailboxId: string, messageId: string, part?: number): Promise<MailContentResult> {
     const scope = { workspaceId, mailboxId };
-    if (!enabled(this.env) || this.env.MAIL_LOCAL_API !== 'on' || !this.scoped(scope)) return { error: { code: 'not_found' } };
+    if (!enabled(this.env) || !this.scoped(scope)) return { error: { code: 'not_found' } };
+    const local = this.env.MAIL_LOCAL_API === 'on';
+    const staff = staffInboxScope(this.env);
+    if (!local && (staff?.workspaceId !== workspaceId || staff.mailboxId !== mailboxId || part === undefined)) {
+      return { error: { code: 'not_found' } };
+    }
     try {
       return await this.work.run(async () => {
         const index = this.index(workspaceId);
         const life = index.lifecycle<Lifecycle>();
         // A content request never initializes or restores a mailbox.
         if (life?.state !== 'ready') return { error: { code: 'not_found' } };
-        return new MailboxApi(index, this.ctx.storage.sql, workspaceId, mailboxId, life.incarnation, this.mailApiNow()).content(messageId, part);
+        return new MailboxApi(index, this.ctx.storage.sql, workspaceId, mailboxId, life.incarnation, this.mailApiNow())
+          .content(messageId, part);
       });
     } catch (error) {
       if (error instanceof ApiFault) return { error: error.problem };
@@ -1012,14 +1027,18 @@ export class Mailbox extends DurableObject<Env> {
     }
   }
 
+  private sweeper(workspaceId: string) {
+    return mailNamespace(this.env, workspaceId, this.env.SWEEPER).getByName(workspaceId);
+  }
+
   private index(workspaceId: string): MailboxIndex {
-    const refs = this.env.SWEEPER.getByName(workspaceId);
+    const refs = this.sweeper(workspaceId);
     return new MailboxIndex(this.ctx.storage, {
-      ...kofra(this.env, workspaceId),
+      ...mailObjects(this.env, workspaceId),
       register: (kind, digest, holder) => refs.register(kind, digest, holder),
       holdProvisional: (target, holder) => refs.holdProvisional(target, holder),
       hold: (key, holder) => refs.hold(key, holder), release: (key, holder) => refs.release(key, holder),
-    }, this.ctx.id.toString(), this.env.MAIL_LOCAL_API === 'on');
+    }, this.ctx.id.toString(), this.env.MAIL_LOCAL_API === 'on' || staffInboxScope(this.env)?.workspaceId === workspaceId);
   }
 
   private recovery(index: MailboxIndex): MailboxRecovery {
@@ -1453,7 +1472,9 @@ export class Mailbox extends DurableObject<Env> {
     try {
       if (life.state === 'restoring') next = await this.restoreSlice(index, life);
       else if (life.state === 'ready') {
-        if (this.env.MAIL_LOCAL_API === 'on') await this.work.run(async () => index.pruneApiKeys(this.mailApiNow()));
+        if (this.env.MAIL_LOCAL_API === 'on' || staffInboxScope(this.env)?.workspaceId === life.scope.workspaceId) {
+          await this.work.run(async () => index.pruneApiKeys(this.mailApiNow()));
+        }
         next = await this.backupSlice(index, life, now);
       }
       else next = now + HELD_RECHECK_MS;
@@ -1567,7 +1588,7 @@ export class Mailbox extends DurableObject<Env> {
     const recovery = this.recovery(index);
     const outbox = new Outbox(this.env.DIRECTORY);
     const { workspaceId, mailboxId } = start.scope;
-    const refs = this.env.SWEEPER.getByName(workspaceId);
+    const refs = this.sweeper(workspaceId);
     const deadline = Date.now() + this.restoreSliceMs;
     let life: Lifecycle = start;
     // Each step performs I/O, so the clock advances between steps. At least one step runs.
@@ -1611,7 +1632,7 @@ export class Mailbox extends DurableObject<Env> {
   private async confirmPublishedHolders(index: MailboxIndex, workspaceId: string, lastSeq: number, deadline: number): Promise<void> {
     const rows = index.pendingConfirmations(lastSeq);
     if (!rows.length) return;
-    const refs = this.env.SWEEPER.getByName(workspaceId);
+    const refs = this.sweeper(workspaceId);
     const answers = await this.beforeDeadline(deadline, () => refs.confirm(rows.map(({ key, holder }) => ({ key, holder })))).catch(() => null);
     if (!answers) return;
     await this.work.run(async () => {
@@ -1625,7 +1646,7 @@ export class Mailbox extends DurableObject<Env> {
     const rows = sql.exec<Pending>(`SELECT seq, object_key AS key, holder, retry_at FROM mailbox_pending_releases
       WHERE retry_at <= ? AND seq <= ? ORDER BY retry_at, seq, object_key, holder LIMIT 64`, Date.now(), lastSeq).toArray();
     if (!rows.length) return;
-    const sweeper = this.env.SWEEPER.getByName(workspaceId);
+    const sweeper = this.sweeper(workspaceId);
     // An unhealthy sweeper cannot hold this tail past the next journal deadline.
     const timeLeft = Math.min(PUBLISH_BUDGET_MS, journalDeadline - Date.now());
     if (timeLeft <= 0) return;

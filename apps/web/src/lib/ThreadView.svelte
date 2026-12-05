@@ -17,8 +17,8 @@
   import SuppressedRecipients from './SuppressedRecipients.svelte';
   import { sendStatusLabel } from './send-status';
 
-  let { conversation, view, labels, api, contentOrigin, drive, m3, onBack, onUpdate, onDownload, onSaveToDrive, onCompose }: {
-    api: MailService; contentOrigin?: string; drive: boolean; m3: boolean;
+  let { conversation, view, labels, api, contentOrigin, drive, m3, staffInbox = false, onBack, onUpdate, onDownload, onSaveToDrive, onCompose }: {
+    api: MailService; contentOrigin?: string; drive: boolean; m3: boolean; staffInbox?: boolean;
     conversation: Conversation; view: View; labels: Label[]; onBack: () => void;
     onUpdate: (update: ThreadChange) => void; onDownload: (messageId: string, file: MessageAttachment) => void;
     onSaveToDrive: (messageId: string, file: MessageAttachment) => void;
@@ -36,7 +36,7 @@
     <button class="icon" aria-label="Back to list" onclick={onBack}><ArrowLeft size={20} /></button>
     {#if restore}<button class="icon" aria-label="Move to Inbox" onclick={() => onUpdate({ folder: 'inbox' })}><Inbox size={20} /></button>
     {:else}<button class="icon" aria-label="Archive" onclick={() => onUpdate({ folder: 'archive' })}><Archive size={20} /></button>{/if}
-    {#if view !== 'trash' && view !== 'spam'}
+    {#if !staffInbox && view !== 'trash' && view !== 'spam'}
       <button class="icon" aria-label="Delete" onclick={() => onUpdate({ folder: 'trash' })}><Trash2 size={20} /></button>
       <button class="icon" aria-label="Report spam" onclick={() => onUpdate({ folder: 'spam' })}><OctagonAlert size={20} /></button>
     {/if}
@@ -78,13 +78,17 @@
             <ul class="files" aria-label="Attachments">
               {#each message.attachments as file (file.part)}
                 <li><Paperclip size={20} /><span><strong>{file.name}</strong><small>{file.size.toLocaleString()} bytes</small></span>
-                  <button class="icon" aria-label={`Download ${file.name}`} onclick={() => onDownload(message.id, file)}><Download size={18} /></button>
-                  <button class="icon" aria-label={`Save ${file.name} to Drive`} disabled={!drive} onclick={() => onSaveToDrive(message.id, file)}><HardDrive size={18} /></button>
+                  {#if staffInbox}
+                    <a class="icon" aria-label={`Download ${file.name}`} href={`/api/staff/messages/${encodeURIComponent(message.id)}/attachments/${file.part}`} download><Download size={18} /></a>
+                  {:else}
+                    <button class="icon" aria-label={`Download ${file.name}`} onclick={() => onDownload(message.id, file)}><Download size={18} /></button>
+                    <button class="icon" aria-label={`Save ${file.name} to Drive`} disabled={!drive} onclick={() => onSaveToDrive(message.id, file)}><HardDrive size={18} /></button>
+                  {/if}
                 </li>
               {/each}
             </ul>
           {/if}
-          {#if !unsafeFolder}
+          {#if !staffInbox && !unsafeFolder}
             <div class="reply-actions"><button class="pill" onclick={() => onCompose('reply', message)}><Reply size={17} /> Reply</button><button class="pill" onclick={() => onCompose('forward', message)}><Forward size={17} /> Forward</button></div>
           {/if}
         </div>

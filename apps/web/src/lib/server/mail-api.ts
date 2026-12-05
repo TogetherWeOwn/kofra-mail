@@ -1,9 +1,12 @@
-import { API_PREFIX, LIMITS, ROUTES, MailApiError, problem } from '@kofra/mail-contract';
+import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, problem } from '@kofra/mail-contract';
 import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, Session } from '@kofra/mail-contract';
 import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
 import { Directory, type DirectoryDatabase } from './mail-directory.ts';
+import { resolveStaffInbox } from './staff-inbox-access.ts';
 import { LINK_UPLOAD_OPS, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
+import { mailNamespace, staffInboxOperation, type StaffInboxEnvironment } from '../../../../../workers/mail-backend/src/staff-inbox.ts';
+import { mailboxName } from '../../../../../workers/mail-backend/src/mailbox-name.ts';
 import type { LinkDatabase } from '@kofra/link-storage';
 import type { MailObservationEnv } from '../../../../../packages/mail-core/src/observability.ts';
 
@@ -40,9 +43,24 @@ interface RateLimitBinding {
 }
 type RateLimitBindings = Partial<Record<(typeof rateBindings)[RateBucket], RateLimitBinding>>;
 
-export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnvironment, LinkUploadEnv, MailObservationEnv {
+interface MailboxNamespace {
+  getByName(name: string): {
+    mailApi(ws: string, mb: string, operation: Operation, params: Record<string, string>, input: unknown,
+      options: { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; pendingPrimary?: string; cursorScope?: string; userId?: string;
+        httpWrite?: { stream: ReadableStream<Uint8Array> | null; mediaType: string; contentLength: string | null;
+          query: [string, string][] } }): Promise<OperationResult>;
+    mailContent?(ws: string, mb: string, messageId: string, part: number): Promise<{
+      body?: { stream: ReadableStream<Uint8Array>; name: string; sizeBytes: number } | { auth: string };
+      error?: { code: MailErrorCode };
+    }>;
+  };
+}
+
+export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnvironment, LinkUploadEnv, MailObservationEnv, StaffInboxEnvironment {
   MAIL_RATE_LINK_PARTS?: RateLimitBinding;
   MAIL_LOCAL_API?: string;
+  MAIL_ACCESS_ISSUER?: string;
+  MAIL_ACCESS_AUDIENCE?: string;
   MAIL_DRAFT_UPLOADS_ENABLED?: string;
   MAIL_SEND_ENABLED?: string;
   MAIL_DEV_SESSION?: {
@@ -50,12 +68,7 @@ export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnviro
     members?(workspaceId: string): Promise<Omit<Member, 'hasMailbox'>[]>;
   };
   DIRECTORY?: DirectoryDatabase;
-  MAILBOX?: { getByName(name: string): {
-    mailApi(ws: string, mb: string, operation: Operation, params: Record<string, string>, input: unknown,
-      options: { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; pendingPrimary?: string; cursorScope?: string; userId?: string;
-        httpWrite?: { stream: ReadableStream<Uint8Array> | null; mediaType: string; contentLength: string | null;
-          query: [string, string][] } }): Promise<OperationResult>;
-  } };
+  MAILBOX?: MailboxNamespace & { jurisdiction?(region: 'eu'): MailboxNamespace };
   MAIL_CONTENT_ENABLED?: string;
   MAIL_CONTENT_ORIGIN?: string;
   MAIL_CONTENT?: { mintForWeb(purpose: 'body' | 'att', claims: ContentClaims): Promise<ContentUrl> };
@@ -181,31 +194,35 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
   };
   try {
     const url = new URL(request.url);
-    if (env.MAIL_LOCAL_API !== 'on' || !loopback.has(url.hostname) || !env.MAIL_DEV_SESSION) fail('not_found');
+    const local = env.MAIL_LOCAL_API === 'on' && loopback.has(url.hostname) ? env.MAIL_DEV_SESSION : undefined;
+    if (!local && (env.MAIL_STAFF_INBOX_ENABLED !== 'on' || url.protocol !== 'https:')) fail('not_found');
     const origin = request.headers.get('origin');
     if (request.method === 'GET' && origin && origin !== url.origin) fail('forbidden');
     const matched = matchers.find(({ route, pattern }) => request.method === route.method && pattern.test(url.pathname));
     if (!matched) fail('not_found');
     const { route, op, pattern } = matched;
-    const principal = await env.MAIL_DEV_SESSION.resolve(request);
+    if (!local && !staffInboxOperation(op)) fail('not_found');
+    if (!local && !env.DIRECTORY) fail('unavailable');
+    const staff = !local && env.DIRECTORY ? await resolveStaffInbox(request, env, env.DIRECTORY) : undefined;
+    const principal = local ? await local.resolve(request) : staff?.principal;
     if (!principal) fail('unauthenticated');
     if (request.method !== 'GET' && (origin !== url.origin || !principal.csrfToken || request.headers.get('x-csrf-token') !== principal.csrfToken)) fail('csrf_failed');
     if (route.access === 'admin' && principal.role !== 'admin') fail('forbidden');
     if (route.reauth && Date.now() - principal.authTime > 600_000) fail('reauth_required', { maxAgeSeconds: 600 });
     if (!env.DIRECTORY || !env.MAILBOX) fail('unavailable');
-    const directory = new Directory(env.DIRECTORY, principal.workspaceId, env.MAIL_DEV_SESSION.members?.bind(env.MAIL_DEV_SESSION));
-    const mailbox = await directory.byUser(principal.userId);
+    const directory = new Directory(env.DIRECTORY, principal.workspaceId, local?.members?.bind(local));
+    const mailbox = staff?.mailbox ?? await directory.byUser(principal.userId);
     if (route.access !== 'admin' && op !== 'getSession' && !mailbox) fail('forbidden');
-    const sendEnabled = env.MAIL_SEND_ENABLED === 'on';
-    const draftUploadsEnabled = env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
+    const sendEnabled = !staff && env.MAIL_SEND_ENABLED === 'on';
+    const draftUploadsEnabled = !staff && env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && !draftUploadsEnabled)) fail('not_implemented');
     const linkOp = LINK_UPLOAD_OPS.has(op);
     if (drive.has(op)) fail('feature_unavailable');
     const linkDb = (env.DIRECTORY.withSession?.('first-primary') ?? env.DIRECTORY) as unknown as LinkDatabase;
-    const fileLinksAvailable = (linkOp || op === 'getSession') && !!mailbox && typeof env.MAIL_RATE_LINK_PARTS?.limit === 'function' &&
+    const fileLinksAvailable = !staff && (linkOp || op === 'getSession') && !!mailbox && typeof env.MAIL_RATE_LINK_PARTS?.limit === 'function' &&
       await linkUploadsAvailable(linkDb, env, principal.workspaceId);
     if (linkOp && !fileLinksAvailable) fail('feature_unavailable');
-    const contentOrigin = env.MAIL_CONTENT_ENABLED === 'on' ? separateContentOrigin(env.MAIL_CONTENT_ORIGIN, url, true) : undefined;
+    const contentOrigin = !staff && env.MAIL_CONTENT_ENABLED === 'on' ? separateContentOrigin(env.MAIL_CONTENT_ORIGIN, url, true) : undefined;
     const content = contentOrigin ? env.MAIL_CONTENT : undefined;
     const contentUrl = op === 'getBodyUrl' || op === 'getAttachmentUrl';
     if (contentUrl && !content) fail('feature_unavailable');
@@ -262,7 +279,8 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
         const identities = draftWrite || settings ? await directory.identities(mailbox.id) : [];
         const canSendAs = identities.filter((identity) => draftWrite || identity.sendAs === 'active').map((identity) => identity.email);
         const pendingPrimary = settings ? identities.find((identity) => identity.primary && identity.sendAs === 'pending')?.email : undefined;
-        result = await env.MAILBOX.getByName(JSON.stringify([principal.workspaceId, mailbox.id])).mailApi(
+        const namespace = mailNamespace(env, principal.workspaceId, env.MAILBOX);
+        result = await namespace.getByName(mailboxName(principal.workspaceId, mailbox.id)).mailApi(
           principal.workspaceId, mailbox.id, op,
           { ...Object.fromEntries(Object.entries(query).map(([key, value]) => [key, String(value)])), ...params }, input,
           { idempotencyKey, ifMatch, canSendAs, pendingPrimary, cursorScope: principal.userId, userId: principal.userId, ...(httpWrite && { httpWrite }) },
@@ -273,7 +291,8 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
           user: { id: principal.userId, name: principal.name }, mailbox: mailbox ? { id: mailbox.id, primaryAddress: mailbox.primary_address } : undefined,
           workspace: { id: principal.workspaceId, role: principal.role }, csrfToken: principal.csrfToken,
           authTime: new Date(principal.authTime).toISOString(), limits: { ...LIMITS, linkFileBytes: workspaceLinkLimits(env, principal.workspaceId).file },
-          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, draftUploads: draftUploadsEnabled, fileLinks: fileLinksAvailable },
+          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, draftUploads: draftUploadsEnabled, fileLinks: fileLinksAvailable,
+            ...(staff && { staffInbox: true }) },
           state: (result.body as { state: string }).state,
         };
         result = { body: session };
@@ -301,5 +320,38 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     if (value.retryAfterSeconds !== undefined || value.status === 429 || value.status === 503) headers.set('retry-after', String(value.retryAfterSeconds ?? 1));
     headers.set('content-type', 'application/problem+json');
     return new Response(JSON.stringify({ ...value, ...((value.status === 429 || value.status === 503) && value.retryAfterSeconds === undefined ? { retryAfterSeconds: 1 } : {}), requestId: headers.get('x-request-id') }), { status: value.status, headers });
+  }
+}
+
+export async function handleStaffAttachment(request: Request, env: MailApiEnvironment, messageId: string, part: string): Promise<Response> {
+  const headers = new Headers({
+    'cache-control': 'no-store',
+    'content-security-policy': "sandbox; default-src 'none'",
+    'cross-origin-resource-policy': 'same-origin',
+    'x-content-type-options': 'nosniff',
+  });
+  try {
+    const url = new URL(request.url);
+    if (env.MAIL_STAFF_INBOX_ENABLED !== 'on' || url.protocol !== 'https:' ||
+        !keyPattern.test(messageId) || !/^[1-9]\d{0,8}$/.test(part)) fail('not_found');
+    const origin = request.headers.get('origin');
+    if (origin && origin !== url.origin) fail('forbidden');
+    if (!env.DIRECTORY || !env.MAILBOX) fail('unavailable');
+    const staff = await resolveStaffInbox(request, env, env.DIRECTORY);
+    if (!staff) fail('unauthenticated');
+    const { workspaceId } = staff.principal;
+    await checkRate(rateBinding(env, 'reads'), 'reads', staff.mailbox.id);
+    const mailbox = mailNamespace(env, workspaceId, env.MAILBOX).getByName(mailboxName(workspaceId, staff.mailbox.id));
+    if (!mailbox.mailContent) fail('unavailable');
+    const { body, error } = await mailbox.mailContent(workspaceId, staff.mailbox.id, messageId, Number(part));
+    if (error) fail(error.code);
+    if (!body || !('stream' in body)) fail('not_found');
+    headers.set('content-type', 'application/octet-stream');
+    headers.set('content-disposition', attachmentDisposition(body.name));
+    headers.set('content-length', String(body.sizeBytes));
+    return new Response(body.stream, { headers });
+  } catch (error) {
+    const status = error instanceof MailApiError ? error.problem.status : 503;
+    return new Response(null, { headers, status });
   }
 }

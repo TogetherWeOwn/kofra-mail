@@ -1,0 +1,104 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { exportJWK, generateKeyPair, SignJWT } from 'jose';
+import { handleMailApi, handleStaffAttachment, type MailApiEnvironment } from './server/mail-api.ts';
+
+test('only an assigned Access identity can read the shared inbox or download its attachments', async t => {
+  const issuer = 'https://test-team.cloudflareaccess.com';
+  const audience = 'a'.repeat(64);
+  const subject = 'staff-subject';
+  const now = Math.floor(Date.now() / 1000);
+  const { publicKey, privateKey } = await generateKeyPair('RS256');
+  const key = { ...await exportJWK(publicKey), kid: 'fixture-key', alg: 'RS256' };
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    assert.equal(url, issuer + '/cdn-cgi/access/certs');
+    return Response.json({ keys: [key] });
+  });
+  const token = (overrides = {}) => new SignJWT({
+    iss: issuer, aud: [audience], sub: subject, email: 'staff@example.test', type: 'app',
+    iat: now, nbf: now, exp: now + 60, ...overrides,
+  }).setProtectedHeader({ alg: 'RS256', kid: key.kid }).sign(privateKey);
+
+  let assigned = true;
+  let calls = 0;
+  const namespace = {
+    getByName(name: string) {
+      assert.equal(name, '["fixture","staff-inbox"]');
+      calls++;
+      return {
+        async mailApi() { return { body: { state: 'fixture-state' } }; },
+        async mailContent() {
+          return { body: { stream: new Blob(['fixture']).stream(), name: 'example.txt', sizeBytes: 7 } };
+        },
+      };
+    },
+  };
+  const env: MailApiEnvironment = {
+    MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'staff-inbox',
+    MAIL_ACCESS_ISSUER: issuer, MAIL_ACCESS_AUDIENCE: audience,
+    MAIL_RATE_READS: { limit: async () => ({ success: true }) },
+    DIRECTORY: {
+      prepare() { assert.fail('must read assignment from primary'); },
+      withSession(consistency) {
+        assert.equal(consistency, 'first-primary');
+        return {
+          prepare(sql) {
+            assert.match(sql, /staff_mailbox_access/);
+            return {
+              bind(ws, mb, sub, email) {
+                assert.equal(ws, 'fixture');
+                assert.equal(mb, 'staff-inbox');
+                return {
+                  ...this,
+                  async first<T>() {
+                    if (assigned && sub === subject && email === 'staff@example.test') {
+                      return { display_name: 'Staff member', id: 'staff-inbox', primary_address: 'staff-inbox@example.test' } as T;
+                    }
+                    return null;
+                  },
+                };
+              },
+              async first() { assert.fail('assignment parameters missing'); },
+              async all<T>() { return { results: [] as T[] }; },
+            };
+          },
+          async batch() { assert.fail('read must not write assignments'); },
+        };
+      },
+      async batch() { assert.fail('read must not write assignments'); },
+    },
+    MAILBOX: {
+      getByName() { assert.fail('must use EU jurisdiction'); },
+      jurisdiction(region) { assert.equal(region, 'eu'); return namespace; },
+    },
+  };
+
+  const request = (jwt?: string, path = '/api/v1/session') => new Request('https://mail.example.test' + path,
+    jwt ? { headers: { 'cf-access-jwt-assertion': jwt } } : {});
+  const valid = await token();
+  for (const denied of [undefined, await token({ aud: ['b'.repeat(64)] }), await token({ exp: now - 1 }),
+    await token({ sub: 'unassigned' }), await token({ email: 'someone-else@example.test' }), await token({ type: 'org' })]) {
+    assert.equal((await handleMailApi(request(denied), env)).status, 401);
+    assert.equal((await handleStaffAttachment(request(denied), env, 'message', '1')).status, 401);
+  }
+  assert.equal(calls, 0);
+
+  const session = await handleMailApi(request(valid), env);
+  assert.equal(session.status, 200);
+  assert.deepEqual((await session.json()).features, {
+    drive: false, htmlContent: false, m3: false, draftUploads: false, fileLinks: false, staffInbox: true,
+  });
+  assert.equal((await handleMailApi(request(valid, '/drafts'), env)).status, 404);
+  const attachment = await handleStaffAttachment(request(valid), env, 'message', '1');
+  assert.equal(attachment.status, 200);
+  assert.equal(attachment.headers.get('cache-control'), 'no-store');
+  assert.equal(attachment.headers.get('content-type'), 'application/octet-stream');
+  assert.match(attachment.headers.get('content-disposition') ?? '', /^attachment;/);
+  assert.equal(await attachment.text(), 'fixture');
+  assert.equal(calls, 2);
+
+  assigned = false;
+  assert.equal((await handleMailApi(request(valid), env)).status, 401);
+  assert.equal((await handleStaffAttachment(request(valid), env, 'message', '1')).status, 401);
+  assert.equal(calls, 2);
+});

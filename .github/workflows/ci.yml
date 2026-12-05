@@ -249,6 +249,11 @@ jobs:
           MAIL_RECOVERY_ENABLED: ${{ vars.MAIL_RECOVERY_ENABLED }}
           MAIL_SWEEP_ENABLED: ${{ vars.MAIL_SWEEP_ENABLED }}
           MAIL_OBSERVABILITY_ENABLED: ${{ vars.MAIL_OBSERVABILITY_ENABLED }}
+          MAIL_STAFF_INBOX_ENABLED: ${{ vars.MAIL_STAFF_INBOX_ENABLED }}
+          MAIL_STAFF_WORKSPACE_ID: ${{ secrets.MAIL_STAFF_WORKSPACE_ID }}
+          MAIL_STAFF_MAILBOX_ID: ${{ secrets.MAIL_STAFF_MAILBOX_ID }}
+          MAIL_ACCESS_ISSUER: ${{ secrets.MAIL_ACCESS_ISSUER }}
+          MAIL_ACCESS_AUDIENCE: ${{ secrets.MAIL_ACCESS_AUDIENCE }}
           MAIL_SEND_DAILY_QUOTA: ${{ vars.MAIL_SEND_DAILY_QUOTA }}
           MAIL_SEND_MONTHLY_CEILING: ${{ vars.MAIL_SEND_MONTHLY_CEILING }}
           MAIL_SEND_DAILY_RESET_UTC: ${{ vars.MAIL_SEND_DAILY_RESET_UTC }}
@@ -288,6 +293,7 @@ jobs:
           DEPLOY_PHASE: ${{ needs.deploy-gate.outputs.phase }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MAIL_STAFF_DIRECTORY: ${{ secrets.MAIL_STAFF_DIRECTORY }}
         run: node tools/production-deploy/cli.mjs apply
       - name: Record the unrouted bootstrap outcome
         if: steps.apply.outcome == 'success' && needs.deploy-gate.outputs.phase == 'bootstrap'
