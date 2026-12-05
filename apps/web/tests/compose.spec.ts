@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { LIMITS } from '@kofra/mail-contract';
+import { LIMITS } from '@riaklo/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 

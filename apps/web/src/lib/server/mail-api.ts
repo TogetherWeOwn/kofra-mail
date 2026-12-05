@@ -1,5 +1,5 @@
-import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, problem } from '@kofra/mail-contract';
-import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, Session } from '@kofra/mail-contract';
+import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, problem } from '@riaklo/mail-contract';
+import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, Session } from '@riaklo/mail-contract';
 import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
 import { Directory, type DirectoryDatabase } from './mail-directory.ts';
@@ -7,7 +7,7 @@ import { resolveStaffInbox } from './staff-inbox-access.ts';
 import { LINK_UPLOAD_OPS, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
 import { mailNamespace, staffInboxOperation, type StaffInboxEnvironment } from '../../../../../workers/mail-backend/src/staff-inbox.ts';
 import { mailboxName } from '../../../../../workers/mail-backend/src/mailbox-name.ts';
-import type { LinkDatabase } from '@kofra/link-storage';
+import type { LinkDatabase } from '@riaklo/mail-link-storage';
 import type { MailObservationEnv } from '../../../../../packages/mail-core/src/observability.ts';
 
 export interface LocalPrincipal {

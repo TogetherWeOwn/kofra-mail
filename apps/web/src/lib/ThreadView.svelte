@@ -1,5 +1,5 @@
 <script lang="ts">
-  import type { Conversation, Label, MailService, MessageAttachment, ThreadChange, View } from '@kofra/mail-contract';
+  import type { Conversation, Label, MailService, MessageAttachment, ThreadChange, View } from '@riaklo/mail-contract';
   import Archive from '@lucide/svelte/icons/archive';
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import Download from '@lucide/svelte/icons/download';

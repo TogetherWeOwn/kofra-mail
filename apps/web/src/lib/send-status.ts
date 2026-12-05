@@ -1,4 +1,4 @@
-import type { SendState } from '@kofra/mail-contract';
+import type { SendState } from '@riaklo/mail-contract';
 
 export const sendStatusLabel: Record<SendState, string | undefined> = {
   pending: 'Sending',

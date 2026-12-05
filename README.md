@@ -1,4 +1,4 @@
-# kofra-mail
+# Riaklo Mail
 
 Riaklo Mail is a SvelteKit webmail app built for Cloudflare Workers. The local demo seeds example messages through the inbound path and serves them from a mailbox Durable Object over HTTP. It does not connect to a live mailbox. Local data is discarded when the demo process exits.
 
@@ -9,7 +9,7 @@ Use Node.js 24 and npm. From the repository root:
 ```sh
 npm ci --ignore-scripts
 npm ci --prefix workers/mail-backend --ignore-scripts
-npm exec -w @kofra/mail-web -- svelte-kit sync
+npm exec -w @riaklo/mail-web -- svelte-kit sync
 (cd apps/web && node tests/fixtures/mail-app.mjs)
 ```
 

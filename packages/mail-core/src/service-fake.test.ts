@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { attachmentBudget } from '@kofra/mail-contract';
-import { defineConformance } from '@kofra/mail-contract/conformance';
+import { attachmentBudget } from '@riaklo/mail-contract';
+import { defineConformance } from '@riaklo/mail-contract/conformance';
 import { createFakeMailHarness } from './service-fake.ts';
 
 defineConformance('in-memory fake', async () => createFakeMailHarness({ contentOrigin: 'https://content.usercontent.example' }));
