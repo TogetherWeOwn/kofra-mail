@@ -1,7 +1,7 @@
 <script lang="ts">
   import ArrowLeft from '@lucide/svelte/icons/arrow-left';
   import CircleCheck from '@lucide/svelte/icons/circle-check';
-  import type { Identity, Limits, Settings } from '@kofra/mail-contract';
+  import type { Identity, Limits, Settings } from '@riaklo/mail-contract';
 
   let { value, identities, limits, onBack, onSave }: {
     value: Settings; identities: Identity[]; limits: Limits; onBack: () => void;

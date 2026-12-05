@@ -1,5 +1,5 @@
 {
-  "name": "@kofra/link-storage",
+  "name": "@riaklo/mail-link-storage",
   "version": "0.0.0",
   "private": true,
   "type": "module",

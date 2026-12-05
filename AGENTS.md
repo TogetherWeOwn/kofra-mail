@@ -1,9 +1,11 @@
-# Working on kofra-mail
+# Working on Riaklo Mail (`riaklo-mail`)
 
 Read [README.md](README.md) for local setup and the [M3 outbound plan](docs/m3-outbound-plan.md)
 before changing outbound mail. Use synthetic mail and test identities. Keep credentials, production
 configuration values, private paths, internal identifiers, and personal names and addresses out of
 public files, commits, pull requests, comments, and logs.
+
+Riaklo Mail belongs to the Riaklo suite (repo renamed from `kofra-mail` on 2026-12-05; npm scope `@riaklo/mail-*`). Production resource names keep their deployed names, because renaming a Worker script that owns Durable Object data loses that data: the Worker `kofra-mail-web`, the Durable Object classes and migrations, D1 `mail-directory`, R2 `mail-state`, queues, the Analytics dataset `kofra_mail_send_errors`, the `kofra-mail*` token and credential domain strings, the `urn:kofra-mail:problem:` error type and the `kofra-mail-web` log `source`. "Kofra" stays where Mail talks to Kofra S3 or kofra-api. Change a deployed name only through its own cut-over row.
 
 ## Production facts
 
