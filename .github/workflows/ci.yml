@@ -150,7 +150,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [workflow-lint, web, mail-browser, mail-backend, mail-backend-memory, mail-content]
+    needs: [workflow-lint, web, mail-browser, mail-backend, mail-backend-memory, mail-content, rust-mime]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -331,3 +331,29 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BACKEND_HANDOFF: ${{ needs.deploy-gate.outputs.handoff || needs.deploy.outputs.handoff }}
         run: node tools/production-deploy/handoff.mjs
+
+  # The Rust parse crate (docs/rust-port-plan.md): lint, test, wasm build, size budget, and the
+  # differential tests that run it against the TypeScript it replaces.
+  rust-mime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      WASM_BUDGET_BYTES: '262144'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - run: cargo fmt --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - run: cargo build --locked --release --target wasm32-unknown-unknown -p riaklo-mail-parse
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
+      - name: Run the wasm module against the TypeScript parsers
+        run: npm run test:rust
+        working-directory: workers/mail-backend
