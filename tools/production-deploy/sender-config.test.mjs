@@ -13,7 +13,7 @@ import { values } from './workflow-fixture.mjs';
 const run = promisify(execFile);
 const directory = fileURLToPath(new URL('../sender-allowlist/fixtures/run-cli.ts', import.meta.url));
 
-test('the workflow sender config path delivers real generator output to the CLI, not its template', async t => {
+async function checkSenderWorkflow(t, observability) {
   const fixture = await directoryFixture(t);
   const scratch = await mkdtemp(join(tmpdir(), 'velmora-sender-config-'));
   t.after(() => rm(scratch, { recursive: true }));
@@ -33,7 +33,7 @@ test('the workflow sender config path delivers real generator output to the CLI,
   assert.match(generate?.run, /^node tools\/production-config\/cli\.mjs send$/);
   const synthetic = {
     secrets: { CLOUDFLARE_D1_DATABASE_ID: credentials.CLOUDFLARE_D1_DATABASE_ID },
-    vars: { MAIL_BACKEND_ENABLED: 'off', MAIL_SEND_ENABLED: 'off', MAIL_SEND_DAILY_QUOTA: '1000',
+    vars: { MAIL_BACKEND_ENABLED: 'off', MAIL_SEND_ENABLED: 'off', MAIL_OBSERVABILITY_ENABLED: observability, MAIL_SEND_DAILY_QUOTA: '1000',
       MAIL_SEND_MONTHLY_CEILING: '17000', MAIL_SEND_DAILY_RESET_UTC: '03:00', MAIL_ALERTS_SERVICE: 'velmora-alerts' },
   };
   assert.ok(Object.keys(generate.env ?? {}).every(key => Object.hasOwn(synthetic.secrets, key) || Object.hasOwn(synthetic.vars, key)));
@@ -43,7 +43,8 @@ test('the workflow sender config path delivers real generator output to the CLI,
   assert.equal(result.stdout, 'send: production config PASS\n');
   const sender = yaml.jobs['sender-allowlist'].steps.find(step => step.id === 'sender');
   const supplied = sender?.env?.MAIL_SEND_CONFIG;
-  const args = [directory, fixture.origin, 'deploy', scratch, 'generated'];
+  const mode = observability === 'on' ? 'generated-observability' : 'generated';
+  const args = [directory, fixture.origin, 'deploy', scratch, mode];
   // No override means the real CLI falls back to the non-deployable template.
   await assert.rejects(run(process.execPath, args, { env: credentials }), { code: 2, stdout: '', stderr: '' });
   assert.equal(fixture.control.preflights, 0);
@@ -51,4 +52,7 @@ test('the workflow sender config path delivers real generator output to the CLI,
   assert.equal(execution.stderr, '');
   assert.equal(JSON.parse(execution.stdout).listed, 0);
   assert.deepEqual(fixture.events, ['verify']);
-});
+}
+
+test('the sender workflow deploys its generated config with observability off', t => checkSenderWorkflow(t, 'off'));
+test('the sender workflow deploys its generated config with the collector binding', t => checkSenderWorkflow(t, 'on'));
