@@ -4,7 +4,7 @@ import type { RequestHandler } from './$types';
 import { handleMailApi } from '#lib/server/mail-api.ts';
 
 const forwardHeaders = ['accept', 'content-type', 'content-length', 'x-csrf-token', 'idempotency-key', 'if-match'];
-const handle: RequestHandler = ({ request, url }) => {
+const handle: RequestHandler = ({ request, url, locals }) => {
   // Vite has no Durable Object bindings. Its local test relay is compiled out
   // of the Worker build and neither sends cookies nor forwards account selection.
   if (dev && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)) {
@@ -26,7 +26,7 @@ const handle: RequestHandler = ({ request, url }) => {
       return fetch(upstream, options);
     }
   }
-  return handleMailApi(request, bindings);
+  return handleMailApi(request, bindings, locals.requestId);
 };
 
 // The shipped Worker config has no local flag, session provider or demo bindings.

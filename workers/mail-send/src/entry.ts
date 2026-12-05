@@ -5,6 +5,7 @@ import { validSendId } from '../../mail-backend/src/mailbox-send-store.ts';
 import { sendAlertEnvironment } from '../../mail-backend/src/send-alert-events.ts';
 import { dispatchSend, storeSendResult, type ConsumerMailbox, type EmailBinding, type ResultNotice } from '../../mail-backend/src/send-consumer.ts';
 import { mailboxName } from '../../mail-backend/src/mailbox-name.ts';
+import { observeMailInvocation, type MailObservationEnv, type MailOutcome } from '../../../packages/mail-core/src/observability.ts';
 
 type Namespace<T> = { getByName(name: string): T };
 type QuotaEvent = 'send_quota_failed' | 'send_stale_release_failed';
@@ -12,7 +13,7 @@ type SendMailbox = ConsumerMailbox & {
   recordStoredResults(ws: string, mb: string, sendId: string, fence: SendFence): Promise<StoredAnswer>;
   recordSendEvent(ws: string, mb: string, code: QuotaEvent): Promise<void>;
 };
-export type Env = {
+export type Env = MailObservationEnv & {
   MAIL_SEND_ENABLED?: string;
   MAIL_ENVIRONMENT: string;
   SEND_QUEUE_NAME: string;
@@ -67,10 +68,18 @@ function quotaPort(env: Env, mailbox: (ws: string, mb: string) => SendMailbox): 
   };
 }
 
-export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 'messages'>, env: Env, now = Date.now): Promise<void> {
+export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 'messages'>, env: Env, now = Date.now): Promise<MailOutcome> {
   const mailbox = (ws: string, mb: string) => env.MAILBOX.getByName(mailboxName(ws, mb));
+  let retried = false;
+  let failed = false;
+  let handled = false;
+  const retry = (message: Message<unknown>) => {
+    retried = true;
+    message.retry();
+  };
   for (const message of batch.messages) {
     if (batch.queue === env.SEND_DLQ_NAME) {
+      handled = true;
       try {
         const environment = sendAlertEnvironment(env.MAIL_ENVIRONMENT);
         await mailAlert(env.ALERTS)({ code: 'send_dlq', environment, time: message.timestamp.getTime(),
@@ -78,19 +87,24 @@ export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 
         message.ack();
       } catch {
         logError(env, 'send_dlq_alert_failed');
-        message.retry();
+        retry(message);
       }
     } else if (batch.queue === env.SEND_QUEUE_NAME) {
       const value = message.body;
       if (isNotice(value)) {
+        handled = true;
         try { await mailbox(value.ws, value.mb).recordStoredResults(value.ws, value.mb, value.sendId, value.fence); }
-        catch { logError(env, 'send_notice_rpc_failed'); }
+        catch {
+          failed = true;
+          logError(env, 'send_notice_rpc_failed');
+        }
         // A notice is only a hint. The mailbox may back off its row while
         // restoring; a failed RPC still leaves the durable row for the cron.
         message.ack();
       } else if (env.MAIL_SEND_ENABLED !== 'on') {
         message.ack();
       } else {
+        handled = true;
         try {
           const outcome = await dispatchSend(value, {
             mailbox, quota: () => quotaPort(env, mailbox), now,
@@ -101,25 +115,30 @@ export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 
             countError: code => countError(env, code),
           });
           if (outcome.ack) message.ack();
-          else message.retry();
+          else retry(message);
         } catch {
           logError(env, 'send_dispatch_failed');
-          message.retry();
+          retry(message);
         }
       }
     } else {
       logError(env, 'send_queue_unexpected');
-      message.retry();
+      retry(message);
     }
   }
+  return retried ? 'retry' : failed ? 'failed' : handled ? 'ok' : 'disabled';
 }
 
 export default {
-  async queue(batch: MessageBatch<unknown>, env: Env) {
-    try { await consumeBatch(batch, env); }
-    catch {
-      countError(env, 'send_worker_failed');
-      throw new Error('Mail sender queue handler failed');
-    }
+  queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
+    const operation = batch.queue === env.SEND_DLQ_NAME ? 'send_dlq'
+      : batch.queue === env.SEND_QUEUE_NAME ? 'send' : 'unexpected_queue';
+    return observeMailInvocation(ctx, env, 'mail-send', operation, async () => {
+      try { return await consumeBatch(batch, env); }
+      catch {
+        countError(env, 'send_worker_failed');
+        throw new Error('Mail sender queue handler failed');
+      }
+    });
   },
 };

@@ -163,7 +163,7 @@ try {
           if (id === 'cloudflare:workers') return '\0mail-fixture-cloudflare-bindings';
         },
         load(id) {
-          if (id === '\0mail-fixture-cloudflare-bindings') return 'export const env = {};';
+          if (id === '\0mail-fixture-cloudflare-bindings') return 'export const env = {}; export function waitUntil() {}';
         },
       },
       sveltekit({ preprocess: vitePreprocess(), outDir: join(scratch, 'svelte-kit') }),

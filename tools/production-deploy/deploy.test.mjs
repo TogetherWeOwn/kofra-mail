@@ -44,12 +44,13 @@ function directory({ current = [], initialError, tables = [], after = names } = 
 function fixture({ stage = true, failRole, tag = 'send-quota-v1', previous = before, afterTag = 'send-quota-v1', badClasses, foreignRole, staleAt, phase, badMapping, activeTarget } = {}) {
   const events = [];
   const dir = directory({ current: activeTarget === target ? names : [names[0]] });
-  const active = new Map(['backend', 'content', 'web'].map(role => [role, previous]));
-  const owned = new Map(['backend', 'content', 'web'].map(role => [role, activeTarget && `${activeTarget} mail-ci-122.1`]));
+  const roles = stage ? ['observability', 'backend', 'content', 'web'] : ['observability', 'backend', 'web'];
+  const active = new Map(roles.map(role => [role, previous]));
+  const owned = new Map(roles.map(role => [role, activeTarget && `${activeTarget} mail-ci-122.1`]));
   let state;
   let liveTag = tag;
   return { events, active, state: () => state,
-    options: { phase: phase ?? (stage ? 'verified' : 's2'), roles: stage ? ['backend', 'content', 'web'] : ['backend', 'web'], migrations: names,
+    options: { phase: phase ?? (stage ? 'verified' : 's2'), roles, migrations: names,
       baseline: [{ tag: 'v1' }, { tag: 'send-quota-v1' }], tags: ['v1', 'send-quota-v1'], message, target },
     ports: {
       assertCurrent(phase) { if (phase === staleAt) throw new StaleTipError('fixture checkout is stale'); },
@@ -127,12 +128,13 @@ test('first apply needs an empty SQLite database, then proves the complete ledge
   db.close();
 });
 
-test('S3 uploads backend, content, web only after the directory is confirmed; S2 has no content or probes', async () => {
+test('the private collector deploys before its callers in every phase', async () => {
   for (const stage of [false, true]) {
     const f = fixture({ stage });
     await deployProduction(f.options, f.ports);
     assert.deepEqual(f.events.filter(event => !event.includes(' PASS') && !event.includes(' target')), [
-      ...(stage ? ['preflight'] : []), 'ledger', 'apply', 'ledger', 'upload:backend', ...(stage ? ['upload:content'] : []), 'upload:web', 'classes', ...(stage ? ['routes'] : []),
+      ...(stage ? ['preflight'] : []), 'ledger', 'apply', 'ledger', 'upload:observability', 'upload:backend',
+      ...(stage ? ['upload:content'] : []), 'upload:web', 'classes', ...(stage ? ['routes'] : []),
     ]);
   }
 });
@@ -278,6 +280,7 @@ test('a DIRECTORY name collision is refused by both generation and release prefl
   assert.throws(() => generateProductionConfigs({ backend: changed }, { CLOUDFLARE_D1_DATABASE_ID: before }), /ambiguous DIRECTORY/);
   const { deploymentInputs } = await import('./cli.mjs');
   const data = {
+    observability: { name: 'mail-observability', workers_dev: false, preview_urls: false },
     backend: { name: 'mail-backend', workers_dev: false, preview_urls: false, migrations: [],
       d1_databases: [decoy, { binding: 'DIRECTORY', database_id: before }] },
     web: { name: 'kofra-mail-web', workers_dev: false, preview_urls: false, vars: { MAIL_CONTENT_ENABLED: 'off' } },
@@ -318,7 +321,7 @@ test('active version changed after preflight refuses without uploading', async (
   let reads = 0;
   f.ports.snapshot = async role => {
     const info = await snapshot(role);
-    return role === 'backend' && ++reads === 2 ? { ...info, version: foreign } : info;
+    return role === 'observability' && ++reads === 2 ? { ...info, version: foreign } : info;
   };
   await assert.rejects(deployProduction(f.options, f.ports), /active version changed after preflight/);
   assert.ok(f.events.every(e => !e.startsWith('upload:')));
@@ -341,7 +344,7 @@ test('rollback after failure targets only this run’s changed Workers in revers
   const f = fixture({ failRole: 'web' });
   await assert.rejects(deployProduction(f.options, f.ports), /fixture upload failure/);
   await rollbackProduction(f.state(), f.ports);
-  assert.deepEqual(f.events.filter(event => event.startsWith('rollback:')), ['rollback:content', 'rollback:backend']);
+  assert.deepEqual(f.events.filter(event => event.startsWith('rollback:')), ['rollback:content', 'rollback:backend', 'rollback:observability']);
   assert.equal(f.active.get('web'), before);
   assert.ok(f.events.includes('backend: Worker version rollback PASS; triggers and migrations were not restored'));
 });
@@ -350,7 +353,7 @@ test('a DO tag advance or a foreign active version is not rolled back', async ()
   const f = fixture({ tag: 'v1', foreignRole: 'web' });
   await assert.rejects(deployProduction(f.options, f.ports), /fixture upload failure/);
   await rollbackProduction(f.state(), f.ports);
-  assert.deepEqual(f.events.filter(event => event.startsWith('rollback:')), ['rollback:content']);
+  assert.deepEqual(f.events.filter(event => event.startsWith('rollback:')), ['rollback:content', 'rollback:observability']);
   assert.equal(f.active.get('backend'), next);
   assert.equal(f.active.get('web'), foreign);
 });
@@ -376,7 +379,7 @@ test('current target skips uploads; new config fingerprint at the same SHA uploa
   assert.deepEqual(current.events.filter(event => event.startsWith('upload:')), []);
   const changed = fixture({ activeTarget: olderTarget });
   await deployProduction(changed.options, changed.ports);
-  assert.deepEqual(changed.events.filter(event => event.startsWith('upload:')), ['upload:backend', 'upload:content', 'upload:web']);
+  assert.deepEqual(changed.events.filter(event => event.startsWith('upload:')), uploads);
 });
 
 test('current target with an earlier live DO tag still uploads the backend', async () => {
@@ -408,7 +411,7 @@ function executeWorkflow(t, kind, f, { captured = sha, tip = () => sha, verifyCi
   return run;
 }
 const writes = f => f.events.filter(event => event.startsWith('upload:') || event.startsWith('allow-list:'));
-const uploads = ['upload:backend', 'upload:content', 'upload:web'];
+const uploads = ['upload:observability', 'upload:backend', 'upload:content', 'upload:web'];
 
 test('workflow conditions: all four pending replacements converge backend; only the surviving sender promotes', async t => {
   for (const first of ['release', 'sender']) for (const surviving of ['release', 'sender']) {

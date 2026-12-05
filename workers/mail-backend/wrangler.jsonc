@@ -44,5 +44,7 @@
       { "queue": "mail-deliver-dlq", "max_batch_size": 10, "retry_delay": 300, "max_retries": 10 }
     ]
   },
-  "triggers": { "crons": ["* * * * *"] }
+  "triggers": { "crons": ["* * * * *"] },
+  // Email invocation metadata contains envelope addresses.
+  "observability": { "enabled": false, "logs": { "enabled": false }, "traces": { "enabled": false } }
 }

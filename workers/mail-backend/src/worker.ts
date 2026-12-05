@@ -16,6 +16,7 @@ import { reconcileSendResults, type NoticeBatchProducer } from './reconcile-send
 import { sendAlertEnvironment } from './send-alert-events.ts';
 import { sweepLinkObjects, type LinkDisposition } from './link-sweep.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
+import { observeMailInvocation, type MailObservationEnv, type MailOutcome } from '../../../packages/mail-core/src/observability.ts';
 
 export type ObjectReferences = {
   register(kind: ObjectKind, digest: string, holder: string): Promise<string>;
@@ -39,7 +40,7 @@ export type MailboxDelivery = { deliver(id: string): Promise<'indexed' | 'deferr
   linkObjectDisposition?(ws: string, mb: string, upload: string): Promise<LinkDisposition> };
 type Namespace<T> = { getByName(name: string): T };
 
-export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & {
+export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & MailObservationEnv & {
   MAIL_BACKEND_ENABLED?: string;
   MAIL_LOCAL_API?: string;
   MAIL_DRAFT_UPLOADS_ENABLED?: string;
@@ -91,13 +92,13 @@ function queueNames(env: Partial<Env>): void {
   }
 }
 
-export async function handleEmail(message: InboundMail, env: Partial<Env>): Promise<void> {
+export async function handleEmail(message: InboundMail, env: Partial<Env>): Promise<'rejected' | 'ok'> {
   if (!enabled(env)) throw new Error('Mail backend is disabled');
   const { DIRECTORY, DELIVER, SWEEPER, MAILBOX, MAIL_STATE } = env;
   if (!DIRECTORY || !DELIVER || !SWEEPER || !MAILBOX || !MAIL_STATE) throw new Error('Mail ingress bindings missing');
   queueNames(env);
   const outbox = new Outbox(DIRECTORY);
-  await receive(message, {
+  return receive(message, {
     lookup: to => lookupRecipient(DIRECTORY, to),
     register: (workspaceId, digest, id) => SWEEPER.getByName(workspaceId).register('raw', digest, `delivery:${id}`),
     put: (workspaceId, key, bytes) => kofra(env, workspaceId).put(key, bytes),
@@ -108,7 +109,7 @@ export async function handleEmail(message: InboundMail, env: Partial<Env>): Prom
   });
 }
 
-export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
+export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promise<'retry' | 'ok'> {
   if (!enabled(env)) throw new Error('Mail backend is disabled');
   queueNames(env);
   if (batch.queue !== env.DELIVERY_QUEUE_NAME && batch.queue !== env.DEAD_LETTER_QUEUE_NAME) {
@@ -116,6 +117,7 @@ export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promi
   }
   const outbox = new Outbox(env.DIRECTORY);
   const mailAlerts = new MailAlerts(env.DIRECTORY);
+  let outcome: 'retry' | 'ok' = 'ok';
   for (const message of batch.messages) {
     try {
       if (batch.queue === env.DEAD_LETTER_QUEUE_NAME) {
@@ -130,9 +132,11 @@ export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promi
       }
       message.ack();
     } catch {
+      outcome = 'retry';
       message.retry();
     }
   }
+  return outcome;
 }
 
 // The pipeline's handoff ports in the backend Worker.
@@ -145,28 +149,49 @@ export function handoffPorts(env: Env): HandoffPorts {
   };
 }
 
-export async function handleScheduled(_event: ScheduledController, env: Env, now = Date.now): Promise<void> {
-  if (!enabled(env)) return;
+export async function handleScheduled(_event: ScheduledController, env: Env, now = Date.now): Promise<MailOutcome> {
+  if (!enabled(env)) return 'disabled';
   queueNames(env);
+  let failed = false;
+  const recordFailure = (code: string) => {
+    failed = true;
+    console.error({ code });
+  };
   // Delayed cron invocations reserve work from the time they actually run.
   const sendBatch = env.SEND?.sendBatch?.bind(env.SEND);
   const outbound = env.MAIL_SEND_ENABLED === 'on' && sendBatch
     ? (async () => {
       sendAlertEnvironment(env.MAIL_ENVIRONMENT);
       await reconcileSendResults(env.DIRECTORY, { sendBatch }, now());
-    })().catch(() => console.error({ code: 'send_result_reconcile_failed' }))
+    })().catch(() => recordFailure('send_result_reconcile_failed'))
     : undefined;
   // Internal handoffs (M3-8): unexpanded accepted handoffs, pending holder releases and old tombstones.
-  const handoffs = reconcileHandoffs(handoffPorts(env), now()).catch(() => console.error({ code: 'handoff_reconcile_failed' }));
+  const handoffs = reconcileHandoffs(handoffPorts(env), now()).catch(() => recordFailure('handoff_reconcile_failed'));
   const links = env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
     env, now(), (ws, mb, id) => env.MAILBOX.getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))
-    .catch(() => console.error({ code: 'link_sweep_failed' }));
+    .catch(() => recordFailure('link_sweep_failed'));
   const alert = mailAlert(env.ALERTS);
   const [result] = await Promise.all([reconcile({
     outbox: new Outbox(env.DIRECTORY), mailAlerts: new MailAlerts(env.DIRECTORY), now,
     send: async id => { await env.DELIVER.send(id); }, alert, sendAlert: alert,
   }), outbound, handoffs, links]);
-  if (result.enqueueErrors || result.alertErrors) console.error({ code: 'mail_reconcile_partial', ...result });
+  if (result.enqueueErrors || result.alertErrors) {
+    failed = true;
+    console.error({ code: 'mail_reconcile_partial', ...result });
+  }
+  return failed ? 'failed' : 'ok';
 }
 
-export default { email: handleEmail, queue: handleQueue, scheduled: (event: ScheduledController, env: Env) => handleScheduled(event, env) };
+export default {
+  email(message: InboundMail, env: Env, ctx: ExecutionContext) {
+    return observeMailInvocation(ctx, env, 'mail-backend', 'email', () => handleEmail(message, env));
+  },
+  queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
+    const operation = batch.queue === env.DELIVERY_QUEUE_NAME ? 'delivery'
+      : batch.queue === env.DEAD_LETTER_QUEUE_NAME ? 'delivery_dlq' : 'unexpected_queue';
+    return observeMailInvocation(ctx, env, 'mail-backend', operation, () => handleQueue(batch, env));
+  },
+  scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
+    return observeMailInvocation(ctx, env, 'mail-backend', 'scheduled', () => handleScheduled(event, env));
+  },
+};

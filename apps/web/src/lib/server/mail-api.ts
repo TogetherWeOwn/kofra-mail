@@ -5,6 +5,7 @@ import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from '.
 import { Directory, type DirectoryDatabase } from './mail-directory.ts';
 import { LINK_UPLOAD_OPS, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
 import type { LinkDatabase } from '@kofra/link-storage';
+import type { MailObservationEnv } from '../../../../../packages/mail-core/src/observability.ts';
 
 export interface LocalPrincipal {
   userId: string;
@@ -39,7 +40,7 @@ interface RateLimitBinding {
 }
 type RateLimitBindings = Partial<Record<(typeof rateBindings)[RateBucket], RateLimitBinding>>;
 
-export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnvironment, LinkUploadEnv {
+export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnvironment, LinkUploadEnv, MailObservationEnv {
   MAIL_RATE_LINK_PARTS?: RateLimitBinding;
   MAIL_LOCAL_API?: string;
   MAIL_DRAFT_UPLOADS_ENABLED?: string;
@@ -171,8 +172,8 @@ async function readJson(request: Request, op: Operation): Promise<Record<string,
   }
 }
 
-export async function handleMailApi(request: Request, env: MailApiEnvironment = {}): Promise<Response> {
-  const headers = new Headers({ 'cache-control': 'no-store', 'x-request-id': crypto.randomUUID(), 'x-content-type-options': 'nosniff' });
+export async function handleMailApi(request: Request, env: MailApiEnvironment = {}, requestId: string = crypto.randomUUID()): Promise<Response> {
+  const headers = new Headers({ 'cache-control': 'no-store', 'x-request-id': requestId, 'x-content-type-options': 'nosniff' });
   const respond = (body: unknown, status: number) => {
     if (status === 204) return new Response(null, { status, headers });
     headers.set('content-type', 'application/json; charset=utf-8');

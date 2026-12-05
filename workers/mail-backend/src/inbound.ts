@@ -14,7 +14,7 @@ export type InboundPorts = {
   now(): number;
 };
 
-export async function receive(message: InboundMail, ports: InboundPorts): Promise<void> {
+export async function receive(message: InboundMail, ports: InboundPorts): Promise<'rejected' | 'ok'> {
   let recipient: ResolvedRecipient | null;
   try {
     recipient = await ports.lookup(message.to);
@@ -24,7 +24,7 @@ export async function receive(message: InboundMail, ports: InboundPorts): Promis
   }
   if (recipient === null) {
     message.setReject('Unknown recipient');
-    return;
+    return 'rejected';
   }
   const bytes = await readExact(message.raw, message.rawSize, MAX_RAW_BYTES);
   const digest = await sha256(bytes);
@@ -38,6 +38,7 @@ export async function receive(message: InboundMail, ports: InboundPorts): Promis
   await ports.insert({ id, workspaceId, mailboxId, envelopeFrom: message.from, envelopeTo: message.to,
     rawKey, authResults: firstCloudflareResult(bytes), createdAt });
   await ports.send(id);
+  return 'ok';
 }
 
 function firstCloudflareResult(bytes: Uint8Array): string | null {

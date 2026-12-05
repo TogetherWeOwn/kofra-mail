@@ -10,12 +10,20 @@ assert.equal(strictFlag, '--strict');
 assert.equal(configFlag, '--config');
 assert.equal(process.env.CLOUDFLARE_D1_DATABASE_ID, undefined);
 const config = JSON.parse(await readFile(configPath, 'utf8'));
-assert.equal(config.main, mode === 'generated' ? 'src/entry.ts' : 'src/index.ts');
-if (mode === 'generated') {
+const observed = mode === 'generated-observability';
+const generated = mode === 'generated' || observed;
+assert.equal(config.main, generated ? 'src/entry.ts' : 'src/index.ts');
+if (generated) {
   assert.equal(config.vars.MAIL_SEND_ENABLED, 'off');
-  assert.deepEqual(config.services, [{ binding: 'ALERTS', service: 'velmora-alerts', entrypoint: 'MailAlerts' }]);
+  const services = [{ binding: 'ALERTS', service: 'velmora-alerts', entrypoint: 'MailAlerts' }];
+  if (observed) {
+    services.push({ binding: 'MAIL_OBSERVABILITY', service: 'mail-observability', entrypoint: 'MailObservability' });
+  }
+  assert.deepEqual(config.services, services);
+  assert.deepEqual(config.version_metadata, observed ? { binding: 'MAIL_VERSION' } : undefined);
+  assert.deepEqual(config.observability, { enabled: false, logs: { enabled: false }, traces: { enabled: false } });
 }
-assert.deepEqual(config.send_email, mode === 'empty' || mode === 'generated'
+assert.deepEqual(config.send_email, mode === 'empty' || generated
   ? undefined : [{ name: 'EMAIL', allowed_sender_addresses: [quotedAddress] }]);
 if (mode === 'failure') process.exit(1);
 await writeFile(process.env.WRANGLER_OUTPUT_FILE_PATH!, `${JSON.stringify({

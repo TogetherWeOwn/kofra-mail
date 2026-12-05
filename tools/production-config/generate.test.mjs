@@ -9,10 +9,7 @@ import { EXPECTED_BUCKETS } from '../limiter-verify/expected-buckets.ts';
 import * as generator from './generate.mjs';
 const { generateProductionConfigs } = generator;
 
-const paths = {
-  backend: 'workers/mail-backend/wrangler.jsonc', send: 'workers/mail-send/wrangler.jsonc',
-  web: 'apps/web/wrangler.jsonc', content: 'workers/mail-content/wrangler.jsonc',
-};
+const paths = generator.TEMPLATE_PATHS;
 const templates = () => Object.fromEntries(Object.entries(paths).map(([role, path]) => [
   role, readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8'),
 ]));
@@ -102,11 +99,11 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   const { configs, warnings } = generateProductionConfigs(templates(), inputs);
   assert.deepEqual(warnings, []);
   for (const config of Object.values(configs)) {
-    assert.equal(config.vars.MAIL_ENVIRONMENT, 'production');
+    if (config.vars) assert.equal(config.vars.MAIL_ENVIRONMENT, 'production');
     assert.equal(config.workers_dev, false);
     assert.equal(config.preview_urls, false);
     assert.equal(config.routes, undefined);
-    assert.ok(Object.entries(config.vars).every(([key, val]) => !key.endsWith('_ENABLED') || val === 'off'));
+    assert.ok(Object.entries(config.vars ?? {}).every(([key, val]) => !key.endsWith('_ENABLED') || val === 'off'));
   }
   for (const name of ['backend', 'send', 'web']) assert.equal(configs[name].d1_databases[0].database_id, directoryId);
   for (const name of ['backend', 'send']) assert.deepEqual(configs[name].services[0], {
@@ -127,18 +124,42 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
-test('preserves sender observability and keeps raw web paths out of Cloudflare telemetry', () => {
+test('native observations stay off and the private collector is opt-in', () => {
   const { configs } = generateProductionConfigs(templates(), inputs);
-  assert.deepEqual(configs.web.observability, { enabled: false, redact_query_string: true });
-  assert.deepEqual(configs.send.observability, {
-    enabled: true,
-    redact_query_string: true,
-    logs: { enabled: true, invocation_logs: true, head_sampling_rate: 1 },
-    traces: { enabled: true, head_sampling_rate: 1 },
-  });
+  const enabled = generateProductionConfigs(templates(), { ...inputs, MAIL_OBSERVABILITY_ENABLED: 'on' }).configs;
+  for (const role of ['backend', 'web', 'send']) {
+    assert.deepEqual(enabled[role].observability, { enabled: false, logs: { enabled: false }, traces: { enabled: false } });
+    assert.deepEqual(enabled[role].observability, configs[role].observability);
+    assert.equal(configs[role].version_metadata, undefined);
+    assert.ok(!configs[role].services.some(service => service.binding === 'MAIL_OBSERVABILITY'));
+    assert.deepEqual(enabled[role].version_metadata, { binding: 'MAIL_VERSION' });
+    assert.deepEqual(enabled[role].services.at(-1), {
+      binding: 'MAIL_OBSERVABILITY', service: 'mail-observability', entrypoint: 'MailObservability',
+    });
+  }
+  for (const [mode, enabledFlag] of [[configs, false], [enabled, true]]) {
+    assert.deepEqual(mode.observability.observability, {
+      enabled: enabledFlag, redact_query_string: true,
+      logs: { enabled: enabledFlag, invocation_logs: false, head_sampling_rate: 1 },
+      traces: { enabled: enabledFlag, head_sampling_rate: 1 },
+    });
+    assert.equal(mode.observability.services, undefined);
+    assert.equal(mode.observability.workers_dev, false);
+  }
   assert.deepEqual(configs.send.analytics_engine_datasets, [
     { binding: 'MAIL_SEND_ERROR_METRICS', dataset: 'kofra_mail_send_errors' },
   ]);
+});
+
+test('refuses native mail telemetry, bound collectors and invalid activation values', () => {
+  const fixtures = templates();
+  assert.throws(() => generateProductionConfigs(fixtures, { ...inputs, MAIL_OBSERVABILITY_ENABLED: 'true' }),
+    /MAIL_OBSERVABILITY_ENABLED: expected on or off/);
+  fixtures.send = fixtures.send.replace('"logs": { "enabled": false }', '"logs": { "enabled": true }');
+  assert.throws(() => generateProductionConfigs(fixtures, inputs), /send: native mail telemetry must be off/);
+  const unsafe = templates();
+  inject('observability', 'services', [{ binding: 'OTHER', service: 'other' }])(unsafe);
+  assert.throws(() => generateProductionConfigs(unsafe, inputs), /private, unbound collector/);
 });
 
 test('enabled content keeps its bindings and reuses the checked origin; link-domain override produces a names-only warning', () => {

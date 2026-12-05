@@ -11,14 +11,23 @@ export const TEMPLATE_PATHS = Object.freeze({
   send: 'workers/mail-send/wrangler.jsonc',
   web: 'apps/web/wrangler.jsonc',
   content: 'workers/mail-content/wrangler.jsonc',
+  observability: 'workers/mail-observability/wrangler.jsonc',
 });
-const WORKER_NAMES = { backend: 'mail-backend', send: 'mail-send', web: 'kofra-mail-web', content: 'mail-content' };
+const WORKER_NAMES = { backend: 'mail-backend', send: 'mail-send', web: 'kofra-mail-web', content: 'mail-content',
+  observability: 'mail-observability' };
 const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
 const ALERTS_PLACEHOLDER = 'mail-alerts';
 const ALERTS_SERVICE = 'velmora-alerts';
 const APP_ORIGIN = new URL('https://mail.riaklo.com');
 const WEB_RATES = Object.values(EXPECTED_BUCKETS);
 const FLOOD = { binding: 'LINK_FLOOD', limit: 120, period: 60 };
+const NATIVE_MAIL_TELEMETRY_OFF = { enabled: false, logs: { enabled: false }, traces: { enabled: false } };
+const MAIL_TELEMETRY_SOURCES = ['backend', 'send', 'web'];
+const telemetrySettings = enabled => ({
+  enabled, redact_query_string: true,
+  logs: { enabled, invocation_logs: false, head_sampling_rate: 1 },
+  traces: { enabled, head_sampling_rate: 1 },
+});
 const FLAGS = {
   backend: ['MAIL_BACKEND_ENABLED', 'MAIL_SEND_ENABLED', 'MAIL_DRAFT_UPLOADS_ENABLED', 'MAIL_CONTENT_ENABLED',
     'MAIL_RECOVERY_ENABLED', 'MAIL_SWEEP_ENABLED'],
@@ -172,7 +181,7 @@ function readInputs(input, roles) {
     if (QUOTAS.some(name => input[name] === undefined)) refuse('MAIL_SEND_ENABLED: requires all quota values');
   }
   const directoryId = input.CLOUDFLARE_D1_DATABASE_ID;
-  if (directoryId !== undefined || roles.some(role => role !== 'content')) {
+  if (directoryId !== undefined || roles.some(role => MAIL_TELEMETRY_SOURCES.includes(role))) {
     if (typeof directoryId !== 'string' || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(directoryId) || directoryId === ZERO_UUID) {
       refuse('CLOUDFLARE_D1_DATABASE_ID: invalid UUID');
     }
@@ -246,7 +255,9 @@ function readInputs(input, roles) {
     refuse('LINK_FLOOD_NAMESPACE_ID: required when content is on');
   }
   if (new Set(Object.values(ids)).size !== Object.keys(ids).length) refuse('Rate limiter namespace IDs: must be distinct');
-  return { flags, directoryId, objectOrigin, contentOrigin, contentStore, ids, warnings };
+  const observability = input.MAIL_OBSERVABILITY_ENABLED ?? 'off';
+  if (observability !== 'on' && observability !== 'off') refuse('MAIL_OBSERVABILITY_ENABLED: expected on or off');
+  return { flags, directoryId, objectOrigin, contentOrigin, contentStore, ids, warnings, observability: observability === 'on' };
 }
 
 function binding(listValue, field, name, message) {
@@ -295,7 +306,27 @@ function limitBinding(config, { binding: name, limit, period }, id) {
 function put(target, name, value) { if (value !== undefined) target[name] = value; }
 
 function render(role, config, input, settings) {
-  const { flags, directoryId, objectOrigin, contentOrigin, contentStore, ids } = settings;
+  const { flags, directoryId, objectOrigin, contentOrigin, contentStore, ids, observability } = settings;
+  if (role === 'observability') {
+    if (Object.keys(config).some(key => !['name', 'main', 'compatibility_date', 'workers_dev', 'preview_urls', 'observability'].includes(key)) ||
+        config.main !== 'src/entry.ts' || !isDeepStrictEqual(config.observability, telemetrySettings(false))) {
+      refuse('observability: expected a private, unbound collector with telemetry off');
+    }
+    return { ...config, observability: telemetrySettings(observability) };
+  }
+  if (MAIL_TELEMETRY_SOURCES.includes(role)) {
+    if (!isDeepStrictEqual(config.observability, NATIVE_MAIL_TELEMETRY_OFF) ||
+        Object.hasOwn(config, 'tail_consumers') || Object.hasOwn(config, 'streaming_tail_consumers')) {
+      refuse(`${role}: native mail telemetry must be off`);
+    }
+    if (config.version_metadata || count(config, 'MAIL_OBSERVABILITY') || count(config, 'MAIL_VERSION')) {
+      refuse(`${role}: observability bindings are generated`);
+    }
+    if (observability) {
+      config.services = [...list(config.services), { binding: 'MAIL_OBSERVABILITY', service: WORKER_NAMES.observability, entrypoint: 'MailObservability' }];
+      config.version_metadata = { binding: 'MAIL_VERSION' };
+    }
+  }
   if (role !== 'content') directory(config, role, directoryId);
   if (role === 'backend' || role === 'send') {
     const alerts = service(config, 'ALERTS', ALERTS_PLACEHOLDER, undefined);

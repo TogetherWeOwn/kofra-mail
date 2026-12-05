@@ -434,8 +434,8 @@ export class Mailbox extends DurableObject<Env> {
   // A covered caller never waits for this wake-up or fails on it: a lost one
   // leaves the work to the backup lane's own run.
   private scheduleCoveredWake(): void {
-    this.ctx.waitUntil(this.work.run(() => this.wakeCoveredWork()).catch(error =>
-      console.error({ code: 'barrier_lane_wakeup', error: error instanceof Error ? error.message : String(error) })));
+    this.ctx.waitUntil(this.work.run(() => this.wakeCoveredWork()).catch(() =>
+      console.error({ code: 'barrier_lane_wakeup' })));
   }
 
   // In the work lane: confirmations and releases a publish covered are the lane's work; bring it forward.
