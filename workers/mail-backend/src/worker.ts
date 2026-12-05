@@ -50,6 +50,9 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
   MAIL_CONTENT_ENABLED?: string;
   MAIL_RECOVERY_ENABLED?: string;
   MAIL_SWEEP_ENABLED?: string;
+  // Rust parsing module (docs/rust-port-plan.md, slice 1): off unless exactly 'on'. Not in the
+  // production config generator, so production has it unset (off) until a separate change adds it.
+  MAIL_RUST_PARSE?: string;
   // The send path (docs/m3-outbound-plan.md, section 1): off unless 'on'.
   MAIL_SEND_ENABLED?: string;
   // The bound on clock differences of the send path, in seconds (default 30).

@@ -22,7 +22,7 @@ import type { FixturePrincipal } from './mail-http-worker.ts';
 const entry = fileURLToPath(new NodeURL('./mail-http-worker.ts', import.meta.url));
 const contentEntry = fileURLToPath(new NodeURL('../../../mail-content/src/entry.ts', import.meta.url));
 const accountEntry = fileURLToPath(new NodeURL('../../../mail-content/test/account-worker.ts', import.meta.url));
-const compiled = (entryPoint = entry) => build({ entryPoints: [entryPoint], bundle: true, platform: 'browser', format: 'esm', external: ['cloudflare:workers'], write: false });
+const compiled = (entryPoint = entry) => build({ entryPoints: [entryPoint], bundle: true, loader: { '.wasm': 'empty' }, platform: 'browser', format: 'esm', external: ['cloudflare:workers'], write: false });
 let bundle: ReturnType<typeof compiled> | undefined;
 let contentBundle: ReturnType<typeof compiled> | undefined;
 let accountBundle: ReturnType<typeof compiled> | undefined;

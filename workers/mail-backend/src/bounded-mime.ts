@@ -1,5 +1,6 @@
 import PostalMime, { type Email, type PostalMimeOptions } from 'postal-mime';
 import { htmlToText } from './html-to-text.ts';
+import { rustHtmlToText } from './rust-mime.ts';
 
 // PostalMime 2.7.6 parsed in bounded memory, with the results of an unbounded
 // parse. The package version is pinned; parse-mail-equivalence.test.ts fails if
@@ -637,10 +638,13 @@ function linearHtmlToText(node: PostalNode): void {
   let text: string | undefined;
   let converted: string | undefined;
   const whole = () => text ??= read();
-  const plain = { replace: () => plain, toString: () => converted ??= htmlToText(whole()) };
+  const plain = { replace: () => plain, toString: () => converted ??= convertHtml(whole()) };
   const value = { replace: () => plain, toString: whole };
   node.getTextContent = () => value as unknown as string;
 }
+
+// The Rust conversion when MAIL_RUST_PARSE is on and it can run, else the TypeScript (same result).
+const convertHtml = (html: string) => rustHtmlToText(html) ?? htmlToText(html);
 
 // What htmlToText adds to an HTML part's whole-decode cost: TEXT_COSTS.hr per
 // '<hr' match it can make, at most the count of the least common of '<', 'h'

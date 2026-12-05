@@ -44,7 +44,7 @@ const pausedReads = new Map<string, ReturnType<typeof barrier>>();
 before(async () => {
   const compiled = await build({
     entryPoints: [fileURLToPath(new URL('./fixtures/recovery-worker.ts', import.meta.url))],
-    bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false,
+    bundle: true, loader: { '.wasm': 'empty' }, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false,
   });
   mf = new Miniflare({
     name: 'recovery-fixture', compatibilityDate: '2025-06-01',
