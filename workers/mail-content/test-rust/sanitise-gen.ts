@@ -104,7 +104,7 @@ function attrValue(rand: Rand, name: string): string {
     let css = parts.join(pick(rand, [';', '; ', ';\n', ';;']));
     if (chance(rand, 0.15)) css = css.replaceAll(':', '&#58;').replaceAll('(', '&#40;');
     if (chance(rand, 0.1)) css = css.replaceAll('"', '&quot;');
-    if (chance(rand, 0.05)) css = css.replaceAll('"', '"');
+    if (chance(rand, 0.05)) css = css.replaceAll('"', '&#34;');
     if (chance(rand, 0.03)) css += 'x'.repeat(1 + int(rand, 5000));
     return css;
   }

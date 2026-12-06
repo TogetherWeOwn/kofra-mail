@@ -733,7 +733,7 @@ export async function fuzzEdges(seed: number, world?: World): Promise<FuzzStats>
     ['trailing no-break space', bytesOfText(`${EDGE_BASE()}\u00a0`), false],
     ['trailing NUL', bytesOfText(`${EDGE_BASE()}\u0000`), false],
     ['trailing garbage', bytesOfText(`${EDGE_BASE()}x`), false],
-    ['a vertical tab between tokens', bytesOfText(EDGE_BASE().replace('{', '{\v')), false],
+    ['a vertical tab between tokens', bytesOfText(`{\v${EDGE_BASE().slice(1)}`), false],
     ['leading JSON whitespace', bytesOfText(`\n ${EDGE_BASE()}`), true],
     ['a top-level array', bytesOfText('[]'), false],
     ['a top-level null', bytesOfText('null'), false],
