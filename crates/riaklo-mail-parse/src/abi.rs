@@ -11,6 +11,11 @@ use std::cell::RefCell;
 
 thread_local! {
     static RESULT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
+    /// The answer of `rmp_mime_plan`, as bytes.
+    static PLAN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    /// The answer of `rmp_mime_base64`, as bytes. Separate from the plan so a caller can keep the
+    /// plan while it encodes the attachments.
+    static CHUNK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Stores a result for the caller to read.
@@ -55,10 +60,97 @@ pub extern "C" fn rmp_result_len() -> usize {
     RESULT.with(|slot| slot.borrow().len())
 }
 
-/// Drops the last result.
+/// Drops the last result, and the last plan and chunk.
 #[no_mangle]
 pub extern "C" fn rmp_release() {
     publish(Vec::new());
+    PLAN.with(|slot| *slot.borrow_mut() = Vec::new());
+    CHUNK.with(|slot| *slot.borrow_mut() = Vec::new());
+}
+
+/// Allocates `len` bytes for the caller to fill.
+#[no_mangle]
+pub extern "C" fn rmp_alloc8(len: usize) -> *mut u8 {
+    let mut buffer = Vec::<u8>::with_capacity(len.max(1));
+    let ptr = buffer.as_mut_ptr();
+    std::mem::forget(buffer);
+    ptr
+}
+
+/// Frees a buffer from `rmp_alloc8`, with the same `len`.
+///
+/// # Safety
+/// `ptr` must come from `rmp_alloc8(len)` and not have been freed.
+#[no_mangle]
+pub unsafe extern "C" fn rmp_free8(ptr: *mut u8, len: usize) {
+    // SAFETY: the caller upholds the contract above.
+    drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
+}
+
+/// Where the last plan starts.
+#[no_mangle]
+pub extern "C" fn rmp_plan_ptr() -> *const u8 {
+    PLAN.with(|slot| slot.borrow().as_ptr())
+}
+
+/// How many bytes the last plan has.
+#[no_mangle]
+pub extern "C" fn rmp_plan_len() -> usize {
+    PLAN.with(|slot| slot.borrow().len())
+}
+
+/// Where the last base64 chunk starts.
+#[no_mangle]
+pub extern "C" fn rmp_chunk_ptr() -> *const u8 {
+    CHUNK.with(|slot| slot.borrow().as_ptr())
+}
+
+/// How many bytes the last base64 chunk has.
+#[no_mangle]
+pub extern "C" fn rmp_chunk_len() -> usize {
+    CHUNK.with(|slot| slot.borrow().len())
+}
+
+/// Reads `len` bytes at `ptr` as a slice.
+///
+/// # Safety
+/// `ptr` must point at `len` initialised bytes that stay valid for `'a`. A null `ptr` with
+/// `len == 0` reads as the empty slice.
+pub unsafe fn input8<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
+    if len == 0 {
+        return &[];
+    }
+    // SAFETY: the caller upholds the contract above.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
+}
+
+/// Runs the outbound MIME request of `len` bytes at `ptr` (`send_mime::run`); the answer is the
+/// plan.
+///
+/// # Safety
+/// `ptr` must point at `len` initialised bytes, as from `rmp_alloc8`.
+#[no_mangle]
+pub unsafe extern "C" fn rmp_mime_plan(ptr: *const u8, len: usize) {
+    // SAFETY: the caller upholds the contract above.
+    let request = unsafe { input8(ptr, len) };
+    PLAN.with(|slot| crate::send_mime::run(request, &mut slot.borrow_mut()));
+}
+
+/// Encodes `len` bytes at `ptr` as frozen v1's 76-column base64 lines (`write_base64_lines`); the
+/// answer is the chunk. A caller splits a large attachment into runs of whole 57-byte lines and
+/// a last run of any length; an empty run is one CRLF, so it is only for an empty attachment.
+///
+/// # Safety
+/// `ptr` must point at `len` initialised bytes, as from `rmp_alloc8`.
+#[no_mangle]
+pub unsafe extern "C" fn rmp_mime_base64(ptr: *const u8, len: usize) {
+    // SAFETY: the caller upholds the contract above.
+    let source = unsafe { input8(ptr, len) };
+    CHUNK.with(|slot| {
+        let mut out = slot.borrow_mut();
+        out.clear();
+        crate::send_mime::write_base64_lines(source, &mut out);
+    });
 }
 
 /// Reads `units` code units at `ptr` as a slice.

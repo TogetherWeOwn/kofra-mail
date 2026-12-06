@@ -45,7 +45,8 @@ import { sha256 } from './bytes.ts';
 import { RETENTION_MS } from './reconcile.ts';
 import { mailNamespace, staffInboxOperation, staffInboxScope, staffInboxThreadChange } from './staff-inbox.ts';
 import { enabled, mailboxName, type Env } from './worker.ts';
-import { enableRustMime } from './rust-mime.ts';
+import { enableRustMime, enableRustSendMime } from './rust-mime.ts';
+import { enableRustContract } from './rust-contract.ts';
 
 // `deferred`: the mailbox is not ready (first initialization or restore) and the
 // delivery must be retried later without spending a processing attempt.
@@ -95,6 +96,8 @@ export class Mailbox extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     enableRustMime(env.MAIL_RUST_PARSE);
+    enableRustSendMime(env.MAIL_RUST_SEND_MIME);
+    enableRustContract(env.MAIL_RUST_CONTRACT);
     const outbound = env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     const ports = {
       sql: ctx.storage.sql,

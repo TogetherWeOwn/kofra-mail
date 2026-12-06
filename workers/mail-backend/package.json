@@ -6,7 +6,7 @@
   "scripts": {
     "test": "node --test test/*.test.ts",
     "test:memory": "node --test test/memory/*.test.ts",
-    "test:rust": "node --test test-rust/*.test.ts",
+    "test:rust": "node --test test-rust/*.test.ts && NODE_OPTIONS=\"--import ./test-rust/send-mime-preload.ts\" node --test test/send-mime.test.ts test/send-mime-v1-equivalence.test.ts test/send-mime-memory.test.ts test/mailbox-send-mime.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

@@ -1,0 +1,4089 @@
+{
+  "contract": {
+    "apiPrefix": "/api/v1",
+    "errorCodes": [
+      "invalid_request",
+      "unknown_field",
+      "invalid_cursor",
+      "unauthenticated",
+      "forbidden",
+      "csrf_failed",
+      "reauth_required",
+      "not_found",
+      "label_exists",
+      "address_taken",
+      "domain_exists",
+      "location_in_use",
+      "upload_in_use",
+      "send_not_pending",
+      "idempotency_in_progress",
+      "revision_mismatch",
+      "payload_too_large",
+      "unsupported_media_type",
+      "idempotency_key_reused",
+      "invalid_sender",
+      "invalid_recipients",
+      "invalid_header",
+      "too_many_recipients",
+      "too_many_attachments",
+      "message_too_large",
+      "limit_reached",
+      "domain_not_in_workspace",
+      "storage_check_failed",
+      "precondition_required",
+      "rate_limited",
+      "internal",
+      "feature_unavailable",
+      "not_implemented",
+      "mailbox_restoring",
+      "unavailable"
+    ],
+    "errorStatus": {
+      "address_taken": 409,
+      "csrf_failed": 403,
+      "domain_exists": 409,
+      "domain_not_in_workspace": 422,
+      "feature_unavailable": 501,
+      "forbidden": 403,
+      "idempotency_in_progress": 409,
+      "idempotency_key_reused": 422,
+      "internal": 500,
+      "invalid_cursor": 400,
+      "invalid_header": 422,
+      "invalid_recipients": 422,
+      "invalid_request": 400,
+      "invalid_sender": 422,
+      "label_exists": 409,
+      "limit_reached": 422,
+      "location_in_use": 409,
+      "mailbox_restoring": 503,
+      "message_too_large": 422,
+      "not_found": 404,
+      "not_implemented": 501,
+      "payload_too_large": 413,
+      "precondition_required": 428,
+      "rate_limited": 429,
+      "reauth_required": 403,
+      "revision_mismatch": 412,
+      "send_not_pending": 409,
+      "storage_check_failed": 422,
+      "too_many_attachments": 422,
+      "too_many_recipients": 422,
+      "unauthenticated": 401,
+      "unavailable": 503,
+      "unknown_field": 400,
+      "unsupported_media_type": 415,
+      "upload_in_use": 409
+    },
+    "limits": {
+      "addressBytes": 254,
+      "aliasesPerMailbox": 30,
+      "attachmentsPerMessage": 32,
+      "batchThreads": 100,
+      "bodyBytes": 1048576,
+      "contentUrlSeconds": 300,
+      "displayNameBytes": 256,
+      "fileLinksPerMessage": 32,
+      "headerValueBytes": 2048,
+      "idempotencyKeyChars": 64,
+      "idempotencyRetentionSeconds": 86400,
+      "inboundMessageBytes": 26214400,
+      "labelNameChars": 72,
+      "labelsPerMailbox": 1000,
+      "labelsPerMessage": 64,
+      "linkExpiryDayOptions": [
+        7,
+        30,
+        90
+      ],
+      "linkExpiryDefaultDays": 30,
+      "linkExpiryMaxDays": 3650,
+      "linkFileBytes": 2147483648,
+      "linkNameBytes": 255,
+      "linkPartBytes": 16777216,
+      "linkUrlBytes": 2048,
+      "messageTextBytes": 65536,
+      "outboundMessageBytes": 5242880,
+      "pageSizeDefault": 50,
+      "pageSizeMax": 100,
+      "queryBytes": 512,
+      "recipientsPerMessage": 50,
+      "remoteImageBytes": 5242880,
+      "remoteImageRedirects": 3,
+      "searchBodyBytes": 65536,
+      "signatureBytes": 10240,
+      "spamTrashRetentionDays": 30,
+      "subjectBytes": 998,
+      "threadMessages": 100,
+      "undoSecondsOptions": [
+        5,
+        10,
+        20,
+        30
+      ],
+      "uploadBytes": 26214400,
+      "uploadRetentionSeconds": 86400
+    },
+    "messageIdMax": 985,
+    "problemTypePrefix": "urn:kofra-mail:problem:",
+    "referencesRecent": 10,
+    "routes": [
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getSession",
+        "path": "/session",
+        "query": [],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listViews",
+        "path": "/views",
+        "query": [],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listThreads",
+        "path": "/threads",
+        "query": [
+          "view",
+          "labelId",
+          "q",
+          "tz",
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getThread",
+        "path": "/threads/{threadId}",
+        "query": [],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "updateThreads",
+        "path": "/threads/update",
+        "query": [],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "getBodyUrl",
+        "path": "/messages/{messageId}/body-url",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "getAttachmentUrl",
+        "path": "/messages/{messageId}/attachments/{part}/url",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "saveAttachmentToDrive",
+        "path": "/messages/{messageId}/attachments/{part}/save-to-drive",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listLabels",
+        "path": "/labels",
+        "query": [],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createLabel",
+        "path": "/labels",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "PATCH",
+        "operation": "renameLabel",
+        "path": "/labels/{labelId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteLabel",
+        "path": "/labels/{labelId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listIdentities",
+        "path": "/identities",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getSettings",
+        "path": "/settings",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "PATCH",
+        "operation": "updateSettings",
+        "path": "/settings",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listDrafts",
+        "path": "/drafts",
+        "query": [
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getDraft",
+        "path": "/drafts/{draftId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createDraft",
+        "path": "/drafts",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "required",
+        "method": "PUT",
+        "operation": "replaceDraft",
+        "path": "/drafts/{draftId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "optional",
+        "method": "DELETE",
+        "operation": "deleteDraft",
+        "path": "/drafts/{draftId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "required",
+        "ifMatch": "required",
+        "method": "POST",
+        "operation": "sendDraft",
+        "path": "/drafts/{draftId}/send",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 202
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listSends",
+        "path": "/sends",
+        "query": [
+          "active",
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": true,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getSend",
+        "path": "/sends/{sendId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "undoSend",
+        "path": "/sends/{sendId}/undo",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "bytes",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createUpload",
+        "path": "/uploads",
+        "query": [
+          "name"
+        ],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteUpload",
+        "path": "/uploads/{uploadId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "importFromDrive",
+        "path": "/drive/imports",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createLinkUpload",
+        "path": "/link-uploads",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "getLinkUpload",
+        "path": "/link-uploads/{uploadId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "bytes",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "PUT",
+        "operation": "putLinkPart",
+        "path": "/link-uploads/{uploadId}/parts/{partNumber}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "completeLinkUpload",
+        "path": "/link-uploads/{uploadId}/complete",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteLinkUpload",
+        "path": "/link-uploads/{uploadId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listLinks",
+        "path": "/links",
+        "query": [
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "revokeLink",
+        "path": "/links/{linkId}/revoke",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "member",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteLink",
+        "path": "/links/{linkId}",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listDomains",
+        "path": "/admin/domains",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "addDomain",
+        "path": "/admin/domains",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listMailboxes",
+        "path": "/admin/mailboxes",
+        "query": [
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createMailbox",
+        "path": "/admin/mailboxes",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "PATCH",
+        "operation": "updateMailbox",
+        "path": "/admin/mailboxes/{mailboxId}",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createAlias",
+        "path": "/admin/aliases",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteAlias",
+        "path": "/admin/aliases/{address}",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 204
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listMembers",
+        "path": "/admin/members",
+        "query": [
+          "cursor",
+          "limit"
+        ],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "GET",
+        "operation": "listLinkLocations",
+        "path": "/admin/link-locations",
+        "query": [],
+        "reauth": false,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "required",
+        "ifMatch": "none",
+        "method": "POST",
+        "operation": "createLinkLocation",
+        "path": "/admin/link-locations",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 201
+      },
+      {
+        "access": "admin",
+        "body": "json",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "PUT",
+        "operation": "rotateLinkLocationCredentials",
+        "path": "/admin/link-locations/{locationId}/credentials",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 200
+      },
+      {
+        "access": "admin",
+        "body": "none",
+        "idempotency": "none",
+        "ifMatch": "none",
+        "method": "DELETE",
+        "operation": "deleteLinkLocation",
+        "path": "/admin/link-locations/{locationId}",
+        "query": [],
+        "reauth": true,
+        "state": false,
+        "success": 204
+      }
+    ],
+    "storageCheckReasons": [
+      "endpoint",
+      "redirect",
+      "public_bucket",
+      "read_key_writable",
+      "auth",
+      "bucket",
+      "multipart",
+      "network"
+    ],
+    "views": [
+      "inbox",
+      "starred",
+      "sent",
+      "archive",
+      "spam",
+      "trash",
+      "all"
+    ]
+  },
+  "rejected": {
+    "AddressInput.missing_email": {
+      "name": "A"
+    },
+    "AddressInput.null_name": {
+      "email": "a@example.test",
+      "name": null
+    },
+    "AddressInput.unknown_field": {
+      "email": "a@example.test",
+      "nick": "a"
+    },
+    "AliasInput.send_as_string": {
+      "address": "a@example.test",
+      "mailboxId": "mb_01",
+      "sendAs": "active"
+    },
+    "BodyUrlInput.not_bool": {
+      "remoteImages": 1
+    },
+    "BodyUrlInput.unknown_field": {
+      "inline": true,
+      "remoteImages": true
+    },
+    "Domain.bad_service_state": {
+      "kind": "primary",
+      "name": "example.test",
+      "routing": "on",
+      "sending": "active"
+    },
+    "DomainInput.kind_primary": {
+      "kind": "primary",
+      "name": "example.test"
+    },
+    "DomainInput.unknown_field": {
+      "kind": "secondary",
+      "name": "example.test",
+      "routing": "active"
+    },
+    "DraftAttachment.file_link_missing_expiry": {
+      "kind": "file_link",
+      "linkUploadId": "lu_01",
+      "name": "a",
+      "size": 1
+    },
+    "DraftAttachment.unknown_kind": {
+      "kind": "drive",
+      "name": "a",
+      "size": 1,
+      "type": "text/plain",
+      "uploadId": "up_01"
+    },
+    "DraftAttachment.upload_missing_size": {
+      "kind": "upload",
+      "name": "a",
+      "type": "text/plain",
+      "uploadId": "up_01"
+    },
+    "DraftAttachmentRef.expiry_bool": {
+      "expiry": true,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_forever": {
+      "expiry": "forever",
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_fraction": {
+      "expiry": 1.5,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_negative": {
+      "expiry": -1,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_never_case": {
+      "expiry": "Never",
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_null": {
+      "expiry": null,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_string_number": {
+      "expiry": "30",
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_too_big": {
+      "expiry": 4294967296,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.expiry_zero": {
+      "expiry": 0,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.kind_wrong_case": {
+      "kind": "Upload",
+      "uploadId": "up_01"
+    },
+    "DraftAttachmentRef.link_with_expiry": {
+      "expiry": 7,
+      "kind": "link",
+      "name": "x",
+      "url": "https://files.example.test/x"
+    },
+    "DraftAttachmentRef.message_fractional_part": {
+      "kind": "message",
+      "messageId": "ms_01",
+      "part": 1.5
+    },
+    "DraftAttachmentRef.message_negative_part": {
+      "kind": "message",
+      "messageId": "ms_01",
+      "part": -1
+    },
+    "DraftAttachmentRef.missing_kind": {
+      "uploadId": "up_01"
+    },
+    "DraftAttachmentRef.unknown_kind": {
+      "kind": "folder",
+      "uploadId": "up_01"
+    },
+    "DraftAttachmentRef.upload_unknown_field": {
+      "kind": "upload",
+      "name": "a.txt",
+      "uploadId": "up_01"
+    },
+    "DraftInput.address_unknown_field": {
+      "attachments": [],
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "alice@example.test",
+      "subject": "",
+      "to": [
+        {
+          "email": "b@example.test",
+          "nick": "b"
+        }
+      ]
+    },
+    "DraftInput.attachments_not_array": {
+      "attachments": {},
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "alice@example.test",
+      "subject": "",
+      "to": []
+    },
+    "DraftInput.missing_attachments": {
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "a@example.test",
+      "subject": "",
+      "to": []
+    },
+    "DraftInput.null_optional": {
+      "attachments": [],
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "alice@example.test",
+      "inReplyTo": null,
+      "subject": "",
+      "to": []
+    },
+    "DraftInput.unknown_field": {
+      "attachments": [],
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "cc2": [],
+      "from": "alice@example.test",
+      "subject": "",
+      "to": []
+    },
+    "DriveImportInput.bad_mode": {
+      "mode": "move",
+      "pickId": "pick_01"
+    },
+    "DriveImportInput.unknown_field": {
+      "folder": "x",
+      "mode": "copy",
+      "pickId": "pick_01"
+    },
+    "Features.string_flag": {
+      "drive": "yes",
+      "htmlContent": true
+    },
+    "FieldError.bad_code": {
+      "code": "weird",
+      "field": "/x"
+    },
+    "FileLink.bad_state": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "id": "fl_01",
+      "name": "video.mp4",
+      "sendId": "sd_01",
+      "size": 1073741824,
+      "state": "deleted",
+      "url": "https://files.example.test/l/AbCdEf"
+    },
+    "Identity.bad_kind": {
+      "email": "alice@example.test",
+      "kind": "shared",
+      "name": "Alice Example",
+      "primary": true,
+      "sendAs": "active"
+    },
+    "Identity.bad_send_as": {
+      "email": "alice@example.test",
+      "kind": "primary",
+      "name": "Alice Example",
+      "primary": true,
+      "sendAs": "off"
+    },
+    "LabelInput.unknown_field": {
+      "color": "red",
+      "name": "x"
+    },
+    "LinkCredentialsInput.missing_secret": {
+      "accessKeyId": "AKIAEXAMPLE0000TEST"
+    },
+    "LinkLocation.bad_state": {
+      "bucket": "links",
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "current": true,
+      "endpoint": "https://s3.example.test",
+      "id": "lo_01",
+      "pathStyle": true,
+      "prefix": "mail/",
+      "readKeyIdLast4": "AB12",
+      "region": "auto",
+      "rotatedAt": null,
+      "state": "gone",
+      "writeKeyIdLast4": "CD34"
+    },
+    "LinkLocation.missing_rotated_at": {
+      "bucket": "links",
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "current": true,
+      "endpoint": "https://s3.example.test",
+      "id": "lo_01",
+      "pathStyle": true,
+      "prefix": "mail/",
+      "readKeyIdLast4": "AB12",
+      "region": "auto",
+      "state": "active",
+      "writeKeyIdLast4": "CD34"
+    },
+    "LinkLocationCredentials.unknown_field": {
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      },
+      "rotate": true,
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationInput.credential_unknown_field": {
+      "bucket": "links",
+      "endpoint": "https://s3.example.test",
+      "pathStyle": true,
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real",
+        "sessionToken": "t"
+      },
+      "region": "auto",
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationInput.missing_read": {
+      "bucket": "b",
+      "endpoint": "https://s3.example.test",
+      "pathStyle": true,
+      "region": "r",
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationInput.unknown_field": {
+      "bucket": "links",
+      "current": true,
+      "endpoint": "https://s3.example.test",
+      "pathStyle": true,
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      },
+      "region": "auto",
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkUpload.bad_state": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "lu_01",
+      "name": "archive.zip",
+      "partSize": 16777216,
+      "parts": 3,
+      "size": 40000000,
+      "state": "done"
+    },
+    "LinkUploadInput.negative_size": {
+      "name": "a",
+      "size": -1
+    },
+    "LinkUploadInput.unknown_field": {
+      "name": "a",
+      "size": 1,
+      "type": "text/plain"
+    },
+    "MailboxInput.unknown_field": {
+      "aliases": [],
+      "displayName": "Alice",
+      "ownerUserId": "us_01",
+      "primaryAddress": "alice@example.test"
+    },
+    "MailboxPage<ThreadSummary>.missing_state": {
+      "items": [],
+      "nextCursor": null
+    },
+    "MailboxPatch.unknown_field": {
+      "primaryAddress": "x@example.test"
+    },
+    "Member.bad_status": {
+      "email": "alice@example.test",
+      "hasMailbox": true,
+      "id": "us_01",
+      "name": "Alice",
+      "status": "left"
+    },
+    "Message.bad_folder": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "sent",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.bad_verdict_level": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "danger",
+        "reasons": []
+      }
+    },
+    "Message.bad_verdict_reason": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "spam",
+        "reasons": [
+          "smelly"
+        ]
+      }
+    },
+    "Message.fractional_size": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 1.5,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.negative_size": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": -1,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.null_bcc": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "bcc": null,
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.send_bad_state": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "send": {
+        "id": "sd_01",
+        "state": "pending"
+      },
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Page<FileLink>.missing_next_cursor": {
+      "items": []
+    },
+    "Page<FileLink>.next_cursor_number": {
+      "items": [],
+      "nextCursor": 5
+    },
+    "PageQuery.unknown_field": {
+      "cursor": "c",
+      "page": 2
+    },
+    "Problem.bad_reason": {
+      "code": "not_found",
+      "reason": "dns",
+      "status": 404,
+      "title": "not found",
+      "type": "urn:kofra-mail:problem:not_found"
+    },
+    "Problem.null_optional": {
+      "code": "not_found",
+      "detail": null,
+      "status": 404,
+      "title": "not found",
+      "type": "urn:kofra-mail:problem:not_found"
+    },
+    "Problem.unknown_code": {
+      "code": "teapot",
+      "status": 400,
+      "title": "t",
+      "type": "urn:x"
+    },
+    "Send.bad_state": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "queued",
+      "undoRemainingMs": 10000,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.fractional_remaining": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "pending",
+      "undoRemainingMs": 0.5,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.missing_recipients": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "state": "pending",
+      "undoRemainingMs": 1,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.negative_remaining": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "pending",
+      "undoRemainingMs": -1,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.null_optional": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "messageId": null,
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "pending",
+      "undoRemainingMs": 10000,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.recipient_bad_state": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "b@example.test",
+          "state": "delivered"
+        }
+      ],
+      "state": "pending",
+      "undoRemainingMs": 10000,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "SendQuery.unknown_field": {
+      "active": true,
+      "state": "sent"
+    },
+    "Session.bad_role": {
+      "authTime": "2026-11-23T09:00:00.000Z",
+      "csrfToken": "csrf-2",
+      "features": {
+        "drive": false,
+        "htmlContent": false
+      },
+      "limits": {
+        "addressBytes": 254,
+        "aliasesPerMailbox": 30,
+        "attachmentsPerMessage": 32,
+        "batchThreads": 100,
+        "bodyBytes": 1048576,
+        "contentUrlSeconds": 300,
+        "displayNameBytes": 256,
+        "fileLinksPerMessage": 32,
+        "headerValueBytes": 2048,
+        "idempotencyKeyChars": 64,
+        "idempotencyRetentionSeconds": 86400,
+        "inboundMessageBytes": 26214400,
+        "labelNameChars": 72,
+        "labelsPerMailbox": 1000,
+        "labelsPerMessage": 64,
+        "linkExpiryDayOptions": [
+          7,
+          30,
+          90
+        ],
+        "linkExpiryDefaultDays": 30,
+        "linkExpiryMaxDays": 3650,
+        "linkFileBytes": 2147483648,
+        "linkNameBytes": 255,
+        "linkPartBytes": 16777216,
+        "linkUrlBytes": 2048,
+        "messageTextBytes": 65536,
+        "outboundMessageBytes": 5242880,
+        "pageSizeDefault": 50,
+        "pageSizeMax": 100,
+        "queryBytes": 512,
+        "recipientsPerMessage": 50,
+        "remoteImageBytes": 5242880,
+        "remoteImageRedirects": 3,
+        "searchBodyBytes": 65536,
+        "signatureBytes": 10240,
+        "spamTrashRetentionDays": 30,
+        "subjectBytes": 998,
+        "threadMessages": 100,
+        "undoSecondsOptions": [
+          5,
+          10,
+          20,
+          30
+        ],
+        "uploadBytes": 26214400,
+        "uploadRetentionSeconds": 86400
+      },
+      "state": "st_02",
+      "user": {
+        "id": "us_02",
+        "name": "New Admin"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "owner"
+      }
+    },
+    "Session.incomplete_limits": {
+      "authTime": "2026-11-23T09:00:00.000Z",
+      "csrfToken": "csrf-2",
+      "features": {
+        "drive": false,
+        "htmlContent": false
+      },
+      "limits": {
+        "uploadBytes": 1
+      },
+      "state": "st_02",
+      "user": {
+        "id": "us_02",
+        "name": "New Admin"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "member"
+      }
+    },
+    "Session.missing_csrf": {
+      "authTime": "2026-11-23T09:00:00.000Z",
+      "features": {
+        "drive": false,
+        "htmlContent": false
+      },
+      "limits": {
+        "addressBytes": 254,
+        "aliasesPerMailbox": 30,
+        "attachmentsPerMessage": 32,
+        "batchThreads": 100,
+        "bodyBytes": 1048576,
+        "contentUrlSeconds": 300,
+        "displayNameBytes": 256,
+        "fileLinksPerMessage": 32,
+        "headerValueBytes": 2048,
+        "idempotencyKeyChars": 64,
+        "idempotencyRetentionSeconds": 86400,
+        "inboundMessageBytes": 26214400,
+        "labelNameChars": 72,
+        "labelsPerMailbox": 1000,
+        "labelsPerMessage": 64,
+        "linkExpiryDayOptions": [
+          7,
+          30,
+          90
+        ],
+        "linkExpiryDefaultDays": 30,
+        "linkExpiryMaxDays": 3650,
+        "linkFileBytes": 2147483648,
+        "linkNameBytes": 255,
+        "linkPartBytes": 16777216,
+        "linkUrlBytes": 2048,
+        "messageTextBytes": 65536,
+        "outboundMessageBytes": 5242880,
+        "pageSizeDefault": 50,
+        "pageSizeMax": 100,
+        "queryBytes": 512,
+        "recipientsPerMessage": 50,
+        "remoteImageBytes": 5242880,
+        "remoteImageRedirects": 3,
+        "searchBodyBytes": 65536,
+        "signatureBytes": 10240,
+        "spamTrashRetentionDays": 30,
+        "subjectBytes": 998,
+        "threadMessages": 100,
+        "undoSecondsOptions": [
+          5,
+          10,
+          20,
+          30
+        ],
+        "uploadBytes": 26214400,
+        "uploadRetentionSeconds": 86400
+      },
+      "state": "st_02",
+      "user": {
+        "id": "us_02",
+        "name": "New Admin"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "member"
+      }
+    },
+    "Session.null_mailbox": {
+      "authTime": "2026-11-23T09:00:00.000Z",
+      "csrfToken": "csrf-2",
+      "features": {
+        "drive": false,
+        "htmlContent": false
+      },
+      "limits": {
+        "addressBytes": 254,
+        "aliasesPerMailbox": 30,
+        "attachmentsPerMessage": 32,
+        "batchThreads": 100,
+        "bodyBytes": 1048576,
+        "contentUrlSeconds": 300,
+        "displayNameBytes": 256,
+        "fileLinksPerMessage": 32,
+        "headerValueBytes": 2048,
+        "idempotencyKeyChars": 64,
+        "idempotencyRetentionSeconds": 86400,
+        "inboundMessageBytes": 26214400,
+        "labelNameChars": 72,
+        "labelsPerMailbox": 1000,
+        "labelsPerMessage": 64,
+        "linkExpiryDayOptions": [
+          7,
+          30,
+          90
+        ],
+        "linkExpiryDefaultDays": 30,
+        "linkExpiryMaxDays": 3650,
+        "linkFileBytes": 2147483648,
+        "linkNameBytes": 255,
+        "linkPartBytes": 16777216,
+        "linkUrlBytes": 2048,
+        "messageTextBytes": 65536,
+        "outboundMessageBytes": 5242880,
+        "pageSizeDefault": 50,
+        "pageSizeMax": 100,
+        "queryBytes": 512,
+        "recipientsPerMessage": 50,
+        "remoteImageBytes": 5242880,
+        "remoteImageRedirects": 3,
+        "searchBodyBytes": 65536,
+        "signatureBytes": 10240,
+        "spamTrashRetentionDays": 30,
+        "subjectBytes": 998,
+        "threadMessages": 100,
+        "undoSecondsOptions": [
+          5,
+          10,
+          20,
+          30
+        ],
+        "uploadBytes": 26214400,
+        "uploadRetentionSeconds": 86400
+      },
+      "mailbox": null,
+      "state": "st_02",
+      "user": {
+        "id": "us_02",
+        "name": "New Admin"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "member"
+      }
+    },
+    "Settings.undo_7": {
+      "defaultFrom": "alice@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "-- \nAlice",
+      "undoSeconds": 7
+    },
+    "Settings.undo_fraction": {
+      "defaultFrom": "alice@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "-- \nAlice",
+      "undoSeconds": 5.5
+    },
+    "Settings.undo_string": {
+      "defaultFrom": "alice@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "-- \nAlice",
+      "undoSeconds": "5"
+    },
+    "SettingsPatch.undo_15": {
+      "undoSeconds": 15
+    },
+    "SettingsPatch.unknown_field": {
+      "theme": "dark"
+    },
+    "ThreadChange.null_optional": {
+      "starred": null
+    },
+    "ThreadChange.sent_is_not_a_folder": {
+      "folder": "sent"
+    },
+    "ThreadChange.string_bool": {
+      "unread": "true"
+    },
+    "ThreadChange.unknown_field": {
+      "snoozed": true,
+      "unread": true
+    },
+    "ThreadChange.wrong_enum": {
+      "folder": "Inbox"
+    },
+    "ThreadQuery.bad_view": {
+      "view": "drafts"
+    },
+    "ThreadQuery.missing_view": {
+      "q": "x"
+    },
+    "ThreadQuery.negative_limit": {
+      "limit": -5,
+      "view": "inbox"
+    },
+    "ThreadQuery.unknown_field": {
+      "sort": "asc",
+      "view": "inbox"
+    },
+    "ThreadSummary.bad_folders": {
+      "count": 3,
+      "folders": [
+        "sent"
+      ],
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasAttachments": true,
+      "id": "th_01",
+      "labelIds": [
+        "lb_01",
+        "lb_02"
+      ],
+      "lastDate": "2026-11-22T14:36:00.000Z",
+      "snippet": "See the attached draft.",
+      "starred": false,
+      "subject": "Quarterly plan",
+      "unread": true
+    },
+    "ThreadUpdate.missing_set": {
+      "ids": [
+        "th_01"
+      ]
+    },
+    "ThreadUpdate.unknown_field": {
+      "extra": 1,
+      "ids": [],
+      "set": {}
+    },
+    "ViewList.bad_view": {
+      "drafts": 0,
+      "items": [
+        {
+          "unreadThreads": 1,
+          "view": "drafts"
+        }
+      ],
+      "state": "s"
+    }
+  },
+  "valid": {
+    "Address.empty_name": {
+      "email": "carol@example.test",
+      "name": ""
+    },
+    "Address.full": {
+      "email": "alice@example.test",
+      "name": "Alice Example"
+    },
+    "AddressInput.full": {
+      "email": "bob@example.test",
+      "name": "Bob Example"
+    },
+    "AddressInput.minimal": {
+      "email": "bob@example.test"
+    },
+    "AdminMailbox.full": {
+      "aliases": [
+        {
+          "address": "a@example.test",
+          "mailboxId": "mb_01",
+          "sendAs": "active"
+        }
+      ],
+      "displayName": "Alice",
+      "id": "mb_01",
+      "ownerUserId": "us_01",
+      "primaryAddress": "alice@example.test"
+    },
+    "Alias.active": {
+      "address": "c@example.test",
+      "mailboxId": "mb_01",
+      "sendAs": "active"
+    },
+    "Alias.off": {
+      "address": "a@example.test",
+      "mailboxId": "mb_01",
+      "sendAs": "off"
+    },
+    "Alias.pending": {
+      "address": "b@example.test",
+      "mailboxId": "mb_01",
+      "sendAs": "pending"
+    },
+    "AliasInput.full": {
+      "address": "a@example.test",
+      "mailboxId": "mb_01",
+      "sendAs": true
+    },
+    "BodyUrlInput.full": {
+      "remoteImages": true
+    },
+    "ContentUrl.full": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "url": "https://content.example.test/b/abc"
+    },
+    "Conversation.full": {
+      "messages": [
+        {
+          "attachments": [
+            {
+              "inline": false,
+              "name": "plan.pdf",
+              "part": 1,
+              "size": 2048,
+              "type": "application/pdf"
+            }
+          ],
+          "cc": [
+            {
+              "email": "carol@example.test",
+              "name": ""
+            }
+          ],
+          "date": "2026-11-22T14:36:00.000Z",
+          "folder": "inbox",
+          "from": {
+            "email": "alice@example.test",
+            "name": "Alice Example"
+          },
+          "hasHtml": true,
+          "id": "ms_01",
+          "labelIds": [
+            "lb_01"
+          ],
+          "receivedAt": "2026-11-23T09:00:00.000Z",
+          "remoteImages": false,
+          "sent": false,
+          "size": 4096,
+          "starred": false,
+          "subject": "Quarterly plan",
+          "text": "Hello Bob,\r\nplan attached.\r\n",
+          "textTruncated": false,
+          "threadId": "th_01",
+          "to": [
+            {
+              "email": "bob@example.test",
+              "name": "Bob Example"
+            }
+          ],
+          "unread": true,
+          "verdict": {
+            "level": "none",
+            "reasons": []
+          }
+        },
+        {
+          "attachments": [
+            {
+              "inline": false,
+              "name": "plan.pdf",
+              "part": 1,
+              "size": 2048,
+              "type": "application/pdf"
+            }
+          ],
+          "cc": [
+            {
+              "email": "carol@example.test",
+              "name": ""
+            }
+          ],
+          "date": "2026-11-22T14:36:00.000Z",
+          "folder": "trash",
+          "from": {
+            "email": "alice@example.test",
+            "name": "Alice Example"
+          },
+          "hasHtml": true,
+          "id": "ms_02",
+          "labelIds": [
+            "lb_01"
+          ],
+          "receivedAt": "2026-11-23T09:00:00.000Z",
+          "remoteImages": false,
+          "sent": false,
+          "size": 4096,
+          "starred": false,
+          "subject": "Quarterly plan",
+          "text": "Hello Bob,\r\nplan attached.\r\n",
+          "textTruncated": false,
+          "threadId": "th_01",
+          "to": [
+            {
+              "email": "bob@example.test",
+              "name": "Bob Example"
+            }
+          ],
+          "unread": true,
+          "verdict": {
+            "level": "none",
+            "reasons": []
+          }
+        }
+      ],
+      "state": "st_01",
+      "thread": {
+        "count": 3,
+        "folders": [
+          "inbox",
+          "archive",
+          "spam",
+          "trash"
+        ],
+        "from": {
+          "email": "alice@example.test",
+          "name": "Alice Example"
+        },
+        "hasAttachments": true,
+        "id": "th_01",
+        "labelIds": [
+          "lb_01",
+          "lb_02"
+        ],
+        "lastDate": "2026-11-22T14:36:00.000Z",
+        "snippet": "See the attached draft.",
+        "starred": false,
+        "subject": "Quarterly plan",
+        "unread": true
+      }
+    },
+    "Domain.alias": {
+      "aliasOf": "example.test",
+      "kind": "alias",
+      "name": "alias.example.test",
+      "routing": "off",
+      "sending": "pending"
+    },
+    "Domain.primary": {
+      "kind": "primary",
+      "name": "example.test",
+      "routing": "active",
+      "sending": "active"
+    },
+    "Domain.secondary": {
+      "kind": "secondary",
+      "name": "second.example.test",
+      "routing": "pending",
+      "sending": "off"
+    },
+    "DomainInput.alias": {
+      "aliasOf": "example.test",
+      "kind": "alias",
+      "name": "alias.example.test"
+    },
+    "DomainInput.secondary": {
+      "kind": "secondary",
+      "name": "second.example.test"
+    },
+    "DomainList.full": {
+      "items": [
+        {
+          "kind": "primary",
+          "name": "example.test",
+          "routing": "active",
+          "sending": "active"
+        }
+      ]
+    },
+    "Draft.full": {
+      "attachments": [
+        {
+          "kind": "upload",
+          "name": "a.txt",
+          "size": 12,
+          "type": "text/plain",
+          "uploadId": "up_01"
+        },
+        {
+          "kind": "message",
+          "messageId": "ms_01",
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        },
+        {
+          "kind": "link",
+          "name": "x.bin",
+          "url": "https://files.example.test/x"
+        },
+        {
+          "expiry": 30,
+          "kind": "file_link",
+          "linkUploadId": "lu_01",
+          "name": "video.mp4",
+          "size": 1073741824
+        },
+        {
+          "expiry": "never",
+          "kind": "file_link",
+          "linkUploadId": "lu_02",
+          "name": "raw.mov",
+          "size": 2147483648
+        }
+      ],
+      "bcc": [
+        {
+          "email": "dan@example.test"
+        }
+      ],
+      "body": "Thanks.",
+      "cc": [
+        {
+          "email": "carol@example.test"
+        }
+      ],
+      "forwardOf": "ms_02",
+      "from": "alice@example.test",
+      "id": "dr_01",
+      "inReplyTo": "ms_01",
+      "revision": "rev_7",
+      "subject": "Re: Quarterly plan",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob"
+        },
+        {
+          "email": "b2@example.test"
+        }
+      ],
+      "updatedAt": "2026-11-23T09:00:00.000Z"
+    },
+    "Draft.minimal": {
+      "attachments": [],
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "alice@example.test",
+      "id": "dr_02",
+      "revision": "rev_1",
+      "subject": "",
+      "to": [],
+      "updatedAt": "2026-11-22T14:36:00.000Z"
+    },
+    "DraftAttachment.file_link_days": {
+      "expiry": 30,
+      "kind": "file_link",
+      "linkUploadId": "lu_01",
+      "name": "video.mp4",
+      "size": 1073741824
+    },
+    "DraftAttachment.file_link_never": {
+      "expiry": "never",
+      "kind": "file_link",
+      "linkUploadId": "lu_02",
+      "name": "raw.mov",
+      "size": 2147483648
+    },
+    "DraftAttachment.link": {
+      "kind": "link",
+      "name": "x.bin",
+      "url": "https://files.example.test/x"
+    },
+    "DraftAttachment.message": {
+      "kind": "message",
+      "messageId": "ms_01",
+      "name": "plan.pdf",
+      "part": 1,
+      "size": 2048,
+      "type": "application/pdf"
+    },
+    "DraftAttachment.upload": {
+      "kind": "upload",
+      "name": "a.txt",
+      "size": 12,
+      "type": "text/plain",
+      "uploadId": "up_01"
+    },
+    "DraftAttachmentRef.file_link_days": {
+      "expiry": 90,
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.file_link_default": {
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.file_link_never": {
+      "expiry": "never",
+      "kind": "file_link",
+      "linkUploadId": "lu_01"
+    },
+    "DraftAttachmentRef.link": {
+      "kind": "link",
+      "name": "x.bin",
+      "url": "https://files.example.test/x"
+    },
+    "DraftAttachmentRef.message": {
+      "kind": "message",
+      "messageId": "ms_01",
+      "part": 0
+    },
+    "DraftAttachmentRef.upload": {
+      "kind": "upload",
+      "uploadId": "up_01"
+    },
+    "DraftInput.full": {
+      "attachments": [
+        {
+          "kind": "upload",
+          "uploadId": "up_01"
+        },
+        {
+          "kind": "message",
+          "messageId": "ms_01",
+          "part": 1
+        },
+        {
+          "kind": "link",
+          "name": "x.bin",
+          "url": "https://files.example.test/x"
+        },
+        {
+          "expiry": 30,
+          "kind": "file_link",
+          "linkUploadId": "lu_01"
+        },
+        {
+          "expiry": "never",
+          "kind": "file_link",
+          "linkUploadId": "lu_02"
+        },
+        {
+          "kind": "file_link",
+          "linkUploadId": "lu_03"
+        }
+      ],
+      "bcc": [
+        {
+          "email": "dan@example.test",
+          "name": "Dan"
+        }
+      ],
+      "body": "Thanks.\nSee attached.",
+      "cc": [
+        {
+          "email": "carol@example.test"
+        }
+      ],
+      "forwardOf": "ms_02",
+      "from": "alice@example.test",
+      "inReplyTo": "ms_01",
+      "subject": "Re: Quarterly plan",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        },
+        {
+          "email": "bob2@example.test"
+        }
+      ]
+    },
+    "DraftInput.minimal": {
+      "attachments": [],
+      "bcc": [],
+      "body": "",
+      "cc": [],
+      "from": "alice@example.test",
+      "subject": "",
+      "to": []
+    },
+    "DriveImport.full": {
+      "attachments": [
+        {
+          "kind": "upload",
+          "name": "a.txt",
+          "size": 12,
+          "type": "text/plain",
+          "uploadId": "up_01"
+        },
+        {
+          "kind": "message",
+          "messageId": "ms_01",
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        },
+        {
+          "kind": "link",
+          "name": "x.bin",
+          "url": "https://files.example.test/x"
+        },
+        {
+          "expiry": 30,
+          "kind": "file_link",
+          "linkUploadId": "lu_01",
+          "name": "video.mp4",
+          "size": 1073741824
+        },
+        {
+          "expiry": "never",
+          "kind": "file_link",
+          "linkUploadId": "lu_02",
+          "name": "raw.mov",
+          "size": 2147483648
+        }
+      ]
+    },
+    "DriveImportInput.copy": {
+      "mode": "copy",
+      "pickId": "pick_01"
+    },
+    "DriveImportInput.link": {
+      "mode": "link",
+      "pickId": "pick_02"
+    },
+    "DriveSave.full": {
+      "driveFileId": "df_01",
+      "name": "plan.pdf"
+    },
+    "Features.full": {
+      "draftUploads": true,
+      "drive": true,
+      "fileLinks": false,
+      "htmlContent": false,
+      "m3": false,
+      "staffInbox": true
+    },
+    "Features.minimal": {
+      "drive": false,
+      "htmlContent": true
+    },
+    "FieldError.invalid": {
+      "code": "invalid",
+      "field": "/to/0/email"
+    },
+    "FieldError.not_allowed": {
+      "code": "not_allowed",
+      "field": "/from"
+    },
+    "FieldError.required": {
+      "code": "required",
+      "field": "/subject"
+    },
+    "FieldError.too_long": {
+      "code": "too_long",
+      "field": "/subject"
+    },
+    "FieldError.too_many": {
+      "code": "too_many",
+      "field": "/to"
+    },
+    "FileLink.expired": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "expiresAt": "2026-11-22T14:36:00.000Z",
+      "id": "fl_01",
+      "name": "video.mp4",
+      "sendId": "sd_01",
+      "size": 1073741824,
+      "state": "expired",
+      "url": "https://files.example.test/l/AbCdEf"
+    },
+    "FileLink.live": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "id": "fl_01",
+      "name": "video.mp4",
+      "sendId": "sd_01",
+      "size": 1073741824,
+      "state": "live",
+      "url": "https://files.example.test/l/AbCdEf"
+    },
+    "FileLink.pending": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "fl_01",
+      "name": "video.mp4",
+      "sendId": "sd_01",
+      "size": 1073741824,
+      "state": "pending",
+      "url": "https://files.example.test/l/AbCdEf"
+    },
+    "FileLink.revoked": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "id": "fl_01",
+      "name": "video.mp4",
+      "sendId": "sd_01",
+      "size": 1073741824,
+      "state": "revoked",
+      "url": "https://files.example.test/l/AbCdEf"
+    },
+    "Identity.alias": {
+      "email": "sales@example.test",
+      "kind": "alias",
+      "name": "Sales",
+      "primary": false,
+      "sendAs": "pending"
+    },
+    "Identity.alias_domain": {
+      "email": "alice@alias.example.test",
+      "kind": "alias_domain",
+      "name": "",
+      "primary": false,
+      "sendAs": "active"
+    },
+    "Identity.group": {
+      "email": "team@example.test",
+      "kind": "group",
+      "name": "Team",
+      "primary": false,
+      "sendAs": "pending"
+    },
+    "Identity.primary": {
+      "email": "alice@example.test",
+      "kind": "primary",
+      "name": "Alice Example",
+      "primary": true,
+      "sendAs": "active"
+    },
+    "IdentityList.full": {
+      "items": [
+        {
+          "email": "alice@example.test",
+          "kind": "primary",
+          "name": "Alice",
+          "primary": true,
+          "sendAs": "active"
+        }
+      ]
+    },
+    "Label.full": {
+      "id": "lb_01",
+      "name": "Receipts"
+    },
+    "LabelInput.full": {
+      "name": "Receipts"
+    },
+    "LabelList.full": {
+      "items": [
+        {
+          "id": "lb_01",
+          "name": "Receipts"
+        },
+        {
+          "id": "lb_02",
+          "name": "Travel"
+        }
+      ],
+      "state": "st_01"
+    },
+    "Limits.full": {
+      "addressBytes": 254,
+      "aliasesPerMailbox": 30,
+      "attachmentsPerMessage": 32,
+      "batchThreads": 100,
+      "bodyBytes": 1048576,
+      "contentUrlSeconds": 300,
+      "displayNameBytes": 256,
+      "fileLinksPerMessage": 32,
+      "headerValueBytes": 2048,
+      "idempotencyKeyChars": 64,
+      "idempotencyRetentionSeconds": 86400,
+      "inboundMessageBytes": 26214400,
+      "labelNameChars": 72,
+      "labelsPerMailbox": 1000,
+      "labelsPerMessage": 64,
+      "linkExpiryDayOptions": [
+        7,
+        30,
+        90
+      ],
+      "linkExpiryDefaultDays": 30,
+      "linkExpiryMaxDays": 3650,
+      "linkFileBytes": 2147483648,
+      "linkNameBytes": 255,
+      "linkPartBytes": 16777216,
+      "linkUrlBytes": 2048,
+      "messageTextBytes": 65536,
+      "outboundMessageBytes": 5242880,
+      "pageSizeDefault": 50,
+      "pageSizeMax": 100,
+      "queryBytes": 512,
+      "recipientsPerMessage": 50,
+      "remoteImageBytes": 5242880,
+      "remoteImageRedirects": 3,
+      "searchBodyBytes": 65536,
+      "signatureBytes": 10240,
+      "spamTrashRetentionDays": 30,
+      "subjectBytes": 998,
+      "threadMessages": 100,
+      "undoSecondsOptions": [
+        5,
+        10,
+        20,
+        30
+      ],
+      "uploadBytes": 26214400,
+      "uploadRetentionSeconds": 86400
+    },
+    "LinkCredentialsInput.full": {
+      "accessKeyId": "AKIAEXAMPLE0000TEST",
+      "secretAccessKey": "synthetic-secret-not-real"
+    },
+    "LinkLocation.active": {
+      "bucket": "links",
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "current": true,
+      "endpoint": "https://s3.example.test",
+      "id": "lo_01",
+      "pathStyle": true,
+      "prefix": "mail/",
+      "readKeyIdLast4": "AB12",
+      "region": "auto",
+      "rotatedAt": null,
+      "state": "active",
+      "writeKeyIdLast4": "CD34"
+    },
+    "LinkLocation.deleting": {
+      "bucket": "links",
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "current": true,
+      "endpoint": "https://s3.example.test",
+      "id": "lo_01",
+      "pathStyle": true,
+      "prefix": "",
+      "readKeyIdLast4": "AB12",
+      "region": "auto",
+      "rotatedAt": null,
+      "state": "deleting",
+      "writeKeyIdLast4": "CD34"
+    },
+    "LinkLocation.rotated": {
+      "bucket": "links",
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "current": false,
+      "endpoint": "https://s3.example.test",
+      "id": "lo_01",
+      "pathStyle": true,
+      "prefix": "mail/",
+      "readKeyIdLast4": "AB12",
+      "region": "auto",
+      "rotatedAt": "2026-11-23T09:00:00.000Z",
+      "state": "active",
+      "writeKeyIdLast4": "CD34"
+    },
+    "LinkLocationCredentials.full": {
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      },
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationInput.full": {
+      "bucket": "links",
+      "endpoint": "https://s3.example.test",
+      "pathStyle": false,
+      "prefix": "mail/",
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      },
+      "region": "auto",
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationInput.minimal": {
+      "bucket": "links",
+      "endpoint": "https://s3.example.test",
+      "pathStyle": true,
+      "read": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      },
+      "region": "auto",
+      "write": {
+        "accessKeyId": "AKIAEXAMPLE0000TEST",
+        "secretAccessKey": "synthetic-secret-not-real"
+      }
+    },
+    "LinkLocationList.full": {
+      "deployment": true,
+      "items": [
+        {
+          "bucket": "links",
+          "createdAt": "2026-11-22T14:36:00.000Z",
+          "current": true,
+          "endpoint": "https://s3.example.test",
+          "id": "lo_01",
+          "pathStyle": true,
+          "prefix": "mail/",
+          "readKeyIdLast4": "AB12",
+          "region": "auto",
+          "rotatedAt": null,
+          "state": "active",
+          "writeKeyIdLast4": "CD34"
+        }
+      ]
+    },
+    "LinkUpload.abandoned": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "lu_01",
+      "name": "archive.zip",
+      "partSize": 16777216,
+      "parts": 3,
+      "size": 40000000,
+      "state": "abandoned"
+    },
+    "LinkUpload.complete": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "lu_01",
+      "name": "archive.zip",
+      "partSize": 16777216,
+      "parts": 3,
+      "size": 40000000,
+      "state": "complete"
+    },
+    "LinkUpload.uploading": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "lu_01",
+      "name": "archive.zip",
+      "partSize": 16777216,
+      "parts": 3,
+      "size": 40000000,
+      "state": "uploading"
+    },
+    "LinkUploadInput.full": {
+      "name": "archive.zip",
+      "size": 40000000
+    },
+    "MailboxInput.full": {
+      "displayName": "Alice",
+      "ownerUserId": "us_01",
+      "primaryAddress": "alice@example.test"
+    },
+    "MailboxPage<Draft>.full": {
+      "items": [
+        {
+          "attachments": [],
+          "bcc": [],
+          "body": "b",
+          "cc": [],
+          "from": "alice@example.test",
+          "id": "dr_01",
+          "revision": "rev_1",
+          "subject": "s",
+          "to": [
+            {
+              "email": "bob@example.test"
+            }
+          ],
+          "updatedAt": "2026-11-22T14:36:00.000Z"
+        }
+      ],
+      "nextCursor": null,
+      "state": "st_01"
+    },
+    "MailboxPage<Send>.full": {
+      "items": [
+        {
+          "createdAt": "2026-11-22T14:36:00.000Z",
+          "draftId": "dr_01",
+          "id": "sd_01",
+          "recipients": [
+            {
+              "email": "bob@example.test",
+              "state": "pending"
+            }
+          ],
+          "state": "pending",
+          "undoRemainingMs": 10000,
+          "undoUntil": "2026-11-23T09:00:00.000Z"
+        }
+      ],
+      "nextCursor": null,
+      "state": "st_01"
+    },
+    "MailboxPage<ThreadSummary>.full": {
+      "items": [
+        {
+          "count": 3,
+          "folders": [
+            "inbox",
+            "archive",
+            "spam",
+            "trash"
+          ],
+          "from": {
+            "email": "alice@example.test",
+            "name": "Alice Example"
+          },
+          "hasAttachments": true,
+          "id": "th_01",
+          "labelIds": [
+            "lb_01",
+            "lb_02"
+          ],
+          "lastDate": "2026-11-22T14:36:00.000Z",
+          "snippet": "See the attached draft.",
+          "starred": false,
+          "subject": "Quarterly plan",
+          "unread": true
+        }
+      ],
+      "nextCursor": "cur_2",
+      "state": "st_01"
+    },
+    "MailboxPage<ThreadSummary>.last": {
+      "items": [],
+      "nextCursor": null,
+      "state": "st_01"
+    },
+    "MailboxPatch.empty": {},
+    "MailboxPatch.full": {
+      "displayName": "Alice E.",
+      "ownerUserId": "us_02"
+    },
+    "MailboxPatch.name": {
+      "displayName": "A"
+    },
+    "Member.active": {
+      "email": "alice@example.test",
+      "hasMailbox": true,
+      "id": "us_01",
+      "name": "Alice",
+      "status": "active"
+    },
+    "Member.invited": {
+      "email": "zed@example.test",
+      "hasMailbox": false,
+      "id": "us_03",
+      "name": "Zed",
+      "status": "invited"
+    },
+    "Message.archive": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "archive",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": false,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.full": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "bcc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "replyTo": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "send": {
+        "id": "sd_01",
+        "state": "sent"
+      },
+      "sent": true,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.minimal": {
+      "attachments": [],
+      "cc": [],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.send_delayed": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "send": {
+        "id": "sd_05",
+        "state": "delayed"
+      },
+      "sent": true,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.send_failed": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "send": {
+        "id": "sd_04",
+        "state": "failed"
+      },
+      "sent": true,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.send_partial": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "send": {
+        "id": "sd_03",
+        "state": "partial"
+      },
+      "sent": true,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.send_sending": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "inbox",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "send": {
+        "id": "sd_02",
+        "state": "sending"
+      },
+      "sent": true,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "Message.spam": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "spam",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": false,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": false,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "spam",
+        "reasons": [
+          "spam_score"
+        ]
+      }
+    },
+    "Message.trash": {
+      "attachments": [
+        {
+          "inline": false,
+          "name": "plan.pdf",
+          "part": 1,
+          "size": 2048,
+          "type": "application/pdf"
+        }
+      ],
+      "cc": [
+        {
+          "email": "carol@example.test",
+          "name": ""
+        }
+      ],
+      "date": "2026-11-22T14:36:00.000Z",
+      "folder": "trash",
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasHtml": true,
+      "id": "ms_01",
+      "labelIds": [
+        "lb_01"
+      ],
+      "receivedAt": "2026-11-23T09:00:00.000Z",
+      "remoteImages": false,
+      "sent": false,
+      "size": 4096,
+      "starred": true,
+      "subject": "Quarterly plan",
+      "text": "Hello Bob,\r\nplan attached.\r\n",
+      "textTruncated": true,
+      "threadId": "th_01",
+      "to": [
+        {
+          "email": "bob@example.test",
+          "name": "Bob Example"
+        }
+      ],
+      "unread": true,
+      "verdict": {
+        "level": "none",
+        "reasons": []
+      }
+    },
+    "MessageAttachment.full": {
+      "inline": true,
+      "name": "logo.png",
+      "part": 2,
+      "size": 512,
+      "type": "image/png"
+    },
+    "Page<AdminMailbox>.full": {
+      "items": [
+        {
+          "aliases": [],
+          "displayName": "Alice",
+          "id": "mb_01",
+          "ownerUserId": "us_01",
+          "primaryAddress": "alice@example.test"
+        }
+      ],
+      "nextCursor": null
+    },
+    "Page<FileLink>.full": {
+      "items": [
+        {
+          "createdAt": "2026-11-22T14:36:00.000Z",
+          "id": "fl_01",
+          "name": "video.mp4",
+          "sendId": "sd_01",
+          "size": 1073741824,
+          "state": "live",
+          "url": "https://files.example.test/l/AbCdEf"
+        }
+      ],
+      "nextCursor": "cur_2"
+    },
+    "Page<FileLink>.last": {
+      "items": [],
+      "nextCursor": null
+    },
+    "Page<Member>.full": {
+      "items": [
+        {
+          "email": "alice@example.test",
+          "hasMailbox": true,
+          "id": "us_01",
+          "name": "Alice",
+          "status": "active"
+        }
+      ],
+      "nextCursor": "cur_9"
+    },
+    "PageQuery.empty": {},
+    "PageQuery.full": {
+      "cursor": "c1",
+      "limit": 100
+    },
+    "Problem.code_address_taken": {
+      "code": "address_taken",
+      "status": 409,
+      "title": "address taken",
+      "type": "urn:kofra-mail:problem:address_taken"
+    },
+    "Problem.code_csrf_failed": {
+      "code": "csrf_failed",
+      "status": 403,
+      "title": "csrf failed",
+      "type": "urn:kofra-mail:problem:csrf_failed"
+    },
+    "Problem.code_domain_exists": {
+      "code": "domain_exists",
+      "status": 409,
+      "title": "domain exists",
+      "type": "urn:kofra-mail:problem:domain_exists"
+    },
+    "Problem.code_domain_not_in_workspace": {
+      "code": "domain_not_in_workspace",
+      "status": 422,
+      "title": "domain not in workspace",
+      "type": "urn:kofra-mail:problem:domain_not_in_workspace"
+    },
+    "Problem.code_feature_unavailable": {
+      "code": "feature_unavailable",
+      "status": 501,
+      "title": "feature unavailable",
+      "type": "urn:kofra-mail:problem:feature_unavailable"
+    },
+    "Problem.code_forbidden": {
+      "code": "forbidden",
+      "status": 403,
+      "title": "forbidden",
+      "type": "urn:kofra-mail:problem:forbidden"
+    },
+    "Problem.code_idempotency_in_progress": {
+      "code": "idempotency_in_progress",
+      "status": 409,
+      "title": "idempotency in progress",
+      "type": "urn:kofra-mail:problem:idempotency_in_progress"
+    },
+    "Problem.code_idempotency_key_reused": {
+      "code": "idempotency_key_reused",
+      "status": 422,
+      "title": "idempotency key reused",
+      "type": "urn:kofra-mail:problem:idempotency_key_reused"
+    },
+    "Problem.code_internal": {
+      "code": "internal",
+      "status": 500,
+      "title": "internal",
+      "type": "urn:kofra-mail:problem:internal"
+    },
+    "Problem.code_invalid_cursor": {
+      "code": "invalid_cursor",
+      "status": 400,
+      "title": "invalid cursor",
+      "type": "urn:kofra-mail:problem:invalid_cursor"
+    },
+    "Problem.code_invalid_header": {
+      "code": "invalid_header",
+      "status": 422,
+      "title": "invalid header",
+      "type": "urn:kofra-mail:problem:invalid_header"
+    },
+    "Problem.code_invalid_recipients": {
+      "code": "invalid_recipients",
+      "status": 422,
+      "title": "invalid recipients",
+      "type": "urn:kofra-mail:problem:invalid_recipients"
+    },
+    "Problem.code_invalid_request": {
+      "code": "invalid_request",
+      "status": 400,
+      "title": "invalid request",
+      "type": "urn:kofra-mail:problem:invalid_request"
+    },
+    "Problem.code_invalid_sender": {
+      "code": "invalid_sender",
+      "status": 422,
+      "title": "invalid sender",
+      "type": "urn:kofra-mail:problem:invalid_sender"
+    },
+    "Problem.code_label_exists": {
+      "code": "label_exists",
+      "status": 409,
+      "title": "label exists",
+      "type": "urn:kofra-mail:problem:label_exists"
+    },
+    "Problem.code_limit_reached": {
+      "code": "limit_reached",
+      "status": 422,
+      "title": "limit reached",
+      "type": "urn:kofra-mail:problem:limit_reached"
+    },
+    "Problem.code_location_in_use": {
+      "code": "location_in_use",
+      "status": 409,
+      "title": "location in use",
+      "type": "urn:kofra-mail:problem:location_in_use"
+    },
+    "Problem.code_mailbox_restoring": {
+      "code": "mailbox_restoring",
+      "status": 503,
+      "title": "mailbox restoring",
+      "type": "urn:kofra-mail:problem:mailbox_restoring"
+    },
+    "Problem.code_message_too_large": {
+      "code": "message_too_large",
+      "status": 422,
+      "title": "message too large",
+      "type": "urn:kofra-mail:problem:message_too_large"
+    },
+    "Problem.code_not_found": {
+      "code": "not_found",
+      "status": 404,
+      "title": "not found",
+      "type": "urn:kofra-mail:problem:not_found"
+    },
+    "Problem.code_not_implemented": {
+      "code": "not_implemented",
+      "status": 501,
+      "title": "not implemented",
+      "type": "urn:kofra-mail:problem:not_implemented"
+    },
+    "Problem.code_payload_too_large": {
+      "code": "payload_too_large",
+      "status": 413,
+      "title": "payload too large",
+      "type": "urn:kofra-mail:problem:payload_too_large"
+    },
+    "Problem.code_precondition_required": {
+      "code": "precondition_required",
+      "status": 428,
+      "title": "precondition required",
+      "type": "urn:kofra-mail:problem:precondition_required"
+    },
+    "Problem.code_rate_limited": {
+      "code": "rate_limited",
+      "status": 429,
+      "title": "rate limited",
+      "type": "urn:kofra-mail:problem:rate_limited"
+    },
+    "Problem.code_reauth_required": {
+      "code": "reauth_required",
+      "status": 403,
+      "title": "reauth required",
+      "type": "urn:kofra-mail:problem:reauth_required"
+    },
+    "Problem.code_revision_mismatch": {
+      "code": "revision_mismatch",
+      "status": 412,
+      "title": "revision mismatch",
+      "type": "urn:kofra-mail:problem:revision_mismatch"
+    },
+    "Problem.code_send_not_pending": {
+      "code": "send_not_pending",
+      "status": 409,
+      "title": "send not pending",
+      "type": "urn:kofra-mail:problem:send_not_pending"
+    },
+    "Problem.code_storage_check_failed": {
+      "code": "storage_check_failed",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.code_too_many_attachments": {
+      "code": "too_many_attachments",
+      "status": 422,
+      "title": "too many attachments",
+      "type": "urn:kofra-mail:problem:too_many_attachments"
+    },
+    "Problem.code_too_many_recipients": {
+      "code": "too_many_recipients",
+      "status": 422,
+      "title": "too many recipients",
+      "type": "urn:kofra-mail:problem:too_many_recipients"
+    },
+    "Problem.code_unauthenticated": {
+      "code": "unauthenticated",
+      "status": 401,
+      "title": "unauthenticated",
+      "type": "urn:kofra-mail:problem:unauthenticated"
+    },
+    "Problem.code_unavailable": {
+      "code": "unavailable",
+      "status": 503,
+      "title": "unavailable",
+      "type": "urn:kofra-mail:problem:unavailable"
+    },
+    "Problem.code_unknown_field": {
+      "code": "unknown_field",
+      "status": 400,
+      "title": "unknown field",
+      "type": "urn:kofra-mail:problem:unknown_field"
+    },
+    "Problem.code_unsupported_media_type": {
+      "code": "unsupported_media_type",
+      "status": 415,
+      "title": "unsupported media type",
+      "type": "urn:kofra-mail:problem:unsupported_media_type"
+    },
+    "Problem.code_upload_in_use": {
+      "code": "upload_in_use",
+      "status": 409,
+      "title": "upload in use",
+      "type": "urn:kofra-mail:problem:upload_in_use"
+    },
+    "Problem.full": {
+      "code": "invalid_header",
+      "detail": "The subject has a control character.",
+      "errors": [
+        {
+          "code": "invalid",
+          "field": "/subject"
+        }
+      ],
+      "limit": 998,
+      "maxAgeSeconds": 600,
+      "reason": "public_bucket",
+      "requestId": "req_01",
+      "retryAfterSeconds": 30,
+      "status": 422,
+      "title": "invalid header",
+      "type": "urn:kofra-mail:problem:invalid_header"
+    },
+    "Problem.minimal": {
+      "code": "not_found",
+      "status": 404,
+      "title": "not found",
+      "type": "urn:kofra-mail:problem:not_found"
+    },
+    "Problem.storage_auth": {
+      "code": "storage_check_failed",
+      "reason": "auth",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_bucket": {
+      "code": "storage_check_failed",
+      "reason": "bucket",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_endpoint": {
+      "code": "storage_check_failed",
+      "reason": "endpoint",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_multipart": {
+      "code": "storage_check_failed",
+      "reason": "multipart",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_network": {
+      "code": "storage_check_failed",
+      "reason": "network",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_public_bucket": {
+      "code": "storage_check_failed",
+      "reason": "public_bucket",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_read_key_writable": {
+      "code": "storage_check_failed",
+      "reason": "read_key_writable",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Problem.storage_redirect": {
+      "code": "storage_check_failed",
+      "reason": "redirect",
+      "status": 422,
+      "title": "storage check failed",
+      "type": "urn:kofra-mail:problem:storage_check_failed"
+    },
+    "Send.cancelled": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [],
+      "state": "cancelled",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.delayed": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "delayedUntil": "2026-11-23T09:00:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        },
+        {
+          "email": "carol@example.test",
+          "state": "sent"
+        },
+        {
+          "email": "dan@example.test",
+          "reason": "rejected",
+          "state": "failed"
+        },
+        {
+          "email": "erin@example.test",
+          "state": "suppressed"
+        }
+      ],
+      "state": "delayed",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.failed": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        },
+        {
+          "email": "carol@example.test",
+          "state": "sent"
+        },
+        {
+          "email": "dan@example.test",
+          "reason": "rejected",
+          "state": "failed"
+        },
+        {
+          "email": "erin@example.test",
+          "state": "suppressed"
+        }
+      ],
+      "state": "failed",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.partial": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "messageId": "ms_09",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        },
+        {
+          "email": "carol@example.test",
+          "state": "sent"
+        },
+        {
+          "email": "dan@example.test",
+          "reason": "rejected",
+          "state": "failed"
+        },
+        {
+          "email": "erin@example.test",
+          "state": "suppressed"
+        }
+      ],
+      "state": "partial",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.pending": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "pending",
+      "undoRemainingMs": 10000,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.sending": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        }
+      ],
+      "state": "sending",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "Send.sent": {
+      "createdAt": "2026-11-22T14:36:00.000Z",
+      "draftId": "dr_01",
+      "id": "sd_01",
+      "messageId": "ms_09",
+      "recipients": [
+        {
+          "email": "bob@example.test",
+          "state": "pending"
+        },
+        {
+          "email": "carol@example.test",
+          "state": "sent"
+        },
+        {
+          "email": "dan@example.test",
+          "reason": "rejected",
+          "state": "failed"
+        },
+        {
+          "email": "erin@example.test",
+          "state": "suppressed"
+        }
+      ],
+      "state": "sent",
+      "undoRemainingMs": 0,
+      "undoUntil": "2026-11-23T09:00:00.000Z"
+    },
+    "SendQuery.full": {
+      "active": true,
+      "cursor": "c1",
+      "limit": 10
+    },
+    "SendQuery.minimal": {},
+    "Session.full": {
+      "authTime": "2026-11-22T14:36:00.000Z",
+      "csrfToken": "csrf-synthetic-token",
+      "features": {
+        "draftUploads": true,
+        "drive": true,
+        "fileLinks": true,
+        "htmlContent": true,
+        "m3": true,
+        "staffInbox": true
+      },
+      "limits": {
+        "addressBytes": 254,
+        "aliasesPerMailbox": 30,
+        "attachmentsPerMessage": 32,
+        "batchThreads": 100,
+        "bodyBytes": 1048576,
+        "contentUrlSeconds": 300,
+        "displayNameBytes": 256,
+        "fileLinksPerMessage": 32,
+        "headerValueBytes": 2048,
+        "idempotencyKeyChars": 64,
+        "idempotencyRetentionSeconds": 86400,
+        "inboundMessageBytes": 26214400,
+        "labelNameChars": 72,
+        "labelsPerMailbox": 1000,
+        "labelsPerMessage": 64,
+        "linkExpiryDayOptions": [
+          7,
+          30,
+          90
+        ],
+        "linkExpiryDefaultDays": 30,
+        "linkExpiryMaxDays": 3650,
+        "linkFileBytes": 2147483648,
+        "linkNameBytes": 255,
+        "linkPartBytes": 16777216,
+        "linkUrlBytes": 2048,
+        "messageTextBytes": 65536,
+        "outboundMessageBytes": 5242880,
+        "pageSizeDefault": 50,
+        "pageSizeMax": 100,
+        "queryBytes": 512,
+        "recipientsPerMessage": 50,
+        "remoteImageBytes": 5242880,
+        "remoteImageRedirects": 3,
+        "searchBodyBytes": 65536,
+        "signatureBytes": 10240,
+        "spamTrashRetentionDays": 30,
+        "subjectBytes": 998,
+        "threadMessages": 100,
+        "undoSecondsOptions": [
+          5,
+          10,
+          20,
+          30
+        ],
+        "uploadBytes": 26214400,
+        "uploadRetentionSeconds": 86400
+      },
+      "mailbox": {
+        "id": "mb_01",
+        "primaryAddress": "alice@example.test"
+      },
+      "state": "st_01",
+      "user": {
+        "id": "us_01",
+        "name": "Alice Example"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "admin"
+      }
+    },
+    "Session.minimal": {
+      "authTime": "2026-11-23T09:00:00.000Z",
+      "csrfToken": "csrf-2",
+      "features": {
+        "drive": false,
+        "htmlContent": false
+      },
+      "limits": {
+        "addressBytes": 254,
+        "aliasesPerMailbox": 30,
+        "attachmentsPerMessage": 32,
+        "batchThreads": 100,
+        "bodyBytes": 1048576,
+        "contentUrlSeconds": 300,
+        "displayNameBytes": 256,
+        "fileLinksPerMessage": 32,
+        "headerValueBytes": 2048,
+        "idempotencyKeyChars": 64,
+        "idempotencyRetentionSeconds": 86400,
+        "inboundMessageBytes": 26214400,
+        "labelNameChars": 72,
+        "labelsPerMailbox": 1000,
+        "labelsPerMessage": 64,
+        "linkExpiryDayOptions": [
+          7,
+          30,
+          90
+        ],
+        "linkExpiryDefaultDays": 30,
+        "linkExpiryMaxDays": 3650,
+        "linkFileBytes": 2147483648,
+        "linkNameBytes": 255,
+        "linkPartBytes": 16777216,
+        "linkUrlBytes": 2048,
+        "messageTextBytes": 65536,
+        "outboundMessageBytes": 5242880,
+        "pageSizeDefault": 50,
+        "pageSizeMax": 100,
+        "queryBytes": 512,
+        "recipientsPerMessage": 50,
+        "remoteImageBytes": 5242880,
+        "remoteImageRedirects": 3,
+        "searchBodyBytes": 65536,
+        "signatureBytes": 10240,
+        "spamTrashRetentionDays": 30,
+        "subjectBytes": 998,
+        "threadMessages": 100,
+        "undoSecondsOptions": [
+          5,
+          10,
+          20,
+          30
+        ],
+        "uploadBytes": 26214400,
+        "uploadRetentionSeconds": 86400
+      },
+      "state": "st_02",
+      "user": {
+        "id": "us_02",
+        "name": "New Admin"
+      },
+      "workspace": {
+        "id": "ws_01",
+        "role": "member"
+      }
+    },
+    "Settings.undo10": {
+      "defaultFrom": "alice@example.test",
+      "replyFromReceivedAddress": false,
+      "signature": "",
+      "undoSeconds": 10
+    },
+    "Settings.undo20": {
+      "defaultFrom": "a@example.test",
+      "replyFromReceivedAddress": false,
+      "signature": "x",
+      "undoSeconds": 20
+    },
+    "Settings.undo30": {
+      "defaultFrom": "a@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "x",
+      "undoSeconds": 30
+    },
+    "Settings.undo5": {
+      "defaultFrom": "alice@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "-- \nAlice",
+      "undoSeconds": 5
+    },
+    "SettingsPatch.empty": {},
+    "SettingsPatch.full": {
+      "defaultFrom": "a@example.test",
+      "replyFromReceivedAddress": true,
+      "signature": "s",
+      "undoSeconds": 20
+    },
+    "SettingsPatch.undo": {
+      "undoSeconds": 5
+    },
+    "StateResponse.full": {
+      "state": "st_03"
+    },
+    "ThreadChange.empty": {},
+    "ThreadChange.full": {
+      "addLabelIds": [
+        "lb_01"
+      ],
+      "caseClosed": true,
+      "folder": "archive",
+      "removeLabelIds": [
+        "lb_02"
+      ],
+      "starred": true,
+      "unread": false
+    },
+    "ThreadChange.inbox": {
+      "folder": "inbox"
+    },
+    "ThreadChange.spam": {
+      "folder": "spam"
+    },
+    "ThreadChange.trash": {
+      "caseClosed": false,
+      "folder": "trash"
+    },
+    "ThreadQuery.full": {
+      "cursor": "c1",
+      "labelId": "lb_01",
+      "limit": 25,
+      "q": "from:alice",
+      "tz": "Europe/Berlin",
+      "view": "inbox"
+    },
+    "ThreadQuery.minimal": {
+      "view": "all"
+    },
+    "ThreadSummary.full": {
+      "caseClosedAt": "2026-11-22T14:36:00.000Z",
+      "caseDeleteAt": "2026-11-23T09:00:00.000Z",
+      "count": 3,
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "folders": [
+        "inbox",
+        "archive",
+        "spam",
+        "trash"
+      ],
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasAttachments": true,
+      "id": "th_01",
+      "labelIds": [
+        "lb_01",
+        "lb_02"
+      ],
+      "lastDate": "2026-11-22T14:36:00.000Z",
+      "snippet": "See the attached draft.",
+      "starred": false,
+      "subject": "Quarterly plan",
+      "unread": true
+    },
+    "ThreadSummary.minimal": {
+      "count": 1,
+      "folders": [
+        "inbox"
+      ],
+      "from": {
+        "email": "alice@example.test",
+        "name": "Alice Example"
+      },
+      "hasAttachments": false,
+      "id": "th_01",
+      "labelIds": [],
+      "lastDate": "2026-11-22T14:36:00.000Z",
+      "snippet": "See the attached draft.",
+      "starred": true,
+      "subject": "Quarterly plan",
+      "unread": false
+    },
+    "ThreadUpdate.full": {
+      "ids": [
+        "th_01",
+        "th_02"
+      ],
+      "set": {
+        "unread": true
+      }
+    },
+    "Upload.full": {
+      "expiresAt": "2026-11-23T09:00:00.000Z",
+      "id": "up_01",
+      "name": "a.txt",
+      "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "size": 12,
+      "type": "text/plain"
+    },
+    "Verdict.none": {
+      "level": "none",
+      "reasons": []
+    },
+    "Verdict.phishing": {
+      "level": "phishing",
+      "reasons": [
+        "own_domain_without_dmarc_pass",
+        "lookalike_domain",
+        "link_text_mismatch",
+        "dangerous_attachment",
+        "spam_score",
+        "user_reported"
+      ]
+    },
+    "Verdict.spam": {
+      "level": "spam",
+      "reasons": [
+        "spam_score",
+        "user_reported"
+      ]
+    },
+    "Verdict.suspicious": {
+      "level": "suspicious",
+      "reasons": [
+        "own_domain_without_dmarc_pass",
+        "lookalike_domain"
+      ]
+    },
+    "ViewCount.full": {
+      "unreadThreads": 2,
+      "view": "starred"
+    },
+    "ViewList.empty": {
+      "drafts": 0,
+      "items": [],
+      "state": "st_00"
+    },
+    "ViewList.full": {
+      "drafts": 4,
+      "items": [
+        {
+          "unreadThreads": 0,
+          "view": "inbox"
+        },
+        {
+          "unreadThreads": 3,
+          "view": "starred"
+        },
+        {
+          "unreadThreads": 6,
+          "view": "sent"
+        },
+        {
+          "unreadThreads": 9,
+          "view": "archive"
+        },
+        {
+          "unreadThreads": 12,
+          "view": "spam"
+        },
+        {
+          "unreadThreads": 15,
+          "view": "trash"
+        },
+        {
+          "unreadThreads": 18,
+          "view": "all"
+        }
+      ],
+      "state": "st_01"
+    }
+  }
+}

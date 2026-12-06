@@ -53,6 +53,12 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
   // Rust parsing module (docs/rust-port-plan.md, slice 1): off unless exactly 'on'. Not in the
   // production config generator, so production has it unset (off) until a separate change adds it.
   MAIL_RUST_PARSE?: string;
+  // Rust outbound MIME (slice 2): off unless exactly 'on', and likewise unset in production until a
+  // separate change adds it. Sending itself stays gated on launch approval.
+  MAIL_RUST_SEND_MIME?: string;
+  // Rust small helpers (slice 3): off unless exactly 'on'. Not in the production config generator,
+  // so production has it unset (off) until a separate change adds it.
+  MAIL_RUST_CONTRACT?: string;
   // The send path (docs/m3-outbound-plan.md, section 1): off unless 'on'.
   MAIL_SEND_ENABLED?: string;
   // The bound on clock differences of the send path, in seconds (default 30).

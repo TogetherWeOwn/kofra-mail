@@ -5,6 +5,7 @@ import { hasHeaderControl, isSafeMessageId, threadingHeaders } from '../../../co
 import { canonicalMailText, LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { AddressInput } from '../../../contracts/mail-api/src/wire.ts';
 import { defaultMimeBuilders, type SendMimeMessage } from '../src/mailbox-send-mime.ts';
+import { rustSendMimeEnabled } from '../src/rust-send-mime.ts';
 import { buildSentCopy, SEND_MIME_VERSION, SendMimeInvariantError, type SendMimeInput } from '../src/send-mime.ts';
 
 // Frozen v1 reference from a0fd496. Only the stored-copy path for valid inputs
@@ -257,7 +258,10 @@ test('the mailbox builder writes a part before reading the next part', async () 
 });
 
 for (const kind of ['short', 'truncated'] as const) {
-  test(`both v1 writers reject a ${kind} MIME write instead of returning bytes`, async t => {
+  // The Rust writer never calls TextEncoder.encodeInto, so this mock cannot reach it. Its own
+  // guards (a part of the wrong size, a part that writes the wrong length) are exercised by
+  // test-rust/send-mime.test.ts, where the errors are compared with the TypeScript's.
+  test(`both v1 writers reject a ${kind} MIME write instead of returning bytes`, { skip: rustSendMimeEnabled() && 'the Rust writer does not use TextEncoder.encodeInto' }, async t => {
     const { message, input, parts } = messageFor(2, [0]);
     const finalDelimiter = `--${message.boundary}--${CRLF}`;
     const encodeInto = TextEncoder.prototype.encodeInto;
