@@ -150,7 +150,7 @@ jobs:
 
   ci-ok:
     name: ci-ok
-    needs: [workflow-lint, web, mail-browser, mail-backend, mail-backend-memory, mail-content, rust-mime]
+    needs: [workflow-lint, web, mail-browser, mail-backend, mail-backend-memory, mail-content, rust-mime, rust-content]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -362,3 +362,31 @@ jobs:
       - name: Run the wasm module against the TypeScript parsers
         run: npm run test:rust
         working-directory: workers/mail-backend
+
+  # The Rust content crate (docs/rust-port-plan.md, slice 4): lint and unit tests run in rust-mime for the
+  # whole workspace. This job rebuilds the wasm module, checks its size budget and that the committed copy
+  # is the one this source builds, and runs it against the TypeScript content helpers, the sanitiser in
+  # workerd included.
+  rust-content:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      WASM_BUDGET_BYTES: '1048576'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Install the pinned Rust toolchain
+        run: rustup show active-toolchain || rustup toolchain install
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-content-wasm.sh
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_content.wasm "$WASM_BUDGET_BYTES"
+      - name: Check the committed wasm is the one this source builds
+        run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+      - name: Run the wasm module against the TypeScript content helpers
+        run: npm run test:rust -w @kofra/mail-content
