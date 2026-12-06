@@ -103,11 +103,9 @@ test('a module that traps is retired and the TypeScript answers, identically', a
   assert.deepEqual(trapping.result, baseline.result);
 });
 
-// The code points whose lower-casing the Rust module leaves to the TypeScript (auth_verdict.rs): exactly the
-// ones where workerd (Unicode 16 data) and Rust (Unicode 17) differ. Any other difference fails this test.
-const UNSUPPORTED = [[0x295, 0x295], [0xa7ce, 0xa7cf], [0xa7d2, 0xa7d2], [0xa7d4, 0xa7d4], [0x16ea0, 0x16eb8], [0x16ebb, 0x16ed3]];
+// The Rust module answers only for identical or ASCII-only sides, so no ICU version difference can reach a verdict.
 
-test('workerd lower-cases every code point as the Rust module does, except the reported unsupported set', { timeout: 600_000 }, async () => {
+test('every code point, alone and in sigma and case-ignorable contexts, gives the same verdict in workerd with the flag on and off', { timeout: 600_000 }, async () => {
   const table: Array<[number, string]> = [];
   for (let cp = 0; cp <= 0x10ffff; cp++) {
     if (cp >= 0xd800 && cp <= 0xdfff) continue;
@@ -117,9 +115,8 @@ test('workerd lower-cases every code point as the Rust module does, except the r
   const answer = await run({}, wasm, '/lowercase', JSON.stringify(table)) as unknown as { mismatches: string[]; declined: number[]; cases: number; calls: number; failure: string | null };
   console.log(`workerd lowercase probe: ${answer.cases} cases, ${answer.calls} answered by Rust, ${answer.cases - answer.calls} left to the TypeScript`);
   assert.equal(answer.failure, null);
-  assert.ok(answer.calls > 6_000_000);
+  assert.ok(answer.calls > 1_000_000);
   assert.deepEqual(answer.mismatches, []);
-  const reported = new Set(UNSUPPORTED.flatMap(([lo, hi]) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i)));
-  // The cases that Rust left to the TypeScript involve the reported set, and nothing else.
-  assert.deepEqual(new Set(answer.declined), reported);
+  // Whatever Rust declined is a comparison of different non-ASCII text, which the TypeScript answered.
+  assert.ok(answer.declined.length > 100_000);
 });

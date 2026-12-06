@@ -143,6 +143,7 @@ export function rustAuthVerdict(results: string | null, from: string, singleFrom
       const code = rust.rmp_auth_verdict(resultsPtr, resultsUnits, fromPtr, from.length, (singleFrom ? 1 : 0) | (results === null ? 2 : 0));
       if (code !== 4) return VERDICTS[code];
       const units = new Uint16Array(rust.memory.buffer, rust.rmp_result_ptr(), rust.rmp_result_len());
+      // At most 16 ASCII units (auth_verdict.rs), so the spread cannot overflow the stack.
       const verdict = String.fromCharCode(...units);
       rust.rmp_release();
       return verdict;

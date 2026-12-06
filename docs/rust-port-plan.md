@@ -215,8 +215,10 @@ The six helpers are in `riaklo-mail-parse` and checked against the real TypeScri
 tests. Only `authVerdict`, `parseObjectKey`/`isObjectDigest` and the link-value checks are wired, through
 a separate lazily loaded instance (`rust-contract.ts`) with a TypeScript fallback. `mailboxName` and
 `bytes` are shared with workers that do not carry the module, and `send-result-backoff` is not wired
-either, so they stay on TypeScript. Known divergence: workerd's ICU lowercases 55 code points differently
-from Rust's tables; `rmp_auth_verdict` declines those and TypeScript answers.
+either, so they stay on TypeScript. `rmp_auth_verdict` answers only when the two domains are the same units or both ASCII; any other
+comparison is left to the TypeScript, because Unicode lower-casing (Final_Sigma, newly assigned letters)
+differs between ICU and Rust versions. The flag is read by the Mailbox constructor only, so with it on
+the helpers use Rust only in isolates that have built a Mailbox, as with `MAIL_RUST_PARSE`.
 
 ### Slice 4: content origin helpers
 

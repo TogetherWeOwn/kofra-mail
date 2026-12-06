@@ -70,7 +70,7 @@ export default {
       for (let cp = 0; cp <= 0x10ffff; cp++) {
         const s = String.fromCodePoint(cp);
         current = cp;
-        for (const t of [s, `aΣ${s}`, `${s}Σ`]) { check(t, t.toUpperCase()); check(t, t.toLowerCase()); }
+        for (const t of [s, `aΣ${s}`, `${s}Σ`, `a${s}Σ`, `aΣ${s}b`]) { check(t, t.toUpperCase()); check(t, t.toLowerCase()); }
       }
       return Response.json({ mismatches, declined: [...declined], cases, calls: rustContractStats.calls, failure: rustContractStats.failure ?? null });
     }

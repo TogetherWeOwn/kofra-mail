@@ -1,21 +1,6 @@
 //! `auth-verdict.ts`: the DMARC verdict of one Authentication-Results field, over UTF-16
 //! units so that whitespace, case folding and lone surrogates behave as in JavaScript.
 
-/// Code points whose lower-casing Rust (Unicode 17 data) and the Workers runtime (ICU with
-/// Unicode 16 data when measured, Miniflare 4.20260730) disagree on, alone (U+16EA0..16EB8,
-/// U+A7CE, U+A7D2, U+A7D4: new capitals) or as a neighbour of a final sigma (their lower-case
-/// forms, U+0295, U+A7CF). Found by the exhaustive comparison in `test-rust/contract-workerd.test.ts`.
-/// A compared domain holding one is reported unsupported and the caller runs the TypeScript.
-/// Sorted, inclusive ranges.
-const LOWERCASE_UNSUPPORTED: &[(u32, u32)] = &[
-    (0x0295, 0x0295),
-    (0xa7ce, 0xa7cf),
-    (0xa7d2, 0xa7d2),
-    (0xa7d4, 0xa7d4),
-    (0x16ea0, 0x16eb8),
-    (0x16ebb, 0x16ed3),
-];
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     None,
@@ -23,7 +8,8 @@ pub enum Verdict {
     Pass,
     /// Another DMARC result, lower-case ASCII letters, 1 to 16 of them.
     Other(Vec<u16>),
-    /// The comparison needs a lower-casing that Rust cannot match; run the TypeScript.
+    /// The comparison needs a Unicode lower-casing, which depends on the runtime's ICU data
+    /// (Final_Sigma and case-ignorable sets differ between versions); run the TypeScript.
     Unsupported,
 }
 
@@ -111,34 +97,19 @@ fn trim(s: &[u16]) -> &[u16] {
     &s[start..end]
 }
 
-fn is_unsupported(c: char) -> bool {
-    let c = c as u32;
-    LOWERCASE_UNSUPPORTED
-        .iter()
-        .any(|&(lo, hi)| (lo..=hi).contains(&c))
+trait AsciiUnits {
+    fn is_ascii_units(&self) -> bool;
 }
 
-/// `toLowerCase()` of UTF-16 units, or `None` when it holds an unsupported code point.
-/// A lone surrogate passes through and ends the Final_Sigma context, as in ICU.
-fn lower(units: &[u16]) -> Option<Vec<u16>> {
-    let mut out = Vec::with_capacity(units.len());
-    let mut run = String::new();
-    let flush = |run: &mut String, out: &mut Vec<u16>| {
-        out.extend(run.to_lowercase().encode_utf16());
-        run.clear();
-    };
-    for decoded in char::decode_utf16(units.iter().copied()) {
-        match decoded {
-            Ok(c) if is_unsupported(c) => return None,
-            Ok(c) => run.push(c),
-            Err(lone) => {
-                flush(&mut run, &mut out);
-                out.push(lone.unpaired_surrogate());
-            }
-        }
+impl AsciiUnits for [u16] {
+    fn is_ascii_units(&self) -> bool {
+        self.iter().all(|&u| u < 0x80)
     }
-    flush(&mut run, &mut out);
-    Some(out)
+}
+
+/// ASCII `toLowerCase()`, the only lower-casing that no ICU version can change.
+fn lower_ascii_units(units: &[u16]) -> Vec<u16> {
+    units.iter().map(|&u| lower_ascii(u)).collect()
 }
 
 /// `authVerdict(results, from, singleFrom)`; `results` is `None` for a null header.
@@ -176,10 +147,19 @@ pub fn auth_verdict(results: Option<&[u16]>, from: &[u16], single_from: bool) ->
         .iter()
         .rposition(|&u| u == b'@' as u16)
         .map_or(address, |i| &address[i + 1..]);
-    match (lower(header), lower(domain)) {
-        (Some(h), Some(d)) if h == d => Verdict::Pass,
-        (Some(_), Some(_)) => Verdict::Unaligned,
-        _ => Verdict::Unsupported,
+    // The same units lower-case to the same text in any runtime. Otherwise only ASCII is compared
+    // here: a non-ASCII unit may lower-case differently under another ICU version (Final_Sigma
+    // context, newly assigned letters), and may fold to ASCII (U+212A), so the TypeScript answers.
+    if header == domain {
+        return Verdict::Pass;
+    }
+    if !header.is_ascii_units() || !domain.is_ascii_units() {
+        return Verdict::Unsupported;
+    }
+    if lower_ascii_units(header) == lower_ascii_units(domain) {
+        Verdict::Pass
+    } else {
+        Verdict::Unaligned
     }
 }
 
@@ -330,41 +310,47 @@ mod tests {
 
     #[test]
     fn lowercasing() {
+        // Equal units pass in any runtime; ASCII is folded here.
         assert_eq!(
-            run(Some("dmarc=pass header.from=\u{3a3}"), "x@\u{3c3}", true),
-            Verdict::Pass
-        );
-        assert_eq!(
-            run(Some("dmarc=pass header.from=a\u{3a3}"), "x@a\u{3c2}", true),
+            run(Some("dmarc=pass header.from=\u{3a3}"), "x@\u{3a3}", true),
             Verdict::Pass
         );
         assert_eq!(
             run(
-                Some("dmarc=pass header.from=a\u{3a3}b"),
-                "x@a\u{3c3}b",
+                Some("dmarc=pass header.from=EXAMPLE.test"),
+                "x@example.TEST",
                 true
             ),
             Verdict::Pass
         );
         assert_eq!(
-            run(Some("dmarc=pass header.from=\u{130}"), "x@i\u{307}", true),
-            Verdict::Pass
-        );
-        for unsupported in ["\u{295}", "\u{a7ce}", "\u{16ea0}", "\u{16ed3}"] {
-            let results = format!("dmarc=pass header.from=a{unsupported}");
-            assert_eq!(
-                run(Some(&results), &format!("x@a{unsupported}"), true),
-                Verdict::Unsupported
-            );
-        }
-        // Without the comparison there is nothing to lower-case.
-        assert_eq!(
-            run(Some("dmarc=pass header.from=\u{295}"), "x@a b", true),
+            run(Some("dmarc=pass header.from=a.test"), "x@b.test", true),
             Verdict::Unaligned
         );
-        let mut from = u("x@a\u{3a3}");
+        // Any other non-ASCII comparison is left to the TypeScript, including the cases where
+        // Unicode versions disagree (case-ignorable U+1ACF around a sigma) and a fold to ASCII.
+        for (header, domain) in [
+            ("\u{3a3}", "\u{3c3}"),
+            ("a\u{3a3}", "a\u{3c2}"),
+            ("a\u{3a3}b", "a\u{3c3}b"),
+            ("\u{130}", "i\u{307}"),
+            ("a\u{1acf}\u{3a3}", "a\u{1acf}\u{3c2}"),
+            ("a\u{3a3}\u{1acf}b", "a\u{3c3}\u{1acf}b"),
+            ("\u{212a}", "k"),
+            ("\u{295}", "x"),
+            ("\u{16ea0}", "x"),
+        ] {
+            let results = format!("dmarc=pass header.from={header}");
+            assert_eq!(
+                run(Some(&results), &format!("x@{domain}"), true),
+                Verdict::Unsupported,
+                "{header:?} {domain:?}"
+            );
+        }
+        // A lone surrogate is not ASCII; equal units still pass.
+        let mut from = u("x@a");
         from.push(0xd800);
-        let mut header = u("dmarc=pass header.from=A\u{3c2}");
+        let mut header = u("dmarc=pass header.from=a");
         header.push(0xd800);
         assert_eq!(auth_verdict(Some(&header), &from, true), Verdict::Pass);
     }

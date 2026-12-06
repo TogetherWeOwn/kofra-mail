@@ -130,10 +130,11 @@ test('authVerdict: grammar fuzz, 200,000 cases', () => {
   }
   console.log(`authVerdict fuzz outcomes ${JSON.stringify(seen)}, unsupported ${unsupported}`);
   for (const key of ['pass', 'unaligned', 'none', 'other']) assert.ok((seen[key] ?? 0) > 5000, `the fuzzer reaches ${key}`);
-  assert.equal(unsupported, 0);
+  // Non-ASCII domains that are not identical are left to the TypeScript; the fuzzer must still send some there.
+  assert.ok(unsupported > 0 && unsupported < 40_000, `unsupported ${unsupported}`);
 });
 
-test('authVerdict: every code point lower-cases as V8 does, alone and in Final_Sigma contexts', () => {
+test('authVerdict: every code point, alone and in Final_Sigma and case-ignorable contexts, answers as V8 or is left to the TypeScript', () => {
   const codePoints: string[] = [];
   for (let cp = 0; cp <= 0xffff; cp++) codePoints.push(String.fromCharCode(cp));
   for (let cp = 0x10000; cp <= 0x10ffff; cp++) codePoints.push(String.fromCodePoint(cp));
@@ -158,16 +159,14 @@ test('authVerdict: every code point lower-cases as V8 does, alone and in Final_S
     probe(`aΣ${s}`, cp); // a sigma before the character: final unless a cased letter follows
     probe(`${s}Σ`, cp); // a sigma after it: final only if a cased letter precedes
     probe(`${s}Σa`, cp);
+    probe(`a${s}Σ`, cp); // a case-ignorable between a cased letter and the sigma
+    probe(`aΣ${s}b`, cp); // a case-ignorable between the sigma and a cased letter
   }
   console.log(`code points whose Rust lower-casing is reported unsupported: ${unsupported.size}`);
   assert.deepEqual(mismatches, []);
-  // The set of auth_verdict.rs, where workerd's older Unicode data differs (see contract-workerd.test.ts), plus the
-  // code points whose upper-case form is in it (the probes compare against t.toUpperCase()).
-  const reported = [[0x295, 0x295], [0xa7ce, 0xa7cf], [0xa7d2, 0xa7d2], [0xa7d4, 0xa7d4], [0x16ea0, 0x16eb8], [0x16ebb, 0x16ed3]];
-  const inSet = (cp: number) => reported.some(([lo, hi]) => cp >= lo && cp <= hi);
-  const related = (cp: number) => inSet(cp) || [...String.fromCodePoint(cp).toUpperCase()].some(ch => inSet(ch.codePointAt(0)!));
-  for (const [lo, hi] of reported) for (let cp = lo; cp <= hi; cp++) assert.ok(unsupported.has(cp), `U+${cp.toString(16)} is reported unsupported`);
-  for (const cp of unsupported) assert.ok(related(cp), `U+${cp.toString(16)} is not expected to be unsupported`);
+  // Rust answers only when the two sides are the same units or both ASCII; every other comparison is left to the
+  // TypeScript, so no Unicode data of this Node or of workerd can make the answers differ.
+  assert.ok(unsupported.size > 100_000, `unsupported ${unsupported.size}`);
 });
 
 // ---------------------------------------------------------------- object keys
