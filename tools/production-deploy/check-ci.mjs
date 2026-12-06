@@ -19,7 +19,7 @@ export async function qualifiedCi(sha, workflows, checks, readAttemptJobs) {
 
   // Do not drop checks from unknown suites before choosing the latest one:
   // a concurrent check read can see a newer run than the workflow read did.
-  const candidates = complete(checks, 'check_runs').filter(check => check?.name === 'ci-ok' && check.head_sha === sha &&
+  const candidates = complete(checks, 'check_runs').filter(check => check?.name === 'Check' && check.head_sha === sha &&
     check.app?.slug === 'github-actions');
   if (candidates.some(check => !positive(check.id))) return false;
   const latestCheck = candidates.sort((a, b) => b.id - a.id)[0];
@@ -28,7 +28,7 @@ export async function qualifiedCi(sha, workflows, checks, readAttemptJobs) {
       !latestCheck.url.endsWith(`/check-runs/${latestCheck.id}`)) return false;
 
   // Do not count an older check from the same suite after a rerun.
-  const jobs = complete(await readAttemptJobs(latestRun.id, latestRun.run_attempt), 'jobs').filter(job => job?.name === 'ci-ok');
+  const jobs = complete(await readAttemptJobs(latestRun.id, latestRun.run_attempt), 'jobs').filter(job => job?.name === 'Check');
   const [job] = jobs;
   return jobs.length === 1 && job.run_id === latestRun.id && job.run_attempt === latestRun.run_attempt &&
     job.head_sha === sha && job.check_run_url === latestCheck.url && job.status === 'completed' && job.conclusion === 'success';
@@ -49,13 +49,13 @@ if (import.meta.main) {
     }
     const [workflows, checks] = await Promise.all([
       read('/actions/workflows/ci.yml/runs', { head_sha: sha, branch: 'main', per_page: '100' }),
-      read(`/commits/${sha}/check-runs`, { check_name: 'ci-ok', filter: 'latest', per_page: '100' }),
+      read(`/commits/${sha}/check-runs`, { check_name: 'Check', filter: 'latest', per_page: '100' }),
     ]);
     const attemptJobs = (run, attempt) => read(`/actions/runs/${run}/attempts/${attempt}/jobs`, { per_page: '100' });
     if (!await qualifiedCi(sha, workflows, checks, attemptJobs)) throw new Error('CI not successful');
-    console.log('Latest main CI attempt and ci-ok: PASS');
+    console.log('Latest main CI attempt and Check: PASS');
   } catch {
-    console.error('Latest main CI attempt and ci-ok were not verified successful; no production job was admitted. Start a fresh dispatch.');
+    console.error('Latest main CI attempt and Check were not verified successful; no production job was admitted. Start a fresh dispatch.');
     process.exitCode = 1;
   }
 }

@@ -109,7 +109,7 @@ detail below; later slices are re-scoped when they start.
 
 Cargo workspace, `riaklo-mail-parse` crate with the ABI only, the `rust-mime` CI job
 (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, wasm build, size budget, TypeScript
-differential tests) required by `ci-ok`, and this plan. No Worker change; production unaffected.
+differential tests) required by `Check`, and this plan. No Worker change; production unaffected.
 
 ### Slice 1: the parsing layer
 
