@@ -389,4 +389,4 @@ jobs:
         run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Run the wasm module against the TypeScript content helpers
-        run: npm run test:rust -w @kofra/mail-content
+        run: npm run test:rust -w @riaklo/mail-content

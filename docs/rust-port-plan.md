@@ -193,7 +193,7 @@ asks `withRust` first and runs the unchanged TypeScript when the flag is off or 
   JS-object handling.
 - `mime-budget`: the deterministic admission queue is a Rust state machine; the TypeScript shell keeps Promises, timers
   and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits.
-- Tests (`npm run test:rust -w @kofra/mail-content`, CI job `rust-content`): the sanitiser runs in workerd (Miniflare) and
+- Tests (`npm run test:rust -w @riaklo/mail-content`, CI job `rust-content`): the sanitiser runs in workerd (Miniflare) and
   compares the two implementations inside one Worker; urls, css and tokens run in Node and tokens also in workerd;
   all with seeded fuzzers on top of the `corpus` vectors and the edge cases of the spec tests.
 
