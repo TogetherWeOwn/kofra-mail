@@ -411,19 +411,22 @@ export function rustHeaders(plan: RustPlan): SendRequestHeaders {
 }
 
 /** Writes one attachment's base64 at `at` in Rust, or in TypeScript if the module cannot. */
-function writePart(data: Uint8Array, out: Uint8Array, at: number): void {
+function writePart(data: Uint8Array, out: Uint8Array, at: number): boolean {
   const end = rustWriteBase64(data, out, at) ?? writeBase64(data, out, at);
-  if (end !== at + rustBase64Size(data.byteLength)) throw new SendMimeInvariantError('MIME size plan mismatch');
+  return end === at + rustBase64Size(data.byteLength);
 }
 
 /** Fills the holes of a Rust-planned message from `read`, in attachment order. */
 export async function fillRustParts(plan: RustPlan, read: (index: number) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
   const out = plan.out as Uint8Array<ArrayBuffer>;
+  // Like the TypeScript writer, every part is read before a badly written one is reported.
+  let sound = true;
   for (const hole of plan.holes) {
     const data = await read(hole.index);
     if (data.byteLength !== hole.size) throw new SendMimeInvariantError('Send attachment size changed');
-    writePart(data, out, hole.at);
+    if (!writePart(data, out, hole.at)) sound = false;
   }
+  if (!sound) throw new SendMimeInvariantError('MIME size plan mismatch');
   return out;
 }
 
@@ -461,7 +464,9 @@ export function buildSentCopy(input: SendMimeInput): SentCopy {
   const rust = planInRust(() => rustRequest(input, 1, attachment => attachment.bytes.byteLength));
   if (rust) {
     const out = rust.out as Uint8Array<ArrayBuffer>;
-    for (const hole of rust.holes) writePart(input.attachments[hole.index].bytes, out, hole.at);
+    let sound = true;
+    for (const hole of rust.holes) if (!writePart(input.attachments[hole.index].bytes, out, hole.at)) sound = false;
+    if (!sound) throw new SendMimeInvariantError('MIME size plan mismatch');
     return { bytes: out, encodedSize: rust.encodedSize };
   }
   const { pieces, encodedSize } = checkedPlan(input, attachment => attachment.bytes.byteLength);

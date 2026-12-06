@@ -259,8 +259,8 @@ test('the mailbox builder writes a part before reading the next part', async () 
 
 for (const kind of ['short', 'truncated'] as const) {
   // The Rust writer never calls TextEncoder.encodeInto, so this mock cannot reach it. Its own
-  // guard (the skeleton and the parts must add up to the planned size) is exercised by
-  // test-rust/send-mime.test.ts, where the plan is compared with the TypeScript's.
+  // guards (a part of the wrong size, a part that writes the wrong length) are exercised by
+  // test-rust/send-mime.test.ts, where the errors are compared with the TypeScript's.
   test(`both v1 writers reject a ${kind} MIME write instead of returning bytes`, { skip: rustSendMimeEnabled() && 'the Rust writer does not use TextEncoder.encodeInto' }, async t => {
     const { message, input, parts } = messageFor(2, [0]);
     const finalDelimiter = `--${message.boundary}--${CRLF}`;

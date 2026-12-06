@@ -558,6 +558,51 @@ test('every BMP code point, and every 13th astral one, in each text field gives 
   assert.ok(tally.cases - before > 6 * 70_000);
 });
 
+// A read of a part can fail, return the wrong size, return something that is not a Uint8Array, or even change the
+// message; the order of the reads and the error that wins are the TypeScript's.
+test('part reads, size errors, write mismatches and a message changed during a read give the TypeScript\'s order and errors', async () => {
+  const two = [{ name: 'a', type: 'a/b', size: 3 }, { name: 'b', type: 'a/b', size: 3 }];
+  type Parts = (log: number[], message: SendMimeMessage) => (index: number) => Promise<Uint8Array<ArrayBuffer>>;
+  const readers: [string, Parts][] = [
+    ['plain', log => async i => { log.push(i); return new Uint8Array(3); }],
+    ['second read fails', log => async i => { log.push(i); if (i === 1) throw new Error('read failed'); return new Uint8Array(3); }],
+    ['first read is the wrong size', log => async i => { log.push(i); return new Uint8Array(i === 0 ? 4 : 3); }],
+    ['an ArrayBuffer', log => async i => { log.push(i); return new ArrayBuffer(3) as unknown as Uint8Array<ArrayBuffer>; }],
+    ['an ArrayBuffer, then a failing read', log => async i => { log.push(i); if (i === 1) throw new Error('read failed'); return new ArrayBuffer(3) as unknown as Uint8Array<ArrayBuffer>; }],
+    ['a DataView', log => async i => { log.push(i); return new DataView(new ArrayBuffer(3)) as unknown as Uint8Array<ArrayBuffer>; }],
+    ['the message changes', (log, message) => async i => { log.push(i); message.text = 'CHANGED'; message.subject = 'CHANGED'; message.attachments = []; return new Uint8Array(3); }],
+  ];
+  const messages: [string, () => SendMimeMessage][] = [
+    ['plain', () => small({ attachments: two.map(a => ({ ...a })) })],
+    ['two Reply-To addresses', () => small({ attachments: two.map(a => ({ ...a })), replyTo: [{ email: 'r@b.cd' }, { email: 's@b.cd' }] as unknown as SendMimeMessage['replyTo'] })],
+    ['references that is not a string', () => small({ attachments: two.map(a => ({ ...a })), references: 5 as unknown as string })],
+    ['inReplyTo that is not a string', () => small({ attachments: two.map(a => ({ ...a })), inReplyTo: {} as unknown as string })],
+  ];
+  for (const version of [SEND_MIME_VERSION, LINK_SEND_MIME_VERSION]) {
+    const builder = defaultMimeBuilders().get(version)!;
+    for (const [messageLabel, make] of messages) {
+      for (const [readerLabel, reader] of readers) {
+        for (const operation of ['build', 'request'] as const) {
+          const run = async (flag: 'on' | 'off') => {
+            enableRustSendMime(flag);
+            const log: number[] = [];
+            const message = make();
+            const outcome = await settleAsync(async () => await builder[operation](message, reader(log, message)));
+            return { outcome, log };
+          };
+          const off = await run('off');
+          assert.deepEqual(await run('on'), off, `v${version} ${operation}: ${messageLabel}; ${readerLabel}`);
+        }
+      }
+    }
+  }
+  // The Rust path is the one that answered the ordinary cases (the odd ones may be handed to the TypeScript).
+  enableRustSendMime('on');
+  const before = rustStats.mimeCalls;
+  await defaultMimeBuilders().get(SEND_MIME_VERSION)!.request(small({ attachments: two }), async () => new Uint8Array(3));
+  assert.ok(rustStats.mimeCalls > before);
+});
+
 test.after(() => {
   console.log(JSON.stringify({ outboundMimeDifferentialCases: tally }));
 });

@@ -180,8 +180,8 @@ Implemented in one PR, in the crate and wasm module of slice 1 (ABI version 2, o
   provider request object. The limits (`LIMITS`) are passed with each call, so one source of truth.
 - **Flag wiring:** `Mailbox` reads `env.MAIL_RUST_SEND_MIME` in its constructor, next to
   `MAIL_RUST_PARSE`. Off, with no module, an input the Rust encoder does not take (a field that is
-  not the documented type), a request over 2 MiB (`RUST_MAX_SEND_BYTES`; the module's peak was
-  measured at about 8 times the request) or a trap in the module, the TypeScript runs exactly as
+  not the documented type), a request over 1 MiB (`RUST_MAX_SEND_BYTES`; the module's peak was
+  measured at about 11 times the request) or a trap in the module, the TypeScript runs exactly as
   before. The flag is not in `tools/production-config/generate.mjs` and not in a `wrangler.jsonc`, so
   production leaves it unset (off).
 - **Differential tests** (`test-rust/send-mime.test.ts`, 280,000+ cases): every case runs through
