@@ -1,5 +1,5 @@
 {
-  "name": "@kofra/mail-backend",
+  "name": "@riaklo/mail-backend",
   "private": true,
   "type": "module",
   "engines": { "node": ">=24" },

@@ -85,9 +85,9 @@ jobs:
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
       - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
-      - run: npm exec -w @kofra/mail-web -- svelte-kit sync
+      - run: npm exec -w @riaklo/mail-web -- svelte-kit sync
       - run: npm exec -- playwright install --with-deps chromium
-      - run: npm run test:e2e -w @kofra/mail-web -- --shard="$SHARD/4"
+      - run: npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/4"
         env:
           SHARD: ${{ matrix.shard }}
 
@@ -145,8 +145,8 @@ jobs:
           node-version: '24.22.3'
           package-manager-cache: false
       - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run typecheck -w @kofra/mail-content
-      - run: npm test -w @kofra/mail-content
+      - run: npm run typecheck -w @riaklo/mail-content
+      - run: npm test -w @riaklo/mail-content
 
   ci-ok:
     name: ci-ok
