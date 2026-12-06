@@ -18,14 +18,16 @@ export const RUST_UNAVAILABLE = Symbol('rust tokens unavailable');
 /** `mintRust` refused the claims: the caller throws ContentClaimsError. */
 export const RUST_REFUSED = Symbol('rust tokens refused');
 
-interface Parsed { kid: string; payload: string; signed: Uint8Array<ArrayBuffer>; mac: Uint8Array<ArrayBuffer> }
-const NOT_VALID = Symbol('not a valid token');
-
-function bytesOf(text: string): Uint8Array<ArrayBuffer> {
-  const bytes = new Uint8Array(text.length);
-  for (let i = 0; i < text.length; i++) bytes[i] = text.charCodeAt(i);
-  return bytes;
+// What the module made of a token. It also sends the signing input and the MAC bytes, which are not used:
+// the HMAC input is rebuilt here from the token's own text and this file's purpose, so a fault in the
+// module cannot change which bytes are signed or checked (see finishCheck and tokens.ts `sign`).
+interface Parsed { kid: string; payload: string }
+/** The pieces of tokens.ts that decide what is signed and checked. */
+export interface TokenBytes {
+  signed(purpose: string, payload: string): Uint8Array;
+  decode(text: string): Uint8Array | undefined;
 }
+const NOT_VALID = Symbol('not a valid token');
 
 /** Copies the published token result out of module memory, then zeroes and drops it in the module. */
 function takeTokenResult(rust: Exports): string {
@@ -56,7 +58,7 @@ function parseToken(rust: Exports, code: number, token: string): Parsed | typeof
   if (ok !== 1) return NOT_VALID;
   const fields = unpackFields(result);
   if (fields?.length !== 4) return NOT_VALID;
-  return { kid: fields[0], payload: fields[1], signed: bytesOf(fields[2]), mac: bytesOf(fields[3]) };
+  return { kid: fields[0], payload: fields[1] };
 }
 
 /**
@@ -65,17 +67,21 @@ function parseToken(rust: Exports, code: number, token: string): Parsed | typeof
  * promise resolves to the claims (the JSON.parse of the payload, as the TypeScript returns), to
  * undefined for a refusal, or to RUST_UNAVAILABLE if the module failed after the MAC check.
  */
-export function checkTokenRust(keys: ContentUrlKeys, purpose: unknown, token: unknown, now: unknown): Promise<unknown> | undefined {
+export function checkTokenRust(keys: ContentUrlKeys, purpose: unknown, token: unknown, now: unknown, bytes: TokenBytes): Promise<unknown> | undefined {
   if (!rustContentEnabled() || typeof purpose !== 'string' || typeof token !== 'string' || typeof now !== 'number') return undefined;
   const code = PURPOSE_CODES[purpose];
   if (code === undefined || token.length > RUST_MAX_UNITS) return undefined;
   const parsed = withRust((rust) => parseToken(rust, code, token));
   if (parsed === undefined) return undefined;
-  return finishCheck(keys, parsed, now);
+  return finishCheck(keys, purpose, token, parsed, now, bytes);
 }
 
-async function finishCheck(keys: ContentUrlKeys, parsed: Parsed | typeof NOT_VALID, now: number): Promise<unknown> {
+async function finishCheck(keys: ContentUrlKeys, purpose: string, token: string, parsed: Parsed | typeof NOT_VALID, now: number, bytes: TokenBytes): Promise<unknown> {
   if (parsed === NOT_VALID) return undefined;
+  // The module must have parsed this token's own segments, and the MAC is decoded and checked from them here.
+  const [kid, payload, mac] = token.split('.');
+  const macBytes = mac === undefined ? undefined : bytes.decode(mac);
+  if (kid !== parsed.kid || payload !== parsed.payload || !macBytes) return RUST_UNAVAILABLE;
   const key = keys.keys.get(parsed.kid);
   if (!key) return undefined;
   let claims: unknown;
@@ -83,13 +89,13 @@ async function finishCheck(keys: ContentUrlKeys, parsed: Parsed | typeof NOT_VAL
   if (typeof claims !== 'object' || claims === null) return undefined;
   const { iat, exp } = claims as { iat?: unknown; exp?: unknown };
   if (typeof iat !== 'number' || typeof exp !== 'number') return undefined;
-  if (!await crypto.subtle.verify('HMAC', key, parsed.mac, parsed.signed)) return undefined;
+  if (!await crypto.subtle.verify('HMAC', key, macBytes, bytes.signed(purpose, payload))) return undefined;
   const inTime = withRust((rust) => (rust.rmc_token_in_time as (iat: number, exp: number, now: number) => number)(iat, exp, now));
   if (inTime === undefined) return RUST_UNAVAILABLE;
   return inTime === 1 ? claims : undefined;
 }
 
-export interface MintedRust { payload: string; signed: Uint8Array<ArrayBuffer> }
+export interface MintedRust { payload: string }
 
 /**
  * The validation, serialisation and encoding half of `sign`, on the claims object it has already
@@ -122,6 +128,6 @@ export function mintRust(
     if (ok !== 1) return RUST_REFUSED;
     const fields = unpackFields(result);
     if (fields?.length !== 2) return RUST_REFUSED;
-    return { payload: fields[0], signed: bytesOf(fields[1]) };
+    return { payload: fields[0] };
   }));
 }

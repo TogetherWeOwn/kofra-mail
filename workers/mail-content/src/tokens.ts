@@ -119,7 +119,7 @@ async function sign(
   const payload = viaRust ? viaRust.payload : encode(encoder.encode(JSON.stringify(full)));
   const key = keys.keys.get(keys.current);
   if (payload.length > MAX_PAYLOAD_BYTES || !key) throw new ContentClaimsError();
-  const mac = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, viaRust ? viaRust.signed : signed(purpose, payload))));
+  const mac = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, signed(purpose, payload))));
   return `${keys.current}.${payload}.${mac}`;
 }
 
@@ -169,7 +169,7 @@ export async function checkToken<P extends Purpose>(
   keys: ContentUrlKeys, purpose: P, token: string, now: number,
 ): Promise<ClaimsByPurpose[P] | undefined> {
   // With MAIL_RUST_CONTENT on, the Rust module runs steps 1-3 (the MAC still goes through crypto.subtle); otherwise (or if it cannot be used) the code below runs.
-  const viaRust = checkTokenRust(keys, purpose, token, now);
+  const viaRust = checkTokenRust(keys, purpose, token, now, { signed, decode });
   if (viaRust) {
     const outcome = await viaRust;
     if (outcome !== RUST_UNAVAILABLE) return outcome as ClaimsByPurpose[P] | undefined;

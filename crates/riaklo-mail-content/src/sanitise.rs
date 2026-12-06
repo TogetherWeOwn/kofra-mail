@@ -935,26 +935,49 @@ fn replacement(urls: &[&[u16]], context: u8, digits: &[u16]) -> Vec<u16> {
     }
 }
 
+/// What a fill produced: the page, `null` (over the byte ceiling), or a page larger than the caller allows the
+/// module to build (the caller then runs the TypeScript, which gives the same answer from its own memory).
+pub enum Filled {
+    Page(Vec<u16>),
+    OverBytes,
+    OverUnits,
+}
+
 /// `fillRefs` without a ceiling. `urls[i]` is the URL minted for reference `i` (empty for none).
 pub fn fill_refs(html: &[u16], urls: &[&[u16]]) -> Vec<u16> {
-    let mut out = Vec::with_capacity(html.len());
-    let mut offset = 0;
-    for (start, length, context, digits) in markers(html) {
-        out.extend_from_slice(&html[offset..start]);
-        out.extend(replacement(urls, context, digits));
-        offset = start + length;
+    match fill_refs_capped(html, urls, None, usize::MAX) {
+        Filled::Page(page) => page,
+        Filled::OverBytes | Filled::OverUnits => unreachable!("no ceiling and no cap"),
     }
-    out.extend_from_slice(&html[offset..]);
-    out
 }
 
 /// `fillRefs` with a UTF-8 byte ceiling: the filled page, or `None` if it would not fit.
 pub fn fill_refs_bounded(html: &[u16], urls: &[&[u16]], max_bytes: f64) -> Option<Vec<u16>> {
+    match fill_refs_capped(html, urls, Some(max_bytes), usize::MAX) {
+        Filled::Page(page) => Some(page),
+        Filled::OverBytes => None,
+        Filled::OverUnits => unreachable!("no cap"),
+    }
+}
+
+/// `fillRefs`, with an optional UTF-8 byte ceiling and a cap on the length of the page, in code units, that
+/// this module will build. A repeated reference fills to its whole URL each time, so the page can be far
+/// larger than the input: the length is worked out first (each distinct marker once) and nothing is built
+/// when it is over `max_units`.
+pub fn fill_refs_capped(
+    html: &[u16],
+    urls: &[&[u16]],
+    max_bytes: Option<f64>,
+    max_units: usize,
+) -> Filled {
     let mut left = max_bytes;
     let mut offset = 0;
+    let mut length = 0usize;
+    // The text, and its UTF-8 size when a ceiling asks for it, for each distinct marker.
     let mut cache: HashMap<&[u16], (Vec<u16>, usize)> = HashMap::new();
 
-    let literal = |left: &mut f64, start: usize, end: usize| -> bool {
+    let literal = |left: &mut Option<f64>, start: usize, end: usize| -> bool {
+        let Some(left) = left else { return true };
         if (end - start) as f64 > *left {
             return false;
         }
@@ -969,34 +992,52 @@ pub fn fill_refs_bounded(html: &[u16], urls: &[&[u16]], max_bytes: f64) -> Optio
 
     // First account for each literal and substitution. The expanded string is
     // built once, after the whole document (including repeated refs) fits.
-    for (start, length, context, digits) in markers(html) {
+    for (start, marker_length, context, digits) in markers(html) {
         if !literal(&mut left, offset, start) {
-            return None;
+            return Filled::OverBytes;
         }
-        let marker = &html[start..start + length];
+        let marker = &html[start..start + marker_length];
         if !cache.contains_key(marker) {
             let text = replacement(urls, context, digits);
-            let bytes = measure_html(&text, limit_of(left), None)?;
+            let bytes = match left {
+                Some(left) => match measure_html(&text, limit_of(left), None) {
+                    Some(bytes) => bytes,
+                    None => return Filled::OverBytes,
+                },
+                None => 0,
+            };
             cache.insert(marker, (text, bytes));
         }
-        left -= cache[marker].1 as f64;
-        if left < 0.0 {
-            return None;
+        let (text, bytes) = &cache[marker];
+        length = length
+            .saturating_add(start - offset)
+            .saturating_add(text.len());
+        if length > max_units {
+            return Filled::OverUnits;
         }
-        offset = start + length;
+        if let Some(left) = &mut left {
+            *left -= *bytes as f64;
+            if *left < 0.0 {
+                return Filled::OverBytes;
+            }
+        }
+        offset = start + marker_length;
     }
     if !literal(&mut left, offset, html.len()) {
-        return None;
+        return Filled::OverBytes;
     }
-    let mut out = Vec::with_capacity(html.len());
+    if length.saturating_add(html.len() - offset) > max_units {
+        return Filled::OverUnits;
+    }
+    let mut out = Vec::with_capacity(length + (html.len() - offset));
     offset = 0;
-    for (start, length, _, _) in markers(html) {
+    for (start, marker_length, _, _) in markers(html) {
         out.extend_from_slice(&html[offset..start]);
-        out.extend_from_slice(&cache[&html[start..start + length]].0);
-        offset = start + length;
+        out.extend_from_slice(&cache[&html[start..start + marker_length]].0);
+        offset = start + marker_length;
     }
     out.extend_from_slice(&html[offset..]);
-    Some(out)
+    Filled::Page(out)
 }
 
 // The exports. Each reads its input at `ptr` for `units` code units and publishes a result with
@@ -1109,32 +1150,23 @@ pub extern "C" fn rmc_plain_text_limit(max_bytes: f64) -> f64 {
     plain_text_limit(max_bytes)
 }
 
-/// `fillRefs(output, mint)`: the input is a packed `[html, url0, url1, ...]` with an empty field for a reference
-/// with no URL. Publishes the filled page.
-///
-/// # Safety
-/// `ptr` must point at `units` initialised code units from `rmc_alloc`.
-#[no_mangle]
-pub unsafe extern "C" fn rmc_fill_refs(ptr: *const u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
-    let input = unsafe { abi::input(ptr, units) };
-    let Some((html, urls)) = abi::unpack(input).and_then(|fields| {
-        fields
-            .split_first()
-            .map(|(html, urls)| (*html, urls.to_vec()))
-    }) else {
-        return publish_status_and_text(2, &[]);
-    };
-    publish_status_and_text(0, &fill_refs(html, &urls));
+/// What a fill export publishes: status 0 is the page, 1 is `null` (over the byte ceiling), 2 is a buffer that is
+/// not a valid packing and 3 is a page longer than `max_units`, which the caller builds itself.
+fn publish_filled(filled: Filled) {
+    match filled {
+        Filled::Page(page) => publish_status_and_text(0, &page),
+        Filled::OverBytes => publish_status_and_text(1, &[]),
+        Filled::OverUnits => publish_status_and_text(3, &[]),
+    }
 }
 
-/// `fillRefs(output, mint, maxBytes)`: the input is as for `rmc_fill_refs`. Publishes a packed `[status, html]`:
-/// status 0 is the page, 1 is `null` and 2 is a buffer that is not a valid packing.
+/// `fillRefs(output, mint)`: the input is a packed `[html, url0, url1, ...]` with an empty field for a reference
+/// with no URL. Publishes a packed `[status, html]` (see `publish_filled`; there is no status 1 without a ceiling).
 ///
 /// # Safety
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
-pub unsafe extern "C" fn rmc_fill_refs_bounded(ptr: *const u16, units: usize, max_bytes: f64) {
+pub unsafe extern "C" fn rmc_fill_refs(ptr: *const u16, units: usize, max_units: f64) {
     // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let Some((html, urls)) = abi::unpack(input).and_then(|fields| {
@@ -1144,9 +1176,43 @@ pub unsafe extern "C" fn rmc_fill_refs_bounded(ptr: *const u16, units: usize, ma
     }) else {
         return publish_status_and_text(2, &[]);
     };
-    match fill_refs_bounded(html, &urls, max_bytes) {
-        Some(filled) => publish_status_and_text(0, &filled),
-        None => publish_status_and_text(1, &[]),
+    publish_filled(fill_refs_capped(html, &urls, None, cap_of(max_units)));
+}
+
+/// `fillRefs(output, mint, maxBytes)`: the input is as for `rmc_fill_refs`; the status is as for `publish_filled`.
+///
+/// # Safety
+/// `ptr` must point at `units` initialised code units from `rmc_alloc`.
+#[no_mangle]
+pub unsafe extern "C" fn rmc_fill_refs_bounded(
+    ptr: *const u16,
+    units: usize,
+    max_bytes: f64,
+    max_units: f64,
+) {
+    // SAFETY: the caller upholds the contract above.
+    let input = unsafe { abi::input(ptr, units) };
+    let Some((html, urls)) = abi::unpack(input).and_then(|fields| {
+        fields
+            .split_first()
+            .map(|(html, urls)| (*html, urls.to_vec()))
+    }) else {
+        return publish_status_and_text(2, &[]);
+    };
+    publish_filled(fill_refs_capped(
+        html,
+        &urls,
+        Some(max_bytes),
+        cap_of(max_units),
+    ));
+}
+
+/// A cap from the caller, a JS number: anything that is not a usable length means no room at all.
+fn cap_of(max_units: f64) -> usize {
+    if max_units >= 0.0 && max_units < (usize::MAX as f64) {
+        max_units as usize
+    } else {
+        0
     }
 }
 
@@ -1200,6 +1266,44 @@ mod tests {
                 && !starts_entity_tail(&u("&"))
                 && !starts_entity_tail(&u("\u{17f}"))
         );
+    }
+
+    #[test]
+    fn a_fill_longer_than_its_cap_builds_nothing_and_a_shorter_one_is_unchanged() {
+        let url = u("https://c.example/x");
+        let urls: Vec<&[u16]> = vec![&url];
+        let marker = slot(b'h', 0);
+        // 1,000 references to one URL: the page is a thousand times the marker's own length.
+        let html: Vec<u16> = (0..1000).flat_map(|_| marker.clone()).collect();
+        let whole = fill_refs(&html, &urls);
+        assert!(whole.len() > html.len() * 5);
+        for max_bytes in [None, Some(f64::INFINITY)] {
+            assert!(matches!(
+                fill_refs_capped(&html, &urls, max_bytes, whole.len() - 1),
+                Filled::OverUnits
+            ));
+            match fill_refs_capped(&html, &urls, max_bytes, whole.len()) {
+                Filled::Page(page) => assert_eq!(page, whole),
+                _ => panic!("a page that fits its cap exactly"),
+            }
+        }
+        // A cap of nothing refuses any page with a marker, and an unfilled page that is empty still fits.
+        assert!(matches!(
+            fill_refs_capped(&html, &urls, None, 0),
+            Filled::OverUnits
+        ));
+        assert!(matches!(
+            fill_refs_capped(&[], &urls, None, 0),
+            Filled::Page(page) if page.is_empty()
+        ));
+        // The byte ceiling is still answered first by its own status when the page is over it and within the cap.
+        assert!(matches!(
+            fill_refs_capped(&html, &urls, Some(10.0), usize::MAX),
+            Filled::OverBytes
+        ));
+        assert_eq!(cap_of(f64::NAN), 0);
+        assert_eq!(cap_of(-1.0), 0);
+        assert_eq!(cap_of(3.0 * 1024.0 * 1024.0), 3 * 1024 * 1024);
     }
 
     #[test]

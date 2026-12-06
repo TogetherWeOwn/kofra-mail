@@ -10,12 +10,14 @@
 // across two implementations when the flag changes afterwards (production flags are deployment
 // variables and cannot change; tests flip them). The latch holds until
 // resetRustMimeBudgetForTests(). The one other way out is a lost module: if a call into it traps
-// (or the flag is turned off while latched, which production never does), its state is gone. The
+// (or the flag is turned off while latched, which production never does), its state is gone. So is
+// it when a call from the sanitiser or the tokens, which share the one module instance, traps and
+// retires it: the shell compares the instance generation before every call. The
 // shell then fails every waiter with MimeBusy, makes the grants it handed out no-ops, and
 // latches the TypeScript implementation, whose accounting starts empty: reservations granted by
 // the lost module are forgotten, so up to WORKING_SET_BYTES can be over-admitted until they end.
 import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
-import { takeResult, withRust, type Exports } from './rust-content.ts';
+import { rustGeneration, takeResult, withRust, type Exports } from './rust-content.ts';
 
 type Release = () => void;
 type Claim = () => Release;
@@ -38,6 +40,8 @@ const BUSY = -2;
 
 let mode: 'rust' | 'ts' | undefined;
 let busy: new () => Error;
+// The module instance the budget was initialised on (rustGeneration); another one holds none of its state.
+let bound = 0;
 // Bumped whenever the module's state is dropped; a grant from an older epoch is a no-op to release.
 let epoch = 0;
 // Reservations that are waiting in the Rust queue, by id.
@@ -45,6 +49,8 @@ const pending = new Map<number, Pending>();
 
 /** Runs `fn` on the module; undefined means the module was lost, and `own` still gets its own failure reason. */
 function call<T>(fn: (rust: Exports & BudgetApi) => T, own?: Own): T | undefined {
+  // The instance was replaced by a trap in another caller: the queue and the counters went with it.
+  if (rustGeneration() !== bound) { lose(own); return undefined; }
   const value = withRust(rust => fn(rust as Exports & BudgetApi));
   if (value === undefined) lose(own);
   return value;
@@ -86,6 +92,7 @@ function latch(Busy: new () => Error): void {
   if (mode !== undefined) return;
   busy = Busy;
   mode = withRust(rust => (rust as Exports & BudgetApi).rmc_budget_init(WORKING_SET_BYTES) === 1 ? 'rust' as const : 'ts' as const) ?? 'ts';
+  bound = rustGeneration();
 }
 
 function begin(Busy: new () => Error, bytes: number, signal: AbortSignal, waitMs: number): RustReservation | undefined {

@@ -4,7 +4,7 @@
 // runs, with it on the Rust module runs, and the two must agree on every input. The keys, clock and
 // input are the same for both runs of a case. Everything here is synthetic: keys are generated per
 // run, ids are made-up words, and nothing is logged.
-import { enableRustContent, rustStats } from '../src/rust-content.ts';
+import { enableRustContent, RUST_MAX_UNITS, rustStats } from '../src/rust-content.ts';
 import { loadContentUrlKeys, type ContentUrlKeys } from '../src/keys.ts';
 import { checkToken, mint, mintForWeb, signDerived, type Purpose } from '../src/tokens.ts';
 
@@ -455,7 +455,7 @@ async function genCheckCase(rng: Rng, world: World, pool: PoolToken[]): Promise<
   const padded = text.length >= target ? text : rng.chance(0.5) ? text + ' '.repeat(target - text.length) : `{${' '.repeat(target - text.length)}${text.slice(1)}`;
   const kid = rng.chance(0.5) ? 'x'.repeat(32) : rng.pick(world.kids);
   let token = await forgeBytes(world, kid, spec.purpose, enc.encode(padded));
-  if (rng.chance(0.02)) token = `${token}${'a'.repeat(rng.pick([1, 2000, (1 << 20) + 5]))}`;
+  if (rng.chance(0.02)) token = `${token}${'a'.repeat(rng.pick([1, 2000, RUST_MAX_UNITS + 5]))}`;
   const iat = spec.entries.find(([key]) => key === 'iat')?.[1] as number;
   return { purpose: spec.purpose, token, now: iat + 1, kind: 'size' };
 }
@@ -486,7 +486,7 @@ export async function fuzzCheck(seed: number, count: number, world?: World): Pro
     else { stats.accepted++; acceptedKinds[input.kind] = (acceptedKinds[input.kind] ?? 0) + 1; }
     stats.rustCalls += on.calls;
     const eligible = typeof input.purpose === 'string' && (PURPOSES as string[]).includes(input.purpose) && typeof input.token === 'string' && typeof input.now === 'number'
-      && (input.token as string).length <= (1 << 20);
+      && (input.token as string).length <= RUST_MAX_UNITS;
     if (off.calls !== 0 || (eligible ? on.calls < 1 : on.calls !== 0) || !sameOutcome(off.outcome, on.outcome)) {
       throw new Mismatch(`checkToken seed=${seed} case=${index} kind=${input.kind} purpose=${esc(input.purpose)} now=${String(input.now)} token=${esc(input.token)}\n  off: ${show(off.outcome)} (rust calls ${off.calls})\n  on:  ${show(on.outcome)} (rust calls ${on.calls})`);
     }

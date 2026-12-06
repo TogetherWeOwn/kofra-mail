@@ -241,7 +241,15 @@ asks `withRust` first and runs the unchanged TypeScript when the flag is off or 
   validation (as `JSON.parse` reads them), the canonical payload and the time rules; `rust-tokens.ts` keeps the
   JS-object handling.
 - `mime-budget`: the deterministic admission queue is a Rust state machine; the TypeScript shell keeps Promises, timers
-  and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits.
+  and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits. The sanitiser,
+  tokens and budget share one wasm instance, and a trap in any of them retires it; a new instance starts with no budget
+  state, so the shell compares the instance generation before every call and, on a change, fails the queued waiters with
+  `MimeBusy` and hands the budget to the TypeScript.
+- Memory: wasm memory never shrinks, so one sender's worst message would set the module's size for the isolate's life.
+  Inputs over `RUST_MAX_UNITS` (256 Ki UTF-16 units) stay on the TypeScript path, and so does a `fillRefs` page longer than
+  3 Mi units (the module works the length out first, each distinct marker once, and builds nothing over the cap).
+  `test-rust/memory.test.ts` runs the inputs that grow the module most at those caps and holds it to
+  `RUST_MAX_MEMORY_BYTES` (24 MiB; the worst measured is about 19 MiB).
 - Tests (`npm run test:rust -w @riaklo/mail-content`, CI job `rust-content`): the sanitiser runs in workerd (Miniflare) and
   compares the two implementations inside one Worker; urls, css and tokens run in Node and tokens also in workerd;
   all with seeded fuzzers on top of the `corpus` vectors and the edge cases of the spec tests.

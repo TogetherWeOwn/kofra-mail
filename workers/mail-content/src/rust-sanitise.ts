@@ -7,12 +7,13 @@ import type { ContentRef } from './sanitise.ts'; // a type, so there is no impor
 import { measureHtml } from './urls.ts';
 
 // Wasm memory never shrinks, so these keep the module's peak small. A larger value stays on the TypeScript path.
-// The sanitiser holds the input as UTF-16 and UTF-8, the first pass's copy, and an output of up to 8 MiB.
+// The sanitiser holds the input as UTF-16 and UTF-8, the first pass's copy, and an output that can be six
+// times the input. test-rust/memory.test.ts holds the module to RUST_MAX_MEMORY_BYTES at both caps.
 export const sanitiseLimits = {
   /** Longest HTML (or plain text) input, in UTF-16 code units. */
   maxUnits: RUST_MAX_UNITS,
   /** Longest sanitised page plus its minted URLs, in UTF-16 code units, that `fillRefs` takes. */
-  maxFillUnits: 8 * 1024 * 1024 + 4096,
+  maxFillUnits: 3 * 1024 * 1024,
 };
 
 const FLAG_REMOTE_IMAGES = 1;
@@ -123,12 +124,16 @@ export function rustFillRefs(html: string, urls: readonly (string | null | undef
     fields.push(url);
   }
   if (total > sanitiseLimits.maxFillUnits) return undefined;
+  // The page can be far larger than what goes in (a repeated reference fills to its whole URL each time), so the
+  // module is told how long a page it may build and answers status 3 for a longer one: the TypeScript fills that.
+  const max = sanitiseLimits.maxFillUnits;
   return withRust(rust => {
     if (maxBytes === undefined) {
-      const result = fieldsOf(call(rust, 'rmc_fill_refs', packFields(fields)), 2);
+      const result = fieldsOf(call(rust, 'rmc_fill_refs', packFields(fields), max), 2);
+      if (result[0] === '\u0003') return undefined;
       if (result[0] !== '\u0000') throw new Error('unexpected status from the Rust content module');
       return result[1];
     }
-    return boundedResult(call(rust, 'rmc_fill_refs_bounded', packFields(fields), maxBytes));
+    return boundedResult(call(rust, 'rmc_fill_refs_bounded', packFields(fields), maxBytes, max));
   });
 }

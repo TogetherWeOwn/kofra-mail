@@ -92,6 +92,57 @@ rustTest('a cancelled waiter never takes capacity and cannot strand the next wai
   (await third)()();
 });
 
+// A trap in the sanitiser or the tokens retires the one module instance they share with the budget, and a
+// new instance starts with no limit, queue or grants. The budget must notice, not carry on against an empty one.
+const trapSharedModule = () => assert.equal(withRust(() => { throw new Error('a trap in another caller'); }), undefined);
+const afterLoss = (name: string, body: (t: test.TestContext) => Promise<void>) => test(name, async t => {
+  enableRustContent('on');
+  resetRustMimeBudgetForTests();
+  try { await body(t); } finally { resetRustMimeBudgetForTests(); enableRustContent(undefined); delete rustStats.failure; }
+});
+
+afterLoss('a trap in another caller of the module fails the queued waiters and hands the budget to the TypeScript', async () => {
+  const signal = new AbortController().signal;
+  const held = (await reserveMime(WORKING_SET_BYTES, signal))();
+  let outcome: unknown = 'pending';
+  const waiter = reserveMime(1, signal).then(claim => { claim()(); outcome = 'granted'; }, error => { outcome = error; });
+  await next();
+  assert.equal(outcome, 'pending');
+  trapSharedModule();
+  held(); // the grant belongs to the lost instance: releasing it is a no-op, and it notices the loss
+  await waiter;
+  assert.ok((outcome as unknown) instanceof MimeBusy, 'the waiter must fail, not hang');
+  assert.equal(rustMimeBudget.usage(), undefined, 'the TypeScript implementation is latched');
+  const release = (await reserveMime(1, signal))();
+  assert.deepEqual(mimeBudgetUsage(), { inFlight: 1, peak: 1 });
+  release();
+});
+
+afterLoss('after such a trap a waiter that is aborted still fails and a new reservation is not refused as invalid', async () => {
+  const held = (await reserveMime(WORKING_SET_BYTES, new AbortController().signal))();
+  const aborting = new AbortController();
+  const waiter = reserveMime(1, aborting.signal);
+  trapSharedModule();
+  aborting.abort();
+  await assert.rejects(waiter, { name: 'AbortError' });
+  await (await reserveMime(1, new AbortController().signal))()();
+  held();
+});
+
+afterLoss('after such a trap a waiter reaches its deadline with MimeBusy', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const signal = new AbortController().signal;
+  const held = (await reserveMime(WORKING_SET_BYTES, signal))();
+  let outcome: unknown = 'pending';
+  const waiter = reserveMime(1, signal).then(claim => { claim()(); outcome = 'granted'; }, error => { outcome = error; });
+  trapSharedModule();
+  t.mock.timers.tick(2_000);
+  await next();
+  held();
+  await waiter;
+  assert.ok((outcome as unknown) instanceof MimeBusy);
+});
+
 // Part 2: a model-based differential fuzzer. Each seeded sequence of operations runs against the
 // TypeScript implementation (flag off) and the Rust-backed one (flag on), each in its own freshly
 // imported module instance, on the same fake clock. After every operation the observable state is

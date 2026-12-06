@@ -83,14 +83,18 @@ const shapes: Array<[string, Record<string, unknown>]> = [
   ['plain text over its byte limit', { shape: 'plain', n: 100_000, bound: 200_000 }],
   ['plain text at the cap', { shape: 'plain', n: 349_000 }],
 ];
+// The limits these shapes reach (output size, depth, dropped styles) need inputs larger than the production
+// input caps, which keep the module's memory small (memory.test.ts), so the cases raise the caps. Production
+// caps are exercised by the oversize and memory tests below and in memory.test.ts.
+const RAISED = { maxUnits: 9_000_000, maxFillUnits: 40_000_000 };
 for (const [name, options] of shapes) {
   test(`limits: ${name}`, async () => {
-    await pool.differential('shape', 1, 1, options);
+    await pool.differential('shape', 1, 1, { ...RAISED, ...options });
   });
 }
 
 test('the output limit is reachable through the Rust module and is reported as the TypeScript reports it', async () => {
-  const response = await pool.request('/run', { method: 'POST', body: JSON.stringify({ kind: 'shape', seed: 1, from: 0, count: 1, options: { shape: 'anchors', n: 349_525 } }) });
+  const response = await pool.request('/run', { method: 'POST', body: JSON.stringify({ kind: 'shape', seed: 1, from: 0, count: 1, options: { ...RAISED, shape: 'anchors', n: 349_525 } }) });
   const result = await response.json() as { calls: number; mismatched: number };
   assert.equal(result.mismatched, 0);
   assert.ok(result.calls > 0);
