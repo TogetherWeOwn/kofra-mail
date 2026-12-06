@@ -2,7 +2,7 @@
 
 Report vulnerabilities privately through GitHub:
 [report a vulnerability](https://github.com/TogetherWeOwn/kofra-mail/security/advisories/new). The
-[security policy](.github/SECURITY.md) covers disclosure.
+[security policy](.github/SECURITY.md) covers disclosure and safe harbor.
 
 The rest of this file is for agents and maintainers auditing Riaklo Mail or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
@@ -26,6 +26,8 @@ Mail content is hostile input. Message HTML, inline images, remote images and at
 - Follow the claim to its effect. A guard in a caller, a schema, or a version
   check elsewhere often means the cited lines cannot do what the report says.
 - Rate severity by what the attacker gains: script or same-origin access from mail content, reading another mailbox, sending as someone else, or leaking credentials rank highest.
+- Score severity with CVSS v3.1 and report it with GitHub's advisory levels: critical (9.0–10.0),
+  high (7.0–8.9), moderate (4.0–6.9) or low (0.1–3.9).
 - Check the reported commit against `main`. Reports often trail fixes.
 - Prove a finding with a failing test at the lowest layer that shows it, as
   [Verifying](AGENTS.md#verifying) describes. Do not run a PoC against
