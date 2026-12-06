@@ -130,8 +130,9 @@ function begin(Busy: new () => Error, bytes: number, signal: AbortSignal, waitMs
     }, [id, reason]);
     if (out === undefined || !out.removed) return;
     pending.delete(id);
-    apply(out.events);
+    // As in mime-budget.ts: the withdrawn waiter fails first, then the drain runs.
     entry.fail(reason);
+    apply(out.events);
   }
   function cancel() {
     const release = granted;

@@ -103,7 +103,8 @@ impl Budget {
     /// && bytes <= WORKING_SET_BYTES`. The limit is a safe integer, so the last test implies
     /// the first.
     pub fn size(&self, bytes: f64) -> Option<u64> {
-        if bytes.is_finite() && bytes == bytes.trunc() && bytes >= 1.0 && bytes <= self.limit as f64 {
+        if bytes.is_finite() && bytes == bytes.trunc() && bytes >= 1.0 && bytes <= self.limit as f64
+        {
             Some(bytes as u64)
         } else {
             None
@@ -116,7 +117,7 @@ impl Budget {
 
     fn next_id(&mut self) -> i32 {
         loop {
-            if self.last_id >= MAX_ID {
+            if self.last_id == MAX_ID {
                 self.last_id = 0;
                 self.wrapped = true;
             }
@@ -131,7 +132,13 @@ impl Budget {
     /// and it is refused with [`BUSY`] unless it can be granted at once); otherwise `until`
     /// is `Date.now() + waitMs` as the shell computed it. Returns the waiter's id or a
     /// negative code, and the events of the drain (the waiter's own grant included).
-    pub fn reserve(&mut self, bytes: f64, immediate: bool, until: f64, now: f64) -> (i32, Vec<Event>) {
+    pub fn reserve(
+        &mut self,
+        bytes: f64,
+        immediate: bool,
+        until: f64,
+        now: f64,
+    ) -> (i32, Vec<Event>) {
         let Some(bytes) = self.size(bytes) else {
             return (INVALID_SIZE, Vec::new());
         };
@@ -172,7 +179,7 @@ impl Budget {
                 self.waiting.pop_front();
                 continue;
             }
-            if self.held.saturating_add(head.bytes) >= self.limit {
+            if self.held.saturating_add(head.bytes) > self.limit {
                 break;
             }
             let (id, bytes) = (head.id, head.bytes);
@@ -287,7 +294,14 @@ mod tests {
     #[test]
     fn init_refuses_anything_but_a_positive_safe_integer() {
         let mut budget = Budget::default();
-        for bad in [0.0, -1.0, 1.5, f64::NAN, f64::INFINITY, 9_007_199_254_740_992.0] {
+        for bad in [
+            0.0,
+            -1.0,
+            1.5,
+            f64::NAN,
+            f64::INFINITY,
+            9_007_199_254_740_992.0,
+        ] {
             assert!(!budget.init(bad), "{bad}");
         }
         assert!(budget.init(9_007_199_254_740_991.0));
@@ -357,7 +371,10 @@ mod tests {
         let (b, _) = budget.reserve(1.0, false, 2000.0, 0.0);
         let (c, _) = budget.reserve(1.0, false, 9000.0, 0.0);
         // At 1999 b is still waiting, at 2000 it fails even though no timer fired.
-        assert_eq!(budget.release(a, 2000.0), Some(vec![Event::Failed(b), Event::Granted(c)]));
+        assert_eq!(
+            budget.release(a, 2000.0),
+            Some(vec![Event::Failed(b), Event::Granted(c)])
+        );
     }
 
     #[test]
@@ -368,7 +385,10 @@ mod tests {
         let (c, _) = budget.reserve(1.0, false, f64::INFINITY, 0.0);
         let (d, _) = budget.reserve(1.0, false, f64::NEG_INFINITY, 0.0);
         let events = budget.release(a, 1e300).unwrap();
-        assert_eq!(events, vec![Event::Granted(b), Event::Granted(c), Event::Failed(d)]);
+        assert_eq!(
+            events,
+            vec![Event::Granted(b), Event::Granted(c), Event::Failed(d)]
+        );
     }
 
     #[test]
@@ -378,7 +398,11 @@ mod tests {
         assert_eq!(events, vec![Event::Granted(a)]);
         assert_eq!(budget.reserve(61.0, true, 0.0, 0.0), (BUSY, vec![]));
         let (b, _) = budget.reserve(61.0, false, 1000.0, 0.0);
-        assert_eq!(budget.reserve(1.0, true, 0.0, 0.0), (BUSY, vec![]), "a waiter is queued");
+        assert_eq!(
+            budget.reserve(1.0, true, 0.0, 0.0),
+            (BUSY, vec![]),
+            "a waiter is queued"
+        );
         assert_eq!(budget.reserve(0.0, true, 0.0, 0.0), (INVALID_SIZE, vec![]));
         assert_eq!(budget.withdraw(b, 0.0), Some(vec![]));
         assert!(budget.reserve(60.0, true, 0.0, 0.0).0 > 0);

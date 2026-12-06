@@ -175,7 +175,27 @@ matching backend unit tests. Flag `MAIL_RUST_CONTRACT`.
 
 `workers/mail-content`: `sanitise`, `css`, `urls`, `tokens`, `mime-budget`. Spec: `sanitise.test.ts`,
 `tokens.test.ts`, `mime-budget.test.ts`, the `corpus` fixtures. A security-boundary slice: T0 with a
-security review. Flag `MAIL_RUST_CONTENT`.
+security review. Flag `MAIL_RUST_CONTENT`, default off and unset in every environment.
+
+Shape: a new crate, `crates/riaklo-mail-content` (one wasm module for the five helpers, so the
+`riaklo-mail-parse` module that mail-backend loads does not grow), committed at
+`workers/mail-content/src/rust/riaklo_mail_content.wasm` and rebuilt by `tools/rust-mime/build-content-wasm.sh`
+(CI diff-checks it). `entry.ts` installs the module and enables it from the exact value `on`; each TS helper
+asks `withRust` first and runs the unchanged TypeScript when the flag is off or a call traps.
+
+- `sanitise`: the same two passes as the TypeScript, on `lol_html` (the engine behind workerd's `HTMLRewriter`), in strict
+  mode with the TypeScript's memory limits. Parse and memory errors map to `ambiguous_markup`, an output-limit abort to
+  `output_too_large`. URL checks use the `url` crate (WHATWG). It is stricter than Node 24's parser on a few exotic hosts
+  (newer Unicode tables); the host check rejects every code point Node rejects, so Rust never admits a link the
+  TypeScript drops. The differential test lists the count of such cases.
+- `tokens`: the HMAC stays in WebCrypto, so the signing key never enters wasm memory. Rust owns the token format, the claims
+  validation (as `JSON.parse` reads them), the canonical payload and the time rules; `rust-tokens.ts` keeps the
+  JS-object handling.
+- `mime-budget`: the deterministic admission queue is a Rust state machine; the TypeScript shell keeps Promises, timers
+  and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits.
+- Tests (`npm run test:rust -w @kofra/mail-content`, CI job `rust-content`): the sanitiser runs in workerd (Miniflare) and
+  compares the two implementations inside one Worker; urls, css and tokens run in Node and tokens also in workerd;
+  all with seeded fuzzers on top of the `corpus` vectors and the edge cases of the spec tests.
 
 ### Slice 5: mailbox index and the Kofra S3 client
 
@@ -223,6 +243,6 @@ no Durable Object change.
 
 ## Privacy
 
-Parsing handles member mail content. In slice 1 Rust touches member mail only when `MAIL_RUST_PARSE` is `on`, and production leaves it off, so no new
+Parsing handles member mail content. In slices 1 and 4 Rust touches member mail only when `MAIL_RUST_PARSE` or `MAIL_RUST_CONTENT` is `on`, and production leaves both off (the production config generator emits neither, and a test pins that), so no new
 Privacy & Legal Officer check is needed beyond this note in the queue row. The check is needed
 before any flag that moves member data through Rust is turned on in production.
