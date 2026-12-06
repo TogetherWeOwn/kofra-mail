@@ -47,9 +47,9 @@ body:
       label: Steps to reproduce
       description: Provide a minimal, deterministic repro.
       placeholder: |
-1. Run the local demo (`node tests/fixtures/mail-app.mjs` in apps/web).
-2. Open "Floor plan revisions" and choose Show images.
-3. Reload the page.
+        1. Run the local demo (`node tests/fixtures/mail-app.mjs` in apps/web).
+        2. Open "Floor plan revisions" and choose Show images.
+        3. Reload the page.
 
     validations:
       required: true
