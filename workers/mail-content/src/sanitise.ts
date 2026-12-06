@@ -1,4 +1,5 @@
 import { sanitiseCss, type CssPart } from './css.ts';
+import { measureTextPiece, rustBoundedPlainText, rustBoundedPlainTextPieces, rustFillRefs, rustSanitise, rustSanitisePlainText } from './rust-sanitise.ts';
 import { cssUrl, decodeAttribute, escapeAttribute, escapeHtml, escapeText, getContentId, isAnchorUrl, isDataImage,
   isRemoteImageUrl, isWebUrl, measureHtml, trimUrl, type HtmlEscape } from './urls.ts';
 
@@ -33,6 +34,8 @@ function wrap(body: string, refs: ContentRef[] = []): SanitisedBody {
 }
 
 export function sanitisePlainText(text: string): SanitisedBody {
+  const rust = rustSanitisePlainText(text); // undefined unless MAIL_RUST_CONTENT is on
+  if (rust !== undefined) return { html: rust, refs: [], version: SANITIZER_VERSION };
   // HTML consumes the first LF after a pre start tag.
   return wrap(`<pre>\n${escapeText(text)}</pre>`);
 }
@@ -40,11 +43,21 @@ export function sanitisePlainText(text: string): SanitisedBody {
 /** The plain-text page, or null if it would exceed `maxBytes`; a long text can come in pieces that never split a character. */
 export function boundedPlainText(text: string | Iterable<string>, maxBytes: number): string | null {
   const limit = maxBytes - prefix.length - suffix.length - '<pre>\n</pre>'.length;
-  if (typeof text === 'string') return measureHtml(text, limit, 'text') === null ? null : sanitisePlainText(text).html;
+  if (typeof text === 'string') {
+    const rust = rustBoundedPlainText(text, maxBytes);
+    if (rust !== undefined) return rust;
+    return measureHtml(text, limit, 'text') === null ? null : sanitisePlainText(text).html;
+  }
+  if (Array.isArray(text)) {
+    // An array has no side effects to order, so Rust can take the pieces whole.
+    const rust = rustBoundedPlainTextPieces(text, maxBytes);
+    if (rust !== undefined) return rust;
+  }
   const parts: string[] = [];
   let left = limit;
   for (const piece of text) {
-    const size = measureHtml(piece, left, 'text');
+    // A lazy source must stop at the same piece as before, so each piece is measured as it arrives.
+    const size = measureTextPiece(piece, left);
     if (size === null) return null;
     left -= size;
     parts.push(piece);
@@ -61,6 +74,14 @@ function slot(context: RefContext, index: number): string {
 
 /** `html` can be a stream: the rewriter reads it in chunks and stops at the output limit. */
 export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri = false, verdict }: SanitiseOptions = {}): Promise<SanitisedBody> {
+  if (typeof html === 'string') {
+    const rust = rustSanitise(html, Boolean(ri), verdict); // undefined unless MAIL_RUST_CONTENT is on
+    if (rust) {
+      return rust.unsafe
+        ? { html: rust.html, refs: [], version: SANITIZER_VERSION, unsafe: rust.unsafe }
+        : { html: rust.html, refs: rust.refs, version: SANITIZER_VERSION };
+    }
+  }
   const result: string[] = [];
   const refs: ContentRef[] = [];
   const cidSlots = new Map<string, number>();
@@ -272,6 +293,8 @@ export function fillRefs(output: SanitisedBody, mint: MintRef): Promise<string>;
 export function fillRefs(output: SanitisedBody, mint: MintRef, maxBytes: number): Promise<string | null>;
 export async function fillRefs(output: SanitisedBody, mint: MintRef, maxBytes?: number): Promise<string | null> {
   const urls = await Promise.all(output.refs.map(mint));
+  const rust = rustFillRefs(output.html, urls, maxBytes); // undefined unless MAIL_RUST_CONTENT is on
+  if (rust !== undefined) return rust;
   function replacement(_: string, context: RefContext, index: string): string {
     const url = urls[Number(index)];
     if (!url || !isWebUrl(url)) return context === 'h' ? '' : 'none';
