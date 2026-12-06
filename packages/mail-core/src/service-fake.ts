@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { LIMITS as limits, MailApiError, ROUTES, VIEWS, hasHeaderControl, indexedAttachmentName, isLinkExpiry, isSafeMessageId, problem, threadingHeaders } from '@kofra/mail-contract';
+import { LIMITS as limits, MailApiError, ROUTES, VIEWS, hasHeaderControl, indexedAttachmentName, isLinkExpiry, isSafeMessageId, problem, threadingHeaders } from '@riaklo/mail-contract';
 import type {
   Address, AddressInput, AdminMailbox, Alias, Conditional, ConformanceHarness, Domain, Draft, DraftAttachment,
   DraftInput, FieldError, FileLink, Folder, Id, Idempotent, Identity, Label, MailErrorCode, MailService, Member,
   Message, Operation, Page, Principal, Send, Settings, TestMessage, ThreadingHeaders, ThreadSummary, Upload, View,
-} from '@kofra/mail-contract';
+} from '@riaklo/mail-contract';
 
 const second = 1000;
 const day = 86_400 * second;

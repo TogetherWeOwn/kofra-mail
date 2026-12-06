@@ -2,13 +2,13 @@
 // docs/m3-outbound-plan.md, M3-15a). Secrets are write-only: they are checked,
 // sealed under LINK_CRED_KEK and stored, and never returned, logged or put in
 // an error. This module has no console output at all.
-import { MailApiError, problem, LIMITS } from '@kofra/mail-contract';
-import type { LinkLocation, MailErrorCode, Operation, Problem } from '@kofra/mail-contract';
+import { MailApiError, problem, LIMITS } from '@riaklo/mail-contract';
+import type { LinkLocation, MailErrorCode, Operation, Problem } from '@riaklo/mail-contract';
 import {
   checkLinkLocation, deploymentLocations, keyedFingerprint, linkKek, LinkStorageStore, locationFields, matchesFingerprint, MAX_WORKSPACE_LOCATIONS,
   newLocationId,
   refusedZones, S3Credentials, type Fetcher, type LinkDatabase, type LinkLocationFields, type LinkLocationUsage, type StoredLocation,
-} from '@kofra/link-storage';
+} from '@riaklo/mail-link-storage';
 import type { DirectoryDatabase } from './mail-directory.ts';
 import type { OperationResult } from './mail-api.ts';
 
@@ -17,7 +17,7 @@ export const LINK_STORAGE_OPS: ReadonlySet<Operation> = new Set<Operation>([
 ]);
 
 export interface LinkStorageEnvironment {
-  /** Secret: the versioned key encryption key (`@kofra/link-storage` kek.ts). */
+  /** Secret: the versioned key encryption key (`@riaklo/mail-link-storage` kek.ts). */
   LINK_CRED_KEK?: string;
   /** The deployment's link storage, `{ current, locations }`; reported only as configured or not. */
   LINK_LOCATIONS?: string;

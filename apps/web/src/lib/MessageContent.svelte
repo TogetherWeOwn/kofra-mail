@@ -1,7 +1,7 @@
 <script lang="ts">
   import ImageOff from '@lucide/svelte/icons/image-off';
   import { onDestroy, untrack } from 'svelte';
-  import type { MailService, Message } from '@kofra/mail-contract';
+  import type { MailService, Message } from '@riaklo/mail-contract';
   import { contentFrameUrl } from './content-origin';
 
   let { message, api, origin }: { message: Message; api: MailService; origin?: string } = $props();

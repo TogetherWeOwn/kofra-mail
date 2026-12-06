@@ -20,7 +20,7 @@ export interface LinkPartInput { bytes: Blob }
  * methods act on that session's mailbox, admin methods on its workspace.
  * Failures throw `MailApiError` with a catalogue code.
  *
- * Implemented by the in-memory fake (`@kofra/mail-core`), the backend
+ * Implemented by the in-memory fake (`@riaklo/mail-core`), the backend
  * (`/api/v1` on the mail app host) and the browser's HTTP client.
  */
 export interface MailService {

@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@kofra/mail-contract';
+  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   export type DraftEdits = {
     to: string; cc: string; bcc: string; subject: string; body: string; inReplyTo?: string;
@@ -13,7 +13,7 @@
   import Trash2 from '@lucide/svelte/icons/trash';
   import X from '@lucide/svelte/icons/x';
   import { onMount, type Snippet } from 'svelte';
-  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@kofra/mail-contract';
+  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
   let { initial, restoredEdits, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {

@@ -5,7 +5,7 @@
   import Globe from '@lucide/svelte/icons/globe';
   import Plus from '@lucide/svelte/icons/plus';
   import { onMount, tick } from 'svelte';
-  import type { AdminMailbox, Domain, DomainInput, MailService, Member } from '@kofra/mail-contract';
+  import type { AdminMailbox, Domain, DomainInput, MailService, Member } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
   let { api, onBack }: { api: MailService; onBack: () => void } = $props();

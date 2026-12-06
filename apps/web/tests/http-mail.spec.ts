@@ -1,4 +1,4 @@
-import { createHttpMailService, type DraftInput } from '@kofra/mail-contract';
+import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
