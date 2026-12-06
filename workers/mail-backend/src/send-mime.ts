@@ -2,6 +2,7 @@ import { hasHeaderControl, isSafeMessageId, threadingHeaders, type ThreadingHead
 import { canonicalMailText, LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { AddressInput } from '../../../contracts/mail-api/src/wire.ts';
 import type { MailErrorCode, Problem } from '../../../contracts/mail-api/src/errors.ts';
+import { base64Size as rustBase64Size, rustMimePlan, rustWriteBase64, type RustFailure, type RustPlan, type RustRequest } from './rust-send-mime.ts';
 
 type SendMimeProblem = Pick<Problem, 'code' | 'errors' | 'limit'>;
 
@@ -371,6 +372,64 @@ function planV1<Attachment extends AttachmentHeaders>(input: MimeInput<Attachmen
   return { headers, pieces, files, encodedSize };
 }
 
+// The Rust path (MAIL_RUST_SEND_MIME, rust-send-mime.ts). Every public builder below asks it first and
+// runs the TypeScript when it answers undefined, so a build with the flag off is the code it was.
+
+/** Throws the error the TypeScript builder throws for a failure the Rust module reports. */
+export function throwRustFailure(failure: RustFailure): never {
+  if (failure.kind === 'invariant') throw new SendMimeInvariantError(failure.message);
+  const { code, field, limit } = failure;
+  throw new SendMimeError({
+    code: code as MailErrorCode,
+    ...(field && { errors: [{ field: field.field, code: field.code }] as NonNullable<Problem['errors']> }),
+    ...(limit !== undefined && { limit }),
+  });
+}
+
+/** Plans in Rust, or undefined to run the TypeScript. A rejected input throws as it always did. */
+export function planInRust(make: () => RustRequest): RustPlan | undefined {
+  const outcome = rustMimePlan(make);
+  if (outcome?.failure) throwRustFailure(outcome.failure);
+  return outcome?.plan;
+}
+
+function rustRequest<Attachment extends AttachmentHeaders>(input: MimeInput<Attachment>, mode: 0 | 1 | 2,
+  sizeOf: (attachment: Attachment) => number): RustRequest {
+  return {
+    mode, clean: false, version: input.builderVersion, dateAt: input.dateAt,
+    sendId: input.sendId, messageId: input.messageId, boundary: input.boundary,
+    from: input.from, to: input.to, cc: input.cc, bcc: input.bcc, replyTo: input.frozenReplyTo ? [input.frozenReplyTo] : [],
+    subject: input.subject, text: input.text, html: input.html,
+    inReplyTo: input.threading?.inReplyTo, references: input.threading?.references,
+    attachments: input.attachments.map(attachment => ({ name: attachment.name, type: attachment.type, size: sizeOf(attachment) })),
+  };
+}
+
+/** `requestHeaders` of a Rust plan: only the two threading headers, In-Reply-To first. */
+export function rustHeaders(plan: RustPlan): SendRequestHeaders {
+  return { ...(plan.inReplyTo && { 'In-Reply-To': plan.inReplyTo }), ...(plan.references && { References: plan.references }) };
+}
+
+/** Writes one attachment's base64 at `at` in Rust, or in TypeScript if the module cannot. */
+function writePart(data: Uint8Array, out: Uint8Array, at: number): boolean {
+  const end = rustWriteBase64(data, out, at) ?? writeBase64(data, out, at);
+  return end === at + rustBase64Size(data.byteLength);
+}
+
+/** Fills the holes of a Rust-planned message from `read`, in attachment order. */
+export async function fillRustParts(plan: RustPlan, read: (index: number) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
+  const out = plan.out as Uint8Array<ArrayBuffer>;
+  // Like the TypeScript writer, every part is read before a badly written one is reported.
+  let sound = true;
+  for (const hole of plan.holes) {
+    const data = await read(hole.index);
+    if (data.byteLength !== hole.size) throw new SendMimeInvariantError('Send attachment size changed');
+    if (!writePart(data, out, hole.at)) sound = false;
+  }
+  if (!sound) throw new SendMimeInvariantError('MIME size plan mismatch');
+  return out;
+}
+
 function plan<Attachment extends AttachmentHeaders>(input: MimeInput<Attachment>, sizeOf: (attachment: Attachment) => number) {
   switch (input.builderVersion) {
     case SEND_MIME_VERSION: return planV1(input, sizeOf);
@@ -381,6 +440,8 @@ function plan<Attachment extends AttachmentHeaders>(input: MimeInput<Attachment>
 
 /** Exact wire size, including sizes over the send limit, without loading file bytes. */
 export function encodedSentCopySize(input: SendMimeSizingInput): number {
+  const rust = planInRust(() => rustRequest(input, 0, attachment => attachment.size));
+  if (rust) return rust.encodedSize;
   return plan(input, attachment => attachment.size).encodedSize;
 }
 
@@ -400,6 +461,14 @@ function writePiece(piece: string | Uint8Array, bytes: Uint8Array, offset: numbe
 
 /** Stored copy only. Its bytes never include the Bcc recipients. */
 export function buildSentCopy(input: SendMimeInput): SentCopy {
+  const rust = planInRust(() => rustRequest(input, 1, attachment => attachment.bytes.byteLength));
+  if (rust) {
+    const out = rust.out as Uint8Array<ArrayBuffer>;
+    let sound = true;
+    for (const hole of rust.holes) if (!writePart(input.attachments[hole.index].bytes, out, hole.at)) sound = false;
+    if (!sound) throw new SendMimeInvariantError('MIME size plan mismatch');
+    return { bytes: out, encodedSize: rust.encodedSize };
+  }
   const { pieces, encodedSize } = checkedPlan(input, attachment => attachment.bytes.byteLength);
   const bytes = new Uint8Array(encodedSize);
   let offset = 0;
@@ -413,6 +482,8 @@ export function buildSentCopy(input: SendMimeInput): SentCopy {
 /** Build from verified part sizes, retaining only the attachment being written. */
 export async function buildSentCopyFromParts(input: SendMimeSizingInput,
   readPart: (index: number) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
+  const rust = planInRust(() => rustRequest(input, 1, attachment => attachment.size));
+  if (rust) return fillRustParts(rust, readPart);
   const { pieces, encodedSize } = checkedPlan(input, attachment => attachment.size);
   const bytes = new Uint8Array(encodedSize);
   let offset = 0;
@@ -433,10 +504,19 @@ const destination = ({ name, email }: Readonly<AddressInput>) => name ? { name, 
 
 /** Structured binding payload only: this function never sends mail. */
 export function buildSendRequest(input: SendMimeInput): SendRequest {
-  const { files, headers } = checkedPlan(input, attachment => attachment.bytes.byteLength);
+  const rust = planInRust(() => rustRequest(input, 2, attachment => attachment.bytes.byteLength));
+  const { files, headers } = rust
+    ? { files: rust.files.map(({ type }, i) => ({ name: input.attachments[i].name, type })), headers: rustHeaders(rust) }
+    : checkedPlan(input, attachment => attachment.bytes.byteLength);
+  return sendRequestOf(input, files, input.attachments.map(attachment => attachment.bytes), headers);
+}
+
+/** The structured request for a planned message: `files` are the planned names and normalized types. */
+export function sendRequestOf(input: Pick<SendMimeInput, 'from' | 'to' | 'cc' | 'bcc' | 'subject' | 'text' | 'html' | 'frozenReplyTo' | 'builderVersion'>,
+  files: readonly { name: string; type: string }[], contents: readonly Uint8Array[], headers: SendRequestHeaders): SendRequest {
   const to = input.to.map(destination), cc = input.cc.map(destination), bcc = input.bcc.map(destination);
   const attachments: EmailAttachment[] = files.map(({ name, type }, i) => ({
-    disposition: 'attachment', filename: name, type, content: input.attachments[i].bytes,
+    disposition: 'attachment', filename: name, type, content: contents[i],
   }));
   const message = {
     from: destination(input.from), subject: input.subject, text: input.text, attachments, headers,

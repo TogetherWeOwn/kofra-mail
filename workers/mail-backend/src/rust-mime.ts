@@ -1,5 +1,6 @@
-// The Rust parsing module (crates/riaklo-mail-parse, docs/rust-port-plan.md slice 1), used only
-// while MAIL_RUST_PARSE is 'on'. Off, or when the module cannot be used, every function here
+// The Rust module (crates/riaklo-mail-parse, docs/rust-port-plan.md): slice 1's parsing, used only
+// while MAIL_RUST_PARSE is 'on', and slice 2's outbound MIME (rust-send-mime.ts), used only while
+// MAIL_RUST_SEND_MIME is 'on'. Off, or when the module cannot be used, every function here
 // returns undefined and the caller runs the TypeScript it has always run, so behaviour is
 // byte-identical to a build without this file.
 
@@ -12,10 +13,19 @@ type Exports = {
   rmp_result_len(): number;
   rmp_release(): void;
   rmp_html_to_text(ptr: number, units: number): void;
+  rmp_alloc8(len: number): number;
+  rmp_free8(ptr: number, len: number): void;
+  rmp_plan_ptr(): number;
+  rmp_plan_len(): number;
+  rmp_chunk_ptr(): number;
+  rmp_chunk_len(): number;
+  rmp_mime_plan(ptr: number, len: number): void;
+  rmp_mime_base64(ptr: number, len: number): void;
 };
+export type RustExports = Exports;
 
 // The ABI this file is written for (crates/riaklo-mail-parse/src/lib.rs, ABI_VERSION).
-const ABI_VERSION = 1;
+const ABI_VERSION = 2;
 // Wasm memory never shrinks, and the module's peak is up to about 21 times the input (an
 // all-`<hr>` part measured 43.7 MiB at 1 Mi units), so a part larger than this stays on the
 // TypeScript path. At 128 Ki units the worst peak that stays in the isolate is about 6 MiB.
@@ -24,11 +34,13 @@ const CHUNK = 8192;
 
 // Calls answered by the Rust module, for the tests that prove the flag reaches it.
 // `failure` is a fixed code when the module could not be used.
-export const rustStats: { calls: number; failure?: 'no-module' | 'abi' | 'instantiate' | 'trap' } = { calls: 0 };
+// `mimeCalls` counts the outbound MIME plans the module answered.
+export const rustStats: { calls: number; mimeCalls: number; failure?: 'no-module' | 'abi' | 'instantiate' | 'trap' } = { calls: 0, mimeCalls: 0 };
 
 let compiled: WebAssembly.Module | undefined;
 let instance: Exports | null | undefined;
 let enabled = false;
+let sendEnabled = false;
 
 // Called once from the Worker entry with the compiled module (undefined where there is none).
 export function installRustMime(module: WebAssembly.Module | undefined): void {
@@ -39,6 +51,23 @@ export function installRustMime(module: WebAssembly.Module | undefined): void {
 // Called by a Durable Object from its environment: only the exact value 'on' enables it.
 export function enableRustMime(flag: string | undefined): void {
   enabled = flag === 'on';
+}
+
+// Called by a Durable Object from its environment: only the exact value 'on' enables outbound MIME.
+export function enableRustSendMime(flag: string | undefined): void {
+  sendEnabled = flag === 'on';
+}
+
+// The module for outbound MIME, or null when MAIL_RUST_SEND_MIME is not 'on' or it cannot be used.
+export function rustSendMimeModule(): Exports | null {
+  return sendEnabled ? load() : null;
+}
+
+// A trap (panic = abort, or memory that cannot grow) leaves the module's state undefined, so it is
+// not used again and the caller takes the TypeScript path.
+export function retireRust(): void {
+  instance = null;
+  rustStats.failure = 'trap';
 }
 
 function load(): Exports | null {
@@ -78,10 +107,7 @@ export function rustHtmlToText(html: string): string | undefined {
     rustStats.calls++;
     return text;
   } catch {
-    // A trap (panic = abort, or memory that cannot grow) leaves the module's state undefined, so
-    // it is not used again and this message takes the TypeScript path.
-    instance = null;
-    rustStats.failure = 'trap';
+    retireRust();
     return undefined;
   }
 }

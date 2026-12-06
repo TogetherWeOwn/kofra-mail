@@ -162,7 +162,43 @@ Rollback: flag `off`.
 `send-mime.ts` (449), `mailbox-send-mime.ts` (137). Spec: `send-mime.test.ts`,
 `send-mime-v1-equivalence.test.ts` (corpus digest), `send-mime-memory.test.ts`,
 `mailbox-send-mime.test.ts`, and the `send-mime-*.eml` and reference fixtures. Flag
-`MAIL_RUST_SEND_MIME`. Sending is gated on launch approval, so the flag stays off until it is lifted.
+`MAIL_RUST_SEND_MIME` (`off` by default; only `on` enables it). Sending is gated on launch approval,
+so the flag stays off until it is lifted.
+
+Implemented in one PR, in the crate and wasm module of slice 1 (ABI version 2, one new module in
+`crates/riaklo-mail-parse/src/send_mime.rs`, no new binding and no new Worker):
+
+- **What runs in Rust:** `planV1` and everything it calls (address and header validation, RFC 2047
+  words, header folding, RFC 2231 filenames, quoted-printable against base64, the linked
+  `multipart/alternative` layout, threading headers, the `Date:` header, the size and the size
+  limit), the `cleanMimeMessageV1` cleaning of `mailbox-send-mime.ts`, and the 76-column base64 of
+  attachments. A rejected input fails with the same `SendMimeError` (code, field, limit) or
+  `SendMimeInvariantError` message, in the same order.
+- **What stays in TypeScript:** the public API and error classes (`send-mime.ts`,
+  `mailbox-send-mime.ts`), the async part reader (an attachment is read, encoded in 114 KiB chunks
+  and released before the next, so the memory bound of the memory harness holds), and the structured
+  provider request object. The limits (`LIMITS`) are passed with each call, so one source of truth.
+- **Flag wiring:** `Mailbox` reads `env.MAIL_RUST_SEND_MIME` in its constructor, next to
+  `MAIL_RUST_PARSE`. Off, with no module, an input the Rust encoder does not take (a field that is
+  not the documented type), a request over 1 MiB (`RUST_MAX_SEND_BYTES`; the module's peak was
+  measured at about 11 times the request) or a trap in the module, the TypeScript runs exactly as
+  before. The flag is not in `tools/production-config/generate.mjs` and not in a `wrangler.jsonc`, so
+  production leaves it unset (off).
+- **Differential tests** (`test-rust/send-mime.test.ts`, 280,000+ cases): every case runs through
+  both implementations in one process and must agree on bytes, sizes, request and the exact error.
+  Generated inputs cover the direct builder (40,000), the mailbox adapter with dirty legacy data
+  (20,000), header folding, encoded-word and filename boundaries at every length, the text-part
+  quoted-printable or base64 choice near break-even, attachment sizes around the chunk, and the
+  frozen v1 corpus digest. The existing TypeScript tests are the spec for the Rust path too:
+  `npm run test:rust` also runs `send-mime.test.ts`, `send-mime-v1-equivalence.test.ts`,
+  `send-mime-memory.test.ts` and `mailbox-send-mime.test.ts` unchanged with the flag on (the two
+  `TextEncoder.encodeInto` mock cases are skipped there, since the Rust writer never calls it).
+  `test-rust/send-workerd.test.ts` runs the bundled Worker in workerd and checks the module is called
+  only when `MAIL_RUST_SEND_MIME=on`.
+- **Cost:** `tools/rust-mime/bench-send-mime.ts` prints the CPU per message of both paths; the
+  wasm size and the numbers are in the PR.
+
+Rollback: flag `off`.
 
 ### Slice 3: wire contract and small pure helpers
 
@@ -217,7 +253,7 @@ cleanup slice removes the TypeScript that no flag can reach.
 ## Size and cost
 
 The wasm module has a budget in `ci.yml` (`WASM_BUDGET_BYTES`, 256 KiB to start) so growth is a
-deliberate decision. The module runs in the existing Worker isolate, so a call costs a memory copy
+deliberate decision (slice 1: 91 KB; with slice 2: 146 KB). The module runs in the existing Worker isolate, so a call costs a memory copy
 in and out of linear memory and no extra request. Slice 1 adds no new bindings, no new Worker, and
 no Durable Object change.
 
@@ -225,4 +261,7 @@ no Durable Object change.
 
 Parsing handles member mail content. In slice 1 Rust touches member mail only when `MAIL_RUST_PARSE` is `on`, and production leaves it off, so no new
 Privacy & Legal Officer check is needed beyond this note in the queue row. The check is needed
-before any flag that moves member data through Rust is turned on in production.
+before any flag that moves member data through Rust is turned on in production. Slice 2 is the same:
+outbound MIME handles recipients, bodies and attachments of member mail, in Rust only while
+`MAIL_RUST_SEND_MIME` is `on`; production leaves it unset and sending itself stays gated on launch
+approval, so the check comes before that flag is set.
