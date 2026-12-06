@@ -1,0 +1,102 @@
+import assert from 'node:assert/strict';
+import { before, after, describe, test } from 'node:test';
+import { enableRustContent, installRustContent, rustStats } from '../src/rust-content.ts';
+import { checkToken, mint } from '../src/tokens.ts';
+import { runScenario, scenarios } from '../test/token-scenarios.ts';
+import { fuzzCheck, fuzzEdges, fuzzMint, makeWorld, type FuzzStats } from './token-fuzz.ts';
+import { installBuiltModule } from './rust-module.ts';
+
+// Slice 4 (signed content-URL tokens) in Rust: the C1 scenarios with MAIL_RUST_CONTENT on, and seeded
+// differential fuzzers that run the same input with the flag off (the TypeScript) and on (the Rust
+// module, with HMAC still in crypto.subtle) and require identical results. The scale is set by
+// TOKEN_FUZZ_SCALE (1 = the default of about 240,000 cases).
+
+const SCALE = Number(process.env.TOKEN_FUZZ_SCALE ?? '1');
+const SEEDS = [0x51ed270b, 0x9e3779b9, 0x2545f491, 0xc0ffee11];
+const CHECK_PER_SEED = Math.round(36_000 * SCALE);
+const MINT_PER_SEED = Math.round(26_000 * SCALE);
+
+before(async () => { await installBuiltModule(); });
+after(() => { enableRustContent('off'); installRustContent(undefined); });
+
+describe('the C1 scenarios with the flag on', () => {
+  for (const { name } of scenarios) {
+    test(name, async () => {
+      enableRustContent('on');
+      try {
+        const result = await runScenario(name);
+        assert.equal(result.error, undefined);
+        assert.ok(result.ok);
+        assert.deepEqual(result.logs, []);
+      } finally { enableRustContent('off'); }
+    });
+  }
+});
+
+describe('the flag', () => {
+  test('off never calls the module, on does, and only the exact value "on" enables it', async () => {
+    const names = scenarios.slice(0, 6).map((scenario) => scenario.name);
+    enableRustContent('off');
+    const start = rustStats.calls;
+    for (const name of names) assert.ok((await runScenario(name)).ok, name);
+    assert.equal(rustStats.calls, start, 'MAIL_RUST_CONTENT off must never call the Rust module');
+    for (const flag of [undefined, '', 'ON', 'On', 'true', '1', 'on ', 'yes']) {
+      enableRustContent(flag);
+      for (const name of names) assert.ok((await runScenario(name)).ok, name);
+    }
+    assert.equal(rustStats.calls, start, 'only the exact value "on" enables the module');
+    enableRustContent('on');
+    try {
+      for (const name of names) assert.ok((await runScenario(name)).ok, name);
+      assert.ok(rustStats.calls > start, 'the flag on reaches the Rust module');
+      assert.equal(rustStats.failure, undefined);
+    } finally { enableRustContent('off'); }
+  });
+
+  test('with no module installed the flag on still gives the TypeScript result', async () => {
+    const world = await makeWorld(7);
+    const claims = { ws: 'w', mb: 'm', msg: 'g', sub: 's', ep: 1, ri: true };
+    enableRustContent('off');
+    const expected = await mint(world.keys, 'body', claims, 1_800_000_000);
+    installRustContent(undefined);
+    enableRustContent('on');
+    const calls = rustStats.calls;
+    try {
+      assert.equal(await mint(world.keys, 'body', claims, 1_800_000_000), expected);
+      assert.ok(await checkToken(world.keys, 'body', expected, 1_800_000_000));
+      assert.equal(rustStats.calls, calls);
+    } finally {
+      enableRustContent('off');
+      await installBuiltModule();
+      delete rustStats.failure;
+    }
+  });
+});
+
+describe('edge cases with the specified answer', () => {
+  test('payload and token edges give the same, specified answer under both flags', async () => {
+    const stats = await fuzzEdges(1);
+    console.log(`edges: ${stats.cases} cases, ${stats.accepted} accepted, ${stats.refused} refused`);
+    assert.ok(stats.accepted > 10 && stats.refused > 10);
+  });
+});
+
+describe('differential fuzzers (flag off against flag on)', () => {
+  const totals: FuzzStats[] = [];
+  after(() => {
+    const cases = totals.reduce((sum, stats) => sum + stats.cases, 0);
+    console.log(`token fuzz total: ${cases} cases (${totals.map((s) => `${s.name}:${s.cases}`).join(' ')}), rust calls ${totals.reduce((sum, s) => sum + s.rustCalls, 0)}`);
+  });
+  for (const seed of SEEDS) {
+    test(`checkToken, seed ${seed}`, async () => {
+      const stats = await fuzzCheck(seed, CHECK_PER_SEED);
+      totals.push(stats);
+      console.log(`checkToken seed ${seed}: ${stats.cases} cases, ${stats.accepted} accepted, ${stats.refused} refused, ${stats.threw} threw`);
+    });
+    test(`mint, mintForWeb and signDerived, seed ${seed}`, async () => {
+      const stats = await fuzzMint(seed, MINT_PER_SEED);
+      totals.push(stats);
+      console.log(`mint seed ${seed}: ${stats.cases} cases, ${stats.accepted} minted, ${stats.threw} refused or thrown`);
+    });
+  }
+});
