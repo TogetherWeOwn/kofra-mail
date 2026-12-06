@@ -138,18 +138,18 @@ const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
     // The parts, once read, are kept: a request the Rust module declines is built from them too.
     let contents: Uint8Array<ArrayBuffer>[] | undefined;
     let copy: SendMimeMessage | undefined;
-    // The same order as the TypeScript below: the message is copied before the first read (so a read cannot change it),
-    // then the parts, then inputFor's check, then the plan's checks.
+    // The same order as the TypeScript below: the message is copied and inputFor's check made before the first read
+    // (so a read cannot change the message), then the parts, then the plan's checks.
     // A message that is not of the documented types is left to the TypeScript, which fails in its own order.
     if (rustSendMimeEnabled() && typed(raw)) {
       const message: SendMimeMessage = copy = { ...raw, attachments: raw.attachments.map(({ name, type, size }) => ({ name, type, size })) };
+      if (message.replyTo.length > 1) throw new SendMimeInvariantError('More than one frozen Reply-To address');
       contents = [];
       for (const [index, attachment] of message.attachments.entries()) {
         const data = await parts(index);
         if (data.byteLength !== attachment.size) throw new SendMimeInvariantError('Send attachment size changed');
         contents.push(data);
       }
-      if (message.replyTo.length > 1) throw new SendMimeInvariantError('More than one frozen Reply-To address');
       const rust = rustPlanFor(message, version, 2);
       if (rust) {
         const { to, cc, bcc, from, text } = message;
@@ -159,8 +159,9 @@ const sentCopyMimeBuilder = (version: number): SendMimeBuilder => ({
       }
     }
     const message = cleanMimeMessageV1(copy ?? raw);
-    const attachments = contents ? message.attachments.map((attachment, index) => ({ ...attachment, bytes: contents[index] })) : await attachmentsOf(message, parts);
-    return buildSendRequest({ ...inputFor(message, version), attachments });
+    // inputFor runs before the parts are read, as it always has.
+    return buildSendRequest({ ...inputFor(message, version),
+      attachments: contents ? message.attachments.map((attachment, index) => ({ ...attachment, bytes: contents[index] })) : await attachmentsOf(message, parts) });
   },
 });
 

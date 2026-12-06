@@ -592,6 +592,8 @@ test('part reads, size errors, write mismatches and a message changed during a r
           };
           const off = await run('off');
           assert.deepEqual(await run('on'), off, `v${version} ${operation}: ${messageLabel}; ${readerLabel}`);
+          // The TypeScript checks Reply-To before it reads any part (what main does, flag off).
+          if (operation === 'request' && messageLabel === 'two Reply-To addresses') assert.deepEqual(off.log, [], `${readerLabel}: no reads before the Reply-To check`);
         }
       }
     }
