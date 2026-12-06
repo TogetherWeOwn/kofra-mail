@@ -1,3 +1,5 @@
+import { rustAuthVerdict } from './rust-contract.ts';
+
 // A compact, per-message verdict derived at ingest from the first Cloudflare
 // Authentication-Results field (isolated and bounded at ingress). It is kept with
 // the message, its journal event and the snapshot, so it outlives the outbox row.
@@ -12,6 +14,8 @@ export const INTERNAL_VERDICT = 'internal';
 
 // `singleFrom` is false unless the message has exactly one From field naming exactly one mailbox.
 export function authVerdict(results: string | null, from: string, singleFrom = true): string {
+  const rust = rustAuthVerdict(results, from, singleFrom);
+  if (rust !== undefined) return rust;
   if (!results) return 'none';
   const dmarc = /(?:^|;)\s*dmarc=([a-z]+)([^;]*)/i.exec(results);
   if (!dmarc) return 'none';

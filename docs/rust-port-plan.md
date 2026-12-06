@@ -207,6 +207,17 @@ types by round-tripping fixtures written in that slice (`contracts/mail-api/src`
 `link-values`, `auth-verdict`, `send-result-backoff`. Spec: `contracts/mail-api/src/*.test.ts` and the
 matching backend unit tests. Flag `MAIL_RUST_CONTRACT`.
 
+Landed (flag off, unset in every environment). The contract is the `riaklo-mail-contract` crate (serde
+types, limits, error codes, route table, header helpers). It is checked against the TypeScript by golden
+JSON that `contracts/mail-api/src/rust-fixtures.test.ts` generates from typed fixtures
+(`REGENERATE_FIXTURES=1` rewrites `contracts/mail-api/fixtures/*.json`), and `cargo test` replays them.
+The six helpers are in `riaklo-mail-parse` and checked against the real TypeScript by differential
+tests. Only `authVerdict`, `parseObjectKey`/`isObjectDigest` and the link-value checks are wired, through
+a separate lazily loaded instance (`rust-contract.ts`) with a TypeScript fallback. `mailboxName` and
+`bytes` are shared with workers that do not carry the module, and `send-result-backoff` is not wired
+either, so they stay on TypeScript. Known divergence: workerd's ICU lowercases 55 code points differently
+from Rust's tables; `rmp_auth_verdict` declines those and TypeScript answers.
+
 ### Slice 4: content origin helpers
 
 `workers/mail-content`: `sanitise`, `css`, `urls`, `tokens`, `mime-budget`. Spec: `sanitise.test.ts`,
