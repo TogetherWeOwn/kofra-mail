@@ -255,7 +255,7 @@ jobs:
         with:
           node-version: '24.22.3'
           package-manager-cache: false
-      - name: Hand off backend only to fresh CI on main
+      - name: Hand off the backend to Deploy production on main
         env:
           GH_TOKEN: ${{ github.token }}
           BACKEND_HANDOFF: ${{ needs.gate.outputs.handoff || needs.verify-ci.outputs.handoff || needs.sender-allowlist.outputs.handoff }}

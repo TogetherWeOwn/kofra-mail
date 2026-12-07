@@ -1,0 +1,75 @@
+name: Deploy mail preview
+
+# Labeling a same-repository PR `preview` deploys its web Worker to the test site
+# `ts-kofra-mail-pr<n>-web` on workers.dev: no route, custom domain, production
+# binding or production data (tools/preview). Stage-style staging is gone; the
+# hourly test-site sweep is the backstop for a missed teardown.
+# This job runs the PR's own code with account credentials, so the `preview`
+# environment must hold PREVIEW_CLOUDFLARE_API_TOKEN and PREVIEW_CLOUDFLARE_ACCOUNT_ID, a token scoped to test sites only, never the
+# production token. Teardown is in mail-preview-cleanup.yml and never runs PR code.
+on:
+  pull_request:
+    types: [labeled, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  deploy_preview:
+    name: Deploy mail preview
+    # Job-level, so a run the `if` skips never takes the pending slot and replaces a
+    # queued teardown (see mail-preview-cleanup.yml).
+    concurrency:
+      group: kofra-mail-preview-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'preview')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    environment:
+      name: preview
+    env:
+      PR_NUMBER: ${{ github.event.pull_request.number }}
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Confirm the PR is still open and labeled
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --json state,labels \
+            --jq 'if .state == "OPEN" and any(.labels[]; .name == "preview") then "ok" else "stale" end')
+          if [ "$state" != "ok" ]; then
+            echo "PR #$PR_NUMBER is no longer open with preview; not deploying." >&2
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      # Built before any credential is in the environment.
+      - name: Build the web Worker
+        run: npm run build
+
+      - name: Deploy preview test site
+        run: node tools/preview/preview.mjs deploy "$PR_NUMBER"
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}

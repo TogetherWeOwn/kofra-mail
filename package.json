@@ -7,7 +7,7 @@
   "scripts": {
     "dev": "npm run dev -w @riaklo/mail-web",
     "check": "npm run check -w @riaklo/mail-contract && npm run check -w @riaklo/mail-core && npm run check -w @riaklo/mail-link-storage && npm run check -w @riaklo/mail-web && tsc -p tools/limiter-verify/tsconfig.json && tsc -p tools/sender-allowlist/tsconfig.json && tsc -p tools/link-storage-check/tsconfig.json",
-    "test": "node --test contracts/mail-api/src/*.test.ts packages/mail-core/src/*.test.ts packages/link-storage/test/*.test.ts apps/web/src/lib/*.test.ts tools/limiter-verify/*.test.ts tools/sender-allowlist/*.test.ts tools/link-storage-check/*.test.ts tools/production-config/*.test.mjs tools/production-deploy/*.test.mjs",
+    "test": "node --test contracts/mail-api/src/*.test.ts packages/mail-core/src/*.test.ts packages/link-storage/test/*.test.ts apps/web/src/lib/*.test.ts tools/limiter-verify/*.test.ts tools/sender-allowlist/*.test.ts tools/link-storage-check/*.test.ts tools/production-config/*.test.mjs tools/production-deploy/*.test.mjs tools/preview/*.test.mjs",
     "build": "npm run build -w @riaklo/mail-web",
     "test:e2e": "npm run test:e2e -w @riaklo/mail-web"
   },

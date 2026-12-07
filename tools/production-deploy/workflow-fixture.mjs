@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions';
 import { truthy } from '@actions/expressions/result';
 import { parse } from 'yaml';
-import { dispatchFreshCi } from './handoff.mjs';
+import { dispatchProductionDeploy } from './handoff.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const readWorkflow = file => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8'));
@@ -33,11 +33,11 @@ export function values(spec, context, successful) {
 // Run only the local shell gates; provider operations are explicit fake ports.
 export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prepareSender = () => {}, inputMode = 'deploy' }) {
   const isSender = kind === 'sender';
-  const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'ci.yml');
+  const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'deploy-production.yml');
   const dir = mkdtempSync(join(tmpdir(), 'mail-workflow-fixture-'));
-  const completed = { ...(isSender ? {} : { check: { result: 'success', outputs: {} } }) };
+  const completed = {};
   const events = [];
-  const context = { github: { event_name: isSender || kind === 'fresh' ? 'workflow_dispatch' : 'push', ref: 'refs/heads/main',
+  const context = { github: { event_name: isSender || kind === 'fresh' ? 'workflow_dispatch' : 'push', ref: 'refs/heads/main', repository: 'TogetherWeOwn/kofra-mail',
     sha, token: 'fixture-workflow-token', run_id: '1', run_attempt: '1' }, vars: { MAIL_DEPLOY: 'on', MAIL_S3_PHASE: 'verified' },
     secrets: {}, inputs: { mode: inputMode } };
   const deployment = isSender ? 'sender-allowlist' : 'deploy';
@@ -51,6 +51,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
   writeFileSync(join(dir, 'git'), '#!/bin/sh\ncase "$*" in *ls-remote*) [ -n "$FIXTURE_TIP" ] || exit 1; printf "%s\\trefs/heads/main\\n" "$FIXTURE_TIP";; "rev-parse HEAD") printf "%s\\n" "$GITHUB_SHA";; *) exit 42;; esac\n', { mode: 0o700 });
 
   async function execute(name) {
+    if (!workflow.jobs[name]) return;
     const { job, context: ctx, admit } = ready(name);
     if (!admit) {
       completed[name] = { result: 'skipped', outputs: {} };
@@ -82,7 +83,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
           else if (command === 'node tools/production-deploy/cli.mjs apply') await deploy();
           else if (command === 'node tools/sender-allowlist/cli.ts "$MODE"') await sender(env.MODE);
           else if (command === 'node tools/production-deploy/handoff.mjs') {
-            await dispatchFreshCi({ ...env, GITHUB_REF: context.github.ref, GITHUB_REPOSITORY: 'fixture/mail' }, async (_url, init) => {
+            await dispatchProductionDeploy({ ...env, GITHUB_REF: context.github.ref, GITHUB_REPOSITORY: 'fixture/mail' }, async (_url, init) => {
               assert.deepEqual(JSON.parse(init.body), { ref: 'main' });
               events.push('dispatch:main');
               return new Response(null, { status: 204 });
@@ -97,11 +98,13 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
   return {
     events, completed, deployment,
     async prepare() {
-      await execute(isSender ? 'gate' : 'deploy-gate');
-      if (isSender) await execute('verify-ci');
+      if (isSender) {
+        await execute('gate');
+        await execute('verify-ci');
+      }
       const admission = ready(deployment);
       if (admission.admit) {
-        const group = admission.job.concurrency.group;
+        const group = (admission.job.concurrency ?? workflow.concurrency).group;
         const value = group.trim().startsWith('${{') ? evaluate(group, admission.context, admission.successful).coerceString() : group;
         assert.equal(value, isSender && inputMode === 'dry-run' ? 'mail-send-dry-run-1-1' : 'mail-production');
       }
