@@ -5,7 +5,6 @@ on:
   push:
     branches:
       - main
-  # tools/production-deploy/handoff.mjs dispatches fresh CI on main when a sender-allowlist deploy finds it stale.
   workflow_dispatch:
 
 permissions:

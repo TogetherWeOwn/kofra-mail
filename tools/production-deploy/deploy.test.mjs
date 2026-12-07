@@ -647,7 +647,8 @@ test('every push to main deploys production with no switch, gate or approval ahe
   assert.doesNotMatch(source, /MAIL_DEPLOY|workflow_run|schedule:|mail-send|secrets\.inherit|check-ci|check-main|handoff/);
   const apply = job.steps.find(step => step.id === 'apply');
   assert.equal(apply['timeout-minutes'], 4);
-  assert.equal(job.steps.find(step => step.name?.startsWith('Roll back'))['timeout-minutes'], 3);
+  assert.equal(job.steps.find(step => step.name?.startsWith('Roll back'))['timeout-minutes'], 10);
+  assert.ok(apply['timeout-minutes'] + 10 <= job['timeout-minutes'], 'apply plus rollback fits the job timeout');
   assert.match(job.steps.at(-1).with.script, /context: "deploy \/ production"/);
 });
 

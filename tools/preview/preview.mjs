@@ -12,6 +12,16 @@ const root = new URL('../../', import.meta.url);
 
 export class PreviewError extends Error {}
 
+/**
+ * True when Wrangler's failed `delete` output says the Worker is absent. The
+ * request path in parentheses carries the Worker name, so it is dropped first: a
+ * name or pull request number that contains `10007` must not read as not found.
+ */
+export function workerAbsent(output) {
+  const text = String(output).replace(/\(\/[^)\s]*\)/g, '');
+  return /this worker does not exist on your account|\[code: 10007\]/i.test(text);
+}
+
 export function previewName(pr) {
   if (!/^[1-9][0-9]{0,8}$/.test(String(pr))) throw new PreviewError('Expected a pull request number');
   return `ts-kofra-mail-pr${pr}-web`;
@@ -58,7 +68,7 @@ if (import.meta.main) {
       const bin = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root));
       const result = spawnSync(process.execPath, [bin, 'delete', '--name', name, '--force'], { cwd: web, encoding: 'utf8',
         env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: 'true' } });
-      if (result.status !== 0 && !/not found|does not exist|10007/i.test(`${result.stdout}${result.stderr}`)) {
+      if (result.status !== 0 && !workerAbsent(`${result.stdout}${result.stderr}`)) {
         throw new PreviewError('wrangler delete failed');
       }
       console.log(`${name}: removed`);

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions';
 import { truthy } from '@actions/expressions/result';
 import { parse } from 'yaml';
-import { dispatchFreshCi } from './handoff.mjs';
+import { dispatchProductionDeploy } from './handoff.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const readWorkflow = file => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8'));
@@ -83,7 +83,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
           else if (command === 'node tools/production-deploy/cli.mjs apply') await deploy();
           else if (command === 'node tools/sender-allowlist/cli.ts "$MODE"') await sender(env.MODE);
           else if (command === 'node tools/production-deploy/handoff.mjs') {
-            await dispatchFreshCi({ ...env, GITHUB_REF: context.github.ref, GITHUB_REPOSITORY: 'fixture/mail' }, async (_url, init) => {
+            await dispatchProductionDeploy({ ...env, GITHUB_REF: context.github.ref, GITHUB_REPOSITORY: 'fixture/mail' }, async (_url, init) => {
               assert.deepEqual(JSON.parse(init.body), { ref: 'main' });
               events.push('dispatch:main');
               return new Response(null, { status: 204 });

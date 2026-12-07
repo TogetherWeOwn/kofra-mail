@@ -4,7 +4,9 @@
 
 ## How a deploy happens
 
-Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (runs queue and are never cancelled), with a 15-minute timeout. It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below), with a 15-minute timeout. It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+
+A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced push never deploys. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
 
 The deploy does not wait for CI. Required checks and review gate the merge, not the deploy. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
 
@@ -12,11 +14,13 @@ The deploy does not wait for CI. Required checks and review gate the merge, not 
 
 ### Database changes
 
-A deploy cannot be undone by redeploying the previous commit once a migration has run, so migrations are expand/contract. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`) and stop writing the old one; drop or rename the old one in a later release, once no code at the live release names it. The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement.
+A deploy cannot be undone by redeploying the previous commit once a migration has run, so migrations are expand/contract. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`) and stop writing the old one; drop or rename the old one in a later release, once no code at the live release names it. While a release can still be rolled back, keep writing both the old and the new representation (backfill existing rows) until rollback to the old code is no longer needed; only then stop writing the old one.
+
+The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement. The checker detects only those cases: table or column drops, renames, and `NOT NULL` without `DEFAULT`. It does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
 
 ### Rolling back
 
-Watch errors and health after each deploy. To undo a bad release, merge a revert (it deploys like any change) or fix forward. A failed deploy already rolls itself back.
+Watch errors and health after each deploy. To undo a bad release, merge a revert (it deploys like any change) or fix forward. A failed deploy already rolls itself back, but automatic rollback does not restore a backend whose Durable Object migration tag advanced: Durable Object migrations cannot be undone. In that case read the rollback log, then fix forward or merge a revert.
 
 ### Previews
 
@@ -28,7 +32,7 @@ The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) invent
 
 ## Merging
 
-- Keep this repository outside auto-merge. Merge one change at a time: each merge deploys production, and the deploy queues behind any run already in progress.
+- Keep this repository outside auto-merge. Merge one change at a time: each merge deploys production, and the deploy queues behind the run in progress (one pending run per group; see above).
 - Before merging, confirm the required checks and the reviews for the exact change. For a production data or schema change, make sure the migration is rollback-safe and write down how to undo it.
 - After the merge, monitor errors and health. On a regression, merge a revert or fix forward.
 
