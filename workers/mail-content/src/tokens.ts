@@ -5,6 +5,7 @@
 // checkToken runs verification steps 1-3 (format, MAC, time); verify.ts adds steps 4 and 5.
 // Nothing here logs, and refusals carry no reason.
 import { KID_PATTERN, type ContentUrlKeys } from './keys.ts';
+import { checkTokenRust, mintRust, RUST_REFUSED, RUST_UNAVAILABLE, rustTokenStats } from './rust-tokens.ts';
 
 /** `contentUrlSeconds`: the longest span a token may have, enforced at mint and at verify. */
 export const CONTENT_URL_SECONDS = 300;
@@ -111,8 +112,18 @@ async function sign(
   const full = {
     v: 1, ws: input.ws, mb: input.mb, msg: input.msg, [extra]: input[extra], sub: input.sub, ep: input.ep, iat, exp,
   };
-  if (!validClaims(purpose, full) || !inTime(full, now) || !(full.iat <= latestIat)) throw new ContentClaimsError();
-  const payload = encode(encoder.encode(JSON.stringify(full)));
+  // With MAIL_RUST_CONTENT on, the Rust module validates, serialises and encodes the claims; otherwise (or if it cannot be used) the code below runs.
+  const viaRust = mintRust(purpose, full, extra, now, latestIat);
+  if (viaRust === RUST_REFUSED) throw new ContentClaimsError();
+  if (!viaRust && (!validClaims(purpose, full) || !inTime(full, now) || !(full.iat <= latestIat))) throw new ContentClaimsError();
+  // What is signed is always this file's own serialisation of the claims: a payload the module made is used only if it is
+  // exactly that, so a fault in the module cannot change the signed bytes (any difference runs the code above instead).
+  const expected = encode(encoder.encode(JSON.stringify(full)));
+  if (viaRust && viaRust.payload !== expected) {
+    rustTokenStats.fallbacks++;
+    if (!validClaims(purpose, full) || !inTime(full, now) || !(full.iat <= latestIat)) throw new ContentClaimsError();
+  }
+  const payload = expected;
   const key = keys.keys.get(keys.current);
   if (payload.length > MAX_PAYLOAD_BYTES || !key) throw new ContentClaimsError();
   const mac = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, signed(purpose, payload))));
@@ -164,6 +175,12 @@ export function signDerived(
 export async function checkToken<P extends Purpose>(
   keys: ContentUrlKeys, purpose: P, token: string, now: number,
 ): Promise<ClaimsByPurpose[P] | undefined> {
+  // With MAIL_RUST_CONTENT on, the Rust module runs steps 1-3 (the MAC still goes through crypto.subtle); otherwise (or if it cannot be used) the code below runs.
+  const viaRust = checkTokenRust(keys, purpose, token, now, { signed, decode });
+  if (viaRust) {
+    const outcome = await viaRust;
+    if (outcome !== RUST_UNAVAILABLE) return outcome as ClaimsByPurpose[P] | undefined;
+  }
   // 1. Format: three parts, a known kid, at most 4 KiB of payload, v = 1 and this purpose's claims.
   if (!isPurpose(purpose) || typeof token !== 'string' || token.length > MAX_TOKEN_CHARS) return undefined;
   const parts = token.split('.');

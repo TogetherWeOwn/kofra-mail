@@ -1,0 +1,18 @@
+[package]
+name = "riaklo-mail-content"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Pure Riaklo Mail content-origin helpers (sanitiser, CSS, URLs, tokens, MIME budget), compiled to wasm for the mail-content Worker."
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The HTML engine behind the Workers HTMLRewriter, so the sanitiser tokenises exactly as the TypeScript does.
+lol_html = { version = "=2.9.0", default-features = false }
+# WHATWG URL parsing for the web-URL checks (the TypeScript uses URL.parse).
+url = { version = "=2.5.9", default-features = false }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

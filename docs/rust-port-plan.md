@@ -224,7 +224,38 @@ the helpers use Rust only in isolates that have built a Mailbox, as with `MAIL_R
 
 `workers/mail-content`: `sanitise`, `css`, `urls`, `tokens`, `mime-budget`. Spec: `sanitise.test.ts`,
 `tokens.test.ts`, `mime-budget.test.ts`, the `corpus` fixtures. A security-boundary slice: T0 with a
-security review. Flag `MAIL_RUST_CONTENT`.
+security review. Flag `MAIL_RUST_CONTENT`, default off and unset in every environment.
+
+Shape: a new crate, `crates/riaklo-mail-content` (one wasm module for the five helpers, so the
+`riaklo-mail-parse` module that mail-backend loads does not grow), committed at
+`workers/mail-content/src/rust/riaklo_mail_content.wasm` and rebuilt by `tools/rust-mime/build-content-wasm.sh`
+(CI diff-checks it). `entry.ts` installs the module and enables it from the exact value `on`; each TS helper
+asks `withRust` first and runs the unchanged TypeScript when the flag is off or a call traps.
+
+- `sanitise`: the same two passes as the TypeScript, on `lol_html` (the engine behind workerd's `HTMLRewriter`), in strict
+  mode with the TypeScript's memory limits. Parse and memory errors map to `ambiguous_markup`, an output-limit abort to
+  `output_too_large`. URL checks use the `url` crate (WHATWG). It is stricter than Node 24's parser on a few exotic hosts
+  (newer Unicode tables); the host check rejects every code point Node rejects, so Rust never admits a link the
+  TypeScript drops. The differential test lists the count of such cases.
+- `tokens`: the HMAC stays in WebCrypto, so the signing key never enters wasm memory. Rust owns the token format, the claims
+  validation (as `JSON.parse` reads them), the canonical payload and the time rules; `rust-tokens.ts` keeps the
+  JS-object handling. What is signed and checked is always rebuilt in TypeScript from the token's own text: a mint signs the
+  module's payload only if it equals `JSON.stringify` of the claims (else the TypeScript path runs), and a check compares the
+  token's decoded payload segment with the text the module parsed. `rustTokenStats.fallbacks` counts every time the TypeScript
+  had to finish; the fuzzers assert it stays 0.
+- `mime-budget`: the deterministic admission queue is a Rust state machine; the TypeScript shell keeps Promises, timers
+  and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits. The sanitiser,
+  tokens and budget share one wasm instance, and a trap in any of them retires it; a new instance starts with no budget
+  state, so the shell compares the instance generation before every call and, on a change, fails the queued waiters with
+  `MimeBusy` and hands the budget to the TypeScript.
+- Memory: wasm memory never shrinks, so one sender's worst message would set the module's size for the isolate's life.
+  Inputs over `RUST_MAX_UNITS` (256 Ki UTF-16 units) stay on the TypeScript path, and so does a `fillRefs` page longer than
+  3 Mi units (the module works the length out first, each distinct marker once, and builds nothing over the cap).
+  `test-rust/memory.test.ts` runs the inputs that grow the module most at those caps and holds it to
+  `RUST_MAX_MEMORY_BYTES` (24 MiB; the worst measured is about 19 MiB).
+- Tests (`npm run test:rust -w @riaklo/mail-content`, CI job `rust_content`): the sanitiser runs in workerd (Miniflare) and
+  compares the two implementations inside one Worker; urls, css and tokens run in Node and tokens also in workerd;
+  all with seeded fuzzers on top of the `corpus` vectors and the edge cases of the spec tests.
 
 ### Slice 5: mailbox index and the Kofra S3 client
 
@@ -270,9 +301,12 @@ deliberate decision (slice 1: 91 KB; with slice 2: 146 KB). The module runs in t
 in and out of linear memory and no extra request. Slice 1 adds no new bindings, no new Worker, and
 no Durable Object change.
 
+Slice 4's module (about 850 KB; budget 896 KiB) is imported by the content Worker's entry, so it is in the bundle and
+compiled at startup even with `MAIL_RUST_CONTENT` off; instantiation is lazy and a request with the flag off never reaches it.
+
 ## Privacy
 
-Parsing handles member mail content. In slice 1 Rust touches member mail only when `MAIL_RUST_PARSE` is `on`, and production leaves it off, so no new
+Parsing handles member mail content. In slices 1 and 4 Rust touches member mail only when `MAIL_RUST_PARSE` or `MAIL_RUST_CONTENT` is `on`, and production leaves both off (the production config generator emits neither, and a test pins that), so no new
 Privacy & Legal Officer check is needed beyond this note in the queue row. The check is needed
 before any flag that moves member data through Rust is turned on in production. Slice 2 is the same:
 outbound MIME handles recipients, bodies and attachments of member mail, in Rust only while

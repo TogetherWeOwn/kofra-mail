@@ -198,6 +198,33 @@ jobs:
         run: npm run test:rust
         working-directory: workers/mail-backend
 
+  # The Rust content crate (docs/rust-port-plan.md, slice 4): format, clippy and unit tests run in Lint
+  # and Test for the whole workspace. This job rebuilds the wasm module, checks its size budget and that
+  # the committed copy is the one this source builds, and runs it against the TypeScript content helpers,
+  # the sanitiser in workerd included.
+  rust_content:
+    name: Rust content wasm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      WASM_BUDGET_BYTES: "917504"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-content-wasm.sh
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_content.wasm "$WASM_BUDGET_BYTES"
+      - name: Check the committed wasm is the one this source builds
+        run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
+      - name: Run the wasm module against the TypeScript content helpers
+        run: npm run test:rust -w @riaklo/mail-content
+
   # Branch protection requires this job by its name, `Check`. It fails when any
   # other job fails, is cancelled, or is skipped without a reason, so splitting
   # or resharding jobs needs no ruleset change. Add every new job to `needs`.
@@ -215,6 +242,7 @@ jobs:
         mail_browser,
         mail_backend_memory,
         rust_wasm,
+        rust_content,
       ]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -227,7 +255,7 @@ jobs:
           # A job may skip only when `changes` said every gate it represents was
           # not needed. Gates are keyed by job name, except merged Build.
           echo "$RESULTS" | jq -e '.changes.outputs as $gates
-            | {build: ["build", "typecheck"], mail_browser: ["test"], mail_backend_memory: ["test"], rust_wasm: ["test"]} as $renamed
+            | {build: ["build", "typecheck"], mail_browser: ["test"], mail_backend_memory: ["test"], rust_wasm: ["test"], rust_content: ["test"]} as $renamed
             | all(to_entries[];
                 .value.result == "success"
                 or (.value.result == "skipped"

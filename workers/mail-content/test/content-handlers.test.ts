@@ -35,7 +35,7 @@ let upstreamReads = 0;
 let mf: Miniflare;
 const control = crypto.randomUUID();
 const bundle = (name: string) => build({
-  entryPoints: [fileURLToPath(new URL(name, import.meta.url))], bundle: true, write: false, format: 'esm', external: ['cloudflare:workers'],
+  entryPoints: [fileURLToPath(new URL(name, import.meta.url))], bundle: true, loader: { '.wasm': 'empty' }, write: false, format: 'esm', external: ['cloudflare:workers'],
 }).then(({ outputFiles }) => outputFiles[0].text);
 
 before(async () => {
