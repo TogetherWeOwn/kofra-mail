@@ -13,12 +13,6 @@ permissions:
   contents: read
   id-token: none
 
-# One production writer at a time, shared with sender-allowlist.yml (the only path
-# that deploys the sending Worker), so the two never write Workers together.
-concurrency:
-  group: mail-production
-  cancel-in-progress: false
-
 jobs:
   deploy:
     name: Deploy production mail Workers
@@ -26,6 +20,13 @@ jobs:
     if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    # One production writer at a time, shared with sender-allowlist.yml (the only path
+    # that deploys the sending Worker), so the two never write Workers together. Job-level,
+    # so a manual run from another branch (skipped by the `if`) never takes the pending
+    # slot and replaces a waiting deploy.
+    concurrency:
+      group: mail-production
+      cancel-in-progress: false
     environment:
       name: production
     permissions:

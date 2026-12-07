@@ -635,9 +635,10 @@ test('every push to main deploys production with no switch, gate or approval ahe
   assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
   assert.deepEqual(workflow.on.push, { branches: ['main'] });
   assert.equal(workflow.on.workflow_dispatch?.inputs, undefined);
-  assert.deepEqual(workflow.concurrency, { group: 'mail-production', 'cancel-in-progress': false });
+  assert.equal(workflow.concurrency, undefined);
   assert.deepEqual(Object.keys(workflow.jobs), ['deploy']);
   const job = workflow.jobs.deploy;
+  assert.deepEqual(job.concurrency, { group: 'mail-production', 'cancel-in-progress': false });
   assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
   assert.equal(job.needs, undefined);
   assert.deepEqual(job.environment, { name: 'production' });

@@ -20,3 +20,4 @@ test-results/
 .dev.vars*
 target/
 wrangler.preview.generated.json
+__pycache__/

@@ -68,8 +68,8 @@ jobs:
       - name: Delete the preview test site
         run: node tools/preview/preview.mjs destroy "$PR_NUMBER"
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
 
       # Only reached after a successful destroy. A failed one keeps the label,
       # so the scheduled retry picks the PR up again.
@@ -169,8 +169,8 @@ jobs:
         if: steps.eligible.outputs.eligible == 'yes'
         run: node tools/preview/preview.mjs destroy "$PR_NUMBER"
         env:
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
 
       - name: Clear the teardown marker
         if: steps.eligible.outputs.eligible == 'yes'
