@@ -4,20 +4,33 @@
 
 ## How a deploy happens
 
-With the repository variable `MAIL_DEPLOY=on`, every push to `main` whose `Check` passes deploys production through the `deploy-gate` and `deploy` jobs in `.github/workflows/ci.yml`: the D1 directory migrations apply first, then `mail-observability`, `mail-backend` and `kofra-mail-web` deploy, plus `mail-content` in the S3 phases. A failing `Check` means no deploy. The deploy job runs in the `production` environment and the `mail-production` concurrency group, rechecks that the commit is still the tip of `main` before any provider call, and rolls back only the versions it installed if it fails. When `main` has moved on, it hands off once to fresh CI on `main` instead of deploying a stale commit.
+Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (runs queue and are never cancelled), with a 15-minute timeout. It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+
+The deploy does not wait for CI. Required checks and review gate the merge, not the deploy. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
 
 `MAIL_S3_PHASE` selects the phase: leave it unset for S2 (setting it to `s2` is rejected), or set `bootstrap` or `verified`. In S2, stage the staff inbox storage scope with access off first; every deploy checks that the staff mailbox stays in its configured scope.
 
-`mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
+### Database changes
+
+A deploy cannot be undone by redeploying the previous commit once a migration has run, so migrations are expand/contract. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`) and stop writing the old one; drop or rename the old one in a later release, once no code at the live release names it. The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement.
+
+### Rolling back
+
+Watch errors and health after each deploy. To undo a bad release, merge a revert (it deploys like any change) or fix forward. A failed deploy already rolls itself back.
+
+### Previews
+
+Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry); the hourly test-site sweep is the backstop. Previews never touch a production domain, route, database or queue.
+
+`mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
 
 The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) inventories only resources in the repository's test-site namespace. Enable deletion with `TEST_SITE_SWEEP_APPLY=on` after the protected inventory succeeds.
 
 ## Merging
 
-- Keep this repository outside auto-merge. Merge one change at a time. Before merging, wait for any active deploy-capable workflow run on `main` to finish, and check again immediately before the squash merge.
-- Complete the release gate first: verify the required checks and reviews for the exact change, run the exact build in staging and pass its smoke checks, and resolve anything that would make recovery unsafe. Record the rollback path.
-- For a production data or schema change, take a fresh backup, verify its restore on an isolated copy, and rehearse the rollback there.
-- Get independent approval of the release plan and its evidence. After the merge, monitor errors and health for at least 30 minutes, roll back on regression, and record the outcome.
+- Keep this repository outside auto-merge. Merge one change at a time: each merge deploys production, and the deploy queues behind any run already in progress.
+- Before merging, confirm the required checks and the reviews for the exact change. For a production data or schema change, make sure the migration is rollback-safe and write down how to undo it.
+- After the merge, monitor errors and health. On a regression, merge a revert or fix forward.
 
 ## Approvals
 

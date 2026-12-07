@@ -533,9 +533,9 @@ test('workflow conditions: either current path skips uploads; unverified sender 
   assert.deepEqual(run.events, []);
 });
 
-test('workflow conditions: either stale survivor hands off once without uploading or promoting', async t => {
+test('workflow conditions: a stale sender survivor hands off once without uploading or promoting', async t => {
   const staleSha = 'b'.repeat(40);
-  for (const kind of ['release', 'sender']) for (const activeTarget of [olderTarget, target]) {
+  for (const kind of ['sender']) for (const activeTarget of [olderTarget, target]) {
     let tip = staleSha;
     const stale = fixture({ activeTarget });
     const run = executeWorkflow(t, kind, stale, { captured: staleSha, tip: () => tip });
@@ -560,8 +560,8 @@ test('workflow conditions: either stale survivor hands off once without uploadin
 });
 
 test('workflow conditions: before the slot, confirmed stale hands off but failing ls-remote fails without dispatch', async t => {
-  for (const kind of ['release', 'sender']) for (const mode of ['stale', 'unverifiable']) {
-    const gate = kind === 'sender' ? 'gate' : 'deploy-gate';
+  for (const kind of ['sender']) for (const mode of ['stale', 'unverifiable']) {
+    const gate = 'gate';
     const f = fixture();
     const run = executeWorkflow(t, kind, f, { tip: () => mode === 'stale' ? 'b'.repeat(40) : '' });
     assert.equal(await run.prepare(), false, `${kind} ${mode} must not take the slot`);
@@ -629,32 +629,28 @@ test('sender setup and root install timeouts reserve time for rollback', () => {
   assert.equal(steps.find(step => step.run === 'npm ci --ignore-scripts --no-audit --no-fund')['timeout-minutes'], 5);
 });
 
-test('job admission requires the exact repository switch and main', () => {
-  const source = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const check = source.indexOf('\n  deploy-gate:');
-  const deploy = source.indexOf('\n  deploy:');
-  assert.ok(check >= 0 && deploy > check);
-  const workflow = source.slice(check);
-  assert.match(workflow, /needs: \[check, deploy-gate\]/);
-  const gateJob = source.slice(check, deploy);
-  const productionJob = source.slice(deploy);
-  for (const job of [gateJob, productionJob]) {
-    assert.match(job, /if:.*github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'.*github\.ref == 'refs\/heads\/main'/);
-    assert.match(job, /needs\.check\.result == 'success'/);
-  }
-  assert.match(gateJob, /check-deploy-gate\.sh/);
-  assert.match(gateJob, /check-s3-phase\.sh/);
-  assert.doesNotMatch(gateJob, /environment:|secrets\./);
-  assert.match(productionJob, /needs\.deploy-gate\.outputs\.deploy == 'true'/);
-  assert.match(productionJob, /id: apply[\s\S]*?timeout-minutes: 25/);
-  assert.match(productionJob, /name: Roll back[\s\S]*?timeout-minutes: 10/);
-  assert.match(workflow, /group: mail-production\s+cancel-in-progress: false/);
-  assert.match(workflow, /environment: production/);
-  assert.doesNotMatch(workflow, /mail-send|secrets\.inherit/);
-  assert.ok(workflow.match(/check-main\.sh/g).length >= 2);
+test('every push to main deploys production with no switch, gate or approval ahead of it', () => {
+  const source = readFileSync(new URL('../../.github/workflows/deploy-production.yml', import.meta.url), 'utf8');
+  const workflow = parse(source);
+  assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
+  assert.deepEqual(workflow.on.push, { branches: ['main'] });
+  assert.equal(workflow.on.workflow_dispatch?.inputs, undefined);
+  assert.deepEqual(workflow.concurrency, { group: 'mail-production', 'cancel-in-progress': false });
+  assert.deepEqual(Object.keys(workflow.jobs), ['deploy']);
+  const job = workflow.jobs.deploy;
+  assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
+  assert.equal(job.needs, undefined);
+  assert.deepEqual(job.environment, { name: 'production' });
+  assert.equal(job['timeout-minutes'], 15);
+  assert.deepEqual(job.permissions, { contents: 'read', statuses: 'write' });
+  assert.doesNotMatch(source, /MAIL_DEPLOY|workflow_run|schedule:|mail-send|secrets\.inherit|check-ci|check-main|handoff/);
+  const apply = job.steps.find(step => step.id === 'apply');
+  assert.equal(apply['timeout-minutes'], 4);
+  assert.equal(job.steps.find(step => step.name?.startsWith('Roll back'))['timeout-minutes'], 3);
+  assert.match(job.steps.at(-1).with.script, /context: "deploy \/ production"/);
 });
 
-for (const [workflowFile, jobName] of [['ci.yml', 'deploy'], ['sender-allowlist.yml', 'sender-allowlist']]) {
+for (const [workflowFile, jobName] of [['deploy-production.yml', 'deploy'], ['sender-allowlist.yml', 'sender-allowlist']]) {
   test(`${workflowFile}: deployment builds before API credentials are made available`, () => {
     const credential = /CLOUDFLARE_(?:ACCOUNT_ID|API_TOKEN)/i;
     const workflow = parse(readFileSync(new URL(`../../.github/workflows/${workflowFile}`, import.meta.url), 'utf8'));

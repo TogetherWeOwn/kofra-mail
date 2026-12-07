@@ -1,0 +1,131 @@
+name: Deploy production
+
+on:
+  push:
+    branches:
+      - main
+  # Redeploys main after a variable or secret change. The deploy converges the
+  # Workers to main's tip and skips an upload when the live release already
+  # matches it, so a dispatch with nothing to change is a no-op.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: none
+
+# One production writer at a time, shared with sender-allowlist.yml (the only path
+# that deploys the sending Worker), so the two never write Workers together.
+concurrency:
+  group: mail-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: Deploy production mail Workers
+    # A manual run from another branch would deploy that branch to production.
+    if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment:
+      name: production
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 1
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts --no-audit --no-fund
+        timeout-minutes: 2
+      - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
+        timeout-minutes: 1
+      # MAIL_S3_PHASE picks which Workers the release carries (unset: S2, no content
+      # Worker). It is rollout configuration, not an approval.
+      - id: phase
+        env:
+          MAIL_S3_PHASE: ${{ vars.MAIL_S3_PHASE }}
+        run: bash tools/production-deploy/check-s3-phase.sh
+      - name: Generate production configs without Cloudflare API credentials
+        timeout-minutes: 1
+        env:
+          DEPLOY_PHASE: ${{ steps.phase.outputs.phase }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          MAIL_RATE_NAMESPACE_IDS: ${{ vars.MAIL_RATE_NAMESPACE_IDS }}
+          LINK_FLOOD_NAMESPACE_ID: ${{ vars.LINK_FLOOD_NAMESPACE_ID }}
+          MAIL_BACKEND_ENABLED: ${{ vars.MAIL_BACKEND_ENABLED }}
+          MAIL_SEND_ENABLED: ${{ vars.MAIL_SEND_ENABLED }}
+          MAIL_DRAFT_UPLOADS_ENABLED: ${{ vars.MAIL_DRAFT_UPLOADS_ENABLED }}
+          MAIL_CONTENT_ENABLED: ${{ vars.MAIL_CONTENT_ENABLED }}
+          MAIL_RECOVERY_ENABLED: ${{ vars.MAIL_RECOVERY_ENABLED }}
+          MAIL_SWEEP_ENABLED: ${{ vars.MAIL_SWEEP_ENABLED }}
+          MAIL_OBSERVABILITY_ENABLED: ${{ vars.MAIL_OBSERVABILITY_ENABLED }}
+          MAIL_STAFF_INBOX_ENABLED: ${{ vars.MAIL_STAFF_INBOX_ENABLED }}
+          MAIL_STAFF_WORKSPACE_ID: ${{ secrets.MAIL_STAFF_WORKSPACE_ID }}
+          MAIL_STAFF_MAILBOX_ID: ${{ secrets.MAIL_STAFF_MAILBOX_ID }}
+          MAIL_ACCESS_ISSUER: ${{ secrets.MAIL_ACCESS_ISSUER }}
+          MAIL_ACCESS_AUDIENCE: ${{ secrets.MAIL_ACCESS_AUDIENCE }}
+          MAIL_SEND_DAILY_QUOTA: ${{ vars.MAIL_SEND_DAILY_QUOTA }}
+          MAIL_SEND_MONTHLY_CEILING: ${{ vars.MAIL_SEND_MONTHLY_CEILING }}
+          MAIL_SEND_DAILY_RESET_UTC: ${{ vars.MAIL_SEND_DAILY_RESET_UTC }}
+          MAIL_ALERTS_SERVICE: ${{ vars.MAIL_ALERTS_SERVICE }}
+          KOFRA_S3_ENDPOINT: ${{ vars.KOFRA_S3_ENDPOINT }}
+          MAIL_CONTENT_ORIGIN: ${{ vars.MAIL_CONTENT_ORIGIN }}
+          CONTENT_S3_ENDPOINT: ${{ vars.CONTENT_S3_ENDPOINT }}
+          CONTENT_ZONE: ${{ vars.CONTENT_ZONE }}
+          CONTENT_SUITE_DOMAIN: ${{ vars.CONTENT_SUITE_DOMAIN }}
+          CONTENT_STORAGE_DOMAIN: ${{ vars.CONTENT_STORAGE_DOMAIN }}
+          CONTENT_ACCOUNT_DOMAIN: ${{ vars.CONTENT_ACCOUNT_DOMAIN }}
+          CONTENT_WORKERS_DEV_DOMAIN: ${{ vars.CONTENT_WORKERS_DEV_DOMAIN }}
+          LINK_HOST: ${{ vars.LINK_HOST }}
+          LINK_HOSTS: ${{ vars.LINK_HOSTS }}
+          LINK_LOCATIONS: ${{ vars.LINK_LOCATIONS }}
+          LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
+          LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: bash tools/production-deploy/configure.sh
+      - id: build
+        timeout-minutes: 2
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run build
+      - id: apply
+        name: Migrate the directory, deploy and verify production Workers
+        timeout-minutes: 4
+        env:
+          DEPLOY_PHASE: ${{ steps.phase.outputs.phase }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MAIL_STAFF_DIRECTORY: ${{ secrets.MAIL_STAFF_DIRECTORY }}
+        run: node tools/production-deploy/cli.mjs apply
+      - name: Record the unrouted bootstrap outcome
+        if: steps.apply.outcome == 'success' && steps.phase.outputs.phase == 'bootstrap'
+        run: |
+          echo 'Unrouted S3 bootstrap completed. Host-mapping and probe checks were skipped; no domains were changed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Roll back only versions installed by this run
+        if: ${{ (failure() || cancelled()) && steps.apply.outcome != '' && steps.apply.outcome != 'skipped' }}
+        timeout-minutes: 3
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node tools/production-deploy/cli.mjs rollback
+
+      - name: Publish deploy commit status
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+        with:
+          script: |
+            await github.rest.repos.createCommitStatus({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              sha: context.sha,
+              state: "success",
+              context: "deploy / production",
+              description: "Production deploy completed.",
+              target_url: `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+            });

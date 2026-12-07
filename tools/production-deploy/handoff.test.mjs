@@ -29,8 +29,8 @@ test('a rejected GitHub dispatch does not retry or log upstream output', async (
   assert.equal(count, 1);
 });
 
-test('both hand-offs are outside the deploy group with only Actions write access', () => {
-  for (const workflow of ['ci.yml', 'sender-allowlist.yml']) {
+test('the sender hand-off is outside the deploy group with only Actions write access', () => {
+  for (const workflow of ['sender-allowlist.yml']) {
     const yaml = readFileSync(new URL(`../../.github/workflows/${workflow}`, import.meta.url), 'utf8');
     const jobStart = yaml.indexOf('\n  stale-handoff:');
     assert.ok(jobStart >= 0);

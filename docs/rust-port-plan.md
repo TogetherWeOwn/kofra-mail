@@ -8,7 +8,7 @@ production stays unaffected.
 ## Ground rules
 
 - **Production does not change until a flag says so.** Every slice ships default OFF behind its own
-  flag and behaves byte-identically when off. `MAIL_DEPLOY=on` makes every merge to `main` a
+  flag and behaves byte-identically when off. Every merge to `main` is a
   production release, so a slice is a no-op in production until its flag is set in a later, separate
   production change.
 - **One slice, one PR, at most about 400 changed items** (generated or vendored data counts as one

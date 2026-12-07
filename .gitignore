@@ -19,3 +19,4 @@ playwright-report/
 test-results/
 .dev.vars*
 target/
+wrangler.preview.generated.json
