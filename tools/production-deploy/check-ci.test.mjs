@@ -10,17 +10,17 @@ const firstRun = { id: 40, head_sha: sha, head_branch: 'main', event: 'push', ch
 const workflowReply = (...workflow_runs) => ({ total_count: workflow_runs.length, workflow_runs });
 const runs = workflowReply(firstRun);
 const checkUrl = id => `https://api.github.com/repos/fixture/mail/check-runs/${id}`;
-const success = { id: 10, url: checkUrl(10), name: 'ci-ok', head_sha: sha, check_suite: { id: 4 }, app: { slug: 'github-actions' },
+const success = { id: 10, url: checkUrl(10), name: 'Check', head_sha: sha, check_suite: { id: 4 }, app: { slug: 'github-actions' },
   status: 'completed', conclusion: 'success' };
 const reply = checks => ({ total_count: checks.length, check_runs: checks });
 const noAttemptRead = () => assert.fail('must refuse without reading attempt jobs');
 const loadJobs = (run, check) => async (id, attempt) => {
   assert.deepEqual([id, attempt], [run.id, run.run_attempt]);
-  return { total_count: 1, jobs: [{ run_id: id, run_attempt: attempt, head_sha: sha, name: 'ci-ok',
+  return { total_count: 1, jobs: [{ run_id: id, run_attempt: attempt, head_sha: sha, name: 'Check',
     status: 'completed', conclusion: 'success', check_run_url: check.url }] };
 };
 
-test('a dispatch with an exact successful ci-ok may join the deployment group', async () => {
+test('a dispatch with an exact successful Check may join the deployment group', async () => {
   const jobs = loadJobs(firstRun, success);
   assert.equal(await qualifiedCi(sha, runs, reply([success]), jobs), true);
   assert.equal(await qualifiedCi(sha, workflowReply({ ...firstRun, event: 'workflow_dispatch' }), reply([success]), jobs), true);
@@ -56,7 +56,7 @@ test('rerunning the same CI suite cannot qualify using a successful check from i
   assert.equal(await qualifiedCi(sha, workflowReply(retry), reply([success]), noAttemptRead), false);
 });
 
-test('even a completed rerun must return the exact ci-ok check from that attempt', async () => {
+test('even a completed rerun must return the exact Check check from that attempt', async () => {
   const retry = { ...firstRun, run_attempt: 2 };
   const newCheck = { ...success, id: 11, url: checkUrl(11) };
   const load = loadJobs(retry, newCheck);

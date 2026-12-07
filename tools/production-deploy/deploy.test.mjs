@@ -635,12 +635,12 @@ test('job admission requires the exact repository switch and main', () => {
   const deploy = source.indexOf('\n  deploy:');
   assert.ok(check >= 0 && deploy > check);
   const workflow = source.slice(check);
-  assert.match(workflow, /needs: \[ci-ok, deploy-gate\]/);
+  assert.match(workflow, /needs: \[check, deploy-gate\]/);
   const gateJob = source.slice(check, deploy);
   const productionJob = source.slice(deploy);
   for (const job of [gateJob, productionJob]) {
     assert.match(job, /if:.*github\.event_name == 'push' \|\| github\.event_name == 'workflow_dispatch'.*github\.ref == 'refs\/heads\/main'/);
-    assert.match(job, /needs\.ci-ok\.result == 'success'/);
+    assert.match(job, /needs\.check\.result == 'success'/);
   }
   assert.match(gateJob, /check-deploy-gate\.sh/);
   assert.match(gateJob, /check-s3-phase\.sh/);

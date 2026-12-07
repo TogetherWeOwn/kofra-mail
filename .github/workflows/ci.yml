@@ -1,0 +1,408 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  # tools/production-deploy/handoff.mjs dispatches fresh CI on main when a deploy finds it stale.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  # Skips jobs a pull request cannot affect: a documentation or repository
+  # metadata change runs nothing, and a change under a test directory skips the build.
+  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
+  # main still run every job. Detection fails open: if the diff cannot be
+  # resolved, or a path is not listed there, everything runs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      build: ${{ steps.detect.outputs.build }}
+      test: ${{ steps.detect.outputs.test }}
+    steps:
+      # Only the script and its action; it reads the diff, not the sources.
+      # Depth 2 brings the base commit the change is diffed against.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+          sparse-checkout-cone-mode: false
+
+      - name: Detect affected jobs
+        id: detect
+        uses: ./.github/actions/ci-changes
+
+  # Lint and the build each get a runner so they run side by side.
+  # Lint always runs: it checks every file, docs included. The `Check` job at the
+  # end of this file passes only when every other job passes or was skipped by `changes`.
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Reject repository-owned PR assets
+        run: |
+          files="$(git ls-files .github/pr-assets)"
+          if test -n "$files"; then
+            printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
+            exit 1
+          fi
+
+      # The release scripts and the workflow safety rules are tested like any code
+      # (the template repo runs the same node --test over .github/scripts in its Test job).
+      - name: Test workflow scripts
+        run: node --test .github/scripts/*.test.cjs
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Check formatting
+        run: |
+          make fmt
+          git diff --exit-code
+
+      - name: Check lints
+        run: make lint
+
+  build:
+    name: Build and Typecheck
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      # Typecheck and build share one target, so they run one after the other; each
+      # reports on its own so neither result hides the other.
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
+        timeout-minutes: 5
+        run: make typecheck
+
+      - name: Build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: make build
+
+  test:
+    name: Test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # Full history: the append-only Durable Object migration test diffs against the base commit.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Test
+        env:
+          PRODUCTION_CONFIG_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+        run: make test
+
+  # Playwright and axe across the four light/dark, desktop/phone projects.
+  mail_browser:
+    name: Browser (shard ${{ matrix.shard }}/4)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - run: npm exec -w @riaklo/mail-web -- svelte-kit sync
+      - run: npm exec -- playwright install --with-deps chromium
+      - run: npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/4"
+        env:
+          SHARD: ${{ matrix.shard }}
+
+  # The parser memory harness: each case measures a 25 MiB message in its own process.
+  mail_backend_memory:
+    name: Backend memory
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - run: npm run test:memory
+        working-directory: workers/mail-backend
+
+  # The Rust parse crate (docs/rust-port-plan.md): wasm build, size budget, and the
+  # differential tests that run it against the TypeScript it replaces. Format, clippy and
+  # cargo test run in Lint and Test.
+  rust_wasm:
+    name: Rust wasm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WASM_BUDGET_BYTES: "262144"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-wasm.sh
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
+      - name: Check the committed wasm is the one this source builds
+        run: git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm
+      - name: Run the wasm module against the TypeScript parsers
+        run: npm run test:rust
+        working-directory: workers/mail-backend
+
+  # Branch protection requires this job by its name, `Check`. It fails when any
+  # other job fails, is cancelled, or is skipped without a reason, so splitting
+  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # `always()` rather than `!cancelled()`: a skipped job reports success to
+  # branch protection, so a cancelled run must still produce a failing check.
+  check:
+    name: Check
+    if: ${{ always() }}
+    needs:
+      [
+        changes,
+        lint,
+        build,
+        test,
+        mail_browser,
+        mail_backend_memory,
+        rust_wasm,
+      ]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # A job may skip only when `changes` said every gate it represents was
+          # not needed. Gates are keyed by job name, except merged Build.
+          echo "$RESULTS" | jq -e '.changes.outputs as $gates
+            | {build: ["build", "typecheck"], mail_browser: ["test"], mail_backend_memory: ["test"], rust_wasm: ["test"]} as $renamed
+            | all(to_entries[];
+                .value.result == "success"
+                or (.value.result == "skipped"
+                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
+
+  # Production deploy (docs/operations/02_production_deploy.md). Every push to main
+  # whose Check passes deploys when the repository variable MAIL_DEPLOY is on.
+  # tools/production-deploy tests read these jobs; stale-handoff must stay last.
+  deploy-gate:
+    needs: check
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.check.result == 'success' }}
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    outputs:
+      current: ${{ steps.tip.outputs.current }}
+      handoff: ${{ steps.tip.outputs.handoff }}
+      deploy: ${{ steps.switch.outputs.deploy }}
+      phase: ${{ steps.phase.outputs.phase }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: switch
+        env:
+          MAIL_DEPLOY: ${{ vars.MAIL_DEPLOY }}
+        run: bash tools/production-config/check-deploy-gate.sh
+      - id: phase
+        if: steps.switch.outputs.deploy == 'true'
+        env:
+          MAIL_S3_PHASE: ${{ vars.MAIL_S3_PHASE }}
+        run: bash tools/production-deploy/check-s3-phase.sh
+      - id: tip
+        if: steps.switch.outputs.deploy == 'true'
+        name: Check main before the concurrency wait
+        run: |
+          if bash tools/sender-allowlist/check-main.sh --classify; then
+            echo 'current=true' >> "$GITHUB_OUTPUT"
+          else
+            status=$?
+            if [[ "$status" != 1 ]]; then exit "$status"; fi
+            echo 'handoff=true' >> "$GITHUB_OUTPUT"
+          fi
+
+  deploy:
+    needs: [check, deploy-gate]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.check.result == 'success' && needs.deploy-gate.result == 'success' && needs.deploy-gate.outputs.deploy == 'true' && needs.deploy-gate.outputs.current == 'true' }}
+    environment: production
+    permissions:
+      contents: read
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    outputs:
+      handoff: ${{ steps.tip.outputs.handoff || steps.late-tip.outputs.handoff || steps.apply.outputs.handoff }}
+    concurrency:
+      group: mail-production
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        timeout-minutes: 4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - id: tip
+        name: Check main after acquiring the deploy slot
+        timeout-minutes: 2
+        run: bash tools/sender-allowlist/check-main.sh --output
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        timeout-minutes: 4
+        if: steps.tip.outputs.current == 'true'
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        run: npm ci --ignore-scripts --no-audit --no-fund
+      - if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 5
+        run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
+      - name: Generate production configs without Cloudflare API credentials
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 3
+        env:
+          DEPLOY_PHASE: ${{ needs.deploy-gate.outputs.phase }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+          MAIL_RATE_NAMESPACE_IDS: ${{ vars.MAIL_RATE_NAMESPACE_IDS }}
+          LINK_FLOOD_NAMESPACE_ID: ${{ vars.LINK_FLOOD_NAMESPACE_ID }}
+          MAIL_BACKEND_ENABLED: ${{ vars.MAIL_BACKEND_ENABLED }}
+          MAIL_SEND_ENABLED: ${{ vars.MAIL_SEND_ENABLED }}
+          MAIL_DRAFT_UPLOADS_ENABLED: ${{ vars.MAIL_DRAFT_UPLOADS_ENABLED }}
+          MAIL_CONTENT_ENABLED: ${{ vars.MAIL_CONTENT_ENABLED }}
+          MAIL_RECOVERY_ENABLED: ${{ vars.MAIL_RECOVERY_ENABLED }}
+          MAIL_SWEEP_ENABLED: ${{ vars.MAIL_SWEEP_ENABLED }}
+          MAIL_OBSERVABILITY_ENABLED: ${{ vars.MAIL_OBSERVABILITY_ENABLED }}
+          MAIL_STAFF_INBOX_ENABLED: ${{ vars.MAIL_STAFF_INBOX_ENABLED }}
+          MAIL_STAFF_WORKSPACE_ID: ${{ secrets.MAIL_STAFF_WORKSPACE_ID }}
+          MAIL_STAFF_MAILBOX_ID: ${{ secrets.MAIL_STAFF_MAILBOX_ID }}
+          MAIL_ACCESS_ISSUER: ${{ secrets.MAIL_ACCESS_ISSUER }}
+          MAIL_ACCESS_AUDIENCE: ${{ secrets.MAIL_ACCESS_AUDIENCE }}
+          MAIL_SEND_DAILY_QUOTA: ${{ vars.MAIL_SEND_DAILY_QUOTA }}
+          MAIL_SEND_MONTHLY_CEILING: ${{ vars.MAIL_SEND_MONTHLY_CEILING }}
+          MAIL_SEND_DAILY_RESET_UTC: ${{ vars.MAIL_SEND_DAILY_RESET_UTC }}
+          MAIL_ALERTS_SERVICE: ${{ vars.MAIL_ALERTS_SERVICE }}
+          KOFRA_S3_ENDPOINT: ${{ vars.KOFRA_S3_ENDPOINT }}
+          MAIL_CONTENT_ORIGIN: ${{ vars.MAIL_CONTENT_ORIGIN }}
+          CONTENT_S3_ENDPOINT: ${{ vars.CONTENT_S3_ENDPOINT }}
+          CONTENT_ZONE: ${{ vars.CONTENT_ZONE }}
+          CONTENT_SUITE_DOMAIN: ${{ vars.CONTENT_SUITE_DOMAIN }}
+          CONTENT_STORAGE_DOMAIN: ${{ vars.CONTENT_STORAGE_DOMAIN }}
+          CONTENT_ACCOUNT_DOMAIN: ${{ vars.CONTENT_ACCOUNT_DOMAIN }}
+          CONTENT_WORKERS_DEV_DOMAIN: ${{ vars.CONTENT_WORKERS_DEV_DOMAIN }}
+          LINK_HOST: ${{ vars.LINK_HOST }}
+          LINK_HOSTS: ${{ vars.LINK_HOSTS }}
+          LINK_LOCATIONS: ${{ vars.LINK_LOCATIONS }}
+          LINK_REFUSED_ZONES: ${{ vars.LINK_REFUSED_ZONES }}
+          LINK_HOST_ALLOW_SHARED_DOMAIN: ${{ vars.LINK_HOST_ALLOW_SHARED_DOMAIN }}
+          WRANGLER_SEND_METRICS: 'false'
+        run: bash tools/production-deploy/configure.sh
+      - id: build
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 8
+        env:
+          WRANGLER_SEND_METRICS: 'false'
+        run: npm run build
+      - id: late-tip
+        name: Recheck main immediately before provider calls
+        if: steps.tip.outputs.current == 'true'
+        timeout-minutes: 2
+        run: bash tools/sender-allowlist/check-main.sh --output
+      - id: apply
+        name: Migrate the directory, deploy and verify production Workers
+        if: steps.late-tip.outputs.current == 'true'
+        timeout-minutes: 25
+        env:
+          MAIL_DEPLOY: ${{ vars.MAIL_DEPLOY }}
+          DEPLOY_PHASE: ${{ needs.deploy-gate.outputs.phase }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          MAIL_STAFF_DIRECTORY: ${{ secrets.MAIL_STAFF_DIRECTORY }}
+        run: node tools/production-deploy/cli.mjs apply
+      - name: Record the unrouted bootstrap outcome
+        if: steps.apply.outcome == 'success' && needs.deploy-gate.outputs.phase == 'bootstrap'
+        run: |
+          echo 'Unrouted S3 bootstrap completed. Host-mapping and probe checks were skipped; no domains were changed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Roll back only versions installed by this run
+        if: ${{ (failure() || cancelled()) && steps.apply.outcome != '' && steps.apply.outcome != 'skipped' }}
+        timeout-minutes: 10
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+        run: node tools/production-deploy/cli.mjs rollback
+
+  stale-handoff:
+    needs: [deploy-gate, deploy]
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.deploy-gate.outputs.handoff == 'true' || needs.deploy.outputs.handoff == 'true') }}
+    permissions:
+      actions: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Fetch the triggering code anonymously
+        env:
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          git init --quiet
+          git -c credential.helper= fetch --no-tags --depth=1 "https://github.com/$GITHUB_REPOSITORY" "$GITHUB_SHA"
+          git -c advice.detachedHead=false checkout --detach FETCH_HEAD
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Hand off once to fresh CI on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BACKEND_HANDOFF: ${{ needs.deploy-gate.outputs.handoff || needs.deploy.outputs.handoff }}
+        run: node tools/production-deploy/handoff.mjs

@@ -1,0 +1,4 @@
+interface:
+  display_name: "Riaklo Mail Testing"
+  short_description: "Run the local mail demo and verify a change in a browser"
+  default_prompt: "Use $test-app to verify the affected flow in a real run of Riaklo Mail."

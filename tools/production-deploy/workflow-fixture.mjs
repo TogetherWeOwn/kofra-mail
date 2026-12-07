@@ -35,7 +35,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
   const isSender = kind === 'sender';
   const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'ci.yml');
   const dir = mkdtempSync(join(tmpdir(), 'mail-workflow-fixture-'));
-  const completed = { ...(isSender ? {} : { 'ci-ok': { result: 'success', outputs: {} } }) };
+  const completed = { ...(isSender ? {} : { check: { result: 'success', outputs: {} } }) };
   const events = [];
   const context = { github: { event_name: isSender || kind === 'fresh' ? 'workflow_dispatch' : 'push', ref: 'refs/heads/main',
     sha, token: 'fixture-workflow-token', run_id: '1', run_attempt: '1' }, vars: { MAIL_DEPLOY: 'on', MAIL_S3_PHASE: 'verified' },
@@ -77,7 +77,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
             outputs = existsSync(output) ? Object.fromEntries(readFileSync(output, 'utf8').trim().split('\n').map(line => line.split('='))) : {};
             if (local.status !== 0) throw new Error('fixture shell gate refused');
           } else if (command === 'node tools/production-deploy/check-ci.mjs') {
-            if (!verifyCi(sha)) throw new Error('fixture ci-ok refused');
+            if (!verifyCi(sha)) throw new Error('fixture Check refused');
           } else if (command.includes('node tools/production-config/cli.mjs send')) await prepareSender();
           else if (command === 'node tools/production-deploy/cli.mjs apply') await deploy();
           else if (command === 'node tools/sender-allowlist/cli.ts "$MODE"') await sender(env.MODE);
