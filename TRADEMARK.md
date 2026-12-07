@@ -6,7 +6,7 @@ The [MIT License](./LICENSE) in this repository applies **only to the source cod
 
 TWO Gaming LLC owns the following marks and brand assets, whether registered or unregistered:
 
-- The names **Riaklo** and **Riaklo Mail**TODO(owner): and any logos or wordmarks.
+- The names **Riaklo** and **Riaklo Mail**, and any logos, wordmarks and app icons used for them.
 
 ## Forks and derivative projects
 
@@ -26,7 +26,8 @@ Using the Riaklo Mail name, wordmark, logo, icons, or branding in your own proje
 
 The only official Riaklo Mail websites and distributions are:
 
-- Websites: TODO(owner): official domains and accounts.
+- Websites: [riaklo.com](https://riaklo.com) and [mail.riaklo.com](https://mail.riaklo.com).
+- Accounts: the [TogetherWeOwn](https://github.com/TogetherWeOwn) organization on GitHub and the TWO Discord server.
 
 ## Contact
 
