@@ -5,6 +5,7 @@
 // input are the same for both runs of a case. Everything here is synthetic: keys are generated per
 // run, ids are made-up words, and nothing is logged.
 import { enableRustContent, RUST_MAX_UNITS, rustStats } from '../src/rust-content.ts';
+import { rustTokenStats } from '../src/rust-tokens.ts';
 import { loadContentUrlKeys, type ContentUrlKeys } from '../src/keys.ts';
 import { checkToken, mint, mintForWeb, signDerived, type Purpose } from '../src/tokens.ts';
 
@@ -492,6 +493,7 @@ export async function fuzzCheck(seed: number, count: number, world?: World): Pro
     }
   }
   if (rustStats.failure !== undefined) throw new Mismatch(`checkToken seed=${seed}: the Rust module failed (${rustStats.failure})`);
+  if (rustTokenStats.fallbacks !== 0) throw new Mismatch(`checkToken seed=${seed}: the TypeScript had to finish ${rustTokenStats.fallbacks} checks or mints the module began`);
   if (stats.accepted < count * 0.15) throw new Mismatch(`checkToken seed=${seed}: only ${stats.accepted} of ${count} cases were accepted, the generator is too hostile to test acceptance (${JSON.stringify(acceptedKinds)})`);
   return stats;
 }
@@ -667,6 +669,7 @@ export async function fuzzMint(seed: number, count: number, world?: World): Prom
     }
   }
   if (rustStats.failure !== undefined) throw new Mismatch(`mint seed=${seed}: the Rust module failed (${rustStats.failure})`);
+  if (rustTokenStats.fallbacks !== 0) throw new Mismatch(`mint seed=${seed}: the TypeScript had to finish ${rustTokenStats.fallbacks} checks or mints the module began`);
   stats.refused = stats.threw;
   if (stats.accepted < count * 0.05) throw new Mismatch(`mint seed=${seed}: only ${stats.accepted} of ${count} cases minted a token (${JSON.stringify(minted)})`);
   return stats;
@@ -780,5 +783,6 @@ export async function fuzzEdges(seed: number, world?: World): Promise<FuzzStats>
     if (('threw' in off.outcome || off.outcome.value === undefined) !== (name !== 'the right token')) throw new Mismatch(`edge "${name}": unexpected answer ${show(off.outcome)}`);
   }
   if (rustStats.failure !== undefined) throw new Mismatch(`edges: the Rust module failed (${rustStats.failure})`);
+  if (rustTokenStats.fallbacks !== 0) throw new Mismatch(`edges: the TypeScript had to finish ${rustTokenStats.fallbacks} checks or mints the module began`);
   return stats;
 }

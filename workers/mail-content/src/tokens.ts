@@ -5,7 +5,7 @@
 // checkToken runs verification steps 1-3 (format, MAC, time); verify.ts adds steps 4 and 5.
 // Nothing here logs, and refusals carry no reason.
 import { KID_PATTERN, type ContentUrlKeys } from './keys.ts';
-import { checkTokenRust, mintRust, RUST_REFUSED, RUST_UNAVAILABLE } from './rust-tokens.ts';
+import { checkTokenRust, mintRust, RUST_REFUSED, RUST_UNAVAILABLE, rustTokenStats } from './rust-tokens.ts';
 
 /** `contentUrlSeconds`: the longest span a token may have, enforced at mint and at verify. */
 export const CONTENT_URL_SECONDS = 300;
@@ -116,7 +116,14 @@ async function sign(
   const viaRust = mintRust(purpose, full, extra, now, latestIat);
   if (viaRust === RUST_REFUSED) throw new ContentClaimsError();
   if (!viaRust && (!validClaims(purpose, full) || !inTime(full, now) || !(full.iat <= latestIat))) throw new ContentClaimsError();
-  const payload = viaRust ? viaRust.payload : encode(encoder.encode(JSON.stringify(full)));
+  // What is signed is always this file's own serialisation of the claims: a payload the module made is used only if it is
+  // exactly that, so a fault in the module cannot change the signed bytes (any difference runs the code above instead).
+  const expected = encode(encoder.encode(JSON.stringify(full)));
+  if (viaRust && viaRust.payload !== expected) {
+    rustTokenStats.fallbacks++;
+    if (!validClaims(purpose, full) || !inTime(full, now) || !(full.iat <= latestIat)) throw new ContentClaimsError();
+  }
+  const payload = expected;
   const key = keys.keys.get(keys.current);
   if (payload.length > MAX_PAYLOAD_BYTES || !key) throw new ContentClaimsError();
   const mac = encode(new Uint8Array(await crypto.subtle.sign('HMAC', key, signed(purpose, payload))));

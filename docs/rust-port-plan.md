@@ -239,7 +239,10 @@ asks `withRust` first and runs the unchanged TypeScript when the flag is off or 
   TypeScript drops. The differential test lists the count of such cases.
 - `tokens`: the HMAC stays in WebCrypto, so the signing key never enters wasm memory. Rust owns the token format, the claims
   validation (as `JSON.parse` reads them), the canonical payload and the time rules; `rust-tokens.ts` keeps the
-  JS-object handling.
+  JS-object handling. What is signed and checked is always rebuilt in TypeScript from the token's own text: a mint signs the
+  module's payload only if it equals `JSON.stringify` of the claims (else the TypeScript path runs), and a check compares the
+  token's decoded payload segment with the text the module parsed. `rustTokenStats.fallbacks` counts every time the TypeScript
+  had to finish; the fuzzers assert it stays 0.
 - `mime-budget`: the deterministic admission queue is a Rust state machine; the TypeScript shell keeps Promises, timers
   and `AbortSignal`. The choice is latched at the isolate's first reservation so accounting never splits. The sanitiser,
   tokens and budget share one wasm instance, and a trap in any of them retires it; a new instance starts with no budget
@@ -297,6 +300,9 @@ The wasm module has a budget in `ci.yml` (`WASM_BUDGET_BYTES`, 256 KiB to start)
 deliberate decision (slice 1: 91 KB; with slice 2: 146 KB). The module runs in the existing Worker isolate, so a call costs a memory copy
 in and out of linear memory and no extra request. Slice 1 adds no new bindings, no new Worker, and
 no Durable Object change.
+
+Slice 4's module (about 850 KB; budget 896 KiB) is imported by the content Worker's entry, so it is in the bundle and
+compiled at startup even with `MAIL_RUST_CONTENT` off; instantiation is lazy and a request with the flag off never reaches it.
 
 ## Privacy
 

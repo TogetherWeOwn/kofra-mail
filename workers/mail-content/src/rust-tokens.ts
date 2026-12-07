@@ -28,6 +28,9 @@ export interface TokenBytes {
   decode(text: string): Uint8Array | undefined;
 }
 const NOT_VALID = Symbol('not a valid token');
+/** How many checks the module began and the TypeScript had to finish; zero in any healthy run (tests assert it). */
+export const rustTokenStats = { fallbacks: 0 };
+const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 /** Copies the published token result out of module memory, then zeroes and drops it in the module. */
 function takeTokenResult(rust: Exports): string {
@@ -78,10 +81,15 @@ export function checkTokenRust(keys: ContentUrlKeys, purpose: unknown, token: un
 
 async function finishCheck(keys: ContentUrlKeys, purpose: string, token: string, parsed: Parsed | typeof NOT_VALID, now: number, bytes: TokenBytes): Promise<unknown> {
   if (parsed === NOT_VALID) return undefined;
-  // The module must have parsed this token's own segments, and the MAC is decoded and checked from them here.
-  const [kid, payload, mac] = token.split('.');
+  // The module must have parsed this token's own segments: its kid is the token's kid, and its payload text
+  // (the module sends the decoded JSON) is what the token's own base64url payload segment decodes to. The MAC is
+  // decoded and checked from the token's own segments here.
+  const [kid, segment, mac] = token.split('.');
   const macBytes = mac === undefined ? undefined : bytes.decode(mac);
-  if (kid !== parsed.kid || payload !== parsed.payload || !macBytes) return RUST_UNAVAILABLE;
+  const payloadBytes = segment === undefined ? undefined : bytes.decode(segment);
+  let text: string | undefined;
+  try { text = payloadBytes && decoder.decode(payloadBytes); } catch { text = undefined; }
+  if (kid !== parsed.kid || text === undefined || text !== parsed.payload || !macBytes) { rustTokenStats.fallbacks++; return RUST_UNAVAILABLE; }
   const key = keys.keys.get(parsed.kid);
   if (!key) return undefined;
   let claims: unknown;
@@ -89,9 +97,9 @@ async function finishCheck(keys: ContentUrlKeys, purpose: string, token: string,
   if (typeof claims !== 'object' || claims === null) return undefined;
   const { iat, exp } = claims as { iat?: unknown; exp?: unknown };
   if (typeof iat !== 'number' || typeof exp !== 'number') return undefined;
-  if (!await crypto.subtle.verify('HMAC', key, macBytes, bytes.signed(purpose, payload))) return undefined;
+  if (!await crypto.subtle.verify('HMAC', key, macBytes, bytes.signed(purpose, segment))) return undefined;
   const inTime = withRust((rust) => (rust.rmc_token_in_time as (iat: number, exp: number, now: number) => number)(iat, exp, now));
-  if (inTime === undefined) return RUST_UNAVAILABLE;
+  if (inTime === undefined) { rustTokenStats.fallbacks++; return RUST_UNAVAILABLE; }
   return inTime === 1 ? claims : undefined;
 }
 

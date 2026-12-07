@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { before, after, describe, test } from 'node:test';
 import { enableRustContent, installRustContent, rustStats } from '../src/rust-content.ts';
+import { rustTokenStats } from '../src/rust-tokens.ts';
 import { checkToken, mint } from '../src/tokens.ts';
 import { runScenario, scenarios } from '../test/token-scenarios.ts';
 import { fuzzCheck, fuzzEdges, fuzzMint, makeWorld, type FuzzStats } from './token-fuzz.ts';
@@ -49,6 +50,26 @@ describe('the flag', () => {
     try {
       for (const name of names) assert.ok((await runScenario(name)).ok, name);
       assert.ok(rustStats.calls > start, 'the flag on reaches the Rust module');
+      assert.equal(rustStats.failure, undefined);
+    } finally { enableRustContent('off'); }
+  });
+
+  test('with the flag on a valid token is verified by the module and minted from its own text, never by falling back', async () => {
+    const world = await makeWorld(11);
+    const now = 1_800_000_000;
+    const claims = { ws: 'w', mb: 'm', msg: 'g', sub: 's', ep: 1 };
+    enableRustContent('off');
+    const expected = await mint(world.keys, 'body', { ...claims, ri: false }, now);
+    enableRustContent('on');
+    const fallbacks = rustTokenStats.fallbacks;
+    try {
+      const minted = await mint(world.keys, 'body', { ...claims, ri: false }, now);
+      assert.equal(minted, expected, 'the flag on signs the same bytes as the TypeScript');
+      for (const token of [minted, expected]) {
+        const checked = await checkToken(world.keys, 'body', token, now + 1) as Record<string, unknown> | undefined;
+        assert.ok(checked && checked.ws === 'w', 'a valid token is accepted');
+      }
+      assert.equal(rustTokenStats.fallbacks, fallbacks, 'no mint or check was finished by the TypeScript');
       assert.equal(rustStats.failure, undefined);
     } finally { enableRustContent('off'); }
   });
