@@ -109,7 +109,7 @@ detail below; later slices are re-scoped when they start.
 
 Cargo workspace, `riaklo-mail-parse` crate with the ABI only, the `rust-mime` CI job
 (`cargo fmt --check`, `clippy -D warnings`, `cargo test`, wasm build, size budget, TypeScript
-differential tests) required by `ci-ok`, and this plan. No Worker change; production unaffected.
+differential tests) required by `Check`, and this plan. No Worker change; production unaffected.
 
 ### Slice 1: the parsing layer
 
@@ -250,7 +250,7 @@ asks `withRust` first and runs the unchanged TypeScript when the flag is off or 
   3 Mi units (the module works the length out first, each distinct marker once, and builds nothing over the cap).
   `test-rust/memory.test.ts` runs the inputs that grow the module most at those caps and holds it to
   `RUST_MAX_MEMORY_BYTES` (24 MiB; the worst measured is about 19 MiB).
-- Tests (`npm run test:rust -w @riaklo/mail-content`, CI job `rust-content`): the sanitiser runs in workerd (Miniflare) and
+- Tests (`npm run test:rust -w @riaklo/mail-content`, CI job `rust_content`): the sanitiser runs in workerd (Miniflare) and
   compares the two implementations inside one Worker; urls, css and tokens run in Node and tokens also in workerd;
   all with seeded fuzzers on top of the `corpus` vectors and the edge cases of the spec tests.
 

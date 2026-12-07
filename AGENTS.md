@@ -1,72 +1,121 @@
-# Working on Riaklo Mail (`riaklo-mail`)
+# Riaklo Mail
 
-Read [README.md](README.md) for local setup and the [M3 outbound plan](docs/m3-outbound-plan.md)
-before changing outbound mail. Use synthetic mail and test identities. Keep credentials, production
-configuration values, private paths, internal identifiers, and personal names and addresses out of
-public files, commits, pull requests, comments, and logs.
+Riaklo Mail is a webmail app on Cloudflare Workers: a SvelteKit app, a mailbox backend, an outbound sender, an isolated content origin and a telemetry collector. It belongs to the Riaklo suite; the repository was renamed from `kofra-mail` (npm scope `@riaklo/mail-*`), but deployed resources keep their `kofra-mail` names. Use synthetic mail and test identities. Keep credentials, production configuration values, private paths, internal identifiers, and personal names and addresses out of public files, commits, pull requests, comments, and logs.
 
-Riaklo Mail belongs to the Riaklo suite (repo renamed from `kofra-mail` on 2026-12-05; npm scope `@riaklo/mail-*`). Production resource names keep their deployed names, because renaming a Worker script that owns Durable Object data loses that data: the Worker `kofra-mail-web`, the Durable Object classes and migrations, D1 `mail-directory`, R2 `mail-state`, queues, the Analytics dataset `kofra_mail_send_errors`, the `kofra-mail*` token and credential domain strings, the `urn:kofra-mail:problem:` error type and the `kofra-mail-web` log `source`. "Kofra" stays where Mail talks to Kofra S3 or kofra-api. Change a deployed name only through its own cut-over row.
 
-## Production facts
+## What makes Riaklo Mail special?
 
-Ground truth for measuring, optimizing or changing infra in this repo. Read this before any climb, cost/perf work or deploy change. Each fact cites the file and line on `main` it comes from; `t3-prodfacts` (server, hourly + before every climb/codepass) fails when a cited snippet no longer matches. If you change a cited config, update the fact in the same PR.
+- Mail content never runs on the app's origin.
+- Mail data survives every deploy: deployed names stay, migrations only append.
+- Launch features stay off until the owner approves them.
 
-- **Hosting/runtime:** Cloudflare Workers run mail-backend, mail-send, mail-content, the SvelteKit app kofra-mail-web and the private mail-observability collector. [`workers/mail-backend/wrangler.jsonc:3`] `"name": "mail-backend"` [`workers/mail-send/wrangler.jsonc:3`] `"name": "mail-send"` [`workers/mail-content/wrangler.jsonc:4`] `"name": "mail-content"` [`apps/web/wrangler.jsonc:3`] `"name": "kofra-mail-web"` [`workers/mail-observability/wrangler.jsonc:2`] `"name": "mail-observability"`
-- **Config source:** checked-in wrangler.jsonc files are templates; production configs are generated (tools/production-config) and refuse placeholders; *.local.jsonc are local emulation only. [`tools/production-config/generate.mjs:90`] `unresolved placeholder` [`workers/mail-backend/wrangler.local.jsonc:2`] `Local emulation only.`
-- **Databases:** D1 mail-directory (binding DIRECTORY, migrations in workers/mail-backend/migrations) shared by backend, send and web; per-mailbox data lives in SQLite-backed Durable Objects. No Postgres/Hyperdrive. [`workers/mail-backend/wrangler.jsonc:23`] `"database_name": "mail-directory"` [`workers/mail-backend/wrangler.jsonc:34`] `"new_sqlite_classes": ["Mailbox", "Sweeper"]` [`workers/mail-backend/wrangler.jsonc`] !`hyperdrive`
-- **Durable Objects:** Mailbox, Sweeper, SendQuota are hosted by mail-backend; mail-send binds Mailbox and SendQuota, web binds only Mailbox (both by script_name); nothing else binds Sweeper. [`workers/mail-backend/wrangler.jsonc:31`] `{ "name": "SEND_QUOTA", "class_name": "SendQuota" }` [`workers/mail-send/wrangler.jsonc:16`] `{ "name": "SEND_QUOTA", "class_name": "SendQuota", "script_name": "mail-backend" }` [`apps/web/wrangler.jsonc:24`] `"script_name": "mail-backend"`
-- **R2 and queues:** R2 mail-state; queues mail-deliver (+dlq) consumed by backend, send (+dlq) consumed by mail-send. [`workers/mail-backend/wrangler.jsonc:26`] `"bucket_name": "mail-state"` [`workers/mail-backend/wrangler.jsonc:43`] `"dead_letter_queue": "mail-deliver-dlq"` [`workers/mail-send/wrangler.jsonc:27`] `"dead_letter_queue": "send-dlq"`
-- **Service bindings:** mail-content binds kofra-api `CredentialEpoch` and mail-backend `ContentLookup`; web binds mail-content `ContentMint` and mail-backend `LinkUsage`; backend/send bind an alerts service whose template name `mail-alerts` is a placeholder the production generator must replace. kofra-api main exports only the `Console` entrypoint, so `CredentialEpoch` is not served yet (observed 2026-11-30: kofra-api origin/main workers/kofra-api/entry.mjs). [`workers/mail-content/wrangler.jsonc:13`] `"entrypoint": "CredentialEpoch"` [`apps/web/wrangler.jsonc:27`] `"entrypoint": "ContentMint"` [`workers/mail-backend/wrangler.jsonc:27`] `"service": "mail-alerts"` [`tools/production-config/generate.mjs:19`] `const ALERTS_PLACEHOLDER = 'mail-alerts';`
-- **Costs:** per-minute backend cron, DO requests/duration, queue ops per delivery, D1 directory rows and R2 ops; launch features are off in the templates. [`workers/mail-backend/wrangler.jsonc:47`] `"triggers": { "crons": ["* * * * *"] }` [`workers/mail-backend/wrangler.jsonc:9`] `"MAIL_BACKEND_ENABLED": "off"`
-- **Deploy path:** every push to main whose CI (`ci-ok`) passes deploys the collector, backend and web (and content in S3 phases) via ci.yml when repo var MAIL_DEPLOY=on, after D1 migrations apply; a red CI means no deploy. [`tools/production-config/check-deploy-gate.sh:3`] `MAIL_DEPLOY:-}" = on` [`.github/workflows/ci.yml:204`] `needs.ci-ok.result == 'success'` [`.github/workflows/ci.yml:297`] `node tools/production-deploy/cli.mjs apply` [`tools/production-deploy/deploy.mjs:76`] `'d1', 'migrations', 'apply', 'DIRECTORY', '--remote'`
-- **Staff inbox:** the protected deploy checks that the staff mailbox stays in its configured storage scope, even with access off. In S2, stage the storage scope with access off first. Activation verifies the active backend has that scope, checks the web mapping and Access redirect, then provisions aliases and assignments in the same D1 batch as the placement check. [`tools/production-deploy/deploy.mjs:138`] `await ports.provisionStaffDirectory();`
-- **mail-send deploy:** only via the Sender allow-list workflow, dispatched on main in deploy mode. [`.github/workflows/sender-allowlist.yml:11`] `- deploy` [`.github/workflows/sender-allowlist.yml:20`] `if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'`
-- **Test-site cleanup:** the hourly workflow inventories only resources in the repository's test-site namespace. Enable deletion with `TEST_SITE_SWEEP_APPLY=on` after the protected inventory succeeds. [`.github/workflows/test-site-sweep.yml:39`] `args=(--project kofra-mail)` [`.github/workflows/test-site-sweep.yml:40`] `args+=(--apply)`
-- **Environments:** single GitHub environment production; MAIL_S3_PHASE selects the phase: leave it unset for S2 (setting it to `s2` is rejected), or set bootstrap/verified. [`.github/workflows/ci.yml:205`] `environment: production` [`tools/production-deploy/check-s3-phase.sh:4`] `'') phase=s2 ;;` [`tools/production-deploy/check-s3-phase.sh:7`] `expected bootstrap, verified, or unset for S2`
+## A note from Ricky
 
-## Local verification
+I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
-Use Node.js 24 or later. Install the root and backend dependencies when needed.
+Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
 
-```sh
-npm ci --ignore-scripts --no-audit --no-fund && npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
-```
+The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-Run focused checks locally and leave full suites to [CI](.github/workflows/ci.yml). Use
-`npm run check` for shared packages and web type checks, and
-`npm --prefix workers/mail-backend run typecheck` for backend type checks. Stop any background test
-servers or other processes you start. The `mail-backend-memory` CI job usually takes about eight
-minutes and has a 15-minute timeout. Its result is required by `ci-ok`.
+Read the [M3 outbound plan](docs/m3-outbound-plan.md) before changing outbound mail. Merging to `main` deploys production; follow [02_production_deploy.md](docs/operations/02_production_deploy.md).
 
-## Pull requests and review
+## Terminology
 
-- Open a PR against `main` with a Conventional Commits title. Use the organization PR template and
-  record the risk tier and verification evidence in the attestation. Changes to `AGENTS.md` or
-  `CLAUDE.md` are at least T1 and require an independent, fresh-context cross-model review.
-- Require `ci-ok`, `gitleaks`, CodeQL, and the organization's `pr-standards` to pass on the reviewed
-  head. Resolve every review thread, then squash-merge the reviewed head through the release gate
-  below.
-- If Sol's cyber filter interrupts a defensive MIME, parser, or authentication review once, retry
-  that review with Claude Opus 5.5 (`claude-opus-5-5` on `claude-cliproxy`). Use medium effort for
-  routine review and high effort for security-critical review. Select models and effort at runtime.
+- Say **user** for someone with a mailbox, **sender** for whoever sent a message, and **operator** for a maintainer with production access.
+- Domain terms (mailbox, directory, content origin, dispatch, sender allow-list, S3 phase): [00_glossary.md](docs/internals/00_glossary.md).
 
-## Production releases
+## The ways to hurt yourself
 
-- `MAIL_DEPLOY=on` makes every merge to `main` a production release of `mail-observability`,
-  `mail-backend` and `kofra-mail-web` through CI, plus `mail-content` in the S3 deployment phases. Production
-  environment variables keep launch features off. The
-  protected [Sender allow-list workflow](.github/workflows/sender-allowlist.yml), explicitly
-  dispatched on `main` in deploy mode, is the only path that deploys `mail-send`.
-- Keep this repository permanently outside T1/T2 auto-merge. Coordinate a single merge at a time.
-  Before merging, wait for any active deploy-capable workflow run on `main` to finish and check
-  again immediately before the squash merge.
-- Complete the production release gate before merging. Verify required checks and tier reviews for
-  the exact change, run the exact build in staging and pass its smoke checks, and resolve anything
-  that would make recovery unsafe. Record the rollback path. For a production data or schema
-  change, take a fresh backup, verify its restore on an isolated copy, and rehearse the rollback
-  there. Get independent approval of the release plan and its evidence. Release through the
-  protected workflow, monitor errors and health for at least 30 minutes, roll back on regression,
-  and record the outcome.
-- Keep live sending and real sender allow-list promotion gated on launch approval and the M3
-  enablement prerequisites. Setting the monthly sending ceiling or choosing a Cloudflare billing
-  renewal day other than the first also requires approval.
+1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
+2. **Renaming a deployed resource.** Renaming a Worker script that owns Durable Object data loses that data. Keep the deployed names (`kofra-mail-web`, the Durable Object classes and migrations, D1 `mail-directory`, R2 `mail-state`, the queues, the `kofra_mail_send_errors` dataset, the `kofra-mail*` token domain strings, `urn:kofra-mail:problem:`). "Kofra" also stays where Mail talks to Kofra S3 or kofra-api.
+3. **Merging is deploying.** With the repository variable `MAIL_DEPLOY=on`, every push to `main` whose `Check` passes deploys production. Merge one change at a time, never enable auto-merge here, and follow [02_production_deploy.md](docs/operations/02_production_deploy.md) before merging.
+4. **Editing a Wrangler template as if it were the deployed config.** The checked-in `wrangler.jsonc` files are templates; production configs are generated by `tools/production-config`, which refuses placeholders. Durable Object migrations are append-only.
+5. **Changing the Rust parser without the wasm.** The backend runs the committed `riaklo_mail_parse.wasm`. Rebuild it with `tools/rust-mime/build-wasm.sh` and commit it with the crate change; CI fails if they differ or if it exceeds its size budget.
+6. **Deploying `mail-send` from CI.** Only the Sender allow-list workflow, dispatched on `main` in deploy mode, deploys `mail-send`. Live sending and real sender promotion wait for launch approval.
+
+
+## Hit every surface
+
+The most common defect in this repo is a change that works on the path you tested and is missing everywhere else. Before calling user-facing work done, walk this list and say which entries applied:
+
+- **Contract.** An API change lands in `contracts/mail-api` (wire types, route table, errors, conformance) and in every `MailService` implementation: the fake, the backend and the browser client.
+- **Storage.** A schema change needs a new D1 migration in `workers/mail-backend/migrations`, or an appended Durable Object migration; never edit an applied one.
+- **Production config.** A new binding or variable lands in the Wrangler template, `tools/production-config`, and the deploy environment list in `.github/workflows/ci.yml` (or `sender-allowlist.yml` for `mail-send`).
+- **Rust parity.** A parser change in TypeScript or Rust keeps the differential tests (`test:rust`) passing and the committed wasm current.
+- **Every viewport.** UI changes hold in light and dark, desktop and phone (the four Playwright projects), and pass axe.
+
+- **Docs.** Check whether the change makes existing guidance inaccurate. Follow [Documentation](#documentation).
+
+## Dev servers and test data
+
+See [00_development.md](docs/operations/00_development.md) for setup, the local demo, and the Rust wasm build. Agent-specific rules:
+
+- **Test data:** use synthetic mail and test identities only; never production data or real addresses.
+- **Process lifecycle:** Start dev servers, and builds from your own shell so they exit with your session—never detach with `systemd-run`, `nohup`, `setsid`, or `tmux` unless asked. Stop background tasks with your harness's own stop.
+- **Long suites:** the memory harness takes about eight minutes and the Playwright suite runs in four CI shards; run a single spec locally and leave the full runs to CI.
+- **Extra checkouts:** Put `git worktree add` next to this worktree, not in `/tmp`, and remove it when done.
+
+## Verifying
+
+- Before you push, run `make fmt lint typecheck` and the narrowest `make test` target that covers what you touched. **Do not run repo-wide or full-matrix checks** unless asked—CI owns the full suite.
+- Iterate with `node --test <file>` and `make typecheck`.
+- Proof of a fix is not automatically a permanent test: commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md) (zero new tests is valid, and almost never add a new standalone test file for a single bug fix). Follow [15_testing.md](docs/internals/15_testing.md).
+- Give user-visible user-facing changes one integrated pass in a real client: `test-app` (primary agent only; subagents do not launch dev servers). Inspect the rendered result and walk the flow as a user using the feature—checking layout, visual hierarchy, and ergonomics—and fix anything rough until you are satisfied before handing back. Report what you opened, what you did, and what you saw.
+
+## Pull requests
+
+- Never make a PR unless the developer explicitly asks you to do so.
+- Conventional commit titles, plain language: `fix(web): images stay blocked after a reload`.
+- Body: the problem in a sentence or two, then how you fixed it. In Verification, list your proof (including ephemeral repro output or captures); `Tests kept: none` is normal when a fix does not clear the keep bar. End with the model and harness that did the work.
+- UI changes need before/after images; motion or timing needs a short video. Upload PR evidence to GitHub—never commit PR-only screenshots or assets.
+- One request is one PR. Split only when asked. Outside contributions follow [CONTRIBUTING.md](CONTRIBUTING.md#one-problem).
+- When babysitting: watch the PR with your forge tooling and end your turn. Do not poll or sleep. Verify each bot finding against the source, fix real ones, dismiss false positives with a written reason. Stay quiet when nothing is new; stop when bots are green on the latest commit.
+
+## Documentation
+
+Most code changes do not need an internal documentation change. Agents can read the code.
+
+- `docs/internals/` is for architectural decisions and their reasons, constraints that span components, and implementation traps that are hard to discover from the source. Before adding a paragraph, ask what a maintainer would get wrong without it. If reading the relevant code answers the question, leave it out.
+- Do not document every feature, enumerate fields, methods, constants, timeouts, or migration numbers, narrate control flow, maintain file catalogs, or append PR summaries. Anything that can drift will drift; types, tests, and code already record the implementation. The glossary defines shared vocabulary; it is not a feature index.
+- A local reason the code can't show goes in a short nearby code comment. Use an internal doc when the reasoning crosses boundaries or needs context the code cannot carry well. Link to the relevant source instead of copying it.
+- When a documented decision or constraint changes, rewrite or remove the affected text. Do not append another account of the new behavior. A new internal page needs a distinct, durable reason to exist.
+- `docs/user/` helps users accomplish tasks in the shipped product's voice, without implementation details or contributor tooling. Focus on what a feature does, how to start, and anything unintuitive—not descriptions of buttons, layouts, or UI tweaks.
+- `docs/operations/` holds maintainer setup, release, and debugging runbooks. Keep end-user server instructions in `docs/user/`.
+
+## Plans and work artifacts
+
+- Do not commit implementation plans, research notes, or agent scratch files (keep temporary material outside the worktree).
+- Track active maintainer work in its GitHub issue or project item; external proposals belong in Ideas discussions. A merged PR is the implementation record.
+
+## Where code lives
+
+- `apps/web`: the SvelteKit app (`kofra-mail-web`), its Playwright and axe suite in `tests/`, and the local demo fixture.
+- `contracts/mail-api`: the wire contract, route table and conformance suite. Read its README before changing an API.
+- `packages/mail-core`, `packages/link-storage`: shared mail logic and file-link storage.
+- `workers/mail-backend`: inbound mail, Durable Objects, D1 migrations and the committed parser wasm. A separate npm package with its own lockfile.
+- `workers/mail-send`, `workers/mail-content`, `workers/mail-observability`: outbound delivery, the content origin and the telemetry collector.
+- `crates/`: the Rust MIME parser and contract crates, compiled to wasm for the backend.
+- `tools/`: production config generation, the deploy CLI, sender allow-list, limiter and link-storage checks, and the Rust wasm build.
+
+
+### Internal docs by area
+
+Read the matching doc before changing code in that area; code review enforces them.
+
+| Area | Read first |
+| ---- | ---------- |
+| Architecture | [00_glossary.md](docs/internals/00_glossary.md), [01_architecture.md](docs/internals/01_architecture.md) |
+| Message rendering, attachments, images | [content-origin.md](docs/content-origin.md) |
+| Outbound mail, `mail-send` | [m3-outbound-plan.md](docs/m3-outbound-plan.md) |
+| Rust parser, wasm | [rust-port-plan.md](docs/rust-port-plan.md) |
+| Mail API | [contracts/mail-api/README.md](contracts/mail-api/README.md) |
+| Deploy, production config | [02_production_deploy.md](docs/operations/02_production_deploy.md), [tools/production-config/README.md](tools/production-config/README.md) |
+| Testing | [15_testing.md](docs/internals/15_testing.md) |
+
+## Taste
+
+- Keep the Workers' boundaries: the app talks to the backend only through the mail API contract, and content only through the content origin.
+- Inferred types over annotations where the language allows it. Escape hatches around the type system are the enemy.
+- Default to no comment. Write one only for a constraint, external quirk, or invariant the code can't show (1–4 lines max; reviewers enforce this).
+- Security matters, but do not over-index on dev-mode or maintainer-only features. Read [SECURITY.md](SECURITY.md) before auditing or triaging reports.
+- If a rule here fights the task in front of you, say so loudly and get a human sign-off before breaking it.

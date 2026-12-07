@@ -2,171 +2,274 @@ name: CI
 
 on:
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-  merge_group:
   push:
-    branches: [main]
+    branches:
+      - main
+  # tools/production-deploy/handoff.mjs dispatches fresh CI on main when a deploy finds it stale.
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  group: ci-${{ github.event_name }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  workflow-lint:
-    runs-on: ubuntu-latest
+  # Skips jobs a pull request cannot affect: a documentation or repository
+  # metadata change runs nothing, and a change under a test directory skips the build.
+  # .github/scripts/ci-changes.cjs maps changed files to the gates below. Pushes to
+  # main still run every job. Detection fails open: if the diff cannot be
+  # resolved, or a path is not listed there, everything runs.
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      typecheck: ${{ steps.detect.outputs.typecheck }}
+      build: ${{ steps.detect.outputs.build }}
+      test: ${{ steps.detect.outputs.test }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Only the script and its action; it reads the diff, not the sources.
+      # Depth 2 brings the base commit the change is diffed against.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          persist-credentials: false
-      - name: Check workflow syntax and security
-        env:
-          ACTIONLINT_VERSION: 1.7.12
-          ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
-          ZIZMOR_VERSION: 1.32.0
-          ZIZMOR_SHA256: bb110cc765eca9cd7efb2e284a956be5974c60027b0970f16397d86208a9957b
-        run: |
-          set -euo pipefail
-          a="$RUNNER_TEMP/actionlint.tgz"
-          curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 -o "$a" \
-            "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_amd64.tar.gz"
-          echo "${ACTIONLINT_SHA256}  ${a}" | sha256sum --check -
-          tar -xzf "$a" -C "$RUNNER_TEMP" actionlint
-          z="$RUNNER_TEMP/zizmor.tgz"
-          curl -fsSL --connect-timeout 10 --max-time 60 --retry 3 -o "$z" \
-            "https://github.com/zizmorcore/zizmor/releases/download/v${ZIZMOR_VERSION}/zizmor-x86_64-unknown-linux-gnu.tar.gz"
-          echo "${ZIZMOR_SHA256}  ${z}" | sha256sum --check -
-          tar -xzf "$z" -C "$RUNNER_TEMP" zizmor
-          "$RUNNER_TEMP/actionlint" -shellcheck= -pyflakes=
-          "$RUNNER_TEMP/zizmor" --offline --no-config --no-ignores .github/workflows
+          fetch-depth: 2
+          sparse-checkout: |
+            /.github/scripts/ci-changes.cjs
+            /.github/actions/ci-changes/
+          sparse-checkout-cone-mode: false
 
-  web:
-    name: web (types, unit, Workers build)
-    runs-on: ubuntu-latest
+      - name: Detect affected jobs
+        id: detect
+        uses: ./.github/actions/ci-changes
+
+  # Lint and the build each get a runner so they run side by side.
+  # Lint always runs: it checks every file, docs included. The `Check` job at the
+  # end of this file passes only when every other job passes or was skipped by `changes`.
+  lint:
+    name: Lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Reject repository-owned PR assets
+        run: |
+          files="$(git ls-files .github/pr-assets)"
+          if test -n "$files"; then
+            printf 'PR evidence must be uploaded to GitHub, not committed:\n%s\n' "$files" >&2
+            exit 1
+          fi
+
+      # The release scripts and the workflow safety rules are tested like any code
+      # (the template repo runs the same node --test over .github/scripts in its Test job).
+      - name: Test workflow scripts
+        run: node --test .github/scripts/*.test.cjs
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Check formatting
+        run: |
+          make fmt
+          git diff --exit-code
+
+      - name: Check lints
+        run: make lint
+
+  build:
+    name: Build and Typecheck
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.outputs.build != 'false' || needs.changes.outputs.typecheck != 'false') }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     env:
-      WRANGLER_SEND_METRICS: 'false'
+      WRANGLER_SEND_METRICS: "false"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 0 # The append-only production baseline test reads the Git base.
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run check
-      - run: npm test
-        env:
-          # Treat the reviewed wrangler.do-migrations.json baseline as append-only.
-          PRODUCTION_CONFIG_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before || github.sha }}
-      - run: npm run build
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-  mail-browser:
-    name: Playwright + axe (shard ${{ matrix.shard }}/4)
-    runs-on: ubuntu-latest
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      # Typecheck and build share one target, so they run one after the other; each
+      # reports on its own so neither result hides the other.
+      - name: Typecheck
+        id: typecheck
+        if: ${{ !cancelled() && needs.changes.outputs.typecheck != 'false' }}
+        timeout-minutes: 5
+        run: make typecheck
+
+      - name: Build
+        if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
+        run: make build
+
+  test:
+    name: Test
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # Full history: the append-only Durable Object migration test diffs against the base commit.
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          fetch-depth: 0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Test
+        env:
+          PRODUCTION_CONFIG_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || github.sha }}
+        run: make test
+
+  # Playwright and axe across the four light/dark, desktop/phone projects.
+  mail_browser:
+    name: Browser (shard ${{ matrix.shard }}/4)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
       - run: npm exec -w @riaklo/mail-web -- svelte-kit sync
       - run: npm exec -- playwright install --with-deps chromium
       - run: npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/4"
         env:
           SHARD: ${{ matrix.shard }}
 
-  mail-backend:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: workers/mail-backend
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts
-      - name: Install shared mail HTTP contract
-        run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: .
-      - run: npm run typecheck
-      - run: npm test
-
   # The parser memory harness: each case measures a 25 MiB message in its own process.
-  mail-backend-memory:
-    runs-on: ubuntu-latest
+  mail_backend_memory:
+    name: Backend memory
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
-    defaults:
-      run:
-        working-directory: workers/mail-backend
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts
-      - name: Install shared mail HTTP contract
-        run: npm ci --ignore-scripts --no-audit --no-fund
-        working-directory: .
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
       - run: npm run test:memory
+        working-directory: workers/mail-backend
 
-  mail-content:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
+  # The Rust parse crate (docs/rust-port-plan.md): wasm build, size budget, and the
+  # differential tests that run it against the TypeScript it replaces. Format, clippy and
+  # cargo test run in Lint and Test.
+  rust_wasm:
+    name: Rust wasm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      WASM_BUDGET_BYTES: "262144"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm run typecheck -w @riaklo/mail-content
-      - run: npm test -w @riaklo/mail-content
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
 
-  ci-ok:
-    name: ci-ok
-    needs: [workflow-lint, web, mail-browser, mail-backend, mail-backend-memory, mail-content, rust-mime, rust-content]
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-wasm.sh
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
+      - name: Check the committed wasm is the one this source builds
+        run: git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm
+      - name: Run the wasm module against the TypeScript parsers
+        run: npm run test:rust
+        working-directory: workers/mail-backend
+
+  # The Rust content crate (docs/rust-port-plan.md, slice 4): format, clippy and unit tests run in Lint
+  # and Test for the whole workspace. This job rebuilds the wasm module, checks its size budget and that
+  # the committed copy is the one this source builds, and runs it against the TypeScript content helpers,
+  # the sanitiser in workerd included.
+  rust_content:
+    name: Rust content wasm
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      WASM_BUDGET_BYTES: "917504"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
+      - name: Rebuild the wasm module
+        run: tools/rust-mime/build-content-wasm.sh
+      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_content.wasm "$WASM_BUDGET_BYTES"
+      - name: Check the committed wasm is the one this source builds
+        run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
+      - name: Run the wasm module against the TypeScript content helpers
+        run: npm run test:rust -w @riaklo/mail-content
+
+  # Branch protection requires this job by its name, `Check`. It fails when any
+  # other job fails, is cancelled, or is skipped without a reason, so splitting
+  # or resharding jobs needs no ruleset change. Add every new job to `needs`.
+  # `always()` rather than `!cancelled()`: a skipped job reports success to
+  # branch protection, so a cancelled run must still produce a failing check.
+  check:
+    name: Check
     if: ${{ always() }}
-    runs-on: ubuntu-latest
+    needs:
+      [
+        changes,
+        lint,
+        build,
+        test,
+        mail_browser,
+        mail_backend_memory,
+        rust_wasm,
+        rust_content,
+      ]
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every CI job to succeed
+      - name: Require every job to pass
         env:
-          NEEDS_JSON: ${{ toJSON(needs) }}
+          RESULTS: ${{ toJSON(needs) }}
         run: |
-          jq -e 'length > 0 and all(.[]; .result == "success")' <<< "$NEEDS_JSON"
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          # A job may skip only when `changes` said every gate it represents was
+          # not needed. Gates are keyed by job name, except merged Build.
+          echo "$RESULTS" | jq -e '.changes.outputs as $gates
+            | {build: ["build", "typecheck"], mail_browser: ["test"], mail_backend_memory: ["test"], rust_wasm: ["test"], rust_content: ["test"]} as $renamed
+            | all(to_entries[];
+                .value.result == "success"
+                or (.value.result == "skipped"
+                  and (($renamed[.key] // [.key]) | all(.[]; $gates[.] == "false"))))' > /dev/null
 
+  # Production deploy (docs/operations/02_production_deploy.md). Every push to main
+  # whose Check passes deploys when the repository variable MAIL_DEPLOY is on.
+  # tools/production-deploy tests read these jobs; stale-handoff must stay last.
   deploy-gate:
-    needs: ci-ok
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' }}
+    needs: check
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.check.result == 'success' }}
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     outputs:
       current: ${{ steps.tip.outputs.current }}
@@ -200,12 +303,12 @@ jobs:
           fi
 
   deploy:
-    needs: [ci-ok, deploy-gate]
-    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.ci-ok.result == 'success' && needs.deploy-gate.result == 'success' && needs.deploy-gate.outputs.deploy == 'true' && needs.deploy-gate.outputs.current == 'true' }}
+    needs: [check, deploy-gate]
+    if: ${{ !cancelled() && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && needs.check.result == 'success' && needs.deploy-gate.result == 'success' && needs.deploy-gate.outputs.deploy == 'true' && needs.deploy-gate.outputs.current == 'true' }}
     environment: production
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 75
     outputs:
       handoff: ${{ steps.tip.outputs.handoff || steps.late-tip.outputs.handoff || steps.apply.outputs.handoff }}
@@ -312,7 +415,7 @@ jobs:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.deploy-gate.outputs.handoff == 'true' || needs.deploy.outputs.handoff == 'true') }}
     permissions:
       actions: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
       - name: Fetch the triggering code anonymously
@@ -331,62 +434,3 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BACKEND_HANDOFF: ${{ needs.deploy-gate.outputs.handoff || needs.deploy.outputs.handoff }}
         run: node tools/production-deploy/handoff.mjs
-
-  # The Rust parse crate (docs/rust-port-plan.md): lint, test, wasm build, size budget, and the
-  # differential tests that run it against the TypeScript it replaces.
-  rust-mime:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      WASM_BUDGET_BYTES: '262144'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
-      - name: Rebuild the wasm module
-        run: tools/rust-mime/build-wasm.sh
-      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
-      - name: Check the committed wasm is the one this source builds
-        run: git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
-      - name: Run the wasm module against the TypeScript parsers
-        run: npm run test:rust
-        working-directory: workers/mail-backend
-
-  # The Rust content crate (docs/rust-port-plan.md, slice 4): lint and unit tests run in rust-mime for the
-  # whole workspace. This job rebuilds the wasm module, checks its size budget and that the committed copy
-  # is the one this source builds, and runs it against the TypeScript content helpers, the sanitiser in
-  # workerd included.
-  rust-content:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    env:
-      WASM_BUDGET_BYTES: '917504'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: '24.22.3'
-          package-manager-cache: false
-      - name: Install the pinned Rust toolchain
-        run: rustup show active-toolchain || rustup toolchain install
-      - name: Rebuild the wasm module
-        run: tools/rust-mime/build-content-wasm.sh
-      - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_content.wasm "$WASM_BUDGET_BYTES"
-      - name: Check the committed wasm is the one this source builds
-        run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
-      - run: npm ci --ignore-scripts --no-audit --no-fund
-      - name: Run the wasm module against the TypeScript content helpers
-        run: npm run test:rust -w @riaklo/mail-content
