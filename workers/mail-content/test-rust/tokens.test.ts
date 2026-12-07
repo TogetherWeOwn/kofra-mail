@@ -62,6 +62,7 @@ describe('the flag', () => {
     const expected = await mint(world.keys, 'body', { ...claims, ri: false }, now);
     enableRustContent('on');
     const fallbacks = rustTokenStats.fallbacks;
+    const calls = rustStats.calls;
     try {
       const minted = await mint(world.keys, 'body', { ...claims, ri: false }, now);
       assert.equal(minted, expected, 'the flag on signs the same bytes as the TypeScript');
@@ -69,6 +70,7 @@ describe('the flag', () => {
         const checked = await checkToken(world.keys, 'body', token, now + 1) as Record<string, unknown> | undefined;
         assert.ok(checked && checked.ws === 'w', 'a valid token is accepted');
       }
+      assert.ok(rustStats.calls > calls, 'the module was reached');
       assert.equal(rustTokenStats.fallbacks, fallbacks, 'no mint or check was finished by the TypeScript');
       assert.equal(rustStats.failure, undefined);
     } finally { enableRustContent('off'); }

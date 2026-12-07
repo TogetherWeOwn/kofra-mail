@@ -18,9 +18,9 @@ export const RUST_UNAVAILABLE = Symbol('rust tokens unavailable');
 /** `mintRust` refused the claims: the caller throws ContentClaimsError. */
 export const RUST_REFUSED = Symbol('rust tokens refused');
 
-// What the module made of a token. It also sends the signing input and the MAC bytes, which are not used:
-// the HMAC input is rebuilt here from the token's own text and this file's purpose, so a fault in the
-// module cannot change which bytes are signed or checked (see finishCheck and tokens.ts `sign`).
+// What the module made of a token. Only its kid and payload text are used, and only as a cross-check: the HMAC
+// input and MAC are rebuilt here from the token's own text and this file's purpose, so a fault in the module
+// cannot change which bytes are signed or checked (see finishCheck and tokens.ts `sign`).
 interface Parsed { kid: string; payload: string }
 /** The pieces of tokens.ts that decide what is signed and checked. */
 export interface TokenBytes {
