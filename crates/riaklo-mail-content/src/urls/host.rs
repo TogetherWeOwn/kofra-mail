@@ -163,6 +163,7 @@ pub fn parses_as_mailto_url(value: &[u16]) -> bool {
     parse(value).is_some_and(|url| url.scheme() == "mailto" && !authority_lacks_host(value))
 }
 
+/// A `USVString` conversion (a lone surrogate becomes U+FFFD) and a parse.
 fn parse(value: &[u16]) -> Option<Url> {
     Url::parse(&String::from_utf16_lossy(value)).ok()
 }

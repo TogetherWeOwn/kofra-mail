@@ -345,6 +345,7 @@ fn decode_position_keyword(value: &[u16]) -> Vec<u16> {
                 out.push(next);
                 i += 2;
             }
+            // A backslash at the end, or before a line break, is not an escape.
             _ => {
                 out.push(c);
                 i += 1;
@@ -463,6 +464,8 @@ fn media_query(value: &[u16]) -> Option<&[u16]> {
     let ws_end = skip_ws(value, 6);
     let mut group_start = ws_end;
     if group_start == value.len() {
+        // The greedy `\s*` of `/^@media\s*([\w\s.:()/,%-]+)$/i` gives one whitespace unit back
+        // so the group has something to match.
         if ws_end == 6 {
             return None;
         }

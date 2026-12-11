@@ -7,6 +7,7 @@ fn unicode_escape(unit: u16, out: &mut Vec<u16>) {
     }
 }
 
+/// A JSON string literal as `JSON.stringify` writes it (well-formed: lone surrogates escaped).
 fn quote(units: &[u16], out: &mut Vec<u16>) {
     out.push(b'"' as u16);
     let mut i = 0;

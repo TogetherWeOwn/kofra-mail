@@ -58,6 +58,18 @@ test('release while sweeping is off leaves an alarm that deletes when enabled wi
   assert.equal(await deleted, `/mail-workspace/${key}`);
 });
 
+test('a release or provisional hold whose wake-up cannot be armed commits nothing', async t => {
+  const { box, key } = await setup(t);
+  await box.registerSend('mailbox', 'send-1', 'e'.repeat(64), { raw: 'send:raw', index: 'send:index' });
+  await box.failAlarms(true);
+  await assert.rejects(box.release(key, 'holder'));
+  await assert.rejects(box.releaseTombstoned(key, 'holder'));
+  await assert.rejects(box.releaseSend('mailbox', 'send-1', 'all'));
+  await assert.rejects(box.holdProvisional({ kind: 'raw', digest: 'f'.repeat(64) }, 'draft:scope:a'));
+  await box.failAlarms(false);
+  assert.equal(await box.nextSweep(), null, 'nothing is due without a wake-up');
+});
+
 test('an off alarm keeps the ledger armed but never sends DELETE', async t => {
   const { box, key, requests } = await setup(t);
   await box.release(key, 'holder');

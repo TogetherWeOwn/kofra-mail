@@ -209,6 +209,7 @@ async function sweep({ github, context, core, dryRun }) {
       rechecks += 1;
       const fresh = (await read(github, RECHECK_QUERY, { ...repo, number })).repository.pullRequest;
       if (fresh.state !== "OPEN") continue;
+      // A merge to the base can resolve a conflict without touching the PR, so mergeability is re-read too.
       action = decide({ ...pr, ...fresh }, exemptions, now);
       if (!action.startsWith("close")) continue;
     }

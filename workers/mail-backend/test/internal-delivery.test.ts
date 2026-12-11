@@ -69,6 +69,10 @@ test('an inbound message carrying any "internal" header is still scored as inbou
   assert.equal(copy.auth, 'none');
   const [row] = await h.directoryRows('SELECT source, kind FROM deliveries WHERE id = ?', messageId);
   assert.deepEqual(row, { source: 'inbound', kind: 'deliver' });
+  await h.beginRestore('member');
+  for (let i = 0; i < 8 && !(await messages(h, 'member')).some(message => message.id === messageId); i++) await h.advance(0, 'all-mailboxes');
+  const replayed = (await messages(h, 'member')).find(message => message.id === messageId);
+  assert.equal(replayed?.auth, 'none', 'a restore replays it as inbound');
 }));
 
 test('mixed internal and external recipients each reach a terminal state', () => withInternal(async (h, mail, from) => {
@@ -213,6 +217,19 @@ test('a sent copy moved to Trash and back to Archive after release stays in Arch
     assert.deepEqual(extra, []);
     assert.deepEqual([copy.id, folderOf(copy.flags), copy.folder_rev], [id, 'archive', 2], 'the handoff carries the release-time folder_rev');
   }));
+
+test('a sent copy purged while its handoff waits on an outbox outage still delivers the send', () => withInternal(async (h, mail, from) => {
+  await outboxDown(h, true);
+  const id = await released(h, mail, from, 'purged-copy', [OTHER]);
+  await mail.updateThreads({ ids: [await sentCopyThread(h)], set: { folder: 'trash' } });
+  await h.advance(31 * 24 * hour, 'clock-only');
+  assert.equal(await h.purgeTrash(), 1);
+  await outboxDown(h, false);
+  await nextDrive(h, id);
+  await h.runDeliveries();
+  assert.deepEqual(ledgerOf(await h.sendState(id)), ['internal:sent']);
+  assert.equal((await messages(h, 'other')).length, 1);
+}));
 
 test('two unroutable addresses give the sender two distinct notices, each exactly once across retries, apart from the file_sent child', () =>
   withInternal(async (h, mail, from) => {

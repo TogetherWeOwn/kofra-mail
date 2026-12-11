@@ -1,9 +1,15 @@
+//! Strings arrive as UTF-8 written by `TextEncoder`, which turns a lone surrogate into U+FFFD
+//! exactly as the TypeScript builder's own `encode` calls do, so a `&str` is enough.
+//! Sizes are `f64`, as in JavaScript, so a size over 2^53 sums to the same rounded value.
+
 const CRLF: &str = "\r\n";
 const TEXT_TYPE: &str = "Content-Type: text/plain; charset=UTF-8\r\n";
 const HTML_TYPE: &str = "Content-Type: text/html; charset=UTF-8\r\n";
 const QP_HEADER: &str = "Content-Transfer-Encoding: quoted-printable\r\n";
 const BASE64_HEADER: &str = "Content-Transfer-Encoding: base64\r\n";
 const OPAQUE_TYPE: &str = "application/octet-stream";
+/// RFC 5322's 998-character line limit less `In-Reply-To: `, as `MESSAGE_ID_MAX` in
+/// `contracts/mail-api/src/headers.ts`.
 const MESSAGE_ID_MAX: usize = 985;
 const REFERENCES_RECENT: usize = 10;
 
@@ -988,6 +994,8 @@ pub fn plan(mut input: Input) -> Res<Plan> {
             .parts
             .iter()
             .fold(0.0, |sum, part| sum + base64_size(part.2));
+        // Above 2^53 an f64 sum depends on the order it is taken in; the caller's own allocation
+        // fails first, as the TypeScript's does.
         if encoded_size <= 9_007_199_254_740_991.0 && p.literal.len() as f64 + parts != encoded_size
         {
             return Err(Failure::Invariant("MIME size plan mismatch"));

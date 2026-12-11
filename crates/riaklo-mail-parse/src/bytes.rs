@@ -8,6 +8,7 @@ pub const MAX_PARSED_PART_BYTES: u64 = 3 * MAX_RAW_BYTES + 1;
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
 pub fn valid_object_size(size: f64, limit: f64) -> bool {
+    // `size > limit` is false for a NaN limit, so the JS check lets any size through.
     size.is_finite()
         && size.fract() == 0.0
         && size.abs() <= MAX_SAFE_INTEGER

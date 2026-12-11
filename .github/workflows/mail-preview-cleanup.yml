@@ -101,6 +101,7 @@ jobs:
     outputs:
       numbers: ${{ steps.list.outputs.numbers }}
     steps:
+      # The issues endpoint lists pull requests too; they carry a `pull_request` key.
       - name: List closed PRs labeled preview
         id: list
         env:

@@ -1,3 +1,11 @@
+//! Port of `sanitise.ts` on `lol_html`, the engine behind the Workers `HTMLRewriter`, configured as
+//! workerd configures it (strict, UTF-8, a 3 MiB memory limit, 1 KiB preallocated). Quirks it keeps:
+//! * Input reaches the parser as `new Response(string)` delivers it: UTF-8, except that a lone
+//!   surrogate is its three-byte form, which the parser reads as three U+FFFD.
+//! * Character classes are ASCII only, as JavaScript regular expressions are without the `u` flag.
+//! * `trimEnd` uses the JavaScript white-space set, not Unicode `White_Space`.
+//! * `maxBytes` and the plain-text limit are doubles: NaN means no limit and a fraction floors, as
+//!   the `>` comparisons in the TypeScript do.
 //! * Workerd's `lol_html` stops at 16,385 open elements: its element stack, which grows by doubling,
 //!   cannot be charged for the next doubling within 3 MiB where an element is about 100 bytes. This
 //!   build's elements are smaller (wasm32), so the same limit is enforced by counting open elements.
@@ -170,6 +178,8 @@ fn suffix_units() -> usize {
     SUFFIX.len()
 }
 
+/// A JavaScript `>` comparison against a double limit, as an integer limit: the values compared
+/// are integers, so flooring is exact; NaN never trips.
 pub fn limit_of(limit: f64) -> i64 {
     if limit.is_nan() || limit >= 9.0e18 {
         i64::MAX

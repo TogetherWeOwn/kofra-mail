@@ -187,6 +187,16 @@ test('the claim refuses until next_attempt_at and delayedUntil', () => withSend(
   await attempt(h, id, { stop: 'claim' });
 }));
 
+test('with the send path off the mailbox refuses the claim, the request and the authorization, so no EMAIL call can start', () => withSend(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'path-off');
+  const { claim } = await attempt(h, id, { stop: 'mark' });
+  await h.sends.switchPath(false);
+  assert.deepEqual(await h.sendRpc<ClaimAnswer>('claimSend', id), { status: 'not_now', reason: 'disabled' });
+  assert.deepEqual(await h.sendRpc('sendRequest', id, claim.fence), { status: 'stale' });
+  const recipients = claim.recipients.map(({ idx }) => idx);
+  assert.deepEqual(await h.sendRpc<AuthorizeAnswer>('authorizeDispatch', id, claim.fence, recipients, DAY_END), { status: 'stale' });
+}));
+
 test('exactly one drive row, at the lease expiry, after a claim races the enqueue', () => withSend(async (h, mail, from) => {
   const draft = await mail.createDraft(draftInput(from), key('draft'));
   const sent = await mail.sendDraft(draft.id, { ...key('send'), ifMatch: draft.revision });

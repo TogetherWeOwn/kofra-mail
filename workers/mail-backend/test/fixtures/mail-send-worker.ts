@@ -35,6 +35,7 @@ function handle(batch: Pick<MessageBatch<unknown>, 'messages' | 'queue'>, env: F
     };
   } };
   return consumeBatch(batch, { ...env, MAILBOX: env.FIXTURE_TRACK_AUTH ? mailbox : env.MAILBOX,
+    MAIL_SEND_ERROR_METRICS: { writeDataPoint() { throw new Error('Fixture metrics are unavailable'); } },
     EMAIL: env.FIXTURE_EMAIL ? binding(env, () => ({ grant, now: now() })) : undefined, SEND: { async send(notice) {
       await env.PROBE.fetch('https://fixture.internal/notice', { method: 'POST', body: JSON.stringify(notice) });
     } } }, now);

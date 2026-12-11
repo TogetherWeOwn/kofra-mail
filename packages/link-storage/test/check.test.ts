@@ -175,6 +175,13 @@ test('multipart completion reuses the same ETag across XML quote spellings', asy
   }
 });
 
+test('an object lists only its own multipart sessions, never another key under the same prefix', async () => {
+  const multipart = new LinkMultipart(fields, credentials.write, 'riaklo/object', async () => new Response('<ListMultipartUploadsResult>'
+    + '<Upload><Key>riaklo/object</Key><UploadId>own</UploadId></Upload><Upload><Key>riaklo/object-2</Key><UploadId>other</UploadId></Upload>'
+    + '<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'));
+  assert.deepEqual(await multipart.sessions(), { ids: ['own'], truncated: false });
+});
+
 test('a streamed part can finish after a simulated minute without exceeding its upload lease', async t => {
   const existing = Object.getOwnPropertyDescriptor(globalThis, 'FixedLengthStream');
   Object.defineProperty(globalThis, 'FixedLengthStream', { configurable: true, value: class extends TransformStream { constructor() { super(); } } });

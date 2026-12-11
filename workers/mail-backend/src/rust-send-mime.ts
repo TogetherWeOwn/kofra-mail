@@ -218,6 +218,7 @@ export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
   let writer: Writer;
   try {
     request = make();
+    // A string is at least one UTF-8 byte a code unit, so this cheap check cannot refuse less than the real one.
     if (request.text.length + (request.html?.length ?? 0) > RUST_MAX_SEND_BYTES) return undefined;
     writer = encode(request);
     if (writer.pos > RUST_MAX_SEND_BYTES) return undefined;

@@ -149,6 +149,9 @@ test('confirm answers lost after the expired generation was deleted, and release
   const draft = `drafts/${digest('f')}`;
   assert.deepEqual(await ledger.confirm([{ key: draft, holder: 'draft:scope:legacy' }], 330 + TTL + RETENTION + DAY), ['released'],
     'a legacy drafts/ key is not a generation key');
+  await ledger.hold(draft, 'draft:scope:legacy', 340 + TTL + RETENTION + DAY);
+  await ledger.release(draft, 'draft:scope:legacy', 350 + TTL + RETENTION + DAY);
+  assert.ok(!(await ledger.sweep(350 + TTL + 2 * RETENTION + DAY)).includes(draft), 'a legacy drafts/ object is never swept');
 });
 
 test('release then confirm is a no-op that answers released', async () => {

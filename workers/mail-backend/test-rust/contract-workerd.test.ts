@@ -70,8 +70,9 @@ const TYPES: Record<string, number[]> = { v_i: [0x60, 0, 1, I32], i_i: [0x60, 1,
 const TYPE_ORDER = Object.keys(TYPES);
 const base = (traps: boolean): Array<[string, string, number[]]> => [
   ['rmp_abi_version', 'v_i', [0x41, 2]], ['rmp_alloc', 'i_i', [0x41, 0]], ['rmp_free', 'ii_v', []], ['rmp_result_ptr', 'v_i', [0x41, 0]], ['rmp_result_len', 'v_i', [0x41, 0]], ['rmp_release', 'v_v', []],
-  ...(traps ? [['rmp_auth_verdict', 'iiiii_i', [0x00]], ['rmp_parse_object_key', 'ii_i', [0x00]], ['rmp_is_object_digest', 'ii_i', [0x00]], ['rmp_is_link_host', 'ii_i', [0x00]],
-    ['rmp_is_link_file_name', 'ii_i', [0x00]], ['rmp_is_link_upload_id', 'ii_i', [0x00]]] as Array<[string, string, number[]]> : []),
+  // The first call traps; a module still used after it would answer every later call with 1.
+  ...(traps ? [['rmp_auth_verdict', 'iiiii_i', [0x00]], ['rmp_parse_object_key', 'ii_i', [0x41, 1]], ['rmp_is_object_digest', 'ii_i', [0x41, 1]], ['rmp_is_link_host', 'ii_i', [0x41, 1]],
+    ['rmp_is_link_file_name', 'ii_i', [0x41, 1]], ['rmp_is_link_upload_id', 'ii_i', [0x41, 1]]] as Array<[string, string, number[]]> : []),
 ];
 function handWritten(funcs: Array<[string, string, number[]]>): Uint8Array {
   const types = section(1, [...leb(TYPE_ORDER.length), ...TYPE_ORDER.flatMap(t => TYPES[t])]);

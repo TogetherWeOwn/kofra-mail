@@ -4,6 +4,7 @@ import test from 'node:test';
 import PostalMime from 'postal-mime';
 import type { FileLink, LinkExpiry, MailService } from '../../../contracts/mail-api/src/index.ts';
 import { locationFingerprint } from '../../../packages/link-storage/src/location.ts';
+import { LINK_PART_TIMEOUT_MS } from '../../../packages/link-storage/src/multipart.ts';
 import type { SendLink } from '../src/file-links.ts';
 import type { StoredFileLink } from '../src/link-values.ts';
 import type { EmailCall } from './fixtures/send-consumer.ts';
@@ -153,6 +154,23 @@ test('multipart rejects another mailbox, wrong part size and a size lie, then ac
   assert.equal((await mail.completeLinkUpload(upload.id)).size, 90);
 }, uploadOptions));
 
+test('a part upload holds its IO lease past the part network deadline, so no other request takes the part over mid-upload', () => withLinks(async (h, mail, _from, links) => {
+  const upload = await mail.createLinkUpload({ name: 'lease.bin', size: 90 }, { idempotencyKey: 'link-upload-lease' });
+  const store = links.stores.workspace;
+  const forward = store.fetch;
+  const held: number[] = [];
+  store.fetch = async (request: Request) => {
+    if (request.method === 'PUT' && new URL(request.url).searchParams.has('partNumber')) {
+      const [row] = await h.directoryRows('SELECT lease_until FROM link_objects WHERE id = ?', upload.id);
+      held.push(Number(row.lease_until) - await h.sends.now());
+    }
+    return forward(request);
+  };
+  await mail.putLinkPart(upload.id, 1, { bytes: new Blob([bytesOf(90)]) });
+  assert.equal(held.length, 1);
+  assert.ok(held[0] > LINK_PART_TIMEOUT_MS, `lease held ${held[0]} ms`);
+}, uploadOptions));
+
 test('the part number is validated independently of its content length', () => withLinks(async (_h, mail, _from, links) => {
   const upload = await mail.createLinkUpload({ name: 'number.bin', size: 90 }, { idempotencyKey: 'link-upload-number' });
   const bytes = new Blob([Buffer.alloc(upload.partSize)]);
@@ -206,6 +224,16 @@ test('cleanup continues after upload admission is disabled', () => withLinks(asy
   await h.backendCron(true);
   assert.equal(links.stores.workspace.objects.size, 0);
   assert.deepEqual(await h.directoryRows('SELECT size FROM link_live_bytes'), [{ size: 0 }]);
+}, uploadOptions));
+
+test('deleting an upload that a published draft still uses leaves its bytes, because the sweeper checks ownership first', () => withLinks(async (h, mail, from, links) => {
+  const upload = await realUpload(mail, 'deleted-while-attached');
+  await realDraft(mail, from, upload.id);
+  await h.advance(minute);
+  await mail.deleteLinkUpload(upload.id);
+  await h.advance(minute);
+  await h.backendCron();
+  assert.equal(links.stores.workspace.objects.size, 1);
 }, uploadOptions));
 
 test('a registered link must still have a usable registry row after a rewind', () => withLinks(async (h, mail, from, links) => {
@@ -499,6 +527,20 @@ test('a sent file link routes by its token hash, serves its page and its bytes, 
   assert.equal((await mail.getSend(id)).state, 'sent');
 }));
 
+test('a file link has no routing row and is not live until its release is published', () => withLinks(async (h, mail, from, links) => {
+  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10))]);
+  const [link] = await frozen(h, id);
+  await h.publishFailure(true);
+  await h.advance(UNDO);
+  assert.notEqual((await h.sends.row(id))?.queued_seq, null, 'the release is committed');
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  assert.equal((await links.fetch(path(link))).status, 404);
+  await h.publishFailure(false);
+  const [due] = (await h.sendState(id)).drive;
+  await h.advance(due - await h.sends.now());
+  assert.equal((await links.fetch(path(link))).status, 200);
+}));
+
 test('every request after a revocation, a deletion or expiresAt answers 404, and the list shows the link state', () => withLinks(async (h, mail, from, links) => {
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(500)), await linkFile(links, bytesOf(600), { expiry: 1 }),
     await linkFile(links, bytesOf(700))]);
@@ -557,6 +599,8 @@ test('a token reveals nothing: unknown, malformed, revoked and expired links ans
   await h.directoryChange('UPDATE file_links SET token_hash = ? WHERE link_id = ?', tokenHash(forged), live.id);
   assert.deepEqual(await shape(`/f/${forged}`), reference);
   assert.deepEqual(await shape(`/f/${forged}/download`), reference);
+  await h.directoryChange("UPDATE file_links SET token_hash = ?, location_id = 'elsewhere' WHERE link_id = ?", tokenHash(live.token), live.id);
+  assert.deepEqual(await shape(path(live, '/download')), reference, 'a routing row that names another location');
 }));
 
 test('revokeLink answers only after the publish barrier; the revocation already stops downloads', () => withLinks(async (h, mail, from, links) => {
@@ -596,6 +640,9 @@ test('the operator revokes a link by id or by token hash', () => withLinks(async
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100)), await linkFile(links, bytesOf(100))]);
   const [byId, byHash] = await frozen(h, id);
   await h.advance(UNDO);
+  await h.publishFailure(true);
+  assert.equal(await links.control('operatorRevoke', [{ linkId: byId.id }]), 'retry', 'the answer waits for a publish that covers it');
+  await h.publishFailure(false);
   assert.equal(await links.control('operatorRevoke', [{ linkId: byId.id }]), 'revoked');
   assert.equal(await links.control('operatorRevoke', [{ tokenHash: tokenHash(byHash.token) }]), 'revoked');
   assert.equal(await links.control('operatorRevoke', [{ tokenHash: '0'.repeat(64) }]), 'not_found');
@@ -738,6 +785,16 @@ test('a location with a routed link cannot be deleted, and release step 4b write
   assert.deepEqual((await h.as('admin').listLinkLocations()).items.map(item => [item.id, item.state]), [[WORKSPACE_LOCATION_ID, 'active']]);
   await mail.revokeLink(link.id);
   await assert.rejects(h.as('admin').deleteLinkLocation(WORKSPACE_LOCATION_ID), { code: 'location_in_use' });
+}));
+
+test('a routing row that already names another link holds the send as a breach and enqueues nothing', () => withLinks(async (h, mail, from, links) => {
+  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(64))]);
+  const [link] = await frozen(h, id);
+  await h.directoryChange(`INSERT INTO file_links (token_hash, link_id, workspace_id, mailbox_id, location_kind, location_id, created_at)
+    VALUES (?, ?, ?, 'other-mailbox', 'deployment', 'links', 0)`, tokenHash(link.token), 'a'.repeat(26), WS);
+  await h.advance(UNDO);
+  assert.deepEqual(await h.sends.breaches(), [id]);
+  assert.deepEqual(await h.sends.queue(), [], 'nothing is enqueued');
 }));
 
 test('a location no link uses is deleted', () => withLinks(async h => {

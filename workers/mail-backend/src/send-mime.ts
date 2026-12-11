@@ -107,6 +107,7 @@ function simpleBase64(bytes: Uint8Array): string {
   return btoa(String.fromCharCode(...bytes));
 }
 
+// 42 UTF-8 bytes yield 68 ASCII characters including the RFC 2047 wrapper.
 // Never split a code point between encoded words.
 function encodedWords(value: string): string[] {
   const words: string[] = [];
@@ -421,6 +422,7 @@ function checkedPlan<Attachment extends AttachmentHeaders>(input: MimeInput<Atta
 function writePiece(piece: string | Uint8Array, bytes: Uint8Array, offset: number): number {
   if (typeof piece !== 'string') return writeBase64(piece, bytes, offset);
   const { read, written } = encoder.encodeInto(piece, bytes.subarray(offset));
+  // A truncated final string can fill the output without advancing past it.
   if (read !== piece.length) throw new SendMimeInvariantError('MIME size plan mismatch');
   return offset + written;
 }

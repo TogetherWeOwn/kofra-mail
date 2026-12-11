@@ -173,6 +173,10 @@ test('two sends in one undo window, one undone: only the other is released and e
   assert.equal((await h.sends.registration(undone.send.id))?.released, 'all');
   await rejects(mail.undoSend(kept.send.id, key('late')), 'send_not_pending');
   assert.equal(await h.sends.emailCalls(), 0);
+  const { draft } = JSON.parse((await h.sends.row(undone.send.id))!.record) as { draft: { rawKey: string; holder: string } };
+  await h.advance(minute);
+  assert.deepEqual((await h.holderDetails(draft.rawKey)).filter(({ holder }) => holder === draft.holder).map(({ state }) => state), ['held'],
+    'the restored draft keeps the revision its cancelled send finished with');
 }));
 
 for (const step of ['released', 'stored', 'queued', 'enqueued'] as const) {
@@ -1250,10 +1254,10 @@ test('a malformed Message-ID still deduplicates and threads inbound by its first
 }));
 
 for (const [label, separator] of [['adjacent', ''], ['comma-separated', ',']] as const) {
-  test(`reply threading preserves ${label} bracketed References IDs`, async () => {
+  test(`reply threading preserves ${label} bracketed References IDs and extracts none from a malformed nested token`, async () => {
     const parent = '<parent@example.net>';
     const chain = ['<root@example.net>', '<earlier@example.net>'];
-    const raw = Uint8Array.from(new TextEncoder().encode(`Message-ID: ${parent}\r\nReferences: ${chain.join(separator)}\r\n\r\nBody`));
+    const raw = Uint8Array.from(new TextEncoder().encode(`Message-ID: ${parent}\r\nReferences: ${chain.join(separator)} <x<nested@example.net>y>\r\n\r\nBody`));
     const parsed = await parseMail(raw, `raw/${sha256(raw.buffer)}/01KBN8ZJ7G0000000000000000`, true);
     assert.deepEqual(parsed.display?.replyHeaders, { inReplyTo: parent, references: [...chain, parent].join(' ') });
   });

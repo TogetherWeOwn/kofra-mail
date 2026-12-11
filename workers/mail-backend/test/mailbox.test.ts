@@ -16,7 +16,7 @@ let mf: Miniflare;
 type Fixture = Pick<FixtureMailbox, 'ingest' | 'ingestError' | 'search' | 'label' | 'flags' | 'draft' | 'bayes' | 'flush' | 'replay' | 'replayError' | 'state' | 'wipe' |
   'publishBackup' | 'waitForManifest' | 'releaseManifest' | 'restoreBackup' | 'setting' | 'createBaseline' | 'publishOnce' | 'publishError' |
   'beginRestore' | 'advanceRestore' | 'restoreStepError' | 'restoreCursor' | 'rebuildSearch' | 'failNextSnapshotPage' | 'rawGetCount' | 'seedBayes' |
-  'readIndexed' | 'emptyTrash'>;
+  'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError'>;
 let sweep: Pick<FixtureSweeper, 'register' | 'hold' | 'release' | 'candidates' | 'deleteDue'>;
 let refNamespace: { getByName(name: string): typeof sweep };
 const state = async (box: Fixture) => JSON.parse(await box.state()) as {
@@ -330,6 +330,37 @@ test('resumes snapshot and delta restore at the saved cursor after a page GET fa
   }
 });
 
+test('a restore step that fails to apply keeps its cursor and leaves no partial state', async () => {
+  const scope = 'atomic-restore';
+  const source = api.getByName('atomic-restore-source');
+  const target = api.getByName('atomic-restore-target');
+  await source.label('triage', 'Needs triage');
+  await source.bayes('report', 2, 5);
+  await source.publishBackup(scope, 100);
+  await source.label('later', 'Later');
+  await source.publishOnce(100);
+  await target.beginRestore(scope);
+  await target.label('stale', 'Stale');
+  const failOnce = async (statement: string) => {
+    const cursor = await target.restoreCursor();
+    const before = await state(target);
+    await target.failSql(statement);
+    assert.match(await target.restoreStepError(), new RegExp(`Injected failure of ${statement}`));
+    await target.failSql('');
+    assert.equal(await target.restoreCursor(), cursor);
+    assert.deepEqual(await state(target), before);
+  };
+  await failOnce('DELETE FROM fts');
+  await target.advanceRestore();
+  assert.deepEqual((await state(target)).labels, []);
+  while (JSON.parse(await target.restoreCursor()).phase !== 'snapshot') await target.advanceRestore();
+  await failOnce('INSERT INTO bayes');
+  while (JSON.parse(await target.restoreCursor()).phase !== 'deltas') await target.advanceRestore();
+  await failOnce('INSERT INTO journal');
+  while (await target.advanceRestore() === 'restoring') {}
+  assert.deepEqual(await state(target), await state(source));
+});
+
 test('Mailbox.restoreFromBackup defers real delivery until the alarm finishes replay', async () => {
   const box = alarmApi.getByName(JSON.stringify(['fixture', 'orchestrated']));
   await box.setLabel('fixture', 'orchestrated', 'triage', 'Triage');
@@ -442,6 +473,21 @@ test('cannot replay a journal segment across a gap', async () => {
   const empty = api.getByName('gap-empty');
   assert.match(await empty.replayError(last), /journal gap/i);
   assert.deepEqual((await state(empty)).labels, []);
+});
+
+test('a failed journal write rolls back the state change it records', async () => {
+  const box = api.getByName('journal-atomic');
+  await box.ingest(ids[0], await upload(mime('Received: journal-atomic.example.test\r\n')));
+  await box.label('trash', 'Trash');
+  await box.flags(ids[0], 0, ['trash']);
+  const before = await state(box);
+  const second = await upload(mime('Received: journal-atomic.example.test\r\n', 'journal-atomic-second'));
+  await box.failSql('INSERT INTO journal');
+  assert.match(await box.labelError('triage', 'Needs triage'), /Injected failure of INSERT INTO journal/);
+  assert.match(await box.ingestError(ids[1], second), /Injected failure of INSERT INTO journal/);
+  assert.match(await box.emptyTrashError(), /Injected failure of INSERT INTO journal/);
+  await box.failSql('');
+  assert.deepEqual(await state(box), before);
 });
 
 test('two mailboxes share raw MIME and an attachment; one empties Trash and the other reads both', async () => {

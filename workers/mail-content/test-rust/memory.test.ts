@@ -5,6 +5,7 @@ import { enableRustContent, RUST_MAX_MEMORY_BYTES, RUST_MAX_UNITS, withRust } fr
 import { rustFillRefs, rustSanitise, rustSanitisePlainText, sanitiseLimits } from '../src/rust-sanitise.ts';
 import { installBuiltModule } from './rust-module.ts';
 
+// Wasm memory never shrinks, so one sender's worst-case message sets the module's size for the life of the isolate.
 const MiB = 1024 * 1024;
 const peak = () => withRust(rust => rust.memory.buffer.byteLength)!;
 

@@ -108,9 +108,12 @@ test('a synchronous throw from the call is folded into the settled promise, and 
   assert.deepEqual(late.events, ['abandon']);
 });
 
-test('a failed claim is retried by the queue; a malformed message is acknowledged without a claim', async () => {
-  const failing = stubPorts({}, { claimSend: async () => { throw new Error('claim'); } });
+test('a failed claim is retried by the queue; a malformed message is acknowledged without a claim', async t => {
+  const logged = t.mock.method(console, 'error', () => {});
+  const failing = stubPorts({}, { claimSend: async () => { throw new Error('Secret_subject for friend@example.net'); } });
   assert.deepEqual(await dispatchSend(message, failing.ports), { ack: false, step: 'claim_failed' });
+  assert.ok(logged.mock.callCount() > 0 && !JSON.stringify(logged.mock.calls.map(call => call.arguments)).includes('Secret_subject'),
+    'a logged error carries no message content or address');
   const { ports, events } = stubPorts({}, { claimSend: async () => { events.push('claim'); throw new Error('unreachable'); } });
   for (const bad of [null, {}, { ...message, kind: 'result' }, { ...message, sendId: 'not-an-id' }, { ...message, ws: '' }]) {
     assert.deepEqual(await dispatchSend(bad, ports), { ack: true, step: 'invalid' }, JSON.stringify(bad));

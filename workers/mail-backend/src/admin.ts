@@ -7,6 +7,8 @@ import { mailboxName } from './mailbox-name.ts';
 import { linkRoute, linkRouteById } from './file-links.ts';
 import { mailNamespace } from './staff-inbox.ts';
 
+// Internal entrypoint for operators. It has no route and is reachable only
+// through a service binding that names it.
 export class MailAdmin extends WorkerEntrypoint<Env> {
   async redriveDelivery(id: string): Promise<boolean> {
     if (!enabled(this.env)) throw new Error('Mail backend is disabled');

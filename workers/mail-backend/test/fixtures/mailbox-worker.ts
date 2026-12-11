@@ -73,10 +73,27 @@ export function fixturePutStream(bucket: R2Bucket) {
 export class FixtureMailbox extends DurableObject<Env> {
   private rawReads = 0;
   private snapshotFault?: { method: 'GET' | 'PUT'; page: number };
+  private sqlFault = '';
+
+  private storage(): DurableObjectStorage {
+    const bound = (target: object, property: string | symbol) => {
+      const value: unknown = Reflect.get(target, property);
+      return typeof value === 'function' ? value.bind(target) : value;
+    };
+    const fault = () => this.sqlFault;
+    const sql = new Proxy(this.ctx.storage.sql, { get(target, property) {
+      if (property !== 'exec') return bound(target, property);
+      return (query: string, ...bindings: SqlStorageValue[]) => {
+        if (fault() && query.trimStart().startsWith(fault())) throw new Error(`Injected failure of ${fault()}`);
+        return target.exec(query, ...bindings);
+      };
+    } });
+    return new Proxy(this.ctx.storage, { get: (target, property) => property === 'sql' ? sql : bound(target, property) });
+  }
 
   private index() {
     const refs = this.env.SWEEP.getByName('workspace');
-    return new MailboxIndex(this.ctx.storage, {
+    return new MailboxIndex(this.storage(), {
       get: async key => {
         this.rawReads++;
         const object = await this.env.RAW.get(key);
@@ -223,6 +240,13 @@ export class FixtureMailbox extends DurableObject<Env> {
   }
   async labels() { return JSON.stringify(this.ctx.storage.sql.exec('SELECT id, name FROM labels ORDER BY id').toArray()); }
   async label(id: string, name: string) { this.index().setLabel(id, name); }
+  async failSql(prefix: string) { this.sqlFault = prefix; }
+  async labelError(id: string, name: string) {
+    try { this.index().setLabel(id, name); return ''; } catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+  async emptyTrashError() {
+    try { await this.index().emptyTrash(); return ''; } catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
   async flags(id: string, flags: number, labels: string[]) { this.index().setFlags(id, flags, labels); }
   async draft(id: string, text: string) {
     const refs = this.env.SWEEP.getByName('workspace');

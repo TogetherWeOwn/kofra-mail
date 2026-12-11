@@ -84,10 +84,14 @@ export interface Limits {
  */
 export const LIMITS = {
   inboundMessageBytes: 25 * MiB,
+  // Cloudflare caps outbound assembly at 26,214,400 bytes; 24 MiB measured provider-safe.
+  // Keep 5 MiB until the serializer and mail parser measure at or below a 64 MiB peak
+  // at the larger size.
   outboundMessageBytes: 5 * MiB,
   recipientsPerMessage: 50,
   attachmentsPerMessage: 32,
   uploadBytes: 25 * MiB,
+  // The provider accepted 2,049 bytes; keep the documented 2,048.
   headerValueBytes: 2048,
   subjectBytes: 998,
   bodyBytes: 1 * MiB,

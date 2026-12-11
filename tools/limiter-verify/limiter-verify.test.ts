@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { ROUTES } from '../../contracts/mail-api/src/routes.ts';
 import { checkConfig } from './check-config.ts';
 import { isEntryPoint } from './cli.ts';
 import { EXPECTED_BUCKETS, bucketNames, type Bucket, refusalBand } from './expected-buckets.ts';
@@ -530,6 +531,16 @@ test('HTTP check rejects both undo checks in one invocation before sending reque
   const result = await fakeServer('exact', ['undo', 'undo_flood']);
   assert.equal(result.calls, 0);
   assert.deepEqual(result.result, [{ bucket: 'undo', pass: false }, { bucket: 'undo_flood', pass: false }]);
+});
+
+test('HTTP check sends nothing when a write route loses its precondition, so a probe can never write', async () => {
+  const route: { idempotency: 'required' | 'none' } = ROUTES.createDraft;
+  route.idempotency = 'none';
+  try {
+    const { result, calls } = await fakeServer('exact', ['writes']);
+    assert.equal(calls, 0);
+    assert.deepEqual(result, [{ bucket: 'writes', pass: false }]);
+  } finally { route.idempotency = 'required'; }
 });
 
 test('CLI entry points can run on Node releases without import.meta.main', () => {

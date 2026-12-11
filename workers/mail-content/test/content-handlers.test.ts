@@ -40,17 +40,18 @@ const bundle = (name: string) => build({
 
 before(async () => {
   const [content, account] = await Promise.all([bundle('./content-worker-fixture.ts'), bundle('./account-worker.ts')]);
+  const bindings = {
+    MAIL_CONTENT_ENABLED: 'on', CONTENT_ORIGIN: origin, MAIL_APP_ORIGIN: 'https://mail.example',
+    CONTENT_URL_KEYS: keysJson, CONTENT_S3_ENDPOINT: 'https://objects.example',
+    CONTENT_S3_ACCESS_KEY_ID: crypto.randomUUID(), CONTENT_S3_SECRET_ACCESS_KEY: crypto.randomUUID(),
+    CONTENT_WORKERS_DEV_DOMAIN: 'account-example.workers.dev', CONTENT_ACCOUNT_DOMAIN: 'account.example',
+    CONTENT_ZONE: 'content.example', CONTENT_SUITE_DOMAIN: 'mail.example', CONTENT_STORAGE_DOMAIN: 'objects.example',
+  };
   mf = new Miniflare({
     handleStructuredLogs: ({ level, message }: { level: string; message: string }) => { logs.push({ level, message }); },
     workers: [{
       name: 'content', compatibilityDate: '2026-07-30', compatibilityFlags: ['enable_request_signal'], modules: true, script: content,
-      bindings: {
-        MAIL_CONTENT_ENABLED: 'on', CONTENT_ORIGIN: origin, MAIL_APP_ORIGIN: 'https://mail.example',
-        CONTENT_URL_KEYS: keysJson, CONTENT_S3_ENDPOINT: 'https://objects.example',
-        CONTENT_S3_ACCESS_KEY_ID: crypto.randomUUID(), CONTENT_S3_SECRET_ACCESS_KEY: crypto.randomUUID(),
-        CONTENT_WORKERS_DEV_DOMAIN: 'account-example.workers.dev', CONTENT_ACCOUNT_DOMAIN: 'account.example',
-        CONTENT_ZONE: 'content.example', CONTENT_SUITE_DOMAIN: 'mail.example', CONTENT_STORAGE_DOMAIN: 'objects.example',
-      },
+      bindings,
       serviceBindings: {
         MAIL_LOOKUP: { name: 'content', entrypoint: 'ContentLookup' },
         ACCOUNT_EPOCH: { name: 'account', entrypoint: 'CredentialEpoch' },
@@ -72,6 +73,10 @@ before(async () => {
         const override = objectResponses.get(url.pathname);
         return override ? override() : new Response(bytes, { headers: { 'content-length': String(bytes.length) } });
       },
+    }, {
+      name: 'same-origin', compatibilityDate: '2026-07-30', compatibilityFlags: ['enable_request_signal'], modules: true, script: content,
+      bindings: { ...bindings, CONTENT_ORIGIN: bindings.MAIL_APP_ORIGIN },
+      serviceBindings: { MINT: { name: 'same-origin', entrypoint: 'ContentMint' } },
     }, {
       name: 'account', compatibilityDate: '2026-07-30', modules: true, script: account,
       bindings: { USERS: ['user-a', 'user-b', 'user-epoch'], CONTROL: control },
@@ -149,6 +154,8 @@ test('named mint RPC signs only body and att with the loaded keys', async () => 
   for (const [purpose, extra] of [
     ['cid', { part: 1 }], ['img', { u: remote }], ['lnk', { linkId: 'published-file' }],
   ] as const) assert.deepEqual(await rpc('mintForWeb', purpose, { ...alpha, ...extra }), { refused: true }, purpose);
+  const sameOrigin = await (await mf.getWorker('same-origin')).fetch(`${origin}/__mint`, { method: 'POST', body: JSON.stringify(['mintForWeb', 'body', { ...alpha, ri: false }]) });
+  assert.deepEqual(await sameOrigin.json(), { refused: true }, 'a content origin equal to the app origin gets no signed URL');
 });
 
 test('raised credential epoch invalidates an HTTP body URL at the isolate cache TTL', async () => {

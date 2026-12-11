@@ -127,9 +127,14 @@ async function accepted(result: Promise<Verified | typeof REFUSED>, label: strin
   check(value !== REFUSED && value.ok === true, `${label}: expected acceptance`);
   return value;
 }
+let registered: readonly string[] = [];
 async function throws(run: () => Promise<unknown>, label: string) {
   let threw = false;
-  try { await run(); } catch { threw = true; }
+  try { await run(); } catch (error) {
+    threw = true;
+    const message = error instanceof Error ? error.message : String(error);
+    check(!registered.some((value) => message.includes(value)), `${label}: the error repeats a sensitive value`);
+  }
   check(threw, `${label}: expected a throw`);
 }
 
@@ -684,6 +689,7 @@ s('logs: no path writes to the console', async (ctx) => {
 export async function runScenario(name: string): Promise<ScenarioResult> {
   const scenario = scenarios.find((entry) => entry.name === name);
   const sensitive: string[] = [];
+  registered = sensitive;
   const logs: string[] = [];
   const methods = ['log', 'info', 'warn', 'error', 'debug', 'trace'] as const;
   const saved = methods.map((method) => console[method]);

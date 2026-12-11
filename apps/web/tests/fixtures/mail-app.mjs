@@ -165,6 +165,7 @@ try {
     cacheDir: join(scratch, 'vite'),
     server: {
       middlewareMode: true, hmr: false, ws: false,
+      // The production check/build owns this directory. Its rewrites must not invalidate this SSR module graph.
       watch: { ignored: [fileURLToPath(new URL('../../.svelte-kit', import.meta.url)), '**/.svelte-kit/**'] },
     },
   });

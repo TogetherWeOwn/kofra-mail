@@ -497,6 +497,8 @@ export class HttpMailbox extends Mailbox {
     this.crashStep = undefined;
     throw new Error(`Fixture crash after ${step}`);
   }
+  // workerd fires platform alarms on the wall clock, interleaved with test calls: in manual
+  // mode refuse them all, even during an advance, or one could resume after testAlarm restored Date.now.
   override async alarm() {
     if ((this.env as FixtureEnv).MANUAL_ALARMS === 'on') return;
     return super.alarm();

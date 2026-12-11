@@ -12,11 +12,21 @@ type FixtureEnv = Env & {
 
 export class SweepRearm extends Sweeper {
   private readonly switches: FixtureEnv;
+  private readonly faults = { alarms: false };
   constructor(ctx: DurableObjectState, env: FixtureEnv) {
     const switches = { ...env };
+    const faults = { alarms: false };
+    const setAlarm = ctx.storage.setAlarm.bind(ctx.storage);
+    Object.defineProperty(ctx.storage, 'setAlarm', { value: async (...args: Parameters<typeof setAlarm>) => {
+      if (faults.alarms) throw new Error('Injected setAlarm failure');
+      return setAlarm(...args);
+    } });
     super(ctx, switches);
     this.switches = switches;
+    this.faults = faults;
   }
+
+  async failAlarms(failing: boolean) { this.faults.alarms = failing; }
 
   async enableSweeping() { this.switches.MAIL_SWEEP_ENABLED = 'on'; }
   async setBackendEnabled(value: 'on' | 'off') { this.switches.MAIL_BACKEND_ENABLED = value; }

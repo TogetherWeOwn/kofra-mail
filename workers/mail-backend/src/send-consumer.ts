@@ -48,6 +48,8 @@ export type DispatchOutcome =
   | { ack: false; step: 'claim_failed' }
   | { ack: false; step: 'store_failed'; fence: SendFence };
 
+// Error codes of the Email Service Workers binding (provisional until a provider receipt
+// confirms the table): every code that is not listed is ambiguous.
 const TRY_LATER = new Set(['E_RATE_LIMIT_EXCEEDED']);
 const OUTAGE = new Set(['E_ACCOUNT_SUSPENDED', 'E_SENDER_NOT_VERIFIED', 'E_EMAIL_SENDING_NOT_READY']);
 const OUTAGE_PREFIX = 'E_SENDER_DOMAIN_';
@@ -72,6 +74,7 @@ const DAILY_LIMIT = 'E_DAILY_LIMIT_EXCEEDED';
 export type SettledSend = { ok: true; value: unknown } | { ok: false; error: unknown };
 export type SendClass = ProviderResult | { kind: 'provider_daily' };
 
+// The fake binding uses the REST field. The Workers binding documents only messageId.
 function droppedRecipientIndexes(dropped: unknown, recipients: readonly ClaimedRecipient[]): number[] {
   if (!Array.isArray(dropped) || dropped.length > LIMITS.recipientsPerMessage) return [];
   const addresses = new Set(recipients.map(({ email }) => email));

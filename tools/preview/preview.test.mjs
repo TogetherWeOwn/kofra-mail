@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
+import { parse } from 'yaml';
 import { previewConfig, previewName, workerAbsent, PreviewError } from './preview.mjs';
 
 const template = readFileSync(new URL('../../apps/web/wrangler.jsonc', import.meta.url), 'utf8');
@@ -34,4 +35,14 @@ test('a failed delete counts as success only when Wrangler reports the Worker ab
   assert.equal(workerAbsent('Could not delete ts-kofra-mail-pr10007-web: 10007 requests queued'), false);
   assert.equal(workerAbsent('Route not found'), false);
   assert.equal(workerAbsent(''), false);
+});
+
+test('the preview job runs pull request code only with test-site credentials, and only after the build', () => {
+  const job = parse(readFileSync(new URL('../../.github/workflows/mail-preview.yml', import.meta.url), 'utf8')).jobs.deploy_preview;
+  assert.match(job.if, /github\.event\.pull_request\.head\.repo\.full_name == github\.repository/);
+  assert.deepEqual(job.environment, { name: 'preview' });
+  assert.deepEqual([...new Set(JSON.stringify(job).match(/secrets\.\w+/g))].sort(),
+    ['secrets.PREVIEW_CLOUDFLARE_ACCOUNT_ID', 'secrets.PREVIEW_CLOUDFLARE_API_TOKEN']);
+  const firstSecret = job.steps.findIndex(step => /secrets\./.test(JSON.stringify(step)));
+  assert.ok(firstSecret > job.steps.findIndex(step => step.run === 'npm run build'), 'credentials reach no step before the build');
 });

@@ -61,7 +61,8 @@ export class LinkMultipart {
     // The native pipe enforces length at the stream boundary as well as on the HTTP header.
     const fixed = new FixedLengthStream(bytes);
     const pumping = body.pipeTo(fixed.writable);
-    void pumping.catch(() => {});
+    void pumping.catch(() => {}); // The provider can reject while the native pipe is already failing.
+    // fetch can reject before consuming a byte; stop the pipe in that case.
     const reader = fixed.readable;
     try {
       const response = await this.call('PUT', { uploadId, partNumber: String(partNumber) }, reader, { 'content-length': String(bytes) });

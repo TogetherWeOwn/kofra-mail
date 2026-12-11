@@ -60,6 +60,7 @@ function foldedHeaderFields(draft: Pick<Draft, 'to' | 'cc' | 'subject'>, from: A
     ...(threading.references !== undefined && { references: threading.references.replaceAll(' ', '\r\n ') }),
   };
 }
+// RFC 5322 unfolding: a CRLF followed by white space is removed.
 const unfolded = (fields: Record<string, string>) => Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, value.replace(/\r\n(?=[ \t])/g, '')]));
 const headerName = (name: string) => name.replace(/(^|-)([a-z])/g, (_, dash: string, letter: string) => dash + letter.toUpperCase());
 

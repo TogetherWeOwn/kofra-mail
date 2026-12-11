@@ -9,6 +9,7 @@ const scope = { workspaceId: 'workspace', mailboxId: 'mailbox' };
 type Plan = 'delete' | 'keep' | 'throw' | 'move-and-throw' | 'crash' | 'hang' | 'hang-throw' | 'hang-advance' | 'due-lane' | 'async-step' | 'async-write';
 type OnClaim = { kind: 'edit'; message?: string } | { kind: 'hold'; ms: number; advance?: number; release?: number } | { kind: 'replace'; ref: string };
 
+// Fixture tables live in the object's SQLite database, so a handler's record commits atomically with its row change.
 export class TimerMailbox extends Mailbox {
   private clockOffset = 0;
   private label = '';

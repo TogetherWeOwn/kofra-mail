@@ -9,6 +9,7 @@ const root = new URL('../../', import.meta.url);
 export class PreviewError extends Error {}
 
 /**
+ * True when Wrangler's failed `delete` output says the Worker is absent (API error 10007).
  * The request path in parentheses carries the Worker name, so it is dropped first: a
  * name or pull request number that contains `10007` must not read as not found.
  */

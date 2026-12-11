@@ -77,6 +77,9 @@ const failures = [
   ['local API template', {}, 'MAIL_LOCAL_API: must be off', replace('backend', (s) => s.replace('"vars": {', '"vars": { "MAIL_LOCAL_API": "on",'))],
   ['dev session binding', {}, 'MAIL_DEV_SESSION: forbidden binding', inject('web', 'kv_namespaces', [{ binding: 'MAIL_DEV_SESSION' }])],
   ['secret input', { LINK_CRED_KEK: 'fixture-value-never-log' }, 'Worker secret variable: forbidden'],
+  ['OIDC client secret input', { MAIL_OIDC_CLIENT_SECRET: 'fixture-value-never-log' }, 'Worker secret variable: forbidden'],
+  ['empty secret from the environment', generator.inputsFromEnvironment({ LINK_CRED_KEK: '' }), 'Worker secret variable: forbidden'],
+  ['empty dev session from the environment', generator.inputsFromEnvironment({ MAIL_DEV_SESSION: '' }), 'MAIL_DEV_SESSION: forbidden binding'],
   ['secret template variable', {}, 'Worker secret variable: forbidden', replace('backend', (s) => s.replace('"vars": {', '"vars": { "CONTENT_S3_ACCESS_KEY_ID": "fixture-value-never-log",'))],
   ['renamed DO class', {}, 'Durable Object migrations: destructive changes forbidden', replace('backend', (s) => s.replace('"new_sqlite_classes": ["SendQuota"]', '"renamed_classes": [{"from":"SendQuota","to":"Other"}]'))],
   ['deleted DO class', {}, 'Durable Object migrations: destructive changes forbidden', replace('backend', (s) => s.replace('"new_sqlite_classes": ["SendQuota"]', '"deleted_classes": ["SendQuota"]'))],
@@ -106,6 +109,8 @@ const failures = [
   ['unconsumed placeholder', {}, 'web: unresolved placeholder', inject('web', 'example', '__UNEXPECTED__')],
   ['placeholder in discarded template vars', {}, 'web: unresolved placeholder', replace('web', (s) => s.replace('"vars": {', '"vars": { "EXAMPLE": "__UNEXPECTED__",'))],
   ['ambiguous duplicate config property', {}, 'web: invalid JSONC template', inject('web', 'workers_dev', true)],
+  ['send quota outside the backend namespace', {}, 'SEND_QUOTA: expected Durable Object binding',
+    replace('send', (s) => s.replace('"class_name": "SendQuota", "script_name": "mail-backend"', '"class_name": "SendQuota"'))],
   ['send email managed by another deployer', {}, 'send_email: managed by the sender allow-list', inject('send', 'send_email', [{ name: 'EMAIL' }])],
   ['public development URL', {}, 'web: production template must be route-free', replace('web', (s) => s.replace('"workers_dev": false', '"workers_dev": true'))],
   ['wrong alerts target', { MAIL_ALERTS_SERVICE: 'mail-alerts-unexpected' }, 'MAIL_ALERTS_SERVICE: expected production alerts service'],
@@ -198,6 +203,7 @@ test('enabled content keeps its bindings and reuses the checked origin; link-dom
   });
   assert.equal(configs.web.vars.MAIL_CONTENT_ORIGIN, content.MAIL_CONTENT_ORIGIN);
   assert.equal(configs.content.vars.CONTENT_ORIGIN, content.MAIL_CONTENT_ORIGIN);
+  assert.equal(configs.content.observability.logs.invocation_logs, false, 'content request URLs carry tokens');
   assert.equal(configs.content.vars.CONTENT_S3_ENDPOINT, content.KOFRA_S3_ENDPOINT);
   assert.equal(configs.content.vars.CONTENT_WORKERS_DEV_DOMAIN, content.CONTENT_WORKERS_DEV_DOMAIN);
   assert.equal(configs.web.vars.LINK_REFUSED_ZONES, '["riaklo.com","example.net"]');

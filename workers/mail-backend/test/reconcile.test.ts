@@ -394,6 +394,7 @@ test('a malformed daily send alert cannot pin the bounded outbox page', async ()
 
 test('a view refusal sent again after a lost acknowledgement counts once at the receiver', async () => {
   await new MailAlerts(db).recordViewRefused('html_to_text', '01KBN8ZJ7G0000000000000000', Date.now() - 1);
+  // The receiver counts one occurrence per idempotency key; a request without one is always new.
   const occurrences = new Set<string>();
   const keys: Array<string | null> = [];
   const env = {

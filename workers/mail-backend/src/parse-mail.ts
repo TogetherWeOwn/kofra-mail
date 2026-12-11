@@ -187,6 +187,7 @@ export function remoteSrcset(value: string): boolean {
   return false;
 }
 
+// HTML whitespace (the `space` class), by UTF-16 code unit.
 const isSpace = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
 const URL_START = 8;
 

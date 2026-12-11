@@ -142,6 +142,9 @@ test('expired provisional charges free capacity and confirmation must reserve ag
   await quota.setTime(NOW + 3);
   assert.equal((await quota.confirm(s, fence(), [0])).status, 'ok');
   assert.deepEqual(await quota.reserve(s, fence(), [0], [], NOW + 4), { status: 'ok', day: '2026-11-29', dayEnd: TODAY });
+  await quota.setTime(NOW + 4);
+  assert.deepEqual(await quota.reserve(scope('after-repeat'), fence(), [0], [], NOW + 5), { status: 'exhausted', resetAt: TODAY },
+    'a repeated reserve cannot make a confirmed charge provisional');
   assert.deepEqual(await quota.confirm(scope('never-reserved'), fence(), [0]), { status: 'stale' });
   assert.deepEqual((await quota.balances()).map(row => row.sendId), [s.sendId]);
 }, { daily: '2' }));
@@ -157,6 +160,8 @@ test('a refusal still releases its list and tracks the newest fence across quota
   assert.deepEqual(await quota.confirm(s, fence(2), [0]), { status: 'stale' }, 'refusal did not create a reservation');
   assert.equal((await quota.reserve(s, fence(3), [0], [], TODAY + 1)).status, 'ok');
   assert.deepEqual(await quota.reserve(s, fence(2), [0], [], TODAY + 1), { status: 'stale' });
+  assert.deepEqual(await quota.reserve(s, fence(4), [1], [], TODAY + 1), { status: 'exhausted', resetAt: DEC });
+  assert.deepEqual(await quota.reserve(s, fence(3), [1], [], TODAY + 1), { status: 'stale' }, 'a refusal fences off older calls for its recipients');
 }, { daily: '2' }));
 
 test('resetAt follows the supplied hour and minute', () => withQuota(async quota => {
@@ -213,6 +218,7 @@ test('a shared operator endpoint accepts both environments on the same quota day
       await quota.runAlarm();
       assert.equal((await quota.retained()).alerts[0].sent_at, NOW);
     }, { monthly: '0', environment, alert(body, key) {
+      // Both simulations feed a single endpoint which deduplicates by the request header.
       assert.ok(key);
       if (!accepted.has(key)) accepted.set(key, body);
       return 204;

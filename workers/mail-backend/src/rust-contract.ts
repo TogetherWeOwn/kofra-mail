@@ -115,6 +115,7 @@ export function rustAuthVerdict(results: string | null, from: string, singleFrom
     const resultsPtr = rust.rmp_alloc(resultsUnits);
     const fromPtr = rust.rmp_alloc(from.length);
     try {
+      // Both buffers exist before either is written: an allocation can grow, and so move, the memory.
       if (results !== null) put(rust, resultsPtr, results);
       put(rust, fromPtr, from);
       const code = rust.rmp_auth_verdict(resultsPtr, resultsUnits, fromPtr, from.length, (singleFrom ? 1 : 0) | (results === null ? 2 : 0));

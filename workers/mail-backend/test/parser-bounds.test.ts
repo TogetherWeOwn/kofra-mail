@@ -12,6 +12,7 @@ const id = '01KBN8ZJ7G0000000000000000';
 let runtime: Miniflare;
 let boxes: { getByName(name: string): Pick<IndexPlumbing, 'indexRaw' | 'indexThroughKofra' | 'overlongThroughKofra' | 'parts' | 'shortDigest' | 'storeCalls'> };
 let raw: Awaited<ReturnType<Miniflare['getR2Bucket']>>;
+// The object store behind the Kofra adapter; a PUT is kept only if its body matches its signed digest.
 const stored = new Map<string, Uint8Array>();
 let failNextPut = false;
 let lastPutBytes = 0;

@@ -116,6 +116,11 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort());
       assert.equal((await mf.dispatchFetch(`http://fixture.local/read?attachment=${privacy.id}`)).status, 404);
       assert.deepEqual((await control({ now: expiredAt, expires: true }) as string[]).sort(), [support.id, replyId].sort());
+      const doneAt = (await db.prepare('SELECT done_at FROM deliveries WHERE id = ?').bind(privacy.id).first<{ done_at: number }>())!.done_at;
+      await db.prepare("UPDATE deliveries SET state = 'pending', done_at = NULL WHERE id = ?").bind(privacy.id).run();
+      assert.equal(await control({ now: expiredAt, deliver: privacy.id }), 'indexed');
+      await db.prepare("UPDATE deliveries SET state = 'done', done_at = ? WHERE id = ?").bind(doneAt, privacy.id).run();
+      assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort(), 'a queue retry cannot resurrect a purged message');
       await control({ backup: true });
       await completed(swept.promise, 'Case object sweep');
       assert.equal(await state.get(privacy.key), null);

@@ -12,7 +12,7 @@ const workspace = 'workspace';
 const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 'missing', 'size', 'legacy', 'collected',
   'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
-  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry'];
+  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss'];
 const queue = 'recovery-delivery';
 let mf: Miniflare;
 let db: D1Database;
@@ -710,6 +710,15 @@ test('G-H2: loss of a published draft-only mailbox enters missing until explicit
   const restarted = JSON.parse((await readObject(key)).toString()) as MailboxManifest;
   assert.notEqual(restarted.incarnation, manifest.incarnation);
   assert.deepEqual((await target.dump()).drafts.map(row => row.id), []);
+});
+
+test('a mailbox lost with its baseline before any publication enters missing, not a new mailbox', limits, async () => {
+  const mailbox = 'unpublished-loss';
+  const target = box(mailbox);
+  await target.saveDraft(workspace, mailbox, 'acknowledged-draft', Uint8Array.from(new TextEncoder().encode('Unsent draft')));
+  await state.delete(manifestKey(mailbox));
+  await target.wipe();
+  assert.equal(await target.restoreFromBackup(workspace, mailbox), 'missing', 'lost backup was treated as a new mailbox');
 });
 
 function unparseableMime() {

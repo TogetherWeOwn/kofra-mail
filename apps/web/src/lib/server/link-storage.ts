@@ -79,6 +79,7 @@ export async function runLinkStorage(op: Operation, ctx: LinkStorageContext): Pr
   if (ctx.principal.role !== 'admin') return fail('forbidden');
   if (op !== 'listLinkLocations' && (ctx.now ?? Date.now()) - ctx.principal.authTime > 600_000) return fail('reauth_required', { maxAgeSeconds: 600 });
   const session = ctx.db.withSession?.('first-primary') ?? ctx.db;
+  // D1 statements always have run(); the directory's narrower type omits it.
   const db = session as unknown as LinkDatabase;
   const store = new LinkStorageStore(db);
   const ws = ctx.workspaceId;

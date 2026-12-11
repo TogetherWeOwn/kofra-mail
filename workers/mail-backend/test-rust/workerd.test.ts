@@ -34,10 +34,9 @@ test('the Worker runs the Rust module only with MAIL_RUST_PARSE on, and parses i
     } finally { await mf.dispose(); }
   };
   const off = await run(undefined);
-  const explicitOff = await run('off');
   const on = await run('on');
   assert.equal(off.calls, 0);
-  assert.equal(explicitOff.calls, 0);
+  for (const flag of ['off', 'ON', 'true', '1', '']) assert.equal((await run(flag)).calls, 0, `flag "${flag}" must not reach Rust`);
   assert.ok(on.calls > 0, `the flag on reached the Rust module in workerd (failure: ${String(on.failure)}, text: ${JSON.stringify(on.rest.text)})`);
   const { calls: _a, failure: _c, ...offResult } = off;
   const { calls: _b, failure: _d, ...onResult } = on;

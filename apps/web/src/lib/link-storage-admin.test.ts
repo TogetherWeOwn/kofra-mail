@@ -94,6 +94,10 @@ test('a non-admin cannot change the override, and admin writes need a recent sig
   assert.deepEqual((await f.call('listLinkLocations')).body.code, 'forbidden');
   f.as(staleAdmin);
   assert.equal((await f.call('listLinkLocations')).status, 200);
+  for (const [role, authTime, code] of [['member', Date.now(), 'forbidden'], ['admin', staleAdmin.authTime, 'reauth_required']] as const) {
+    await assert.rejects(runLinkStorage('deleteLinkLocation', { db: f.db, workspaceId: admin.workspaceId, principal: { role, authTime },
+      env: f.env, params: { locationId: id }, input: {} }), (error: { problem?: { code: string } }) => error.problem?.code === code);
+  }
   assert.equal(JSON.stringify(f.db.dump('link_storage_locations')), before);
   assert.equal(f.sent.length, fetches);
   noSecrets(f);
@@ -237,12 +241,20 @@ test('without its configuration, link storage fails closed', async (t) => {
   assert.equal(f.sent.length + zones.sent.length, 0);
 });
 
-test('a network failure that mentions a secret never surfaces it', async (t) => {
+test('a network or database failure that mentions a secret never surfaces it', async (t) => {
   const f = fixture(t);
   t.mock.method(globalThis, 'fetch', async () => { throw new Error(`connect failed with ${WRITE.secretAccessKey}`); });
   const response = await f.call('createLinkLocation', { json: location, key: 'create-1' });
   assert.deepEqual([response.status, response.body.reason], [422, 'network']);
   noSecrets(f);
+  const g = fixture(t);
+  let batches = 0;
+  g.env.DIRECTORY = { ...g.db, batch: async (statements: Parameters<typeof g.db.batch>[0]) => {
+    if (++batches === 2) throw new Error(`d1 failed with ${WRITE.secretAccessKey}`);
+    return g.db.batch(statements);
+  } };
+  assert.equal((await g.call('createLinkLocation', { json: location, key: 'create-1' })).status, 503);
+  noSecrets(g);
 });
 
 test('a create whose only change is a secret is a different request', async (t) => {

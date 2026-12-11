@@ -184,6 +184,12 @@ test('fetch: a 200 image with matching magic bytes succeeds and the type is norm
   assert.deepEqual(result.bytes, images['image/png']);
 });
 
+test('fetch: the upstream receives the parsed URL the guard checked, never the input text', async () => {
+  const { fetchImpl, calls } = upstream({ [target]: image('image/png', images['image/png']) });
+  assert.ok((await fetchRemoteImage('https:\\\\IMG.sender.example\\pixel.png', config, fetchImpl, now)).ok);
+  assert.deepEqual(calls.map(call => call.url), [target]);
+});
+
 test('fetch: every allowed type succeeds with its own magic bytes and fails with another type\'s', async () => {
   const types = Object.keys(images);
   for (const type of types) {
@@ -632,7 +638,7 @@ test('headers: built from scratch with the section 3.1 set; no upstream header p
     assert.equal(headers.get(name), null, name);
 });
 
-test('headers: origins must be bare https origins', () => {
+test('headers: origins must be bare https origins on separate hosts', () => {
   const result = { ok: true as const, contentType: 'image/png', bytes: images['image/png'], length: images['image/png'].length };
   for (const bad of [
     { ...origins, contentOrigin: 'http://content.content-zone.example' },
@@ -640,6 +646,7 @@ test('headers: origins must be bare https origins', () => {
     { ...origins, appOrigin: 'https://u:p@mail.suite.example' },
     { ...origins, contentOrigin: "https://content.content-zone.example; script-src *" },
     { ...origins, contentOrigin: 'https://content.content-zone.example/' },
+    { ...origins, appOrigin: origins.contentOrigin },
   ]) assert.throws(() => remoteImageResponseHeaders(result, bad), /origin/);
   assert.throws(() => remoteImageResponseHeaders({ ...result, contentType: 'image/svg+xml' }, origins), /type/);
   assert.throws(() => remoteImageResponseHeaders({ ...result, length: 3 }, origins), /length/);

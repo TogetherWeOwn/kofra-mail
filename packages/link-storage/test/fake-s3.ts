@@ -157,6 +157,7 @@ export function fakeS3(options: FakeS3Options) {
       case 'DeleteObject': {
         objects.delete(where.key);
         if (!options.versioning) return record(new Response(null, { status: 204 }));
+        // Versioned: the versions stay; a delete marker hides them.
         const markerId = `m${++versionCounter}`;
         markers.push({ key: where.key, versionId: markerId });
         return record(new Response(null, { status: 204, headers: { 'x-amz-version-id': markerId, 'x-amz-delete-marker': 'true' } }));

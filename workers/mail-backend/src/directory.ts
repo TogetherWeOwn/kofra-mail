@@ -34,6 +34,7 @@ export class InvalidEnvelopeRecipientError extends Error {
   constructor() { super('Invalid envelope recipient'); }
 }
 
+// SQLite lower() folds only ASCII.
 export function normalizeAddress(address: string): string {
   const at = address.lastIndexOf('@');
   if (at <= 0 || at === address.length - 1) throw new InvalidEnvelopeRecipientError();

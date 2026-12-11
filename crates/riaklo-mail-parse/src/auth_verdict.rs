@@ -4,6 +4,7 @@ pub enum Verdict {
     Unaligned,
     Pass,
     Other(Vec<u16>),
+    /// Needs a Unicode lower-casing, which depends on the runtime's ICU version; run the TypeScript.
     Unsupported,
 }
 
@@ -22,6 +23,7 @@ fn lower_ascii(u: u16) -> u16 {
     }
 }
 
+/// Without the `u` flag, `i` never folds a non-ASCII character to ASCII.
 fn matches_ci(units: &[u16], at: usize, literal: &[u8]) -> bool {
     units.len() >= at + literal.len()
         && units[at..]
@@ -96,6 +98,7 @@ impl AsciiUnits for [u16] {
     }
 }
 
+/// ASCII `toLowerCase()`, the only lower-casing that no ICU version can change.
 fn lower_ascii_units(units: &[u16]) -> Vec<u16> {
     units.iter().map(|&u| lower_ascii(u)).collect()
 }
@@ -287,6 +290,7 @@ mod tests {
             Verdict::Pass
         );
         assert_eq!(run(Some(""), "x", true), Verdict::None);
+        // The Kelvin sign and long s do not fold to ASCII in a non-Unicode regex.
         assert_eq!(run(Some("\u{212a}dmarc=pass"), "", true), Verdict::None);
         assert_eq!(run(Some("dmarc=pa\u{17f}\u{17f}"), "", true), word("pa"));
     }
@@ -309,6 +313,8 @@ mod tests {
             run(Some("dmarc=pass header.from=a.test"), "x@b.test", true),
             Verdict::Unaligned
         );
+        // Unicode versions disagree on some non-ASCII cases (case-ignorable U+1ACF around a sigma),
+        // so those, and folds to ASCII, are left to the TypeScript.
         for (header, domain) in [
             ("\u{3a3}", "\u{3c3}"),
             ("a\u{3a3}", "a\u{3c2}"),

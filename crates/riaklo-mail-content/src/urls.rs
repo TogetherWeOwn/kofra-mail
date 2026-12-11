@@ -38,6 +38,7 @@ pub mod js {
         matches!(unit, 0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a)
     }
 
+    /// `\w`: ASCII letters, digits and `_` (also under the `i` flag without `u`).
     pub fn is_word(unit: u16) -> bool {
         is_alnum(unit) || unit == 0x5f
     }
@@ -58,6 +59,8 @@ pub mod js {
         }
     }
 
+    /// The case-insensitive (`i` flag, no `u` flag) match of `unit` against an ASCII `lower` letter or
+    /// character: non-ASCII characters that uppercase to ASCII (U+017F, U+0131, the ligatures) never match.
     pub fn eq_fold(unit: u16, lower: u8) -> bool {
         unit == u16::from(lower) || (lower.is_ascii_lowercase() && unit == u16::from(lower - 32))
     }
@@ -79,6 +82,9 @@ pub mod js {
         ascii.bytes().map(u16::from).collect()
     }
 
+    /// `toLowerCase` as far as the callers can tell: ASCII letters and the Kelvin sign U+212A (the only
+    /// non-ASCII character whose lowercase is pure ASCII) are mapped. Callers only accept a pure ASCII
+    /// result, so any other unit fails their check either way.
     pub fn lower_for_ascii_match(value: &[u16]) -> Vec<u16> {
         value
             .iter()
@@ -117,6 +123,7 @@ fn has_bad_url_char(value: &[u16]) -> bool {
         .any(|&u| matches!(u, 0x00..=0x20 | 0x7f..=0x9f | 0x5c))
 }
 
+/// The UTF-8 length of the string `TextEncoder` makes from `value` (a lone surrogate encodes as U+FFFD).
 fn utf8_len(value: &[u16]) -> usize {
     let mut size = 0usize;
     let mut i = 0;
@@ -212,6 +219,8 @@ fn named_reference(name: &[u16]) -> Option<u16> {
         .map(|&(_, unit)| unit)
 }
 
+/// `parseInt` of a run of digits, saturated just above 0x10ffff. `parseInt` rounds monotonically to
+/// the nearest double, so every value above 0x10ffff stays above it (infinity included).
 fn digits_value(digits: &[u16], radix: u32) -> u32 {
     const CAP: u32 = 0x11_0000;
     let mut value = 0u32;
@@ -448,6 +457,7 @@ fn decode_uri_component(input: &[u16]) -> Option<Vec<u16>> {
             *slot = byte;
             k += 3;
         }
+        // Rejects overlong forms, surrogates and values above U+10FFFF, as `Decode` does.
         let text = std::str::from_utf8(bytes.get(..count)?).ok()?;
         let mut chars = text.chars();
         let code = chars.next()?;
@@ -555,9 +565,11 @@ fn is_base64_text(payload: &[u16]) -> bool {
         && padding <= 2
 }
 
+/// The length `atob(payload).length` has, or `None` where `atob` throws (forgiving-base64 decode).
 fn atob_length(payload: &[u16]) -> Option<usize> {
     let mut length = payload.len();
     if length.is_multiple_of(4) {
+        // Up to two trailing `=` are removed, once.
         length -= payload
             .iter()
             .rev()
@@ -568,6 +580,7 @@ fn atob_length(payload: &[u16]) -> Option<usize> {
     if length % 4 == 1 {
         return None;
     }
+    // A remaining `=` is not in the alphabet.
     if payload.get(..length)?.contains(&0x3d) {
         return None;
     }
@@ -650,6 +663,7 @@ pub unsafe extern "C" fn rmc_url_measure_html(
     mode: u32,
 ) -> f64 {
     let input = unsafe { abi::input(ptr, units) };
+    // For an integer size `n`, `n > x` is `n > floor(x)`; `NaN` compares false with everything.
     let limit = if limit.is_nan() {
         i64::MAX
     } else {

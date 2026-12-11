@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { before, after, describe, test } from 'node:test';
-import { enableRustContent, installRustContent, rustStats } from '../src/rust-content.ts';
+import { loadContentUrlKeys } from '../src/keys.ts';
+import { enableRustContent, installRustContent, rustStats, withRust } from '../src/rust-content.ts';
 import { rustTokenStats } from '../src/rust-tokens.ts';
 import { checkToken, mint } from '../src/tokens.ts';
 import { runScenario, scenarios } from '../test/token-scenarios.ts';
@@ -68,6 +69,26 @@ describe('the flag', () => {
       assert.ok(rustStats.calls > calls, 'the module was reached');
       assert.equal(rustTokenStats.fallbacks, fallbacks, 'no mint or check was finished by the TypeScript');
       assert.equal(rustStats.failure, undefined);
+    } finally { enableRustContent('off'); }
+  });
+
+  test('module memory never holds the signing key, and keeps no copy of a token after a call', async () => {
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const ids = { ws: crypto.randomUUID(), mb: crypto.randomUUID(), msg: crypto.randomUUID(), sub: crypto.randomUUID(), ep: 1 };
+    const now = 1_800_000_000;
+    enableRustContent('on');
+    const calls = rustStats.calls;
+    try {
+      const keys = await loadContentUrlKeys(JSON.stringify({ current: 'k1', keys: { k1: btoa(String.fromCharCode(...raw)) } }));
+      const token = await mint(keys, 'body', { ...ids, ri: false }, now);
+      assert.ok(await checkToken(keys, 'body', token, now + 1), 'a valid token is accepted');
+      assert.ok(rustStats.calls > calls, 'the module was reached');
+      const memory = Buffer.from(withRust((rust) => new Uint8Array(rust.memory.buffer).slice())!);
+      const units = (text: string) => Buffer.from(text, 'utf16le');
+      for (const [label, needle] of [['the key', Buffer.from(raw)], ['the key as code units', units(String.fromCharCode(...raw))],
+        ['the token', units(token)], ['a claim', units(ids.ws)]] as const) {
+        assert.equal(memory.indexOf(needle), -1, `${label} is in module memory`);
+      }
     } finally { enableRustContent('off'); }
   });
 

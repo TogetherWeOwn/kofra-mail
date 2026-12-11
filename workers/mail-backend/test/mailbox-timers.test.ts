@@ -667,6 +667,17 @@ test('a due row on a mailbox that is not ready is held while journal_flush still
   assert.equal(alerts.length, 1, 'journal_flush ran (it raised restore_blocked)');
 });
 
+test('a due row of a kind this version does not know, as after a rollback, is held and kept', async t => {
+  const { box, rows, fired } = await setup(t);
+  await box.setup('ready');
+  await box.seedStale('newer_kind', 'x', Date.now() - 1_000);
+  const before = Date.now();
+  await box.run('first');
+  assert.deepEqual(await fired(), []);
+  const row = (await rows()).find(r => r.kind === 'newer_kind');
+  assert.ok(row && row.due_at >= before + HELD_MS && row.due_at <= Date.now() + HELD_MS, 'the row waits the held recheck');
+});
+
 test('armSoon after a disabled period arms an overdue journal_flush row at once', async t => {
   const { box } = await setup(t);
   await box.setup('missing');

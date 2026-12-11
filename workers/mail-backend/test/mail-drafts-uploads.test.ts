@@ -66,6 +66,8 @@ test('case 11: keys replay labels, deleted drafts and uploads, but not changed b
   assert.equal(uploadReplay.headers.get('idempotency-replayed'), 'true');
   assert.deepEqual(await uploadReplay.json(), uploaded);
   assert.equal(h.writes.filter(write => write.key.startsWith('att/')).length, 1);
+  assert.equal((await mail.createUpload({ ...upload(), type: 'Text/Plain; name="other.html"' }, key('typed'))).type, 'text/plain');
+  assert.equal((await mail.createUpload({ ...upload(), type: 'not a media type' }, key('untyped'))).type, 'application/octet-stream');
 }));
 
 function pausedDraftRequest(h: Awaited<ReturnType<typeof startMailHttpFixture>>, input: DraftInput, csrfToken: string, idempotencyKey: string) {
@@ -409,6 +411,13 @@ test('R4: enabled label and draft retry rows still expire after uploads are swit
   assert.ok(!(await h.timers()).some(row => row.kind === 'idem_expiry' && row.ref.startsWith('ordinary-')));
 }));
 
+test('a legacy retry row that has no expiry timer still expires', () => withMail(async (h) => {
+  await h.seedLegacyLabel();
+  assert.ok(!(await h.timers()).some(row => row.kind === 'idem_expiry' && row.ref === 'legacy'));
+  await h.advance(ttl);
+  assert.equal(await h.hasIdempotency('legacy'), false);
+}));
+
 test('a rebuilt legacy retry row still expires after uploads are switched off', () => withMail(async (h) => {
   const mail = h.as('member');
   await h.uploadSwitch(false);
@@ -453,6 +462,7 @@ test('snapshot restores upload references before drafts and retains pending hold
   assert.deepEqual(await h.pendingReleases(), pending);
   assert.deepEqual((await h.timers()).filter(row => row.kind === 'upload_expiry').map(row => row.ref), [loose.id]);
   await h.releaseFailure(false);
+  // A platform alarm can retry just after restore, before we advance the fixture clock.
   const retryAt = await h.releaseRetryAt();
   await h.advance(Math.max(60_000, (retryAt ?? 0) - h.startedAt));
   assert.deepEqual(await h.pendingReleases(), []);

@@ -74,7 +74,7 @@ export function chargeLink(sql: SqlStorage, linkId: string, bytes: number, now: 
 
 export type LinkTarget =
   | { status: 'live'; name: string; size: number; sender: { name: string; email: string }; expiresAt: number | null;
-      location: LinkLocationRef; key: string; fingerprint: string }
+      location: LinkLocationRef; key: string; fingerprint: string; token?: never }
   | { status: 'limit' };
 
 export function linkTarget(live: LiveLink, sql: SqlStorage, now: number, budget: LinkBudget): LinkTarget {

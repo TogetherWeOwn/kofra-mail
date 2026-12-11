@@ -1,2 +1,3 @@
+# core.autocrlf=true would check text files out with CRLF on Windows; eol=lf keeps LF.
 * text=auto eol=lf
 *.wasm binary

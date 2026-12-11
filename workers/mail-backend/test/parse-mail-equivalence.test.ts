@@ -104,6 +104,7 @@ const attachment = (name: string, body = big, type = 'application/octet-stream')
   `Content-Type: ${type}\r\nContent-Disposition: attachment; filename="${name}"\r\nContent-Transfer-Encoding: base64\r\n\r\n${body}`;
 
 const EDGE_CASES: Record<string, () => Uint8Array<ArrayBuffer>> = {
+  'text shaped like the parser\'s own tokens': () => bytesOf(`${head}Content-Type: text/plain; charset=utf-8\r\n\r\nA \uE000:0\uE001 B \uE0000011223344556677:0\uE001 C\r\n`),
   'nested multipart with an inline image': () => bytesOf(head + mixed('outer', [
     'Content-Type: multipart/alternative; boundary="alt"\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nplain\r\n' +
     '--alt\r\nContent-Type: multipart/related; boundary="rel"\r\n\r\n--rel\r\nContent-Type: text/html\r\n\r\n<img src="cid:logo@x">\r\n' +

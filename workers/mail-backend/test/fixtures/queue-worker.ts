@@ -84,8 +84,10 @@ export default {
       const mb = env.MAIL_STAFF_MAILBOX_ID;
       const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as QueueFixtureMailbox;
       if (request.method === 'POST') {
-        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown };
+        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown;
+          deliver?: string };
         await mailbox.setCaseClock(command.now);
+        if (command.deliver) return Response.json(await mailbox.deliver(command.deliver));
         if (command.update) return Response.json(await mailbox.mailApi(ws, mb, 'updateThreads', {}, command.update, { canSendAs: [] }));
         if (command.expires) await mailbox.runCaseAlarm();
         if (command.backup) await mailbox.runBackupAlarm();

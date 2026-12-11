@@ -99,6 +99,9 @@ test('mail API reads an M1 delivery and applies whole-thread set mutations', wor
   const starred = await box.mailApi(...scope, 'listThreads', { view: 'starred' }, undefined, options);
   assert.equal((starred.body as { items: { id: string }[] }).items[0].id, id);
   assert.equal((starred.body as { state: string }).state, (moved.body as { state: string }).state);
+  await box.setFlags(...scope, id, 0xffff, []);
+  const m1 = await box.mailApi(...scope, 'listThreads', { view: 'inbox', q: 'from:sender "fixture body"' }, undefined, options);
+  assert.deepEqual((m1.body as { items: { id: string; unread: boolean }[] }).items.map(x => [x.id, x.unread]), [[id, true]], 'M1 flag bits are not folder or read state');
 });
 
 test('mail API hydrates legacy indexed M1 messages from verified MIME once', workerdTest, async t => {
@@ -186,6 +189,41 @@ test('mail API keeps healthy legacy thread rows when one raw object is confirmed
     [id, 'Healthy Sender', 'first@example.test', 'First body\n'],
     [replyId, '', 'reply@example.test', 'Reply body\n'],
   ]);
+});
+
+test('getThread hydrates at most two legacy messages at once and answers only after both reads settle', workerdTest, async t => {
+  const ids = [0, 1, 2].map(n => `${id.slice(0, -1)}${n}`);
+  const wires = ids.map((_, n) => new TextEncoder().encode(`From: sender@example.test\r\nSubject: ${n ? 'Re: ' : ''}Legacy\r\n` +
+    `${n ? 'In-Reply-To' : 'Message-ID'}: <legacy@example.test>\r\n\r\nBody ${n}`));
+  const keys = wires.map((wire, n) => `raw/${sha256(wire)}/${ids[n]}`);
+  let inFlight = 0, most = 0, failNext = false;
+  const { box, db } = await setup(t, async path => {
+    const n = keys.findIndex(key => path.endsWith(key));
+    assert.ok(n >= 0);
+    most = Math.max(most, ++inFlight);
+    try {
+      const fail = failNext;
+      failNext = false;
+      await new Promise(resolve => setTimeout(resolve, fail ? 50 : 300));
+      if (fail) return new Response(null, { status: 503 });
+      return new Response(wires[n], { headers: { 'content-length': String(wires[n].byteLength) } });
+    } finally { inFlight--; }
+  });
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const outbox = new Outbox(db as unknown as D1Database);
+  for (const [n, messageId] of ids.entries()) {
+    await outbox.insert({ id: messageId, workspaceId: scope[0], mailboxId: scope[1], rawKey: keys[n],
+      envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000 + n, authResults: null });
+    assert.equal(await box.deliver(messageId), 'indexed');
+  }
+  await box.setMailApiEnabled(true);
+  const thread = () => box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: ['member@example.test'] });
+  failNext = true;
+  assert.equal((await thread()).error?.code, 'unavailable');
+  assert.equal(inFlight, 0, 'the read beside the failed one settled first');
+  assert.equal((await thread()).error, undefined);
+  assert.equal(most, 2, 'reads in flight at once');
 });
 
 test('mail API search folds Unicode literal operators and content keeps full plain text', workerdTest, async t => {

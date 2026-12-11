@@ -54,6 +54,9 @@ export async function startMailSendFixture({ quota = true, email = true, environ
       default: throw new Error('Unexpected outbound fixture request');
     }
   };
+  // Mailbox calls outside a fixture alarm (a restore's journal wake-up) read workerd's
+  // real clock, which a test cannot set, so the fixture clock starts at the real clock:
+  // a fixed start date falls behind it and later runs jump past their quota day.
   const startedAt = Math.floor(Date.now() / MINUTE) * MINUTE;
   const reset = new Date(startedAt + RESET_AFTER).toISOString().slice(11, 16);
   const h = await startMailHttpFixture({ send: true, startedAt, realQuota: realQuota && { reset, ...realQuota }, configureWorkers(backend, workers) {

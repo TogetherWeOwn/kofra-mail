@@ -2,6 +2,9 @@ import PostalMime, { type Email, type PostalMimeOptions } from 'postal-mime';
 import { htmlToText } from './html-to-text.ts';
 import { rustHtmlToText } from './rust-mime.ts';
 
+// PostalMime 2.7.6 is pinned; parse-mail-equivalence.test.ts fails if the
+// internals used here change.
+
 // PostalMime holds every part it decodes several times over: the decoded
 // chunks, a Blob of them and the Blob's copy, then for text the decoded string
 // and the strings built from it.

@@ -1416,6 +1416,7 @@ export class Mailbox extends DurableObject<Env> {
     const refs = this.sweeper(workspaceId);
     const deadline = Date.now() + this.restoreSliceMs;
     let life: Lifecycle = start;
+    // The Workers clock advances only across I/O, and each step performs I/O.
     do {
       const restarts = life.restarts ?? 0;
       life = await recovery.restoreStep(life, {

@@ -33,6 +33,8 @@ struct Waiter {
     until: f64,
 }
 
+/// Sizes are integers of at most `Number.MAX_SAFE_INTEGER`, which a double holds exactly, so `u64`
+/// arithmetic here equals the JavaScript double arithmetic.
 #[derive(Debug, Default)]
 pub struct Budget {
     limit: u64,
@@ -131,6 +133,7 @@ impl Budget {
         Some(self.drain(now))
     }
 
+    /// `now >= until` is false for `NaN`, as in JavaScript.
     pub fn drain(&mut self, now: f64) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(head) = self.waiting.front() {

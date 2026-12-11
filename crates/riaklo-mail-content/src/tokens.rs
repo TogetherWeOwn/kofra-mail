@@ -81,6 +81,7 @@ fn is_count(value: f64) -> bool {
     value.is_finite() && value.trunc() == value && value.abs() <= MAX_SAFE_INTEGER && value >= 0.0
 }
 
+/// UTF-8 length as `TextEncoder` counts it: a lone surrogate is U+FFFD, three bytes.
 fn encoded_len(units: &[u16]) -> usize {
     char::decode_utf16(units.iter().copied()).fold(0usize, |total, unit| {
         total.saturating_add(unit.map_or(3, char::len_utf8))
@@ -147,6 +148,8 @@ enum Value {
     Num(f64),
     Str(Scratch<u16>),
     Bool,
+    /// `null`, an array or an object: not a valid claim, but `JSON.parse` lets a later duplicate key
+    /// replace it, so it must still parse.
     Other,
 }
 
@@ -200,6 +203,7 @@ impl Json<'_> {
         Some(value)
     }
 
+    /// A string, as UTF-16 code units (a `\ud800` escape is one lone unit, as in JavaScript).
     fn string(&mut self) -> Option<Scratch<u16>> {
         self.eat(b'"')?;
         let mut out = Scratch(Vec::new());
@@ -506,6 +510,7 @@ pub struct Minted {
     signed: Scratch<u8>,
 }
 
+/// `JSON.stringify` of a string (well-formed: a lone surrogate is a lower-case `\udXXX` escape).
 fn push_json_string(out: &mut Vec<u8>, units: &[u16]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push(b'"');

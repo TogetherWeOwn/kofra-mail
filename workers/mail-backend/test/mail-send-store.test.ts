@@ -33,9 +33,25 @@ test('a send record with every time inside the Date range is accepted and render
   assert.equal(store.wireSend(row, [], 1, at).undoUntil, new Date(MAX_DATE).toISOString());
 });
 
+test('a terminal send state is reported only once a publish covers it, so a restore cannot take it back', () => {
+  const sent = { id: record().id, draftId: 'draft-1', state: 'sent' as const, createdAt: at, undoUntil: at + 10_000, holder: record().draft.holder,
+    record: record(), createdSeq: 1, releaseSeq: 2, queuedSeq: 3, terminalSeq: 4, messageId: null, reason: null, finishPending: false };
+  assert.equal(store.wireSend(sent, [], 3, at).state, 'sending');
+  assert.equal(store.wireSend(sent, [], 4, at).state, 'sent');
+  const undone = { ...sent, state: 'cancelled' as const, releaseSeq: null, queuedSeq: null, terminalSeq: 2 };
+  assert.equal(store.wireSend(undone, [], 1, at).state, 'pending');
+});
+
 test('a send record with more than one Reply-To address is refused', () => {
   const malformed = { ...record(), replyTo: [{ email: 'first@example.com' }, { email: 'second@example.com' }] };
   assert.throws(() => store.checkSendRecord(malformed as unknown as SendRecord), /Invalid send record/);
+});
+
+test('malformed consumer state is refused before it can enter the state or a replay', () => {
+  store.checkDispatch(store.NEW_DISPATCH);
+  for (const patch of [{ providerWait: -1 }, { graceUntil: at, graceReason: null }]) {
+    assert.throws(() => store.checkDispatch({ ...store.NEW_DISPATCH, ...patch }), /Invalid send dispatch state/, JSON.stringify(patch));
+  }
 });
 
 test('a send record refuses malformed frozen wire values', () => {

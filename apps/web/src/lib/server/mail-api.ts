@@ -134,6 +134,7 @@ const pageQuery = (key: string, value: string): unknown => {
 };
 
 function parseQuery(url: URL, route: RouteSpec): Record<string, unknown> {
+  // A plain object is required by DO RPC.
   const result: Record<string, unknown> = {};
   for (const [key, value] of url.searchParams) {
     if (!route.query.includes(key)) fail('unknown_field');

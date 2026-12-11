@@ -39,6 +39,25 @@ test('an upload reserves its key before opening the byte stream', async (t) => {
   assert.deepEqual(await mail.createUpload(input, options), uploaded);
 });
 
+test('an upload, new or replayed, is refused when its mailbox changes owner while the bytes are read', async (t) => {
+  for (const replayed of [false, true]) {
+    const h = createFakeMailHarness();
+    const mail = h.as('member');
+    const input = { name: 'test.txt', type: 'text/plain', bytes: new Blob(['test']) };
+    if (replayed) await mail.createUpload(input, { idempotencyKey: 'upload' });
+    const { mailbox } = await mail.getSession();
+    assert.ok(mailbox);
+    const { user } = await h.as('newAdmin').getSession();
+    const stream = Blob.prototype.stream;
+    const mocked = t.mock.method(Blob.prototype, 'stream', function (this: Blob) {
+      void h.as('admin').updateMailbox(mailbox.id, { ownerUserId: user.id });
+      return stream.call(this);
+    });
+    await assert.rejects(mail.createUpload(input, { idempotencyKey: 'upload' }), { code: 'forbidden' }, `replayed ${replayed}`);
+    mocked.mock.restore();
+  }
+});
+
 test('oversized uploads are refused before the stream is opened', async (t) => {
   const mail = createFakeMailHarness().as('member');
   const { limits } = await mail.getSession();

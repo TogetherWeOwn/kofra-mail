@@ -26,6 +26,7 @@ pub fn is_link_host(value: &[u16]) -> bool {
             .is_some_and(|last| last.iter().all(|u| (0x30..=0x39).contains(u)))
 }
 
+/// UTF-8 length as `TextEncoder` writes it: a lone surrogate becomes U+FFFD, 3 bytes.
 fn utf8_len(value: &[u16]) -> usize {
     char::decode_utf16(value.iter().copied())
         .map(|c| c.map_or(3, char::len_utf8))

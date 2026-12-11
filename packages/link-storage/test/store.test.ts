@@ -172,6 +172,14 @@ test('rotation of the KEK: lazy rewrap on use, a bounded job, and the versions s
   assert.deepEqual(await store.rewrapStale(v4, 100), { rewrapped: 5, failed: 1, next: null });
 });
 
+test('a KEK version still used only by a write credential stays listed', async () => {
+  const db = testDatabase();
+  const store = new LinkStorageStore(db);
+  const id = await created(store, db, await kek(1, [1]));
+  await store.credential(await kek(2, [1, 2]), 'ws-a', id, 'read');
+  assert.deepEqual(await store.keyVersionsInUse(), [1, 2]);
+});
+
 test('the rewrap job moves past values it cannot open', async () => {
   const db = testDatabase();
   const store = new LinkStorageStore(db);

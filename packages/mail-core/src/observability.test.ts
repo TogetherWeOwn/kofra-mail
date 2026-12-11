@@ -29,3 +29,12 @@ test('a failed invocation still fails while its observation contains only the fa
   assert.ok(Number.isSafeInteger(durationMs) && durationMs >= 0);
   assert.deepEqual(categories, { source: 'mail-send', operation: 'send', outcome: 'failed' });
 });
+
+test('an unavailable collector has no effect on the invocation or its settlement', async () => {
+  const jobs: Promise<unknown>[] = [];
+  const ctx = { waitUntil(task: Promise<unknown>) { jobs.push(task); } };
+  for (const record of [() => { throw new Error('collector down'); }, async () => { throw new Error('collector down'); }]) {
+    await observeMailInvocation(ctx, { MAIL_OBSERVABILITY: { record } }, 'mail-send', 'send', async () => 'ok');
+  }
+  await Promise.all(jobs);
+});

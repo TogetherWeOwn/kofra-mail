@@ -2,14 +2,16 @@ type DirectoryDatabase = { withSession(constraint: 'first-primary'): Pick<D1Data
 
 export type SenderCheck = { workspaceId: string; mailboxId: string; ownerUserId: string; from: string };
 
-const active = (from: string) => `EXISTS (SELECT 1 FROM addresses a WHERE a.address_norm = ${from} AND a.workspace_id = m.workspace_id
+type Placeholder = `?${number}`;
+
+const active = (from: Placeholder) => `EXISTS (SELECT 1 FROM addresses a WHERE a.address_norm = ${from} AND a.workspace_id = m.workspace_id
       AND a.target_kind = 'mailbox' AND a.target_id = m.id AND a.send_as_policy = 'active'
       AND (a.kind = 'alias' OR (a.kind = 'primary' AND a.address_norm = m.primary_address)))`;
 export const SENDER_CHECK = `SELECT m.user_id = ?3 AS owner,
     ${active('?4')} AS active
   FROM mailboxes m WHERE m.workspace_id = ?1 AND m.id = ?2`;
 
-export const senderHolds = (workspace: string, mailbox: string, owner: string, from: string) =>
+export const senderHolds = (workspace: Placeholder, mailbox: Placeholder, owner: Placeholder, from: Placeholder) =>
   `EXISTS (SELECT 1 FROM mailboxes m WHERE m.workspace_id = ${workspace} AND m.id = ${mailbox} AND m.user_id = ${owner}
     AND ${active(from)})`;
 
