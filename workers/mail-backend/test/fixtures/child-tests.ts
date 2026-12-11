@@ -2,10 +2,6 @@ import { spawn } from 'node:child_process';
 
 export type ChildRun = { code: number | null; signal: NodeJS.Signals | null; output: string };
 
-// Runs a child `node` process in its own process group. At the deadline, when
-// it exits, and if this runner exits or is stopped by SIGINT or SIGTERM first,
-// the whole group is killed, so no grandchild (a test file's process, a local
-// workerd) outlives the run.
 export async function runChild(args: string[], options: { timeoutMs: number; env?: NodeJS.ProcessEnv }): Promise<ChildRun> {
   const child = spawn(process.execPath, args, { env: options.env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
   const killGroup = () => {
@@ -48,7 +44,6 @@ export async function runChild(args: string[], options: { timeoutMs: number; env
 
 // A TAP `# SKIP` or `# TODO` directive; a `#` inside a test name is escaped as `\#`.
 const DIRECTIVE = /(?<!\\)#\s*(?:SKIP|TODO)\b/i;
-// The numbered conformance cases a TAP run reports as passed, without a directive.
 export const passedCases = (output: string) => [...output.matchAll(/^\s+ok \d+ - (\d+[a-z]?)\. (.*)$/gm)]
   .filter(match => !DIRECTIVE.test(match[2])).map(match => match[1]).sort();
 export const failedTests = (output: string) => [...output.matchAll(/^\s+not ok \d+ - (.+)$/gm)].map(match => match[1]);

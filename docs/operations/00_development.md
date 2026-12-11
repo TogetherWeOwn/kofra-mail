@@ -10,27 +10,15 @@ Use Node.js 24 (CI pins the exact version in `.github/actions/setup-ci-deps`) an
 make setup
 ```
 
-`make setup` installs the root workspaces and the separate `workers/mail-backend` package (it has its own lockfile and is not an npm workspace), then points git at `.githooks`. Both installs use `npm ci --ignore-scripts`, so a stale lockfile fails instead of being rewritten.
-
 Run the local demo with the commands in the [README](../../README.md#run-locally).
 
 ## Commands
 
-| Command | What it runs |
-| --- | --- |
-| `make fmt` / `make fmt-check` | `cargo fmt` over the Rust crates (the TypeScript has no formatter) |
-| `make lint` | `cargo clippy --locked --all-targets -- -D warnings` |
-| `make typecheck` | `npm run check` (contract, core, link storage, web, tools), then the backend and `mail-content` type checks |
-| `make test` | `npm test`, the backend and `mail-content` tests, and `cargo test --locked` |
-| `make build` | `npm run build`: builds the web Worker locally; it never deploys |
-
-CI also runs, as separate jobs: the Playwright and axe suite in four shards (`npm run test:e2e`), the backend parser memory harness (`npm --prefix workers/mail-backend run test:memory`), and the Rust wasm checks.
-
-The backend test includes HTTP conformance in local workerd. Only cases requiring the later send and upload implementation are marked `requires: m3`; the in-memory contract test still runs those cases.
+The targets are in the [Makefile](../../Makefile). `make fmt` and `make lint` cover only Rust (`cargo fmt`, clippy); TypeScript and Svelte have no formatter or linter. `make test` runs the whole suite, about ten minutes; run one file with `make test TEST_ARGS=<file>`.
 
 ## Rust parser and wasm
 
-`crates/riaklo-mail-parse` compiles to the wasm module committed at `workers/mail-backend/src/rust/riaklo_mail_parse.wasm`. After changing the crate, rebuild it with `tools/rust-mime/build-wasm.sh` and commit the result: CI rebuilds the module, fails if it differs from the committed one, and fails if it exceeds the size budget in `.github/workflows/ci.yml`. `npm --prefix workers/mail-backend run test:rust` runs the module against the TypeScript parsers it replaces. See [the Rust port plan](../rust-port-plan.md).
+`crates/riaklo-mail-parse` and `crates/riaklo-mail-content` compile to wasm modules committed under `workers/mail-backend/src/rust/` and `workers/mail-content/src/rust/`. After changing a crate, rebuild with `tools/rust-mime/build-wasm.sh` or `tools/rust-mime/build-content-wasm.sh` and commit the result. CI rebuilds both, fails if either differs from the committed copy or exceeds its size budget, and runs each against the TypeScript it replaces (`test:rust`). See [the Rust port plan](../rust-port-plan.md).
 
 ## Production configuration
 

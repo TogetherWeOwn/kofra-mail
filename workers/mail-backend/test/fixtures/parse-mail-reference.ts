@@ -1,5 +1,3 @@
-// The equivalence reference: src/parse-mail.ts as of 44c6d12, before bounded
-// parsing, with only its import paths changed. Do not edit.
 import { Parser } from 'htmlparser2';
 import PostalMime, { addressParser, type Address } from 'postal-mime';
 import { sha256 } from '../../src/bytes.ts';
@@ -53,8 +51,6 @@ function wireAddresses(input: Address[] | undefined): WireAddress[] {
     .map(x => ({ email: x.address!.slice(0, 512), name: x.name.slice(0, 512) }));
 }
 
-// Bytes that do not match their raw/ key's digest: with the length enforced by
-// the read, the stored object is corrupt for good.
 export class RawDigestMismatch extends Error { constructor() { super('Raw message digest mismatch'); } }
 
 export async function readMailMime(raw: Uint8Array<ArrayBuffer>, rawKey: string) {
@@ -151,8 +147,6 @@ function buildDisplay(parsed: Awaited<ReturnType<typeof readMailMime>>, subject:
   const from = wireAddresses(parsed.from ? [parsed.from] : [])[0] ?? { name: '', email: '' };
   const to = wireAddresses(parsed.to);
   const cc = wireAddresses(parsed.cc);
-  // Reply headers only repeat whole, safe IDs, not tokens extracted from
-  // malformed fields as the dedupe and inbound thread index still do.
   const messageIdFields = parsed.headers.filter(header => header.key === 'message-id');
   const parent = messageIdFields.length === 1 ? messageIdFields[0].value.trim() : '';
   // References can have adjacent IDs or separators between them. Start at

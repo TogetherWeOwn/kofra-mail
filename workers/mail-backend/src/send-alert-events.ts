@@ -1,5 +1,3 @@
-// Operator send events share one allow-list. Mailbox events use a UTC-day
-// outbox key; the account quota object keys gate events by its quota day.
 const TITLES = {
   send_outage: 'The outbound mail provider is unavailable',
   send_unknown_error: 'The outbound mail provider returned an unknown error',
@@ -24,7 +22,6 @@ export const SEND_ALERT_DAY_MS = 86_400_000;
 export const SUPPRESSION_DIGEST = 'send_suppressed';
 const SUPPRESSION_OUTBOX_PREFIX = `${SUPPRESSION_DIGEST}:`;
 
-// Safe to call inside the transaction that commits the event's source fact.
 export function stageSendEvent(sql: SqlStorage, code: SendEventCode, now: number): number {
   const day = Math.floor(now / SEND_ALERT_DAY_MS);
   sql.exec('INSERT OR IGNORE INTO mailbox_send_event_outbox (day, code, occurred_at) VALUES (?, ?, ?)', day, code, now);

@@ -6,7 +6,6 @@ import { base64Size as rustBase64Size, rustMimePlan, rustWriteBase64, type RustF
 
 type SendMimeProblem = Pick<Problem, 'code' | 'errors' | 'limit'>;
 
-/** Invalid input at the builder boundary; the caller decides how to report it. */
 export class SendMimeError extends Error {
   readonly problem: SendMimeProblem;
   constructor(problem: SendMimeProblem) {
@@ -16,7 +15,6 @@ export class SendMimeError extends Error {
   }
 }
 
-/** A deterministic violation of the builder's frozen input contract. */
 export class SendMimeInvariantError extends Error {}
 
 function fail(code: MailErrorCode, extra?: Omit<SendMimeProblem, 'code'>): never {
@@ -33,30 +31,23 @@ export const LINK_SEND_MIME_VERSION = 2;
 export interface SendMimeAttachment {
   readonly name: string;
   readonly type: string;
-  /** Resolved bytes of an upload or a forwarded part, in draft order. */
   readonly bytes: Uint8Array;
 }
 
-/** Inputs from the immutable draft revision and the frozen send record, not live settings. */
 type MimeFields = {
   readonly from: Readonly<AddressInput>;
   readonly to: readonly Readonly<AddressInput>[];
   readonly cc: readonly Readonly<AddressInput>[];
   readonly bcc: readonly Readonly<AddressInput>[];
   readonly subject: string;
-  /** Final plain text, with any link attachments already included by the caller. */
   readonly text: string;
   readonly html?: string;
   readonly frozenReplyTo?: Readonly<AddressInput>;
-  /** Parent id and space-joined References captured when the draft was saved. */
   readonly threading?: Readonly<ThreadingHeaders>;
-  /** UTC epoch milliseconds; never the updated undo deadline on restore. */
   readonly dateAt: number;
   readonly builderVersion: number;
 };
 
-// Direct callers can ask for canonical wire values. Release already has both
-// values frozen and must not derive either a second time.
 type WireValues = Readonly<
   { sendId: string; messageId?: string; boundary?: string } |
   { sendId?: never; messageId: string; boundary: string }
@@ -105,7 +96,6 @@ function checkAddress({ name, email }: Readonly<AddressInput>, field: string, co
     checkHeader(name, `${field}/name`);
     if (exceedsUtf8(name, LIMITS.displayNameBytes)) invalid(`${field}/name`, 'too_long');
   }
-  // A bare ASCII dot-atom and DNS domain, matching the mail-core send contract.
   const [local, domain, extra] = email.split('@');
   const labels = domain?.split('.');
   if (extra !== undefined || local.includes('=?') || local.length > 64 || email.length > LIMITS.addressBytes || !labels || labels.length < 2 ||
@@ -114,7 +104,6 @@ function checkAddress({ name, email }: Readonly<AddressInput>, field: string, co
 }
 
 function simpleBase64(bytes: Uint8Array): string {
-  // Only for bounded RFC 2047 header words (at most 42 bytes).
   return btoa(String.fromCharCode(...bytes));
 }
 
@@ -152,7 +141,6 @@ function addressList(addresses: readonly Readonly<AddressInput>[]): string[] {
   });
 }
 
-/** Fold only between complete tokens; a long address or Message-ID stays intact. */
 function fold(name: string, words: readonly string[]): string {
   let line = `${name}:`;
   const lines: string[] = [];
@@ -197,18 +185,15 @@ function contentDisposition(name: string): string {
 }
 
 function base64Size(length: number): number {
-  // Every 57 input bytes give 76 base64 columns. Include each line's CRLF.
+  // Every 57 input bytes give 76 base64 columns.
   return Math.ceil(length / 3) * 4 + Math.max(1, Math.ceil(length / 57)) * CRLF.length;
 }
 
 const base64Alphabet = encoder.encode('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/');
-const base64Pad = 0x3d; // '='
+const base64Pad = 0x3d;
 
-/** Write frozen v1's 76-column base64 without any per-line allocation. */
 function writeBase64(source: Uint8Array, output: Uint8Array, offset: number): number {
   let i = 0;
-  // The empty part still owns one CRLF. Full lines are 57 bytes, so only
-  // the final line can need padding.
   do {
     const end = Math.min(i + 57, source.length);
     while (i + 2 < end) {
@@ -272,8 +257,6 @@ function textPart(value: string, multipart: boolean, type = textType): [string, 
 function requestHeaders(input: MimeFields): SendRequestHeaders {
   const chain = input.threading?.references?.split(' ').filter(Boolean) ?? [];
   const parent = input.threading?.inReplyTo ?? '';
-  // The stored snapshot may already end in the parent. Keep an empty last
-  // slot when the parent is unknown so no ancestor becomes In-Reply-To.
   if (chain.at(-1) !== parent) chain.push(parent);
   const thread = threadingHeaders(chain, LIMITS);
   return {
@@ -285,24 +268,19 @@ function requestHeaders(input: MimeFields): SendRequestHeaders {
 const opaqueAttachmentType = 'application/octet-stream';
 
 function attachmentType(type: string): string {
-  // Uploads already store a MIME type, but a forwarded part may be legacy mail.
   return type.length <= 127 && /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/i.test(type) ? type : opaqueAttachmentType;
 }
 
 function storedAttachmentType(type: string): string {
   const lower = type.toLowerCase();
-  // Store composite types as opaque base64 files, not MIME containers. The
-  // sent-copy reader also normalizes calendar text, so make it opaque to
-  // preserve the exact attachment bytes. This doesn't change provider metadata.
+  // The sent-copy reader normalizes calendar text, so make it opaque to
+  // preserve the exact attachment bytes.
   return lower.startsWith('multipart/') || lower.startsWith('message/') || lower === 'text/calendar' || lower === 'application/ics'
     ? opaqueAttachmentType : type;
 }
 
 type Piece = string | Uint8Array | { part: number; size: number };
 
-// Versioned serialization: leave v1 unchanged when adding another version.
-// Strings are wire ASCII; binary text and attachment references are wrapped
-// base64. The same plan gives exact size using only the file metadata.
 function planV1<Attachment extends AttachmentHeaders>(input: MimeInput<Attachment>,
   sizeOf: (attachment: Attachment) => number, html?: string) {
   const { to, cc, bcc, attachments, subject, from, dateAt, sendId } = input;
@@ -372,10 +350,6 @@ function planV1<Attachment extends AttachmentHeaders>(input: MimeInput<Attachmen
   return { headers, pieces, files, encodedSize };
 }
 
-// The Rust path (MAIL_RUST_SEND_MIME, rust-send-mime.ts). Every public builder below asks it first and
-// runs the TypeScript when it answers undefined, so a build with the flag off is the code it was.
-
-/** Throws the error the TypeScript builder throws for a failure the Rust module reports. */
 export function throwRustFailure(failure: RustFailure): never {
   if (failure.kind === 'invariant') throw new SendMimeInvariantError(failure.message);
   const { code, field, limit } = failure;
@@ -386,7 +360,6 @@ export function throwRustFailure(failure: RustFailure): never {
   });
 }
 
-/** Plans in Rust, or undefined to run the TypeScript. A rejected input throws as it always did. */
 export function planInRust(make: () => RustRequest): RustPlan | undefined {
   const outcome = rustMimePlan(make);
   if (outcome?.failure) throwRustFailure(outcome.failure);
@@ -405,21 +378,17 @@ function rustRequest<Attachment extends AttachmentHeaders>(input: MimeInput<Atta
   };
 }
 
-/** `requestHeaders` of a Rust plan: only the two threading headers, In-Reply-To first. */
 export function rustHeaders(plan: RustPlan): SendRequestHeaders {
   return { ...(plan.inReplyTo && { 'In-Reply-To': plan.inReplyTo }), ...(plan.references && { References: plan.references }) };
 }
 
-/** Writes one attachment's base64 at `at` in Rust, or in TypeScript if the module cannot. */
 function writePart(data: Uint8Array, out: Uint8Array, at: number): boolean {
   const end = rustWriteBase64(data, out, at) ?? writeBase64(data, out, at);
   return end === at + rustBase64Size(data.byteLength);
 }
 
-/** Fills the holes of a Rust-planned message from `read`, in attachment order. */
 export async function fillRustParts(plan: RustPlan, read: (index: number) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
   const out = plan.out as Uint8Array<ArrayBuffer>;
-  // Like the TypeScript writer, every part is read before a badly written one is reported.
   let sound = true;
   for (const hole of plan.holes) {
     const data = await read(hole.index);
@@ -438,7 +407,6 @@ function plan<Attachment extends AttachmentHeaders>(input: MimeInput<Attachment>
   }
 }
 
-/** Exact wire size, including sizes over the send limit, without loading file bytes. */
 export function encodedSentCopySize(input: SendMimeSizingInput): number {
   const rust = planInRust(() => rustRequest(input, 0, attachment => attachment.size));
   if (rust) return rust.encodedSize;
@@ -459,7 +427,6 @@ function writePiece(piece: string | Uint8Array, bytes: Uint8Array, offset: numbe
   return offset + written;
 }
 
-/** Stored copy only. Its bytes never include the Bcc recipients. */
 export function buildSentCopy(input: SendMimeInput): SentCopy {
   const rust = planInRust(() => rustRequest(input, 1, attachment => attachment.bytes.byteLength));
   if (rust) {
@@ -479,7 +446,6 @@ export function buildSentCopy(input: SendMimeInput): SentCopy {
   return { bytes, encodedSize };
 }
 
-/** Build from verified part sizes, retaining only the attachment being written. */
 export async function buildSentCopyFromParts(input: SendMimeSizingInput,
   readPart: (index: number) => Promise<Uint8Array<ArrayBuffer>>): Promise<Uint8Array<ArrayBuffer>> {
   const rust = planInRust(() => rustRequest(input, 1, attachment => attachment.size));
@@ -502,7 +468,6 @@ export async function buildSentCopyFromParts(input: SendMimeSizingInput,
 
 const destination = ({ name, email }: Readonly<AddressInput>) => name ? { name, email } : email;
 
-/** Structured binding payload only: this function never sends mail. */
 export function buildSendRequest(input: SendMimeInput): SendRequest {
   const rust = planInRust(() => rustRequest(input, 2, attachment => attachment.bytes.byteLength));
   const { files, headers } = rust
@@ -511,7 +476,6 @@ export function buildSendRequest(input: SendMimeInput): SendRequest {
   return sendRequestOf(input, files, input.attachments.map(attachment => attachment.bytes), headers);
 }
 
-/** The structured request for a planned message: `files` are the planned names and normalized types. */
 export function sendRequestOf(input: Pick<SendMimeInput, 'from' | 'to' | 'cc' | 'bcc' | 'subject' | 'text' | 'html' | 'frozenReplyTo' | 'builderVersion'>,
   files: readonly { name: string; type: string }[], contents: readonly Uint8Array[], headers: SendRequestHeaders): SendRequest {
   const to = input.to.map(destination), cc = input.cc.map(destination), bcc = input.bcc.map(destination);
@@ -524,6 +488,5 @@ export function sendRequestOf(input: Pick<SendMimeInput, 'from' | 'to' | 'cc' | 
     ...(input.frozenReplyTo && { replyTo: destination(input.frozenReplyTo) }),
     ...(cc.length && { cc }), ...(bcc.length && { bcc }),
   };
-  // Plan validation guarantees at least one non-empty destination list.
   return to.length ? { ...message, to } : cc.length ? { ...message, cc } : { ...message, bcc };
 }

@@ -56,7 +56,6 @@ export function publishMailObservation(ctx: Background | undefined, env: MailObs
   const entry = safeMailObservation({ ...event, version: env.MAIL_VERSION?.id });
   if (!entry) return;
   const collector = env.MAIL_OBSERVABILITY;
-  // An unavailable collector has no effect on a response or queue settlement.
   ctx.waitUntil(Promise.resolve().then(() => collector.record(entry)).catch(() => {}));
 }
 

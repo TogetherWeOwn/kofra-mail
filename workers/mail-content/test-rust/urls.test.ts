@@ -1,8 +1,3 @@
-// Differential tests for crates/riaklo-mail-content/src/urls.rs: the TypeScript in src/urls.ts is the spec, and
-// the Rust compiled to wasm must return the same value for every input. Each case runs one input through both
-// and compares. Seeds are fixed, and a failure prints the seed, the function and the escaped input.
-//
-// Build first: cargo build --release --target wasm32-unknown-unknown -p riaklo-mail-content
 import assert from 'node:assert/strict';
 import { after, before, describe, test } from 'node:test';
 import { enableRustContent } from '../src/rust-content.ts';
@@ -16,7 +11,6 @@ import { chance, esc, int, mulberry32, mutate, pick, type Rng } from './fuzz-uti
 import { rustUrls } from './urls-css-glue.ts';
 
 let cases = 0;
-// FUZZ_SALT shifts every seed, for a longer hunt than the fixed run; the default run is deterministic.
 const SALT = Number(process.env.FUZZ_SALT ?? 0);
 const seeded = (seed: number) => mulberry32(seed + SALT);
 const MODES: readonly HtmlEscape[] = ['text', 'attribute', 'encodedAttribute', 'rewriterText'];
@@ -36,7 +30,6 @@ function same(name: string, seed: number | string, input: string, ts: unknown, r
   assert.deepStrictEqual(rust, ts, `${name} differs (seed ${seed}${SALT ? ` salt ${SALT}` : ''}) input ${esc(input)} ${note}`);
 }
 
-/** Runs one string through every function that takes a string and compares them all. */
 function allFunctions(input: string, seed: number | string): void {
   same('decodeAttribute', seed, input, decodeAttribute(input), rustUrls.decodeAttribute(input));
   same('getContentId', seed, input, getContentId(input), rustUrls.getContentId(input));
@@ -55,7 +48,7 @@ function exotic(value: string): boolean {
   const authority = value.replace(/^[a-z]+:\/\//i, '').split(/[/?#]/)[0] ?? '';
   const host = authority.slice(authority.lastIndexOf('@') + 1);
   let decoded = host;
-  try { decoded = decodeURIComponent(host); } catch { /* keep the raw text */ }
+  try { decoded = decodeURIComponent(host); } catch {}
   return /[^\u0000-\u007f]/.test(decoded) || /(^|[.\u3002\uff0e\uff61])xn--/i.test(decoded);
 }
 function hostCase(value: string, seed: number | string): void {
@@ -71,8 +64,6 @@ function hostCase(value: string, seed: number | string): void {
   }
 }
 
-// ---- corpus -------------------------------------------------------------------------------------------------
-
 describe('corpus vectors', () => {
   test('every string of test/corpus/vectors.json through every function', () => {
     const strings = corpusStrings();
@@ -86,8 +77,6 @@ describe('corpus vectors', () => {
     console.log(`corpus strings: ${strings.length}`);
   });
 });
-
-// ---- named regressions --------------------------------------------------------------------------------------
 
 describe('named regressions', () => {
   const LEGACY = `AElig AMP Aacute Acirc Agrave Aring Atilde Auml COPY Ccedil ETH Eacute Ecirc Egrave Euml GT Iacute Icirc
@@ -232,8 +221,6 @@ raquo reg sect shy sup1 sup2 sup3 szlig thorn times uacute ucirc ugrave uml uuml
   });
 });
 
-// ---- fuzzers ------------------------------------------------------------------------------------------------
-
 const LONE = ['\ud800', '\udbff', '\udc00', '\udfff', '\ud83d', '\ude00'];
 const UNICODE_WS = ['\u00a0', '\u1680', '\u2000', '\u2003', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff', '\u0085', '\u180e', '\u200b', '\u0009', '\u000b', '\u000c', '\u000d', '\u000a', ' '];
 
@@ -338,8 +325,6 @@ describe('isDataImage fuzz', () => {
   });
 });
 
-// Host-shaped values: labels, dots, digits in every radix, brackets, ports, credentials, percent escapes and
-// non-ASCII code points around the IDNA rules.
 describe('isWebUrl, isAnchorUrl and isRemoteImageUrl host fuzz', () => {
   const labels = ['a', 'example', 'xn--', 'xn--a', 'xn--80ak6aa92e', 'xn--bcher-kva', 'xn--0', 'xn--a-', 'xn---', 'b\u00fccher', '\u00df', '\u03c2', '\u0131', '\u212a', '\uff21', '\uff41', '\u2460', '\u00ad', '\u200d', '\u200c', '\u3002', '\uff0e', '\uff61', '\u2488', '\u0660', '\u06f0', '\u0640', '\u05d0', '\u0301', '\u00e1', '\u0e01', ...LONE, '\ud83d\ude00', '\u1e9e', '\ufdfd', '\u2150', '\u1100', '\u09cb', '\u0915\u094d', '\u0915\u094d\u200d', '\u0915\u094d\u200c', '\u02b0', '\ud835\udc00', '\ufe0f', '\u180e', ' ', '\u0000', '0', '1', '00', '07', '08', '0x', '0x7f', '0X1', '0xGG', '1e3', '256', '4294967295', '4294967296', '99999999999', '0.0.0.1', '127', '-', '--', 'a-', '-a', 'a--b', 'XN--A', 'Xn--a', 'xn--zca', 'xn--e1a', 'a_b', 'a%41', '%', '%zz', '%25', '%2e', '%2E', '%00', '%e3%80%82', '%c2%ad', '%ef%bc%8e', '%EF%BF%BD', '%e0%b1%98', '%e1%ab%9e', '\ufffd', '\u0558', '\u0870', '\u1ac1', '\u2e60', '\ud80c\udc00', '\u{20000}', '\u{31350}', '\u{323af}', '\u{e0100}', '\u{1e030}'];
   const seps = ['.', '.', '.', '\u3002', '\uff0e', '\uff61', '..', ':', '%2e', '\u2024'];

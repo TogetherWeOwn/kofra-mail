@@ -29,13 +29,11 @@ A new test earns permanent CI cost only when **both** hold:
 1. It catches a realistic regression that type checks, svelte-check, clippy, and existing tests miss.
 2. Normal users would hit it and we would drop work to hotfix it — **or** it guards a high-consequence area (content isolation and sanitising, auth and signed URLs, secrets, mail data loss or corruption, the mail API contract, D1 or Durable Object migrations, the deploy gates, or a memory or wasm size budget) or a new module's core behavior.
 
-Flag and ask to delete, trim, fold, or move down a layer:
+Flag a new test that fails that bar and ask to delete, trim, fold, or move it down a layer. Ask only for fewer or smaller tests, with two exceptions where a missing case is a finding:
 
 - **Hostile mail**: a parser, sanitiser or content-origin change needs a case with hostile input.
 - **Contract**: an API change needs conformance coverage that runs against the fake and the backend.
 
-Leave `All clear` when nothing above applies.
-
-Post each finding as a brief inline comment on the new test with one concrete fix. Ask only for fewer or smaller tests, never for more coverage.
+Post each finding as a brief inline comment on the new test with one concrete fix.
 
 When there are no findings, make the entire final response exactly `All clear` on one line with nothing else.

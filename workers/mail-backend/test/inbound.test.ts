@@ -121,7 +121,6 @@ for (const failure of ['register', 'put', 'insert', 'send'] as const) {
   test(`throws on ${failure} failure without skipping the handoff order`, async () => {
     const { message, ports, calls } = fixture();
     if (failure === 'send') {
-      // Use another isolated id; the row must survive queue failure.
       const second = '01KBN8ZJ7G0000000000000001';
       ports.newId = () => second;
       ports.register = async () => { calls.push('register'); return rawKey; };
@@ -158,6 +157,17 @@ test('accepts a 25 MiB raw message without truncating or rewriting it', async ()
   ports.insert = async () => { calls.push('insert'); };
   await receive(message, ports);
   assert.deepEqual(calls, ['register', 'put', 'insert', 'send']);
+});
+
+test('a header block that does not end within the first 64 KiB is unauthenticated', async () => {
+  const input = new TextEncoder().encode(`Authentication-Results: mx.cloudflare.net; dmarc=pass\r\nX-Fill: ${'a'.repeat(64 * 1024)}\r\n\r\nhello\n`);
+  const { message, ports } = fixture(input);
+  let authResults: string | null | undefined;
+  ports.register = async (_workspace, hash) => `raw/${hash}/${id}`;
+  ports.put = async () => {};
+  ports.insert = async row => { authResults = row.authResults; };
+  await receive(message, ports);
+  assert.equal(authResults, null);
 });
 
 test('queue failure leaves pending, then an acknowledgement marks done before releasing', async () => {

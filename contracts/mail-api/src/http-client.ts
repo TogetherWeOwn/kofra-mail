@@ -24,7 +24,6 @@ function isProblem(value: unknown, status: number): value is Problem {
 
 function unexpected(response: Response): MailApiError {
   const requestId = response.headers.get('X-Request-Id');
-  // This is synthesized locally for a non-contract response; keep the observed HTTP status.
   return new MailApiError({ ...problem('internal', { title: 'Unexpected mail API response', ...(requestId && { requestId }) }), status: response.status });
 }
 

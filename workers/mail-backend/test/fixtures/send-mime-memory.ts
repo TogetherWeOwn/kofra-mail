@@ -1,4 +1,3 @@
-// Run from workers/mail-backend: node --expose-gc test/fixtures/send-mime-memory.ts
 import assert from 'node:assert/strict';
 import { LIMITS } from '../../../../contracts/mail-api/src/limits.ts';
 import { defaultMimeBuilders, type SendMimeMessage } from '../../src/mailbox-send-mime.ts';
@@ -16,13 +15,10 @@ const message: SendMimeMessage = {
 const encodedSize = builder.encodedSize(message);
 assert.ok(Math.abs(encodedSize - target) < 1024, `unexpected fixture size: ${encodedSize}`);
 
-// External already includes ArrayBuffers. Print the components and the literal
-// sum too, but count backing stores only once for the memory gate.
+// External already includes ArrayBuffers.
 const used = (sample: NodeJS.MemoryUsage) => sample.heapUsed + sample.external;
 const sum = (sample: NodeJS.MemoryUsage) => used(sample) + sample.arrayBuffers;
 const mib = (bytes: number) => Number((bytes / MiB).toFixed(2));
-// Lift the cap only in this standalone process so the same fixture also runs
-// against the original 5 MiB default. All other checks are unchanged.
 Object.assign(LIMITS, { outboundMessageBytes: 24 * MiB });
 for (let i = 0; i < 3; i++) globalThis.gc();
 const baseline = process.memoryUsage();
@@ -38,7 +34,7 @@ const sample = () => {
 
 // The serializer is synchronous between awaits. Sample at its notable
 // allocation points rather than relying on a timer, which cannot run inside
-// the base64 writer. The old join's scratch and output are both live here.
+// the base64 writer.
 const join = Array.prototype.join;
 const encodeInto = TextEncoder.prototype.encodeInto;
 Array.prototype.join = function (separator?: string) {
@@ -49,7 +45,6 @@ Array.prototype.join = function (separator?: string) {
   return value;
 };
 TextEncoder.prototype.encodeInto = function (source, destination) {
-  // Include the output allocation and any flattened input string.
   sample();
   const result = encodeInto.call(this, source, destination);
   sample();

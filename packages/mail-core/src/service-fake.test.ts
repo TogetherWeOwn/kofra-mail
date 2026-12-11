@@ -39,6 +39,25 @@ test('an upload reserves its key before opening the byte stream', async (t) => {
   assert.deepEqual(await mail.createUpload(input, options), uploaded);
 });
 
+test('an upload, new or replayed, is refused when its mailbox changes owner while the bytes are read', async (t) => {
+  for (const replayed of [false, true]) {
+    const h = createFakeMailHarness();
+    const mail = h.as('member');
+    const input = { name: 'test.txt', type: 'text/plain', bytes: new Blob(['test']) };
+    if (replayed) await mail.createUpload(input, { idempotencyKey: 'upload' });
+    const { mailbox } = await mail.getSession();
+    assert.ok(mailbox);
+    const { user } = await h.as('newAdmin').getSession();
+    const stream = Blob.prototype.stream;
+    const mocked = t.mock.method(Blob.prototype, 'stream', function (this: Blob) {
+      void h.as('admin').updateMailbox(mailbox.id, { ownerUserId: user.id });
+      return stream.call(this);
+    });
+    await assert.rejects(mail.createUpload(input, { idempotencyKey: 'upload' }), { code: 'forbidden' }, `replayed ${replayed}`);
+    mocked.mock.restore();
+  }
+});
+
 test('oversized uploads are refused before the stream is opened', async (t) => {
   const mail = createFakeMailHarness().as('member');
   const { limits } = await mail.getSession();
@@ -136,7 +155,6 @@ test('the first send response stays pending if the send releases before the resp
     from: defaultFrom, to: [{ email: 'recipient@example.net' }], cc: [], bcc: [], subject: 'Send snapshot', body: '', attachments: [],
   }, { idempotencyKey: 'draft' });
   const sending = mail.sendDraft(draft.id, { idempotencyKey: 'send', ifMatch: draft.revision });
-  // Let replay commit the send, but move the clock before the outer proxy clones the response.
   await Promise.resolve();
   await h.advance(undoSeconds * 1000);
   const send = await sending;
@@ -225,7 +243,6 @@ test('the fake counts base64 line wrapping and expansion for the body as well as
   const mail = createFakeMailHarness().as('member');
   const { defaultFrom } = await mail.getSettings();
   const { limits } = await mail.getSession();
-  // Leave room for headers after base64 expansion, but not for line wrapping.
   const body = 'é'.repeat(limits.bodyBytes / 2);
   const rawFileBytes = (limits.outboundMessageBytes - 64 * 1024) * 3 / 4 - Buffer.byteLength(body);
   const uploaded = await mail.createUpload({ name: 'file.txt', type: 'text/plain', bytes: new Blob([new Uint8Array(rawFileBytes)]) }, { idempotencyKey: 'file' });

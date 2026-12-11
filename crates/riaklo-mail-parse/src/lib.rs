@@ -1,9 +1,3 @@
-//! Pure, stateless helpers for Riaklo Mail (parsing, and outbound MIME), compiled to wasm.
-//!
-//! Every function works on UTF-16 code units, as the TypeScript it replaces
-//! does, so a lone surrogate never changes the result. The wasm module is a raw
-//! C ABI with no generated glue: see [`abi`].
-
 pub mod abi;
 pub mod abi_contract;
 pub mod auth_verdict;

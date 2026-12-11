@@ -13,6 +13,7 @@ import { workflowFixture } from './workflow-fixture.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
 import { runtime } from './cli.mjs';
 import { staffDirectoryBatch } from './staff-inbox.mjs';
+import { verifyMailWebDns } from './web-dns.mjs';
 
 const entries = [['0001_directory.sql', 'CREATE TABLE directory (id TEXT);'], ['0002_results.sql', 'CREATE TABLE results (id TEXT);']];
 const names = entries.map(([name]) => name);
@@ -184,6 +185,14 @@ test('staff directory provisions two inbound aliases and replaces only the selec
     } catch (error) { db.exec('ROLLBACK'); throw error; }
   };
   try {
+    db.exec("INSERT INTO mailboxes VALUES ('elsewhere-box', 'elsewhere', 'u', 'x@other.test')");
+    for (const row of ["INSERT INTO domains VALUES ('elsewhere-domain', 'elsewhere', 'example.test', 'primary', NULL, 'ready', 'off')",
+      "INSERT INTO addresses VALUES ('support@example.test', 'elsewhere', 'mailbox', 'elsewhere-box', 'alias', 'inactive')"]) {
+      db.exec(row);
+      assert.throws(() => apply(scope), /constraint/i);
+      db.exec('DELETE FROM addresses; DELETE FROM domains');
+    }
+    db.exec('DELETE FROM mailboxes');
     apply({});
     apply(inactive);
     db.exec("INSERT INTO mailboxes VALUES ('intake', 'fixture', 'old-user', 'privacy@example.test')");
@@ -206,6 +215,15 @@ test('staff directory provisions two inbound aliases and replaces only the selec
     assert.equal(db.prepare('SELECT count(*) AS n FROM domains').get().n, 1);
     assert.throws(() => staffDirectoryBatch(scope, '{"domain":"example.test","roster":[]}'), /invalid staff directory roster/i);
   } finally { db.close(); }
+});
+
+test('a failed web DNS check reports a fixed message, never the resolver or provider payload', async t => {
+  t.mock.method(globalThis, 'fetch', async () => { throw new Error('fixture-resolver-payload'); });
+  await assert.rejects(verifyMailWebDns('mail.example.test'), { message: 'Mail-web public DNS lookup failed' });
+  t.mock.method(globalThis, 'fetch', async input => new URL(input).hostname === 'cloudflare-dns.com'
+    ? Response.json({ Status: 0, TC: false, Answer: [{ type: 1, data: '192.0.2.1' }] })
+    : new Response('fixture-provider-payload', { status: 500 }));
+  await assert.rejects(verifyMailWebDns('mail.example.test'), { message: 'Cloudflare public IP ranges could not be fetched' });
 });
 
 test('an inactive staff scope must pass the placement guard before any upload', async () => {
@@ -486,6 +504,8 @@ test('target hashes non-secret config and phase, but not the directory secret', 
   flagChanged.backend.vars.MAIL_SEND_ENABLED = 'on';
   assert.notEqual(productionTarget(sha, 's2', flagChanged), a);
   assert.match(a, /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/);
+  assert.throws(() => productionTarget(sha, 's2', { backend: { vars: { LINK_CRED_KEK: 'fixture-value-never-log' } } }),
+    { message: 'Credential field in deployment target input' });
 });
 
 function executeWorkflow(t, kind, f, { captured = sha, tip = () => sha, verifyCi = () => true, prepareSender, inputMode } = {}) {
@@ -507,7 +527,7 @@ test('workflow conditions: all four pending replacements converge backend; only 
     const survivingRun = executeWorkflow(t, surviving, f);
     assert.equal(await firstRun.prepare(), true);
     assert.equal(await survivingRun.prepare(), true);
-    // Both qualified to join the same pending slot; only the last executes.
+    // GitHub keeps one pending run per concurrency group: both qualified, only the last executes.
     await survivingRun.finish();
     assert.deepEqual(displaced.events, []);
     assert.deepEqual(writes(f), [...uploads, ...(surviving === 'sender' ? ['allow-list:deploy'] : [])], `${first}→${surviving}`);
@@ -544,8 +564,6 @@ test('workflow conditions: a stale sender survivor hands off once without upload
     const displaced = fixture({ activeTarget });
     const pendingMain = executeWorkflow(t, 'release', displaced);
     assert.equal(await pendingMain.prepare(), true);
-    // Scheduling admits the already-gated A after B was queued. The actual
-    // post-slot shell check classifies A as stale and drives the hand-off.
     await run.finish();
     assert.deepEqual(displaced.events, []);
     assert.deepEqual(stale.events, []);

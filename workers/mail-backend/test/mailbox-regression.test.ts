@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 import { TextEncoder } from 'node:util';
@@ -8,7 +9,8 @@ import { Miniflare, Response, type Request } from 'miniflare';
 import type { JournalEvent, JournalRow } from '../src/mail-journal.ts';
 import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
+import { MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 
@@ -99,6 +101,9 @@ test('mail API reads an M1 delivery and applies whole-thread set mutations', wor
   const starred = await box.mailApi(...scope, 'listThreads', { view: 'starred' }, undefined, options);
   assert.equal((starred.body as { items: { id: string }[] }).items[0].id, id);
   assert.equal((starred.body as { state: string }).state, (moved.body as { state: string }).state);
+  await box.setFlags(...scope, id, 0xffff, []);
+  const m1 = await box.mailApi(...scope, 'listThreads', { view: 'inbox', q: 'from:sender "fixture body"' }, undefined, options);
+  assert.deepEqual((m1.body as { items: { id: string; unread: boolean }[] }).items.map(x => [x.id, x.unread]), [[id, true]], 'M1 flag bits are not folder or read state');
 });
 
 test('mail API hydrates legacy indexed M1 messages from verified MIME once', workerdTest, async t => {
@@ -186,6 +191,41 @@ test('mail API keeps healthy legacy thread rows when one raw object is confirmed
     [id, 'Healthy Sender', 'first@example.test', 'First body\n'],
     [replyId, '', 'reply@example.test', 'Reply body\n'],
   ]);
+});
+
+test('getThread hydrates at most two legacy messages at once and answers only after both reads settle', workerdTest, async t => {
+  const ids = [0, 1, 2].map(n => `${id.slice(0, -1)}${n}`);
+  const wires = ids.map((_, n) => new TextEncoder().encode(`From: sender@example.test\r\nSubject: ${n ? 'Re: ' : ''}Legacy\r\n` +
+    `${n ? 'In-Reply-To' : 'Message-ID'}: <legacy@example.test>\r\n\r\nBody ${n}`));
+  const keys = wires.map((wire, n) => `raw/${sha256(wire)}/${ids[n]}`);
+  let inFlight = 0, most = 0, failNext = false;
+  const { box, db } = await setup(t, async path => {
+    const n = keys.findIndex(key => path.endsWith(key));
+    assert.ok(n >= 0);
+    most = Math.max(most, ++inFlight);
+    try {
+      const fail = failNext;
+      failNext = false;
+      await new Promise(resolve => setTimeout(resolve, fail ? 50 : 300));
+      if (fail) return new Response(null, { status: 503 });
+      return new Response(wires[n], { headers: { 'content-length': String(wires[n].byteLength) } });
+    } finally { inFlight--; }
+  });
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const outbox = new Outbox(db as unknown as D1Database);
+  for (const [n, messageId] of ids.entries()) {
+    await outbox.insert({ id: messageId, workspaceId: scope[0], mailboxId: scope[1], rawKey: keys[n],
+      envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000 + n, authResults: null });
+    assert.equal(await box.deliver(messageId), 'indexed');
+  }
+  await box.setMailApiEnabled(true);
+  const thread = () => box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: ['member@example.test'] });
+  failNext = true;
+  assert.equal((await thread()).error?.code, 'unavailable');
+  assert.equal(inFlight, 0, 'the read beside the failed one settled first');
+  assert.equal((await thread()).error, undefined);
+  assert.equal(most, 2, 'reads in flight at once');
 });
 
 test('mail API search folds Unicode literal operators and content keeps full plain text', workerdTest, async t => {
@@ -317,7 +357,7 @@ test('mail API backup restores draft revisions, expired messages, and committed 
   assert.equal((await call('getDraft', params)).error?.code, 'mailbox_restoring');
   for (let slice = 0; slice < 10 && (await lifecycle()).state !== 'ready'; slice++) await box.run();
   assert.equal((await lifecycle()).state, 'ready');
-  await box.run(); // Restore reindexes derived MIME metadata in the ready alarm.
+  await box.run();
   assert.deepEqual((await call('getDraft', params)).body, replacement.body);
   assert.equal(((await call('getSettings', {})).body as { signature: string }).signature, 'Original');
   const replay = await call('createDraft', {}, draftInput, { idempotencyKey: 'persist-draft' });
@@ -462,7 +502,6 @@ test('S-L1: explicit bootstrap unblocks a restoring mailbox stuck at takeover wi
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   await journal.delete(manifestKey);
   await box.run();
-  // A confirmed-missing manifest holds the mailbox in `missing`, never a silent bootstrap.
   assert.equal((await lifecycle()).state, 'missing');
   assert.equal(await journal.head(manifestKey), null);
   assert.equal(await box.restoreFromBackup(...scope), 'missing');
@@ -526,8 +565,6 @@ test('explicit bootstrap requested during a missing alarm gets an immediate wake
     assert.equal((await lifecycle()).state, 'missing');
     await box.expectIgnoredAlarm();
     assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-    // Consume armSoon's first callback while the original alarm is still blocked.
-    // Only the original run's final re-arm can now wake the real handler below.
     await box.waitForIgnoredAlarm();
     assert.equal(await box.alarmAt(), null);
     await box.allowNextScheduledRun();
@@ -549,7 +586,6 @@ for (const missing of [true, false]) {
     await retainDelivery(db);
     await box.wipe();
     assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-    // Skip the takeover read and the read that verifies the new incarnation.
     await box.pauseNextIo(missing ? 'manifest GET' : 'failed manifest GET', 2);
     await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
       assert.equal(key, manifestKey);
@@ -581,7 +617,6 @@ test('a manifest confirmed absent at the read that verifies takeover moves the m
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-  // Skip the takeover read; pause the read that verifies the takeover write.
   await box.pauseNextIo('manifest GET', 1);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -617,7 +652,6 @@ for (const skip of [0, 1]) {
       assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
     });
 
-    // A restart after a confirmed-missing manifest ends its slice with backoff.
     for (let i = 0; i < 3 && (await lifecycle()).state !== 'ready'; i++) await box.run();
     assert.equal((await lifecycle()).state, 'ready');
     assert.deepEqual(JSON.parse(JSON.stringify(await box.deliveredIds())), [id]);
@@ -634,8 +668,6 @@ test('an approved bootstrap survives a manifest lost again at the read that veri
   await box.run();
   assert.equal((await lifecycle()).state, 'missing');
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-  // Skip takeover's first read (absent, so it creates a baseline); pause the read
-  // that verifies the baseline and remove the manifest again.
   await box.pauseNextIo('manifest GET', 1);
   await whilePaused(box.run().catch(() => {}), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -655,7 +687,6 @@ test('a bootstrap approved during the snapshot phase is honoured once the manife
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-  // Skip the takeover read and its verifying read; pause the snapshot phase's read.
   await box.pauseNextIo('manifest GET', 2);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -676,8 +707,6 @@ test('a manifest that keeps vanishing under an approved bootstrap backs off and 
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
   for (let round = 1; round <= 3; round++) {
-    // Skip takeover's reads (one more once takeover must recreate the baseline);
-    // delete the manifest at the snapshot phase's read.
     await box.pauseNextIo('manifest GET', round === 1 ? 2 : 3);
     await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
       assert.equal(key, manifestKey);
@@ -703,7 +732,6 @@ test('an approved bootstrap clears a committed delta after deltas-phase manifest
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-  // Skip takeover's two reads, the snapshot read, and the first delta read.
   await box.pauseNextIo('manifest GET', 4);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -774,7 +802,6 @@ test('S-L2: the first edit in an alarm after over two idle hours does not trigge
   await box.prepare({ idleForMs: 2 * 60 * 60_000 + 60_000 });
   await box.seedUnindexed(id, rawKey);
 
-  // Reindex runs after publication checked the manifest and found nothing due.
   await whilePaused(box.run(), getStarted.promise, () => releaseGet.resolve(), async () => {
     assert.deepEqual(await pending(), { modseq: 0, flushed: 0 });
     await box.setLabel(...scope, 'fresh', 'Fresh');
@@ -855,7 +882,7 @@ for (const trailingEdit of [false, true]) {
     await box.setLabel(...scope, 'b', 'B');
     if (trailingEdit) await box.setLabel(...scope, 'c', 'C');
     await runScheduled(box);
-    await runScheduled(box); // A retry must not emit a second conflict alert.
+    await runScheduled(box);
 
     const live = await manifest();
     const backedUp: string[] = [];
@@ -883,7 +910,6 @@ async function seedCrowdedHistory(box: RegressionMailbox, journal: Awaited<Retur
   manifestKey: string, baseline: MailboxManifest, count: number) {
   const history = await box.seedPublishedEdits(count);
   const prefix = `${manifestKey.slice(0, -'manifest.json'.length)}deltas/${baseline.incarnation}/`;
-  // The old deltas are synthetic references; publication need not fetch them.
   const delta_keys = Array.from({ length: count }, (_, i) => {
     const seq = String(i + 1).padStart(16, '0');
     return `${prefix}${seq}-${seq}.json`;
@@ -933,7 +959,6 @@ test('a crowded manifest switches to a snapshot before the regular snapshot dead
   const life = await lifecycle();
   assert.deepEqual({ snapshot: compacted.snapshot_key !== null, deltas: compacted.delta_keys.length,
     rev: compacted.rev, lastSeq: compacted.last_seq, ...await pending(), failures: life.state === 'ready' ? life.failures : null }, {
-    // rev 3 commits the due delta before snapshot I/O; rev 4 is the compacting switch.
     snapshot: true, deltas: 0, rev: 4, lastSeq: count + 1, modseq: count + 1, flushed: count + 1, failures: 0,
   });
   assert.ok(compacted.snapshot_key);
@@ -942,7 +967,6 @@ test('a crowded manifest switches to a snapshot before the regular snapshot dead
   const snapshot = JSON.parse(await head.text()) as { seq: number };
   assert.equal(snapshot.seq, count + 1);
 
-  // The synthetic deltas do not exist in R2: only the published snapshot can recover these labels.
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   for (let i = 0; i < 3 && (await lifecycle()).state === 'restoring'; i++) await box.run();
@@ -968,8 +992,6 @@ test('adopting a manifest restarts an unswitched upload whose page was removed',
   assert.equal(published.value.snapshot_key, null);
   assert.equal(published.value.last_seq, 2);
 
-  // Model a rewind to the staged upload after a later same-incarnation manifest
-  // was written and its cleanup removed the old page. Its journal tip is identical.
   await journal.put(manifestKey, JSON.stringify({ ...published.value, rev: published.value.rev + 1 }));
   const adopted = await manifest();
   assert.notEqual(adopted.etag, staged.etag);
@@ -1066,4 +1088,24 @@ test('a failed cleanup scan after a snapshot switch wakes within a minute and re
     obsoleteRemoved: await journal.head(obsolete) === null }, {
     rearmedWithinMinute: true, obsoleteRemoved: true,
   });
+});
+
+const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at']];
+
+function columnsAfterUpgrade(written: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(':memory:');
+  db.exec(MAILBOX_SCHEMA);
+  written(db);
+  const sql = { exec: (query: string) => {
+    const rows = /^\s*SELECT/i.test(query) ? db.prepare(query).all() : (db.exec(query), []);
+    return { toArray: () => rows };
+  } };
+  upgradeMailboxSchema(sql as unknown as SqlStorage);
+  return [...new Set(ADDED.map(([table]) => table))].map(table => db.prepare(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).all().map(({ name }) => name));
+}
+
+test('a mailbox written before the added columns gains them in the column order a new mailbox has', () => {
+  const fresh = columnsAfterUpgrade(() => {});
+  const old = columnsAfterUpgrade(db => { for (const [table, column] of ADDED) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`); });
+  assert.deepEqual(old, fresh);
 });

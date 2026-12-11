@@ -58,7 +58,6 @@ test('htmlToText takes linear time where PostalMime backtracks', t => {
     htmlToText(html);
     const { user, system } = process.cpuUsage(started);
     times.push(`${name.trim()} ${Math.round((user + system) / 1000)} ms`);
-    // PostalMime's expressions take minutes to hours on these; linear steps, about a second.
     assert.ok(user + system < 10_000_000, `${name}: ${(user + system) / 1000} ms for 2 MiB`);
   }
   t.diagnostic(times.join(', '));

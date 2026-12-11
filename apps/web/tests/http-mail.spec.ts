@@ -106,7 +106,6 @@ test('clears the reader and mailbox controls when a real transfer races a focus 
   await page.getByRole('button', { name: planRow }).click();
   await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
   const rechecked = page.waitForResponse((response) => response.url().endsWith('/api/v1/session'), { timeout: 5_000 }).catch(() => null);
-  // Execute the directory write after focus starts, just before its real /views read.
   await page.route('**/api/v1/views', async (route) => {
     await service.updateMailbox(session.mailbox!.id, { ownerUserId: nextOwner!.id });
     await route.continue();
@@ -121,7 +120,6 @@ test('clears the reader and mailbox controls when a real transfer races a focus 
   await expect(page.getByRole('searchbox')).toBeDisabled();
   await expect(page.locator('#mail-nav').getByRole('button', { name: 'Inbox', exact: true, includeHidden: true })).toBeDisabled();
   expect((await rechecked)?.ok()).toBe(true);
-  // Reproduce the hash left behind when the old mailbox view was cleared.
   await page.evaluate(() => history.replaceState(history.state, '', '#mail-admin'));
   const admin = page.getByRole('button', { name: 'Mail admin', exact: true });
   if (!(await admin.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
@@ -195,11 +193,11 @@ test('loads the next page using the opaque cursor for the same inbox query', asy
   await page.getByRole('button', { name: 'Back to list' }).click();
   await expect(page.locator(`#${id}`)).toBeFocused();
   await expect(page.getByRole('list', { name: 'Inbox', exact: true }).getByRole('listitem')).toHaveCount(2);
-  expect(requests).toHaveLength(2); // Opening an unread row does not walk the loaded pages again.
+  expect(requests).toHaveLength(2);
   expect((await counts).ok()).toBe(true);
   const revalidation = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/v1/threads');
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-  expect((await revalidation).ok()).toBe(true); // Updated counts do not stand in for a refreshed list.
+  expect((await revalidation).ok()).toBe(true);
   const laterRow = page.getByRole('list', { name: 'Inbox', exact: true }).getByRole('listitem').nth(1);
   await laterRow.getByRole('button', { name: /^Star / }).click();
   await expect(laterRow.getByRole('button', { name: /^Unstar / })).toHaveAttribute('aria-pressed', 'true');
@@ -221,7 +219,6 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   const text = 'This body has not been saved yet.';
   await editor.getByLabel('Subject').fill(subject);
   await editor.getByLabel('Message body').fill(text);
-  // Corrupt only the browser request token; the real workerd handler must reject it.
   await page.route('**/api/v1/drafts', (route) => route.continue({
     headers: { ...route.request().headers(), 'x-csrf-token': 'invalid-fixture-token' },
   }), { times: 1 });

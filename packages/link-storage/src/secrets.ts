@@ -1,9 +1,3 @@
-// Which Worker binds which link storage secret (docs/m3-outbound-plan.md, M3-15a):
-// no Worker binds a secret it does not need. mail-content serves downloads and
-// holds only the read-only deployment credentials; a workspace override's read
-// credential reaches it through the backend's content lookup, which opens only
-// the read column. The KEK and every write credential stay out of mail-content.
-
 export const LINK_SECRETS = ['LINK_READ_CREDENTIALS', 'LINK_WRITE_CREDENTIALS', 'LINK_CRED_KEK'] as const;
 export type LinkSecret = (typeof LINK_SECRETS)[number];
 export type LinkWorkerRole = 'content' | 'web' | 'backend';

@@ -3,7 +3,6 @@ import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import { test as playwright } from '@playwright/test';
 
-// `fileLink`: a sent file link (M3-13) on the content bridge, with the values its page must show.
 interface FileLinkFixture { path: string; name: string; senderName: string; senderEmail: string; size: number; sha256: string }
 interface Origins { appOrigin: string; contentOrigin: string; fileLink?: FileLinkFixture }
 function isOrigins(value: unknown): value is Origins {

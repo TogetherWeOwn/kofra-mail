@@ -1,8 +1,3 @@
-//! The WHATWG URL parse that `isWebUrl` and `isAnchorUrl` ask `URL.parse` for.
-//!
-//! Callers have already refused every control character, space and backslash and checked the
-//! scheme prefix, so the only ways the parse can fail are the host and the port.
-//!
 //! The `url` crate (through `idna`) uses a newer Unicode table than the Node 24 (ada) the
 //! TypeScript runs on. Where the crate is stricter, the result is a dropped link, which is
 //! safe. Where the crate accepts a code point that Node rejects, the host check below rejects
@@ -154,7 +149,6 @@ fn is_newer_than_node(c: char) -> bool {
         .is_ok()
 }
 
-/// `URL.parse(value)` for a value that starts with `http://` or `https://`: whether it parses.
 pub fn parses_as_web_url(value: &[u16]) -> bool {
     let text = String::from_utf16_lossy(value);
     if raw_host_has_newer_code_point(&text) {
@@ -165,7 +159,6 @@ pub fn parses_as_web_url(value: &[u16]) -> bool {
     })
 }
 
-/// `URL.parse(value)?.protocol === 'mailto:'` for a value that starts with `mailto:`.
 pub fn parses_as_mailto_url(value: &[u16]) -> bool {
     parse(value).is_some_and(|url| url.scheme() == "mailto" && !authority_lacks_host(value))
 }

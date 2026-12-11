@@ -15,7 +15,6 @@ import type { JournalEvent } from './mail-journal.ts';
 import { parseObjectKey } from './object-key.ts';
 import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, readMailMime } from './parse-mail.ts';
 
-// userId is the verified account user making the request; a send records it as its submitter.
 export type MailboxApiOptions = { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; pendingPrimary?: string;
   cursorScope?: string; userId?: string; httpWrite?: HttpMailboxWrite };
 export type PreparedApiKey = { token: string; fingerprint: string };
@@ -41,7 +40,6 @@ export class MailboxApi {
     private readonly resolveLink?: ResolveLinkUpload, private readonly rescheduleLinks?: (ids: string[]) => Promise<void>,
     private readonly caseRetention = false) {}
 
-  // The published position is part of the state: what a send reports changes when a publish covers it.
   private state() { return mailboxState(this.incarnation, this.index.journal.revision(), this.index.journal.flushed()); }
 
   private label(name: unknown, id?: string): Label {
@@ -129,8 +127,6 @@ export class MailboxApi {
       case 'getThread': {
         const missing = missingThreadDisplay(this.sql, params.threadId, this.now);
         for (let i = 0; i < missing.length; i += 2) {
-          // Bound concurrent reads of messages up to 25 MiB; both calls must
-          // settle before relinquishing the mailbox work lane.
           const results = await Promise.allSettled(missing.slice(i, i + 2).map(row => this.index.hydrateApiDisplay(row.id, row.raw_key)));
           for (const result of results) if (result.status === 'rejected') throw result.reason;
         }

@@ -29,7 +29,6 @@ export async function runCli(mode: string, env: NodeJS.ProcessEnv, deps: Depende
     process.stdout.write(`${JSON.stringify(counts)}\n`);
     return 0;
   } catch (error) {
-    // Do not emit upstream errors, URLs, query data or Wrangler output. Exit codes identify the failing phase.
     return error instanceof DeploymentError ? error.exitCode : 3;
   }
 }

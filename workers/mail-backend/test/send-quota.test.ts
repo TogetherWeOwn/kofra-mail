@@ -142,6 +142,9 @@ test('expired provisional charges free capacity and confirmation must reserve ag
   await quota.setTime(NOW + 3);
   assert.equal((await quota.confirm(s, fence(), [0])).status, 'ok');
   assert.deepEqual(await quota.reserve(s, fence(), [0], [], NOW + 4), { status: 'ok', day: '2026-11-29', dayEnd: TODAY });
+  await quota.setTime(NOW + 4);
+  assert.deepEqual(await quota.reserve(scope('after-repeat'), fence(), [0], [], NOW + 5), { status: 'exhausted', resetAt: TODAY },
+    'a repeated reserve cannot make a confirmed charge provisional');
   assert.deepEqual(await quota.confirm(scope('never-reserved'), fence(), [0]), { status: 'stale' });
   assert.deepEqual((await quota.balances()).map(row => row.sendId), [s.sendId]);
 }, { daily: '2' }));
@@ -157,6 +160,8 @@ test('a refusal still releases its list and tracks the newest fence across quota
   assert.deepEqual(await quota.confirm(s, fence(2), [0]), { status: 'stale' }, 'refusal did not create a reservation');
   assert.equal((await quota.reserve(s, fence(3), [0], [], TODAY + 1)).status, 'ok');
   assert.deepEqual(await quota.reserve(s, fence(2), [0], [], TODAY + 1), { status: 'stale' });
+  assert.deepEqual(await quota.reserve(s, fence(4), [1], [], TODAY + 1), { status: 'exhausted', resetAt: DEC });
+  assert.deepEqual(await quota.reserve(s, fence(3), [1], [], TODAY + 1), { status: 'stale' }, 'a refusal fences off older calls for its recipients');
 }, { daily: '2' }));
 
 test('resetAt follows the supplied hour and minute', () => withQuota(async quota => {
@@ -236,7 +241,7 @@ test('a hung quota alert request times out and a later alarm delivers the pendin
       })]);
     } finally {
       clearTimeout(watchdog);
-      hung.resolve(503); // Release the fake host handler if the test fails, or after the Worker aborts.
+      hung.resolve(503);
       await first;
     }
     assert.equal(attempts, 1);
@@ -270,7 +275,6 @@ test('the storage alarm wakes again after a slow quota alert page outlasts its r
   }, { monthly: '0', autoAlarm: true, alert(body) {
     if (firstPostAt === undefined) {
       firstPostAt = performance.now();
-      // The real delivery timeout (10 s) outlasts the fixture's storage alarm delay (250 ms).
       return hung.promise;
     }
     if (performance.now() - firstPostAt <= 250) retried.reject(new Error('The first alarm page did not outlast the retry delay'));
@@ -303,7 +307,6 @@ test('pruning removes only old month charges and retains confirmed charges in th
 test('confirmation rejects a prior-month charge beyond retention even if its prune page did not reach it', () => withQuota(async quota => {
   const january = at('2027-01-31T16:00:00Z');
   const march = at('2027-03-01T16:00:00Z');
-  // The first scope sorts ahead of the target on the same month/expiry index.
   const page = { ...scope('month-prune-page'), sendId: '01000000000000000000000000' };
   const target = { ...scope('month-prune-target'), sendId: '01FFFFFFFFFFFFFFFFFFFFFFFF' };
   const recipients = Array.from({ length: 32 }, (_, i) => i);
@@ -311,7 +314,7 @@ test('confirmation rejects a prior-month charge beyond retention even if its pru
   assert.equal((await quota.confirm(page, fence(), recipients)).status, 'ok');
   assert.equal((await quota.reserve(target, fence(), [0], [], january + 1000)).status, 'ok');
   assert.equal((await quota.confirm(target, fence(), [0])).status, 'ok');
-  await quota.setTime(march); // 29 days, so the newest fence is still retained.
+  await quota.setTime(march);
   assert.deepEqual(await quota.confirm(target, fence(), [0]), { status: 'stale' });
   const retained = await quota.retained();
   assert.ok(retained.newest.includes(target.sendId));
@@ -390,7 +393,6 @@ test('an alarm page of rejected quota alerts does not starve a newer alert', asy
   const accepted: string[] = [];
   let attempted = 0;
   await withQuota(async quota => {
-    // The configured zero ceiling creates one refusal per quota day without any provider calls.
     for (let i = 0; i <= 32; i++) {
       const clock = NOW + i * dayMs;
       await quota.setTime(clock);

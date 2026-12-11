@@ -1,13 +1,7 @@
-// Run from workers/mail-backend: node --expose-gc test/fixtures/parse-mail-memory.ts <case> [--view] [--report-only]
-// Cases: see parse-mail-memory-cases.ts. --report-only prints the peak without the 64 MiB assertion.
-// Without --view it measures the index path (inbound mail and the sent copy);
-// with --view, the message-viewing path in mail-content: the parse, then each
-// attachment's bytes in turn, as a download reads them.
 import assert from 'node:assert/strict';
 import { MAX_RAW_BYTES, sha256 } from '../../src/bytes.ts';
 import { installDigestStream } from './digest-stream.ts';
 import { attachmentsMessage, CASES } from './parse-mail-memory-cases.ts';
-// A namespace import, so this also runs against a parser without the part functions.
 import * as parser from '../../src/parse-mail.ts';
 import { MailParseRefused, viewMime } from '../../src/bounded-mime.ts';
 import { probe } from '../../src/html-to-text.ts';
@@ -21,16 +15,11 @@ const kind = process.argv[2];
 const reportOnly = process.argv.includes('--report-only');
 const view = process.argv.includes('--view');
 
-// Only the encoded message stays reachable; its source string is dropped.
 const encode = (source: string) => new Uint8Array(new TextEncoder().encode(source));
 const width = /^base64-width-(\d+)$/.exec(kind ?? '');
 assert.ok(!width || (Number.isSafeInteger(Number(width[1])) && Number(width[1]) > 0), 'base64 width must be a positive integer');
-// concurrent-N: N messages of 25/N MiB, each with HTML that htmlToText converts
-// at the largest size its own working set allows, viewed at once.
 const concurrent = /^concurrent-([2-9])$/.exec(kind ?? '');
 assert.ok(!concurrent || view, 'concurrent cases measure the viewing path');
-// Each concurrent message is built only once its flight is admitted, as
-// mail-content reads a raw message only then.
 const concurrentSize = concurrent ? Math.floor(MAX_RAW_BYTES / Number(concurrent[1])) : 0;
 const buildConcurrent = () => encode(CASES['html-beside-plain'](concurrentSize));
 let raws: Array<Uint8Array<ArrayBuffer>> | null = concurrent
@@ -41,8 +30,7 @@ let raw: Uint8Array<ArrayBuffer> | null = raws[0];
 const rawBytes = concurrent ? concurrentSize * raws.length : raws[0].byteLength;
 const rawKey = `raw/${await sha256(raw)}/01KBN8ZJ7G0000000000000000`;
 
-// External already includes ArrayBuffers. Print the components and the literal
-// sum too, but count backing stores only once for the memory gate.
+// External already includes ArrayBuffers.
 const used = (sample: NodeJS.MemoryUsage) => sample.heapUsed + sample.external;
 const sum = (sample: NodeJS.MemoryUsage) => used(sample) + sample.arrayBuffers;
 const mib = (bytes: number) => Number((bytes / MiB).toFixed(2));
@@ -54,8 +42,6 @@ let sumPeak = sum(baseline);
 let samples = 0;
 // Two full collections: after one, the backing stores of buffers that just
 // died (such as streamed 64 KiB blocks) can still count as external memory.
-// Building a concurrent case's message is not part of the measured path (in
-// mail-content the raw bytes are read into one buffer after admission).
 let building = false;
 const sample = () => {
   if (building) return;
@@ -66,7 +52,6 @@ const sample = () => {
   if (used(current) > used(peak)) peak = current;
   sumPeak = Math.max(sumPeak, sum(current));
 };
-// Inside htmlToText's steps too: a step's output is collected before any later sample.
 probe.sample = sample;
 
 // The parser does not yield to timers, so sample at the allocation points a
@@ -86,7 +71,6 @@ wrap(globals, 'Blob', () => class extends OriginalBlob {
   constructor(...args: ConstructorParameters<typeof Blob>) { super(...args); sample(); }
   async arrayBuffer() { sample(); const value = await super.arrayBuffer(); sample(); return value; }
 } as typeof Blob);
-// PostalMime decodes every line, so this also samples along the parse.
 let decodes = 0;
 wrap(TextDecoder.prototype, 'decode', decode => function (this: TextDecoder, input, options) {
   const value = decode.call(this, input, options);
@@ -134,9 +118,7 @@ wrap(Array.prototype, 'join', join => function (this: unknown[], separator?: str
 const start = performance.now();
 let indexed = 0;
 let stored = 0;
-// Stored attachments decoded again from the raw message (digest and stream).
 let replayed = 0;
-// The viewing path: attachments whose bytes were read, and refusals by reason.
 let viewed = 0;
 const refused: string[] = [];
 const refusal = (error: unknown) => {
@@ -144,9 +126,6 @@ const refusal = (error: unknown) => {
   refused.push(error.reason);
   return null;
 };
-// The viewing path as mail-content runs it: the raw message and its text pool
-// reserved from the isolate's working set, the parse, the body page, and each
-// part as a download reads it; then the reservation is released.
 async function viewOnce(prebuilt: Uint8Array<ArrayBuffer>) {
   const size = concurrent ? concurrentSize : prebuilt.byteLength;
   const { textPool, claim } = await admitView(size, new AbortController().signal, 600_000);
@@ -161,8 +140,6 @@ async function viewOnce(prebuilt: Uint8Array<ArrayBuffer>) {
     const mime = await viewMime(message, { textPool }).catch(refusal);
     sample();
     if (mime) {
-      // The body page: the plain text up to the page limit, and the HTML read
-      // through once as the sanitiser reads it (its output is capped at the same limit).
       if (mime.parsed.text) boundedPlainText(mime.text.whole ?? mime.text.chunks(), maxBodyHtmlBytes);
       sample();
       const html = mime.parsed.html ? htmlInput(mime.html) : '';
@@ -175,7 +152,6 @@ async function viewOnce(prebuilt: Uint8Array<ArrayBuffer>) {
         }
       }
       sample();
-      // Each part as a download reads it: small ones whole, larger ones as a block proof.
       for (const part of mime.parts) {
         if (part.size < EXTERNAL_PART_BYTES) part.head(part.size);
         else {
@@ -199,8 +175,6 @@ try {
   if (view) {
     await Promise.all(raws.map(viewOnce));
   } else {
-  // The inbound index path without storage: parse, then hash and stream each
-  // stored attachment in turn, as holdAndStore does.
   const parsed = await parser.parseMail(raw, rawKey, true);
   sample();
   indexed = parsed.attachments.length;

@@ -11,16 +11,12 @@ const BREAK = new Set(['p', 'br', 'hr', 'div', 'pre', 'ul', 'ol', 'li', 'dl', 'd
   'blockquote', 'section', 'article', 'header', 'footer', 'main', 'aside', 'nav', 'figure', 'figcaption',
   'address', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6']);
 
-// The elements whose close events the index text reads.
 const TRACKED = new Set([...OMIT, ...BREAK]);
 
 export function bodyForIndex(text: string | undefined, html: string | undefined): string {
   return bodyFromChunks(text ? [text] : undefined, html ? [html] : undefined);
 }
 
-// bodyForIndex over a text or HTML given in pieces (undefined when it is empty
-// or absent). No piece ends inside a surrogate pair.
-// `reader` is the HTML parser (tests compare the stock one).
 export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterable<string> | undefined, reader = chunked): string {
   const buffer = new Uint8Array(INDEX_BODY_BYTES);
   const encoder = new TextEncoder();
@@ -44,7 +40,6 @@ export function bodyFromChunks(text: Iterable<string> | undefined, html: Iterabl
         parser.pause();
       }
     };
-    // Attribute values are not read here.
     const parser = reader({
       onopentagname: name => {
         if (OMIT.has(name)) hidden++;

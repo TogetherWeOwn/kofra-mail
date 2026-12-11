@@ -1,8 +1,8 @@
 # Files Macroscope skips during code review and in Check Run Agents.
 # This file REPLACES Macroscope's built-in defaults rather than extending them,
-# so the defaults are reproduced below (from docs.macroscope.com, Code Review),
-# followed by this repository's own entries at the end.
-# One glob per line; not Markdown, and excluded from make fmt for that reason.
+# so the defaults are reproduced below (from docs.macroscope.com, Code Review).
+# They already cover this repository's wasm modules and lockfiles.
+# One glob per line; this is not Markdown.
 
 # ---- Macroscope defaults ----
 # === Vendored / dependency directories ===
@@ -249,8 +249,3 @@ ENV/**
 **/spec/**
 **/specs/**
 **/e2e/**
-
-# ---- kofra-mail ----
-workers/mail-backend/src/rust/*.wasm
-**/package-lock.json
-Cargo.lock

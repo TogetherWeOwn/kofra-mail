@@ -7,7 +7,6 @@ import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-stor
 import { isLinkFileName, isLinkHost, isLinkUploadId, type StoredFileLink } from './link-values.ts';
 
 const DAY = 86_400_000, GIB = 2 ** 30;
-// A streamed part's network deadline ends one minute before its IO lease can be taken over.
 const LEASE = LINK_PART_TIMEOUT_MS + 60_000;
 export const LINK_UPLOAD_LIFE = 7 * DAY;
 const LIFE = LINK_UPLOAD_LIFE;
@@ -45,7 +44,7 @@ export function workspaceLinkLimits(env: LinkUploadEnv, ws: string) {
   try {
     const parsed = JSON.parse(env.LINK_WORKSPACE_LIMITS ?? '{}');
     if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, ws)) entry = parsed[ws];
-  } catch { /* no workspace override */ }
+  } catch {}
   return {
     file: limit(entry?.fileBytes, limit(env.LINK_FILE_BYTES, LIMITS.linkFileBytes, 5 * GIB), 5 * GIB),
     live: limit(entry?.liveBytes, limit(env.LINK_LIVE_BYTES, 200 * GIB)),
@@ -89,7 +88,6 @@ export async function objectMultipart(db: LinkDatabase, env: LinkUploadEnv, row:
 
 export const storedLink = (row: LinkObject): StoredFileLink => ({ location: { kind: row.location_kind, id: row.location_id }, key: row.object_key, fingerprint: row.fingerprint, uploadId: row.id });
 export const linkObject = (db: LinkDatabase, ws: string, mb: string, id: string) => db.prepare('SELECT * FROM link_objects WHERE workspace_id = ? AND mailbox_id = ? AND id = ?').bind(ws, mb, id).first<LinkObject>();
-export const linkObjectByKey = (db: LinkDatabase, ws: string, mb: string, key: string) => db.prepare('SELECT * FROM link_objects WHERE workspace_id = ? AND mailbox_id = ? AND object_key = ?').bind(ws, mb, key).first<LinkObject>();
 
 function wire(row: LinkObject, state: LinkUpload['state']): LinkUpload {
   return { id: row.id, name: row.name, size: row.size, partSize: PART, parts: row.parts, state, expiresAt: new Date(row.created_at + LIFE).toISOString() };
@@ -207,7 +205,6 @@ export async function runLinkUpload(op: Operation, ctx: UploadContext): Promise<
     }
     if (op === 'getLinkUpload') return { body: wire(row, row.state) };
     if (op === 'deleteLinkUpload') {
-      // The sweeper checks the mailbox's published ownership before deleting bytes.
       await db.prepare(`UPDATE link_objects SET abandoned = 1, sweep_at = ?, wake_rev = wake_rev + 1
         WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state IN ('uploading', 'complete')`)
         .bind(now, ...anchors(row)).run();

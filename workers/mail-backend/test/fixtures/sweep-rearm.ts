@@ -12,11 +12,21 @@ type FixtureEnv = Env & {
 
 export class SweepRearm extends Sweeper {
   private readonly switches: FixtureEnv;
+  private readonly faults = { alarms: false };
   constructor(ctx: DurableObjectState, env: FixtureEnv) {
     const switches = { ...env };
+    const faults = { alarms: false };
+    const setAlarm = ctx.storage.setAlarm.bind(ctx.storage);
+    Object.defineProperty(ctx.storage, 'setAlarm', { value: async (...args: Parameters<typeof setAlarm>) => {
+      if (faults.alarms) throw new Error('Injected setAlarm failure');
+      return setAlarm(...args);
+    } });
     super(ctx, switches);
     this.switches = switches;
+    this.faults = faults;
   }
+
+  async failAlarms(failing: boolean) { this.faults.alarms = failing; }
 
   async enableSweeping() { this.switches.MAIL_SWEEP_ENABLED = 'on'; }
   async setBackendEnabled(value: 'on' | 'off') { this.switches.MAIL_BACKEND_ENABLED = value; }
@@ -49,13 +59,10 @@ export class SweepRearm extends Sweeper {
     });
   }
 
-  // Fast-forward the test ledger and an existing alarm together, preserving
-  // their relative due time. Never create a wake-up that release forgot to arm.
   async bringDueForward(key: string) {
     return this.bringAlarmForward(key);
   }
 
-  // Brings a retired generation's second delete, and the alarm, forward.
   async bringSecondDeleteForward(key: string) {
     const due = Date.now() + 50;
     this.ctx.storage.sql.exec('UPDATE generations SET retry_at = ? WHERE key = ? AND retry_at IS NOT NULL', due, key);

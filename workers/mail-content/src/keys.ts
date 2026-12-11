@@ -1,11 +1,3 @@
-// CONTENT_URL_KEYS loading (docs/content-origin.md section 2.4).
-//
-// The secret is JSON: { "current": "<kid>", "keys": { "<kid>": "<32 random bytes, base64>" } }.
-// Verification accepts every kid present; minting always uses `current`. Removing a kid from
-// the secret (rotation step 5, or an emergency revocation) kills every token minted under it.
-// Errors never carry the secret, any part of it, or a parser message that could quote it.
-
-/** A kid is a short non-secret label. It cannot contain '.', the token separator. */
 export const KID_PATTERN = /^[A-Za-z0-9_-]{1,32}$/;
 /** Standard base64 of exactly 32 bytes, as `openssl rand -base64 32` prints it. */
 const KEY_PATTERN = /^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$/;
@@ -13,9 +5,7 @@ const KEY_BYTES = 32;
 const MAX_KEYS = 16;
 
 export interface ContentUrlKeys {
-  /** The kid every new token is minted under. */
   readonly current: string;
-  /** Every kid the verifier accepts, the current one included. */
   readonly keys: ReadonlyMap<string, CryptoKey>;
 }
 
@@ -51,7 +41,6 @@ function parse(secret: unknown): { current: string; material: Array<[string, Uin
   return { current, material };
 }
 
-/** Parses and imports the secret. Keys are non-extractable HMAC-SHA-256 keys. */
 export async function loadContentUrlKeys(secret: unknown): Promise<ContentUrlKeys> {
   const parsed = parse(secret);
   if (!parsed) throw new ContentKeysError();
@@ -69,7 +58,6 @@ export async function loadContentUrlKeys(secret: unknown): Promise<ContentUrlKey
 
 let memo: { secret: string; keys: Promise<ContentUrlKeys> } | undefined;
 
-/** Loads the secret once per isolate, and again whenever its value changes. */
 export function contentUrlKeys(secret: string): Promise<ContentUrlKeys> {
   if (memo?.secret !== secret) memo = { secret, keys: loadContentUrlKeys(secret) };
   return memo.keys;

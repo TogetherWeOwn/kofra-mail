@@ -7,7 +7,7 @@ import test, { type TestContext } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { CloudflareMail } from './cloudflare.ts';
-import { configWithSenders } from './deploy.ts';
+import { configWithSenders, prepareDeploy } from './deploy.ts';
 import { SELECT_ADDRESSES, SELECT_DOMAINS, runSenderAllowlist, senderList } from './job.ts';
 import { credentials, directoryFixture, exampleDomain, otherVersion, quotedAddress, version } from './fixtures/directory.ts';
 
@@ -87,27 +87,30 @@ test('lowering comes before deploy; only deployed, still-pending rows can be pro
   const revoked = `revoked@${exampleDomain}`;
   const moved = `moved@${exampleDomain}`;
   const disabled = 'a@later-disabled.test';
+  const rehomed = 'a@later-moved.test';
   const unlisted = 'a@not-listed.test';
   fixture.domain();
   fixture.domain('later-disabled.test');
+  fixture.domain('later-moved.test');
   fixture.address(toLower, 'active');
-  for (const address of [quotedAddress, revoked, moved, disabled, unlisted]) fixture.address(address);
+  for (const address of [quotedAddress, revoked, moved, disabled, rehomed, unlisted]) fixture.address(address);
   const counts = await runSenderAllowlist(new CloudflareMail(credentials, fixture.request), async (list) => {
     fixture.events.push('deploy');
     assert.equal(fixture.policy(toLower), 'pending');
-    assert.deepEqual(list, [disabled, moved, quotedAddress, revoked]);
+    assert.deepEqual(list, [disabled, rehomed, moved, quotedAddress, revoked]);
     fixture.setPolicy(revoked, 'revoked');
     fixture.mailbox('other-mailbox', 'other');
     fixture.db.prepare('UPDATE addresses SET workspace_id = ?, target_id = ? WHERE address_norm = ?')
       .run('other', 'other-mailbox', moved);
     fixture.db.prepare('UPDATE domains SET sending_state = ? WHERE name = ?').run('disabled', 'later-disabled.test');
+    fixture.db.prepare('UPDATE domains SET workspace_id = ? WHERE name = ?').run('other', 'later-moved.test');
     return version;
   });
-  assert.deepEqual(counts, { pending: 5, active: 1, listed: 4, lowered: 1, promoted: 1, domains: 2 });
+  assert.deepEqual(counts, { pending: 6, active: 1, listed: 5, lowered: 1, promoted: 1, domains: 3 });
   assert.deepEqual(fixture.events, ['lower', 'deploy', 'verify', 'promote']);
   assert.equal(fixture.policy(quotedAddress), 'active');
   assert.equal(fixture.policy(revoked), 'revoked');
-  for (const address of [toLower, moved, disabled, unlisted]) assert.equal(fixture.policy(address), 'pending');
+  for (const address of [toLower, moved, disabled, rehomed, unlisted]) assert.equal(fixture.policy(address), 'pending');
   for (const address of [quotedAddress, toLower]) {
     assert.ok(fixture.calls.some(({ sql, params }) => sql.startsWith('WITH') &&
       (JSON.parse(params[0]) as string[][]).some(row => row[0] === address)));
@@ -218,6 +221,9 @@ test('deploy with the checked-in template fails closed before any D1 request', a
   await assert.rejects(invokeCli(t, fixture.origin, 'deploy', 'template'), { code: 2, stdout: '', stderr: '' });
   assert.deepEqual(fixture.calls, []);
   assert.deepEqual(fixture.events, []);
+  const template = fileURLToPath(new URL('../../workers/mail-send/wrangler.jsonc', import.meta.url));
+  await assert.rejects(prepareDeploy(template, { ...credentials, CLOUDFLARE_D1_DATABASE_ID: '00000000-0000-0000-0000-000000000000' }),
+    { message: 'Sending worker directory is not configured' });
 });
 
 test('a valid injected config still refuses deployment before D1 when a backend class is missing', async (t) => {

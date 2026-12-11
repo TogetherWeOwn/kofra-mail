@@ -10,14 +10,12 @@ import { enableRustContent, installRustContent } from './rust-content.ts';
 import { MailParseRefused } from '../../mail-backend/src/bounded-mime.ts';
 import { checkedRecord, EXTERNAL_PART_BYTES, htmlInput, proveAttachment, readOnlyObjects,
   type AttachmentProof, type ContentStoreConfig, type MailMime } from './object-reader.ts';
-import {
-  checkRemoteImageUrl, contentSecurityHeaders, isInlineImagePart, remoteImageConfig, remoteImageMethodAllowed, type ContentOrigins,
-} from './proxy.ts';
+import { checkRemoteImageUrl, contentSecurityHeaders, isInlineImagePart, remoteImageConfig, remoteImageMethodAllowed } from './proxy.ts';
+import { type ContentOrigins } from './origins.ts';
 import { boundedPlainText, fillRefs, maxBodyHtmlBytes, sanitise, sanitisePlainText } from './sanitise.ts';
 import { CONTENT_URL_SECONDS, isPurpose, mintForWeb, type ClaimsByPurpose, type Purpose, type WebPurpose } from './tokens.ts';
 import { attachmentFor, createVerifier, EpochCache, mintFromBody, type MessageAttachment, type Verified } from './verify.ts';
 
-// The compiled Rust module, called only while MAIL_RUST_CONTENT is 'on' (docs/rust-port-plan.md, slice 4).
 installRustContent(rustContentModule);
 
 export interface AccountEpochPort { credentialEpoch(sub: string): Promise<number | null> }
@@ -31,7 +29,6 @@ export type ContentEnv = ContentStoreConfig & Omit<FileLinkEnv, 'MAIL_LOOKUP'> &
   MAIL_LOOKUP: MailLookupPort & Partial<FileLinkLookup>;
   ACCOUNT_EPOCH: AccountEpochPort;
   MAIL_CONTENT_ENABLED?: string;
-  /** Only the exact value `on` runs the Rust content module; unset in every environment until a later production change. */
   MAIL_RUST_CONTENT?: string;
   CONTENT_LOCAL_LOOPBACK?: string;
   CONTENT_URL_KEYS?: string;
@@ -57,7 +54,7 @@ function proxyConfig(env: ContentEnv, origins: ContentOrigins) {
     storageDomains: [env.CONTENT_STORAGE_DOMAIN ?? '', URL.parse(env.CONTENT_S3_ENDPOINT ?? '')?.hostname ?? ''],
     accountDomains: [env.CONTENT_ACCOUNT_DOMAIN ?? '', ...[origins.appOrigin, origins.contentOrigin].flatMap(origin => {
       const url = new URL(origin);
-      return url.protocol === 'https:' ? [url.hostname] : []; // The proxy rejects loopback unconditionally.
+      return url.protocol === 'https:' ? [url.hostname] : [];
     })],
     workersDevSubdomain: env.CONTENT_WORKERS_DEV_DOMAIN ?? '',
   });
@@ -71,7 +68,7 @@ export class ContentMint extends WorkerEntrypoint<ContentEnv> {
     if (this.env.MAIL_CONTENT_ENABLED !== 'on') throw new Error('mail content is disabled');
     enableRustContent(this.env.MAIL_RUST_CONTENT);
     const origins = originsFor(this.env);
-    contentSecurityHeaders(origins); // Validate trusted origins before signing.
+    contentSecurityHeaders(origins);
     const keys = await contentUrlKeys(this.env.CONTENT_URL_KEYS ?? '');
     const now = Date.now() / 1000;
     const token = await mintForWeb(keys, purpose, claims, now);
@@ -80,8 +77,6 @@ export class ContentMint extends WorkerEntrypoint<ContentEnv> {
 }
 
 function mimePart<T>(parts: readonly T[], part: number): T | undefined {
-  // The index replaces slot 512 with an overflow summary, including in legacy
-  // rows without display metadata. It never denotes an actual MIME part.
   return parts.length > 512 && part >= 512 ? undefined : parts[part - 1];
 }
 
@@ -101,7 +96,6 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
       mail => prepareMailbox(verified, entry, mail, env, keys, origins, headers, now));
   } catch (error) {
     if (error instanceof MailParseRefused && env.MAIL_LOOKUP.reportViewRefusal) {
-      // Closed like any other failure; the operator alert goes through mail-backend's alert outbox.
       const report = env.MAIL_LOOKUP.reportViewRefusal(claims.ws, claims.mb, claims.sub, claims.msg, error.reason)
         .then(() => {}, () => { console.error(JSON.stringify({ code: 'mail_view_refusal_unreported' })); });
       if (ctx) ctx.waitUntil(report); else await report;
@@ -110,7 +104,6 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
   }
   if (!prepared) return null;
   if (prepared instanceof Uint8Array) return { response: new Response(prepared, { headers }), bytes: prepared.byteLength };
-  // The parsed mail and its reservation are gone before opening a transfer.
   const stream = await objects.attachment(prepared);
   const output = new FixedLengthStream(prepared.size);
   void stream.pipeTo(output.writable).catch(() => {});
@@ -121,7 +114,6 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
     env: ContentEnv, keys: ContentUrlKeys, origins: ContentOrigins, headers: Headers, now: number): Promise<Uint8Array | AttachmentProof | null> {
   const { message, purpose } = verified;
   if (purpose === 'body') {
-    // The parsed templates are empty exactly when the text and HTML are.
     const output = mime.parsed.html ? await sanitise(htmlInput(mime.html), { ri: verified.claims.ri, verdict: message.verdict }) : null;
     let body: string | null = null;
     if (output && !output.unsafe) {
@@ -148,7 +140,6 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
   if (!entry) return null;
   const attachment = mimePart(mime.parsed.attachments, entry.part);
   if (!attachment) return null;
-  // The part is decoded from the raw message as it is read, never whole.
   const part = mime.parts[entry.part - 1];
   if (purpose === 'cid') {
     const type = attachment.mimeType.toLowerCase();
@@ -208,7 +199,6 @@ async function handleContent(request: Request, env: ContentEnv, io: Runtime,
         headers.set('retry-after', '1');
         result = { response: new Response(null, { status: 503, headers }), bytes: 0 };
       }
-      // Other failures are closed; do not expose errors from ports, parsers or keys.
     }
   }
   const status = result?.response.status ?? 404;
@@ -216,7 +206,6 @@ async function handleContent(request: Request, env: ContentEnv, io: Runtime,
   return result?.response ?? new Response(null, { status, headers: contentSecurityHeaders(origins) });
 }
 
-// A link host serves only /f/ (M3-13); a host that is also the content origin (local tests only) serves both by path.
 function linkRequest(request: Request, env: ContentEnv): boolean {
   const url = new URL(request.url);
   if (!linkHosts(env.LINK_HOSTS).includes(url.host.toLowerCase())) return false;

@@ -6,9 +6,6 @@ import {
   outboxDown, OUTSIDE, released, submit, UNDO, withInternal, WS, type Fixture,
 } from './fixtures/internal-delivery.ts';
 
-// Internal delivery's crash and restore cases (M3-8 acceptance), each with
-// the real mailbox objects, sweeper, outbox and pipeline in Miniflare.
-
 const objectPath = (rawKey: string) => `/mail-${WS}/${rawKey}`;
 const nextDrive = async (h: Fixture, id: string) => {
   const [due] = (await h.sendState(id)).drive;
@@ -19,9 +16,6 @@ const rawKeyOf = async (h: Fixture, id: string) => (await h.sends.registration(i
 const sendRawHolder = async (h: Fixture, id: string) => (await h.sends.registration(id))!.raw_holder!;
 const indexHolder = async (h: Fixture, id: string) => (await h.sends.registration(id))!.index_holder!;
 const drain = (h: Fixture) => h.consumer<{ step: string }[]>('drain', WS, 'mailbox-a');
-// Restores the member mailbox from its backups and runs alarms until it is
-// ready; `settle` then lets the backup lane reindex the restored messages (and
-// the drive rows run) before the API takes writes again.
 async function restoreMember(h: Fixture, settle = true) {
   await h.restore();
   for (let i = 0; i < 8 && (await h.sends.lifecycle())?.state !== 'ready'; i++) await h.advance(0);
@@ -125,7 +119,6 @@ test('a re-handoff after the pipeline expanded the handoff, its ledger commit lo
     const id = await submit(mail, from, 'rehandoff', [OTHER]);
     await h.advance(UNDO);
     await h.box('member', 'pausedAt', 'handoff:hold');
-    // The release is published; the `sent` commit and the finish will not be.
     await h.publishFailure(true);
     await h.box('member', 'resumeAt', 'handoff:hold');
     await h.sends.driveIdle();
@@ -189,7 +182,6 @@ test('one recipient restoring during a two-mailbox fan-out gets the message back
   withInternal(async (h, mail, from) => {
     await released(h, mail, from, 'fan-out', [OTHER, ADMIN]);
     const [toOther] = (await children(h)).filter(row => row.mailbox === 'mailbox-b');
-    // The first recipient indexes its child, then restores while the second's is still pending.
     await h.directoryChange("UPDATE deliveries SET next_attempt_at = next_attempt_at + 3600000 WHERE source = 'internal' AND id <> ?", toOther.id);
     await h.runDeliveries();
     assert.equal((await messages(h, 'other')).length, 1);
@@ -240,7 +232,6 @@ test('a sender restore replays a file_sent row whose sent copy is gone as a no-o
   withInternal(async (h, mail, from) => {
     await outboxDown(h, true);
     const id = await released(h, mail, from, 'replay-gone', [MEMBER]);
-    // The sent copy is deleted and the backup covers the deletion, before the child exists.
     await mail.updateThreads({ ids: [(await mail.listThreads({ view: 'sent' })).items[0].id], set: { folder: 'trash' } });
     await h.advance(31 * day, 'clock-only');
     assert.equal(await h.purgeTrash(), 1);
@@ -250,7 +241,6 @@ test('a sender restore replays a file_sent row whose sent copy is gone as a no-o
     const [child] = await children(h);
     assert.equal(child.kind, 'file_sent');
     await h.runDeliveries();
-    // The live filing found no copy: only its receipt, not yet published, so the restore replays the child row.
     const { flushed } = await h.sendState(id);
     assert.ok(flushed.flushed < flushed.modseq, 'the filing is beyond the published state');
     assert.deepEqual(await messages(h, 'member'), []);
@@ -302,7 +292,6 @@ test('an outbox outage while the external recipients are delayed by quota: the i
 
 test('the sender deletes the sent copy and the sweeper runs while the outbox is down: the raw object survives through the send\'s raw holder', () =>
   withInternal(async (h, mail, from) => {
-    // Every handoff attempt dies before its hold, so only the send's own holder protects the object.
     await h.box('member', 'crashAtHandoff', 'handoff:hold', 1_000);
     const id = await released(h, mail, from, 'deleted-copy', [OTHER]);
     const rawKey = await rawKeyOf(h, id);
@@ -329,7 +318,6 @@ for (const change of ['owner', 'identity', 'deleted alias'] as const) {
   const title = { owner: 'an owner change', identity: 'the sending identity deactivated', 'deleted alias': 'the sending alias deleted' }[change];
   test(`${title} while the outbox is down ends the internal rows invalid_sender; nothing delivered`,
     () => withInternal(async (h, mail, primary) => {
-      // The deleted-alias case sends from an active send-as alias of the mailbox and then deletes it.
       let from = primary;
       if (change === 'deleted alias') {
         ({ address: from } = await h.as('admin').createAlias({ mailboxId: 'mailbox-a', address: 'sales@example.com', sendAs: true }, key('alias')));
@@ -350,7 +338,6 @@ for (const change of ['owner', 'identity', 'deleted alias'] as const) {
       assert.deepEqual(await children(h), []);
       await h.runDeliveries();
       assert.deepEqual(await messages(h, 'other'), []);
-      // The member who lost the mailbox can no longer read it; the identity's owner still can.
       if (change !== 'owner') assert.deepEqual((await mail.getSend(id)).recipients.map(({ state: s, reason }) => `${s}:${reason}`), ['failed:invalid_sender']);
     }));
 }
@@ -358,7 +345,6 @@ for (const change of ['owner', 'identity', 'deleted alias'] as const) {
 for (const when of ['before', 'after'] as const) {
   test(`an owner change committing while the handoff statement is in flight, ${when} it: ${when === 'before' ? 'rejected, nothing delivered' : 'no longer recalls it'}`,
     () => withInternal(async (h, mail, from) => {
-      // Held at the D1 boundary: just before the decision statement runs, or just before its row is read back.
       const statement = when === 'before' ? 'INSERT OR IGNORE INTO internal_handoffs' : 'FROM internal_handoffs WHERE key = ?';
       await h.sends.shortHandlerBudget();
       await h.box('member', 'pauseStatement', statement);
@@ -400,7 +386,6 @@ test('a mixed send\'s external activity never postpones the stall alert of its p
   const id = await released(h, mail, from, 'stall-mixed', [OUTSIDE, OTHER]);
   const stalled = async () => (await h.directoryRows("SELECT source FROM mail_alerts WHERE source = 'mail:send_stalled'")).length;
   await h.advance(23 * hour);
-  // The external recipient reaches the provider (Mark) 23 hours in, and is told to try later.
   await h.consumer('scriptEmail', [{ result: 'reject', code: 'E_RATE_LIMIT_EXCEEDED' }]);
   assert.ok((await drain(h)).some(({ step }) => step === 'recorded'));
   assert.equal(await stalled(), 0);
@@ -429,7 +414,6 @@ test('a claim right after a restore never moves a delayed send\'s drive row past
   const id = await released(h, mail, from, 'claim-after-restore', [OUTSIDE, OTHER]);
   await h.consumer('scriptEmail', [{ result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' }]);
   assert.deepEqual((await drain(h)).map(({ step }) => step), ['delayed']);
-  // The quota wait is published, so the restore brings the send back delayed.
   await h.advance(2 * minute);
   assert.equal((await h.sendState(id)).flushed.flushed, (await h.sendState(id)).flushed.modseq);
   await restoreMember(h, false);
@@ -437,7 +421,6 @@ test('a claim right after a restore never moves a delayed send\'s drive row past
   assert.equal(restored.row?.state, 'delayed');
   const due = restored.drive[0];
   assert.ok(due <= await h.sends.now(), 'the epilogue drives a pending handoff now');
-  // A queued dispatch reaches the restored send before its drive row runs.
   assert.deepEqual(await h.consumer('consume', { kind: 'dispatch', ws: WS, mb: 'mailbox-a', sendId: id }), { ack: true, step: 'not_now' });
   assert.ok((await h.sendState(id)).drive[0] <= due, 'still due for the handoff, not at the quota reset');
   await outboxDown(h, false);
@@ -448,7 +431,6 @@ test('a claim right after a restore never moves a delayed send\'s drive row past
 test('a release that runs long after the undo window starts the handoff\'s stall clock at the release', () => withInternal(async (h, mail, from) => {
   await outboxDown(h, true);
   const id = await submit(mail, from, 'late-release', [OTHER]);
-  // No alarm runs for 25 hours past the undo window; the release happens only then.
   await h.advance(UNDO + 25 * hour, 'clock-only');
   await h.advance(0);
   const released = await h.sendState(id);

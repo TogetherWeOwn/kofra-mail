@@ -5,9 +5,6 @@ import { test } from 'node:test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 
-// The Worker with the real wasm module import, in workerd: the outbound MIME builders never call
-// Rust unless MAIL_RUST_SEND_MIME is exactly 'on', and build the same message either way.
-
 const WASM = fileURLToPath(new NodeURL('../src/rust/riaklo_mail_parse.wasm', import.meta.url));
 
 test('the Worker runs the Rust outbound MIME only with MAIL_RUST_SEND_MIME on, and builds identically', async () => {

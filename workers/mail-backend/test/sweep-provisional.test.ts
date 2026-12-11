@@ -37,7 +37,6 @@ before(async () => {
 after(() => runtime.dispose());
 
 const freshLedger = () => ledgers.getByName(`workspace-${++ledgerCount}`);
-// The ledger's time arguments, by method; a wrapped ledger refuses a call earlier than the one before it.
 const TIME_ARG = { confirm: 1, sweep: 0, holdProvisional: 2, release: 2 } as const;
 function forwardOnly(ledger: ProvisionalLedger): ProvisionalLedger {
   let last = -Infinity;
@@ -111,7 +110,6 @@ test('confirm answers held before expiry, rehold after expiry and lost after ret
   assert.deepEqual(await ledger.confirm([{ key: early, holder: 'draft:scope:early' }], 200), ['held']);
   assert.deepEqual(await ledger.holders(early), [{ key: early, holder: 'draft:scope:early', state: 'held', expires_at: null }]);
 
-  // 'gone' expires first; its grace then ends before 'late' would be retired.
   assert.deepEqual(await ledger.sweep(50 + TTL), []);
   assert.deepEqual(await ledger.sweep(100 + TTL), []);
   assert.equal((await ledger.holders(late))[0].state, 'expired');
@@ -151,6 +149,9 @@ test('confirm answers lost after the expired generation was deleted, and release
   const draft = `drafts/${digest('f')}`;
   assert.deepEqual(await ledger.confirm([{ key: draft, holder: 'draft:scope:legacy' }], 330 + TTL + RETENTION + DAY), ['released'],
     'a legacy drafts/ key is not a generation key');
+  await ledger.hold(draft, 'draft:scope:legacy', 340 + TTL + RETENTION + DAY);
+  await ledger.release(draft, 'draft:scope:legacy', 350 + TTL + RETENTION + DAY);
+  assert.ok(!(await ledger.sweep(350 + TTL + 2 * RETENTION + DAY)).includes(draft), 'a legacy drafts/ object is never swept');
 });
 
 test('release then confirm is a no-op that answers released', async () => {
@@ -417,10 +418,8 @@ for (const mode of ['on', 'off'] as const) {
     const started = Date.now();
     const hold = () => box.holdProvisional({ kind: 'raw', digest: digest('4') }, 'draft:scope:d1:r1');
     if (mode === 'on') {
-      // The overdue retention deadline is earlier than the expiry, so the alarm fires at once and sweeps it.
       await untilAlarm(box, hold);
       assert.ok(deletes.some(path => path.endsWith(`/${overdue}`)), 'the overdue generation was swept');
-      // Its row stays retired until the second delete, a day later, which is earlier than the expiry.
       const retired = await box.generation(overdue);
       assert.ok(retired?.retry_at);
       const [holder] = await box.holders();

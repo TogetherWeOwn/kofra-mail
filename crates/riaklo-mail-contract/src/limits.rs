@@ -1,8 +1,3 @@
-//! Port of `contracts/mail-api/src/limits.ts`.
-//!
-//! The arithmetic of `attachment_budget` is done on `f64` in the same order as the JavaScript, so
-//! results are identical even where an intermediate value exceeds 2^53.
-
 use serde::{Deserialize, Serialize};
 
 use crate::wire::LinkExpiry;
@@ -55,12 +50,9 @@ pub struct Limits {
     pub link_part_bytes: u64,
 }
 
-/// `LIMITS.linkExpiryMaxDays`.
 pub const LINK_EXPIRY_MAX_DAYS: u64 = 3650;
-/// `LIMITS.outboundMessageBytes`.
 pub const OUTBOUND_MESSAGE_BYTES: u64 = 5 * MIB;
 
-/// `LIMITS`: the contract values.
 pub fn limits() -> Limits {
     Limits {
         inbound_message_bytes: 25 * MIB,
@@ -104,8 +96,6 @@ pub fn limits() -> Limits {
     }
 }
 
-/// True for a valid `file_link` expiry: `Never`, or a whole number of days from 1 to `max_days`
-/// (`limits.linkExpiryMaxDays`).
 pub fn is_link_expiry(expiry: &LinkExpiry, max_days: u64) -> bool {
     match expiry {
         LinkExpiry::Never => true,
@@ -132,7 +122,6 @@ pub fn canonical_mail_text(text: &str) -> String {
     out
 }
 
-/// The text escaped as HTML, every line break a `<br>`.
 pub fn mail_text_html(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();

@@ -24,7 +24,6 @@ const id = (n: number, length: number) => `<${String(n).padStart(5, '0')}.${'123
 const header = (mime: string, name: string) => mime.split('\r\n\r\n')[0].split(/\r\n(?![ \t])/).find(line => line.startsWith(`${name}:`));
 const unfold = (line?: string) => line?.slice(line.indexOf(':') + 1).replace(/\r\n[ \t]+/g, ' ').trim();
 
-// Import inside each case so an absent builder reports each behavior as red.
 const builders = () => import('../src/send-mime.ts');
 
 test('sent MIME matches the forwarded filename golden file and parses with PostalMime', async () => {
@@ -192,7 +191,6 @@ test('builders reject invalid_header without stripping controls from header inpu
       }
     }
   }
-  // Horizontal tab is explicitly allowed by the contract's hasHeaderControl rule.
   const parsed = await PostalMime.parse(buildSentCopy({ ...frozen, subject: 'a\tb' }).bytes);
   assert.equal(parsed.subject, 'a\tb');
 });

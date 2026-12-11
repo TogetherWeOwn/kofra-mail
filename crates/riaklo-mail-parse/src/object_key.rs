@@ -1,5 +1,3 @@
-//! `object-key.ts`: `raw|att / 64 lowercase hex / 26-character generation`.
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ObjectKind {
     Raw,
@@ -8,7 +6,6 @@ pub enum ObjectKind {
 
 const SLASH: u16 = b'/' as u16;
 
-/// `^[a-f0-9]{64}$` (no trailing-newline allowance: exactly 64 units).
 pub fn is_object_digest(digest: &[u16]) -> bool {
     digest.len() == 64
         && digest
@@ -16,7 +13,6 @@ pub fn is_object_digest(digest: &[u16]) -> bool {
             .all(|&u| matches!(u, 0x30..=0x39 | 0x61..=0x66))
 }
 
-/// `^[0-7][0-9A-HJKMNP-TV-Z]{25}$`.
 fn is_generation(gen: &[u16]) -> bool {
     gen.len() == 26
         && matches!(gen[0], 0x30..=0x37)
@@ -25,7 +21,6 @@ fn is_generation(gen: &[u16]) -> bool {
         })
 }
 
-/// The kind of a well-formed key, or `None` where `parseObjectKey` returns null.
 pub fn parse_object_key(key: &[u16]) -> Option<ObjectKind> {
     let mut parts = key.split(|&u| u == SLASH);
     let (kind, digest, gen) = (parts.next()?, parts.next()?, parts.next()?);

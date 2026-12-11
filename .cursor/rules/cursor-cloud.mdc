@@ -3,4 +3,4 @@ description: Cloud agent setup
 alwaysApply: true
 ---
 
-Install Node.js 24 and rustup, then run `make setup` from the repository root. Run `make typecheck` and `make test` for checks; run the demo with `(cd apps/web && node tests/fixtures/mail-app.mjs)` after `npm exec -w @riaklo/mail-web -- svelte-kit sync`. Never use production credentials or real mail.
+A cloud agent starts without dependencies: install Node.js 24 and rustup, then run `make setup` from the repository root. Everything else is in AGENTS.md.

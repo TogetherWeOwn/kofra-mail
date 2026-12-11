@@ -36,7 +36,6 @@ function deployedVersion(output: string): string {
   return entry.version_id;
 }
 
-// Check the base config before the run is allowed to read or change the directory.
 export async function prepareDeploy(path: string, env: NodeJS.ProcessEnv, command?: readonly string[]): Promise<Deploy> {
   const configPath = resolve(path);
   const { experimental_readRawConfig } = await import('wrangler');
@@ -49,8 +48,6 @@ export async function prepareDeploy(path: string, env: NodeJS.ProcessEnv, comman
   const database = env.CLOUDFLARE_D1_DATABASE_ID;
   const directories = Array.isArray(rawConfig.d1_databases)
     ? rawConfig.d1_databases.filter(binding => isRecord(binding) && binding.binding === 'DIRECTORY') : [];
-  // The checked-in template cannot deploy. Until preflight supplies the per-
-  // environment ID, refuse before the CLI reads or lowers any directory rows.
   if (!database || database === '00000000-0000-0000-0000-000000000000' || directories.length !== 1 || directories[0].database_id !== database) {
     throw new Error('Sending worker directory is not configured');
   }

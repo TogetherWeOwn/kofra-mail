@@ -15,11 +15,11 @@ npm exec -w @riaklo/mail-web -- svelte-kit sync
 
 Open the printed loopback URL and select “Floor plan revisions.” Images are blocked until you choose **Show images**. The isolated content fixture renders escaped text and one local test image; it does not proxy external requests. Add `--plain` to try the reader with no content origin configured.
 
-The app uses [`contracts/mail-api`](contracts/mail-api/README.md) over `/api/v1`. The local API uses a loopback-only session fixture; the shipped app has no session provider or enabled API. Sending, local uploads, and Drive are not available in the demo. Expired Spam and Trash are hidden from mailbox reads and content downloads; the local API does not reclaim their storage.
+The app uses [`contracts/mail-api`](contracts/mail-api/README.md) over `/api/v1`. The local API uses a loopback-only session fixture. In production, `/api/v1` answers only the staff inbox behind Cloudflare Access, and only when `MAIL_STAFF_INBOX_ENABLED` is on. Sending, local uploads, and Drive are not available in the demo. Expired Spam and Trash are hidden from mailbox reads and content downloads; the local API does not reclaim their storage.
 
 ## Content isolation
 
-Use a dedicated, credential-free HTTPS site for real content, on a different registrable domain from the app and any storage or account services. The loopback HTTP exception is only for development with distinct loopback hosts. The app checks the frame origin, applies `frame-src`, and grants neither scripts nor same-origin access in the frame. It never receives message HTML as API data. The content service must sanitize HTML, authorize short-lived body URLs, prohibit direct remote image loads with its own CSP, and supply proxy URLs only after explicit opt-in. Those service features are not implemented here.
+The content origin is `workers/mail-content`. It sanitizes HTML, serves bodies only behind short-lived signed URLs, blocks direct remote image loads with its own CSP, and proxies remote images only after explicit opt-in. Deploy it on a dedicated, credential-free HTTPS site, on a different registrable domain from the app and any storage or account services. The loopback HTTP exception is only for development with distinct loopback hosts. The app checks the frame origin, applies `frame-src`, and grants neither scripts nor same-origin access in the frame. It never receives message HTML as API data.
 
 
 ## Documentation
@@ -32,7 +32,7 @@ Use a dedicated, credential-free HTTPS site for real content, on a different reg
 
 ## Contributing
 
-We have limited review capacity. Small, focused fixes are the most likely to be merged. Features need an approved discussion first.
+We have limited review capacity. Small, focused fixes are the most likely to be merged. A feature needs a maintainer's request unless you are a vouched contributor.
 
 - Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
 - Put feature requests in [Ideas](https://github.com/TogetherWeOwn/kofra-mail/discussions/categories/ideas).

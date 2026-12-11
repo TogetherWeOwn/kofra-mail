@@ -68,8 +68,6 @@ jobs:
       current: ${{ steps.tip.outputs.current }}
       handoff: ${{ steps.tip.outputs.handoff }}
     steps:
-      # This repository is public. Fetch the exact commit anonymously so the
-      # check token does not need Contents access and never reaches git.
       - name: Fetch the dispatched SHA without credentials
         env:
           GIT_TERMINAL_PROMPT: '0'

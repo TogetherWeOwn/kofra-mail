@@ -1,22 +1,11 @@
-// Outbound MIME in Rust (crates/riaklo-mail-parse, send_mime.rs; docs/rust-port-plan.md slice 2):
-// the planning and encoding behind send-mime.ts and mailbox-send-mime.ts, used only while
-// MAIL_RUST_SEND_MIME is 'on'. Off, with no module, an input it cannot encode, a request above
-// RUST_MAX_SEND_BYTES or a trap, every function here returns undefined and the caller runs the
-// TypeScript it has always run.
-//
-// This file knows nothing of the error classes: a rejection comes back as data and send-mime.ts
-// throws it, so there is no import cycle.
 
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { retireRust, rustSendMimeModule, rustStats, type RustExports } from './rust-mime.ts';
 
 export type MimeAddress = { readonly email: string; readonly name?: string };
 
-/** One request: everything planV1 reads, with sizes in place of attachment bytes. */
 export type RustRequest = {
-  /** 0: the size alone, 1: the message skeleton, 2: the structured request's headers and files. */
   readonly mode: 0 | 1 | 2;
-  /** Apply `cleanMimeMessageV1` of mailbox-send-mime.ts first. */
   readonly clean: boolean;
   readonly version: number;
   readonly dateAt: number;
@@ -40,29 +29,23 @@ export type RustFailure =
   | { kind: 'mime'; code: string; field?: { field: string; code: string }; limit?: number }
   | { kind: 'invariant'; message: string };
 
-/** Where an attachment's base64 goes in `out`, and the attachment it comes from. */
 export type RustHole = { at: number; index: number; size: number };
 
 export type RustPlan = {
   encodedSize: number;
   inReplyTo?: string;
   references?: string;
-  /** The names (cleaned when the request asked for it) and normalized types of the attachments. */
   files: { name: string; type: string }[];
-  /** Mode 1 only: the message with a hole for each attachment's base64. */
   out?: Uint8Array<ArrayBuffer>;
   holes: RustHole[];
 };
 
 export type RustOutcome = { plan: RustPlan; failure?: undefined } | { failure: RustFailure; plan?: undefined };
 
-// Wasm memory never shrinks, and the module holds the message text several times beside its
-// encodings: its peak was measured at about 11 times the request (a 2 MiB request left 21.6 MiB
-// resident). A request above this many bytes stays on the TypeScript path, so the isolate never
-// keeps more than about 12 MiB for the module. A typical message is a few KiB.
+// Wasm memory never shrinks.
 export const RUST_MAX_SEND_BYTES = 1 << 20;
 // 57 bytes make one 76-column line, so a chunk of whole lines encodes to the same bytes as the
-// whole attachment would. 2048 lines are 114 KiB in and 154 KiB out.
+// whole attachment would.
 export const CHUNK_BYTES = 57 * 2048;
 
 const encoder = new TextEncoder();
@@ -75,14 +58,12 @@ class OutputAllocation extends Error {
   constructor(error: unknown) { super('output allocation'); this.error = error; }
 }
 
-// A growing buffer the request is written into, little endian.
 class Writer {
   buf = new Uint8Array(2048);
   view = new DataView(this.buf.buffer);
   pos = 0;
   private room(n: number): void {
     if (this.pos + n <= this.buf.length) return;
-    // A request this large is declined anyway, so stop before growing the buffer to hold it.
     if (this.pos + n > 3 * RUST_MAX_SEND_BYTES + 4096) throw new Unsupported();
     const next = new Uint8Array(Math.max(this.buf.length * 2, this.pos + n));
     next.set(this.buf.subarray(0, this.pos));
@@ -152,7 +133,6 @@ function encode(request: RustRequest): Writer {
   return w;
 }
 
-/** The bytes of a request, for a test that feeds the module's ABI directly. */
 export function encodeRequest(request: RustRequest): Uint8Array {
   const w = encode(request);
   return w.buf.slice(0, w.pos);
@@ -182,7 +162,6 @@ const STATUS_OK = 0;
 const STATUS_MIME_ERROR = 1;
 const STATUS_INVARIANT = 2;
 
-/** `base64Size` of send-mime.ts. */
 export function base64Size(length: number): number {
   return Math.ceil(length / 3) * 4 + Math.max(1, Math.ceil(length / 57)) * 2;
 }
@@ -209,13 +188,11 @@ function decode(rust: RustExports, request: RustRequest): RustOutcome | undefine
     ...(inReplyTo !== undefined && { inReplyTo }), ...(references !== undefined && { references }),
   };
   if (request.mode !== 1) return { plan };
-  // The skeleton goes straight into the output, leaving a hole for each attachment.
   const literal = reader.bytes.subarray(reader.pos, reader.pos + literalLength);
   let out: Uint8Array<ArrayBuffer>;
   try {
     out = new Uint8Array(encodedSize);
   } catch (error) {
-    // The TypeScript throws this too, from the same call; it is not a trap in the module.
     throw new OutputAllocation(error);
   }
   let from = 0;
@@ -232,14 +209,8 @@ function decode(rust: RustExports, request: RustRequest): RustOutcome | undefine
   return { plan };
 }
 
-/** True while MAIL_RUST_SEND_MIME is on and the module can answer. */
 export const rustSendMimeEnabled = (): boolean => rustSendMimeModule() !== null;
 
-/**
- * Plans a message in Rust. `make` builds the request lazily so the TypeScript pays nothing when
- * the flag is off. Undefined means the caller runs the TypeScript: the flag is off, the module is
- * unusable, the input is not what the Rust encodes, or the module trapped.
- */
 export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
   const rust = rustSendMimeModule();
   if (!rust) return undefined;
@@ -252,7 +223,6 @@ export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
     writer = encode(request);
     if (writer.pos > RUST_MAX_SEND_BYTES) return undefined;
   } catch {
-    // An input the TypeScript would also have to look at (or reject itself): it runs.
     return undefined;
   }
   try {
@@ -278,12 +248,7 @@ export function rustMimePlan(make: () => RustRequest): RustOutcome | undefined {
   }
 }
 
-/**
- * Writes `source` as 76-column base64 lines at `at` in `out` and returns where it ended, or
- * undefined when the module cannot be used and the caller writes it itself.
- */
 export function rustWriteBase64(source: Uint8Array, out: Uint8Array, at: number): number | undefined {
-  // Only a Uint8Array (or a Buffer) is copied byte for byte; another view takes the TypeScript's own reading.
   if (!(source instanceof Uint8Array)) return undefined;
   const rust = rustSendMimeModule();
   if (!rust) return undefined;

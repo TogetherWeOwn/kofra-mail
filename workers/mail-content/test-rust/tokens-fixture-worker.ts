@@ -1,5 +1,3 @@
-// The token scenarios and the differential fuzzers inside workerd, with the real wasm module passed
-// as a CompiledWasm module (tokens-workerd.test.ts builds and runs this).
 import wasm from './riaklo_mail_content.wasm';
 import { enableRustContent, installRustContent, rustStats } from '../src/rust-content.ts';
 import { runScenario, scenarios } from '../test/token-scenarios.ts';

@@ -1,7 +1,5 @@
 import { DeployError } from './deploy.mjs';
 
-// The protected environment holds the complete roster. Every deployment that
-// supplies it replaces assignments atomically so removed staff lose access.
 export function staffDirectoryBatch(scope, input) {
   const { MAIL_STAFF_WORKSPACE_ID: workspace, MAIL_STAFF_MAILBOX_ID: mailbox } = scope;
   const enabled = scope.MAIL_STAFF_INBOX_ENABLED === 'on';
@@ -9,8 +7,6 @@ export function staffDirectoryBatch(scope, input) {
     throw new DeployError('Staff mailbox scope is incomplete');
   }
   const query = (sql, ...params) => ({ sql, params });
-  // Placement stays in effect with access disabled. Reject a change to an
-  // existing staff scope or selection of a mailbox provisioned outside it.
   const guard = query(`INSERT INTO staff_mailbox_access (workspace_id, mailbox_id, access_subject, email, display_name)
     SELECT '', '', NULL, '', '' WHERE
       EXISTS (SELECT 1 FROM staff_mailbox_access WHERE workspace_id <> ? OR mailbox_id <> ?)
@@ -40,8 +36,6 @@ export function staffDirectoryBatch(scope, input) {
   for (const key of ['subject', 'email']) {
     if (new Set(roster.map(person => person[key])).size !== roster.length) throw new DeployError('Duplicate staff identities');
   }
-  // Match row ownership on retry. A conflicting existing row aborts the
-  // transaction rather than transferring a domain or mailbox between workspaces.
   return [
     guard,
     query(`INSERT INTO domains (id, workspace_id, name, kind, routing_state, sending_state)

@@ -6,8 +6,6 @@ import { RETENTION_MS } from './reconcile.ts';
 const SWEEP_BATCH = 4;
 const EXPIRY_BATCH = 64;
 export const CONFIRM_BATCH = 64;
-// Far longer than any normal time from a mailbox commit to its publish
-// (docs/m3-outbound-plan.md, section 2.7).
 export const PROVISIONAL_TTL = 7 * 24 * 60 * 60 * 1000;
 const MIN_BACKOFF = 60_000;
 const MAX_BACKOFF = 6 * 60 * MIN_BACKOFF;
@@ -49,15 +47,8 @@ CREATE TABLE IF NOT EXISTS send_registrations (
   CHECK (key IS NOT NULL OR released IS NOT NULL)
 );
 `;
-// A retired generation is deleted twice, the second time this long after the
-// first, and its row is dropped only after the second delete. An object that a
-// late PUT recreated in between is removed by it (section 2.4, release step 3).
 export const SECOND_DELETE_MS = 24 * 60 * 60 * 1000;
 const GENERATION_COLUMNS = [['deleted_at', 'deleted_at INTEGER']] as const;
-// Holder states, added after the first ledgers were written. New and existing
-// ledgers both gain these columns by ALTER TABLE, so they share one schema and
-// existing rows become held. Only held and provisional count in holder_count.
-// expires_at is set only while a holder is provisional.
 const HOLDER_COLUMNS = [
   ['state', `state TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held', 'provisional', 'expired', 'tombstone'))`],
   ['expires_at', `expires_at INTEGER CHECK ((expires_at IS NOT NULL) = (state = 'provisional'))`],
@@ -68,15 +59,8 @@ const HOLDER_INDEX = `CREATE INDEX IF NOT EXISTS provisional_expiry ON generatio
 type HolderState = 'held' | 'provisional' | 'expired' | 'tombstone';
 export type HoldTarget = { kind: ObjectKind; digest: string } | { key: string };
 export type ConfirmEntry = { key: string; holder: string };
-// held: provisional or already held. rehold: expired, held again on its live
-// generation. lost: expired on a retired generation, or absent from a deleted
-// raw/ or att/ generation. released: otherwise absent, or a tombstone.
 export type ConfirmAnswer = 'held' | 'rehold' | 'lost' | 'released';
 export type SendHolders = { raw: string; index: string };
-// registered: the generation holds both holders. released: the send was
-// released before (or instead of) this registration; nothing was added.
-// mismatch: the send registered other bytes; nothing was added. Both refusals
-// are invariant breaches for the caller, which must not PUT.
 export type SendRegistration = { state: 'registered'; key: string } | { state: 'released' } | { state: 'mismatch' };
 export type SendReleaseMode = 'all' | 'raw';
 const SEND_ID = /^[A-Za-z0-9_-]{1,64}$/;
@@ -120,15 +104,10 @@ export class SweepLedger {
     });
   }
 
-  // Protects a generation until a published mailbox state confirms the holder,
-  // or until PROVISIONAL_TTL passes. Chooses the generation as register (by
-  // digest) or hold (by key) do.
   holdProvisional(target: HoldTarget, holder: string, now: number): string {
     this.validate(holder, now);
     if (!Number.isSafeInteger(now + PROVISIONAL_TTL)) throw new Error('Invalid sweeper time');
     if (typeof target !== 'object' || target === null) throw new Error('Invalid sweeper reference');
-    // Only raw/ and att/ generation keys: legacy drafts/ keys are never swept
-    // and get no new holders (section 2.7).
     if ('key' in target && (typeof target.key !== 'string' || !parseObjectKey(target.key))) {
       throw new Error('Invalid sweeper reference');
     }
@@ -156,8 +135,6 @@ export class SweepLedger {
     });
   }
 
-  // One transaction for the whole batch. Absent and tombstone holders are never
-  // created: they were released by a published state, or their object is gone.
   confirm(entries: ConfirmEntry[], now: number): ConfirmAnswer[] {
     if (!Array.isArray(entries)) throw new Error('Invalid sweeper reference');
     if (entries.length > CONFIRM_BATCH) throw new Error(`Confirm at most ${CONFIRM_BATCH} holders per call`);
@@ -181,18 +158,12 @@ export class SweepLedger {
         this.count(key, 1, now);
         return 'rehold';
       }
-      // A raw/ or att/ generation row is dropped only after a confirmed DELETE,
-      // so an absent holder without one lost its object.
       if (state === undefined && parseObjectKey(key)
         && !this.sql.exec('SELECT 1 FROM generations WHERE key = ?', key).toArray().length) return 'lost';
       return 'released';
     }));
   }
 
-  // One transaction: chooses the generation of raw/<digest> as register does,
-  // adds both of the send's holders and persists the registration. A repeat
-  // with the same digest returns the record unchanged; a repeat with another
-  // digest, or any call after releaseSend tombstoned the send, adds nothing.
   registerSend(mailbox: string, sendId: string, digest: string, holders: SendHolders, now: number): SendRegistration {
     this.checkSend(mailbox, sendId);
     if (typeof holders !== 'object' || holders === null || holders.raw === holders.index) throw new Error('Invalid sweeper reference');
@@ -207,7 +178,6 @@ export class SweepLedger {
       const key = this.liveGeneration(prefix, now);
       this.addHolder(key, holders.raw, now);
       this.addHolder(key, holders.index, now);
-      // Holder ids are send-specific, so a tombstone here would mean a reused id.
       if (this.holderState(key, holders.raw) !== 'held' || this.holderState(key, holders.index) !== 'held') {
         throw new Error('Mail object holder retired');
       }
@@ -217,9 +187,6 @@ export class SweepLedger {
     });
   }
 
-  // One transaction: tombstones the send's raw holder, and with `all` its
-  // sent-copy index holder too, and leaves a released tombstone for the send,
-  // also when it never registered. Idempotent.
   releaseSend(mailbox: string, sendId: string, mode: SendReleaseMode, now: number): void {
     this.checkSend(mailbox, sendId);
     if (mode !== 'all' && mode !== 'raw') throw new Error('Invalid sweeper reference');
@@ -251,13 +218,10 @@ export class SweepLedger {
     }
   }
 
-  // A released send holder stays as a tombstone, so a late hold or register adds nothing.
   private tombstone(key: string, holder: string, now: number): void {
     const state = this.holderState(key, holder);
     if (state === 'tombstone') return;
     if (state === undefined) {
-      // A generation already dropped after its deletes needs no tombstone: a
-      // late hold finds no live generation, and a register mints a new one.
       if (this.sql.exec('SELECT 1 FROM generations WHERE key = ?', key).toArray().length) {
         this.sql.exec(`INSERT INTO generation_holders(key, holder, state) VALUES (?, ?, 'tombstone')`, key, holder);
       }
@@ -280,8 +244,6 @@ export class SweepLedger {
     const key = this.sql.exec<{ key: string }>(`SELECT key FROM generations
       WHERE prefix = ? AND prefix IS NOT NULL AND retry_at IS NULL`, prefix).toArray()[0]?.key;
     if (key) return key;
-    // The persistent logical clock makes generations distinct across clock
-    // rollback and DO restarts, even after a retired row has been dropped.
     const { stamp } = this.sql.exec<{ stamp: number }>(`UPDATE generation_clock SET stamp = max(stamp + 1, ?)
       WHERE id = 1 RETURNING stamp`, now).one();
     const created = `${prefix}/${ulid(stamp)}`;
@@ -291,7 +253,6 @@ export class SweepLedger {
 
   private openGeneration(key: string, now: number): void {
     if (!parseObjectKey(key)) {
-      // Drafts are never destructive candidates.
       this.sql.exec('INSERT OR IGNORE INTO generations(key,holder_count,last_ref_at) VALUES (?,0,?)', key, now);
     }
     if (!this.sql.exec('SELECT 1 FROM generations WHERE key = ? AND retry_at IS NULL', key).toArray().length) {
@@ -311,17 +272,12 @@ export class SweepLedger {
 
   private addHolder(key: string, holder: string, now: number): void {
     const state = this.holderState(key, holder);
-    // A repeated hold after a tombstoning release adds nothing (plan section 2.4).
     if (state === 'held' || state === 'tombstone') return;
     if (state === undefined) this.sql.exec('INSERT INTO generation_holders(key, holder) VALUES (?, ?)', key, holder);
     else this.sql.exec(`UPDATE generation_holders SET state = 'held', expires_at = NULL WHERE key = ? AND holder = ?`, key, holder);
     if (state !== 'provisional') this.count(key, 1, now);
   }
 
-  // Releases a holder of an internal handoff or an internal delivery (section
-  // 2.4, release step 6) by leaving a tombstone: it stops counting, and a later
-  // hold or register of the same holder adds nothing, so a repeated handoff or
-  // expansion never resurrects it. The tombstone goes with its retired generation.
   retire(key: string, holder: string, now: number): void {
     this.validate(holder, now);
     this.checkKey(key);
@@ -332,7 +288,6 @@ export class SweepLedger {
     this.validate(holder, now);
     if (!isObjectKey(key)) throw new Error('Invalid sweeper reference');
     this.storage.transactionSync(() => {
-      // A tombstone is kept; only held and provisional holders count.
       const removed = this.sql.exec<{ state: HolderState }>(`DELETE FROM generation_holders
         WHERE key = ? AND holder = ? AND state != 'tombstone' RETURNING state`, key, holder).toArray()[0]?.state;
       if (removed === 'held' || removed === 'provisional') this.count(key, -1, now);
@@ -359,8 +314,6 @@ export class SweepLedger {
     return due.length ? Math.min(...due) : null;
   }
 
-  // Due provisional holders stop counting but keep their row, so a later
-  // confirm can tell an expiry from a release. The grace counts from now.
   private expire(now: number): void {
     const due = this.sql.exec<{ key: string; holder: string }>(`SELECT key, holder FROM generation_holders
       WHERE state = 'provisional' AND expires_at <= ? ORDER BY expires_at, key, holder LIMIT ?`, now, EXPIRY_BATCH).toArray();
@@ -370,13 +323,11 @@ export class SweepLedger {
     }
   }
 
-  // `clock` reads the time a DELETE was confirmed; the second delete is a day after that, not after `now`.
   async sweep(now: number, remove: (key: string) => Promise<void>, clock: () => number = () => now): Promise<void> {
     if (!Number.isSafeInteger(now) || now < 0) throw new Error('Invalid sweeper time');
     const work = this.storage.transactionSync(() => {
       this.expire(now);
       for (const key of this.candidates(now, SWEEP_BATCH)) {
-        // Non-null retry_at is the durable retirement flag. It is never cleared.
         this.sql.exec('UPDATE generations SET retry_at = ? WHERE key = ?', now, key);
       }
       const rows = this.sql.exec<{ key: string; attempts: number }>(`SELECT key, attempts FROM generations
@@ -391,19 +342,16 @@ export class SweepLedger {
     await this.storage.sync();
     await Promise.all(work.map(async ({ key }) => {
       try { await remove(key); }
-      catch { return; } // Unknown outcome; keep the retired row for its next attempt.
+      catch { return; }
       const confirmed = Math.max(now, clock());
       this.storage.transactionSync(() => {
         const row = this.sql.exec<{ deleted_at: number | null }>('SELECT deleted_at FROM generations WHERE key = ? AND retry_at IS NOT NULL', key)
           .toArray()[0];
         if (!row) return;
         if (row.deleted_at === null) {
-          // The first confirmed delete: delete once more a day later, for an
-          // object that a late PUT may recreate meanwhile. The row stays retired.
           this.sql.exec('UPDATE generations SET deleted_at = ?, retry_at = ?, attempts = 0 WHERE key = ?', confirmed, confirmed + SECOND_DELETE_MS, key);
           return;
         }
-        // A retired generation has no counted holders; drop the rows that remain first.
         this.sql.exec(`DELETE FROM generation_holders WHERE key = ? AND state IN ('expired', 'tombstone')`, key);
         this.sql.exec('DELETE FROM generations WHERE key = ? AND retry_at IS NOT NULL', key);
       });

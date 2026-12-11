@@ -7,8 +7,6 @@ export const CASE_EXPIRY = 'case_expiry';
 const PURGE_LIMIT = 32;
 type CaseEvent = Extract<JournalEvent, { type: 'case_state' }>;
 
-// Preserve the UTC time of day. A leap-day closure expires on February 28
-// in the third year, which has no February 29.
 export function caseDeadline(closedAt: number): number {
   const date = new Date(closedAt);
   const month = date.getUTCMonth();

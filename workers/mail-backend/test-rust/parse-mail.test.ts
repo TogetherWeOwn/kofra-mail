@@ -7,9 +7,6 @@ import { installDigestStream } from '../test/fixtures/digest-stream.ts';
 import { corpusMessage } from '../test/fixtures/mail-corpus.ts';
 import { loadModule } from './rust-module.ts';
 
-// parseMail with MAIL_RUST_PARSE on must return what it returns with the flag off, for every message,
-// and with the flag off the Rust module must never be called.
-
 installDigestStream();
 const enc = new TextEncoder();
 const bytesOf = (text: string) => new Uint8Array(enc.encode(text));
@@ -66,8 +63,6 @@ test('a part over the size cap stays on the TypeScript path with the flag on', a
   assert.equal(rustStats.calls, calls);
 });
 
-// A hand-assembled module with the Rust ABI whose conversion always traps, standing in for a panic
-// (panic = abort) or memory that cannot grow. The message must still parse, through the TypeScript.
 function trappingModule(): WebAssembly.Module {
   const str = (name: string) => [name.length, ...[...name].map(c => c.charCodeAt(0))];
   const section = (id: number, body: number[]) => [id, body.length, ...body];

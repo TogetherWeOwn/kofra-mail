@@ -35,13 +35,11 @@ export class Sweeper extends DurableObject<Env> {
     const ledger = this.ledger();
     return this.alarms.run(async () => {
       const now = Date.now();
-      // Arm before committing, as release does, so an expiry never lacks a wake-up.
       const due = Math.min(now + PROVISIONAL_TTL, ledger.nextSweepAt() ?? Infinity);
       await this.arm(this.env.MAIL_SWEEP_ENABLED === 'on' ? due : Math.max(due, now + DISABLED_RECHECK_MS));
       return ledger.holdProvisional(target, holder, now);
     });
   }
-  // Only adds protection, so it needs no wake-up.
   async confirm(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]> { return this.ledger().confirm(entries, Date.now()); }
   async release(key: string, holder: string, caseRetention = false): Promise<void> {
     if (caseRetention && (this.ctx.id.name !== this.env.MAIL_STAFF_WORKSPACE_ID || !holder.startsWith('message:'))) {
@@ -51,17 +49,13 @@ export class Sweeper extends DurableObject<Env> {
     await this.alarms.run(async () => {
       const now = Date.now();
       if (parseObjectKey(key)) {
-        // Arm before committing a release; a crash can cause an unnecessary wake-up
-        // but cannot drop the sole wake-up for an eligible generation.
         const due = Math.min(caseRetention ? now : now + RETENTION_MS, ledger.nextSweepAt() ?? Infinity);
-        // While deletes are off an overdue ledger needs only the daily check, not a wake-up per release.
         await this.arm(this.env.MAIL_SWEEP_ENABLED === 'on' ? due : Math.max(due, now + DISABLED_RECHECK_MS));
       }
       ledger.release(key, holder, now, caseRetention);
     });
   }
 
-  // A tombstoning release, armed as release is (handoff and internal delivery holders).
   async releaseTombstoned(key: string, holder: string): Promise<void> {
     const ledger = this.ledger();
     await this.alarms.run(async () => {
@@ -74,7 +68,6 @@ export class Sweeper extends DurableObject<Env> {
     });
   }
 
-  // Adds protection only, so it needs no wake-up.
   async registerSend(mailbox: string, sendId: string, digest: string, holders: SendHolders): Promise<SendRegistration> {
     return this.ledger().registerSend(mailbox, sendId, digest, holders, Date.now());
   }
@@ -82,14 +75,12 @@ export class Sweeper extends DurableObject<Env> {
     const ledger = this.ledger();
     await this.alarms.run(async () => {
       const now = Date.now();
-      // Arm before committing, as release does.
       const due = Math.min(now + RETENTION_MS, ledger.nextSweepAt() ?? Infinity);
       await this.arm(this.env.MAIL_SWEEP_ENABLED === 'on' ? due : Math.max(due, now + DISABLED_RECHECK_MS));
       ledger.releaseSend(mailbox, sendId, mode, now);
     });
   }
 
-  // Repairs an absent wake-up for ledgers written before off-mode arming.
   async rearm(): Promise<void> {
     const ledger = this.ledger();
     await this.alarms.run(async () => {
@@ -100,14 +91,12 @@ export class Sweeper extends DurableObject<Env> {
 
   async alarm() {
     if (!enabled(this.env)) {
-      // Keep a daily wake-up while the backend is off; a returning handler clears the alarm.
       const next = new SweepLedger(this.ctx.storage).nextSweepAt();
       if (next !== null) await this.ctx.storage.setAlarm(Math.max(Date.now() + DISABLED_RECHECK_MS, next));
       return;
     }
     const ledger = this.ledger();
     if (this.env.MAIL_SWEEP_ENABLED !== 'on') {
-      // Provisional expiry runs with the sweep, so while deletes are off no holder loses protection.
       await this.alarms.run(async () => {
         const next = ledger.nextSweepAt();
         if (next === null) await this.ctx.storage.deleteAlarm();

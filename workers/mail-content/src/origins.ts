@@ -1,8 +1,3 @@
-// The content origin and the mail app origin (docs/content-origin.md, section 1):
-// canonical origins (https, no path and no trailing slash), on separate hosts.
-// mail-content refuses to serve otherwise, and the deploy-time link check
-// (tools/link-storage-check) applies the same rule before a link-enabled deploy.
-
 export interface ContentOrigins {
   /** `https://content.<content-domain>` */
   contentOrigin: string;

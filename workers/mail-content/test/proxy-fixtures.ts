@@ -1,5 +1,3 @@
-// Shared fixtures for the remote-image proxy tests. Every name is a reserved
-// example name; no test reaches the real network.
 import { remoteImageConfig, type FetchLike, type RemoteImageConfig } from '../src/proxy.ts';
 
 export const ownDomains = {
@@ -42,7 +40,6 @@ export interface Recorded {
 }
 type Route = (signal: AbortSignal | undefined) => Response | Promise<Response>;
 
-/** A local upstream: a fetch stub that records every request and flags unknown URLs. */
 export function upstream(routes: Record<string, Route>) {
   const calls: Recorded[] = [];
   const unexpected: string[] = [];
@@ -67,7 +64,6 @@ export const image = (type: string, body: BodyInit | null, headers: Record<strin
 export const redirect = (location: string | null, status = 302) =>
   () => new Response(null, { status, headers: location === null ? {} : { location } });
 
-/** A body stream that yields `chunk`-sized pieces forever and records cancellation. */
 export function endless(chunk = 64 * 1024) {
   const state = { pulled: 0, cancelled: false };
   const stream = new ReadableStream<Uint8Array>({

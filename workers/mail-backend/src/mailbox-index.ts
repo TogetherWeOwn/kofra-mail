@@ -3,7 +3,8 @@ import { MAX_RAW_BYTES, sha256 } from './bytes.ts';
 import { isObjectKey } from './kofra.ts';
 import { ObjectInvalidError, ObjectMissingError } from './object-errors.ts';
 import { MailJournal, type JournalEvent, type JournalRow, type SendRecipientKind, type SendRecord, type SentCopy } from './mail-journal.ts';
-import { isLinkId, isLinkUploadId } from './file-links.ts';
+import { isLinkId } from './file-links.ts';
+import { isLinkUploadId } from './link-values.ts';
 import {
   checkDispatch, checkFence, checkKinds, checkMark, checkReleaseEntry, checkSendRecord, epochMs, LEDGER_STATES, SEND_FAILURES, sendRow, sentCopyId,
   TERMINAL, validReason, validSendId,
@@ -18,13 +19,13 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
-import { MailParseRefused, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
   get(key: string): Promise<Uint8Array<ArrayBuffer>>;
   put(key: string, content: Uint8Array<ArrayBuffer>): Promise<void>;
   putUpload?(key: string, content: ReadableStream<Uint8Array>, size: number, digest: string, timeoutMs: number): Promise<void>;
-  // A streamed PUT of an attachment decoded from a stored message, up to MAX_PARSED_PART_BYTES.
   putStream?(key: string, content: ReadableStream<Uint8Array>, size: number, digest: string): Promise<void>;
   register(kind: ObjectKind, digest: string, holder: string): Promise<string>;
   holdProvisional?(target: HoldTarget, holder: string): Promise<string>;
@@ -32,10 +33,7 @@ export type MailboxObjects = {
   release(key: string, holder: string): Promise<void>;
 };
 
-// The stored message can never be indexed: a digest mismatch, an unparseable
-// message or a size cap. Transport and storage failures are never permanent.
 export class PermanentMailError extends Error {}
-// The raw object is verifiably gone.
 export class MissingMailError extends PermanentMailError {}
 export class LifecycleConflict extends Error {}
 
@@ -54,12 +52,10 @@ export const HOLDER_CONFIRM_BATCH = 64;
 const trashLabel = 'trash';
 
 const SUBJECT_KEY = /^[a-f0-9]{64}$/;
-// The dedupe key is `<Message-ID>:<body sha256>` when a Message-ID exists.
 const messageIdOf = (dedupeKey: string) => dedupeKey.startsWith('<') && /:[a-f0-9]{64}$/.test(dedupeKey) ? dedupeKey.slice(0, -65) : null;
 const bounded = (s: unknown, limit: number): s is string => typeof s === 'string' && s.length > 0 && s.length <= limit;
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 
-// Snapshot message rows carry no subject key; their threads do.
 function validMessage(m: Partial<MessageEvent>, snapshot = false): asserts m is MessageEvent {
   const raw = typeof m.rawKey === 'string' ? parseObjectKey(m.rawKey) : null;
   if (!isDeliveryId(m.id) || !isDeliveryId(m.threadId) || raw?.kind !== 'raw' || !count(m.createdAt) ||
@@ -95,16 +91,11 @@ export class MailboxIndex {
     this.journal = new MailJournal(this.sql);
   }
 
-  // Recovery and backup state for this mailbox. Stored in SQLite so a change can
-  // commit atomically with the rows it describes.
   lifecycle<T>(): T | null {
     const row = this.sql.exec<{ value: string }>('SELECT value FROM lifecycle WHERE id = 1').toArray()[0];
     return row ? JSON.parse(row.value) as T : null;
   }
 
-  // Every transition keeps the incarnation; only `init` may create the row. A
-  // writer holding state from before a wipe or another incarnation is refused,
-  // which also rolls back the transaction it is part of.
   setLifecycle<T extends { state: string; incarnation: string }>(value: T): void {
     const current = this.lifecycle<{ incarnation: string }>();
     if (current ? current.incarnation !== value.incarnation : value.state !== 'init') {
@@ -115,8 +106,6 @@ export class MailboxIndex {
 
   transaction<T>(operation: () => T): T { return this.storage.transactionSync(operation); }
 
-  // `internal`: a child delivery of an internal handoff (M3-8). Its sender is
-  // trusted only from the delivery row's source column, never from a header.
   async ingest(id: string, rawKey: string, createdAt: number, authResults: string | null = null, internal = false): Promise<void> {
     if (!isDeliveryId(id) || !Number.isSafeInteger(createdAt) || createdAt < 0) throw new Error('Invalid delivery for mailbox');
     if (this.received(id)) return;
@@ -136,10 +125,6 @@ export class MailboxIndex {
     });
   }
 
-  // A `file_sent` child (M3-8): instead of a second copy, file this mailbox's
-  // own sent copy into Inbox if its folder_rev still equals the one recorded at
-  // release, with the delivery's receipt. Live delivery and restore replay both
-  // come here, never to ingest; a missing sent copy makes it a no-op.
   fileSent(id: string, messageId: string, folderRev: number): void {
     const event = { type: 'file_sent', id, messageId, folderRev } as const;
     this.storage.transactionSync(() => {
@@ -175,9 +160,6 @@ export class MailboxIndex {
     }
   }
 
-  // Restore found a completed delivery whose raw object is verifiably gone (for
-  // example, a duplicate whose object was collected). Record its receipt so the
-  // replay can continue; it was never, or can no longer be, shown.
   skipMissing(id: string): void {
     if (!isDeliveryId(id)) throw new Error('Invalid delivery for mailbox');
     this.storage.transactionSync(() => {
@@ -193,8 +175,6 @@ export class MailboxIndex {
     const holder = this.referenceFor(message.id);
     await this.objects.hold(message.rawKey, holder);
     const attachments: Prepared['attachments'] = [];
-    // One attachment at a time. A measured part is decoded once for its
-    // digest and again as the PUT body, never held whole.
     for (const { external, ...attachment } of parsed.attachments) {
       let key: string | null = null;
       if (external) {
@@ -247,8 +227,6 @@ export class MailboxIndex {
     const searchBody = display ? normalizeSearch(parsed.body) : parsed.body;
     let names: string;
     if (display) {
-      // Keep the existing filename-character budget; the separators add at
-      // most two extra characters per indexed attachment.
       let remaining = 8192;
       const bounded = parsed.attachments.flatMap(({ name }) => {
         if (remaining <= 0) return [];
@@ -274,8 +252,6 @@ export class MailboxIndex {
     }
   }
 
-  // Restore inserts non-derived message state only. Text, attachments and FTS
-  // are rebuilt from the digest-verified raw message by reindex() afterwards.
   private insertRestoredMessage(m: MessageEvent, flags = 0, gmailId: string | null = null) {
     this.sql.exec(`INSERT INTO messages
       (id, raw_key, size, sent_date, sender, recipients, cc, subject, snippet, thread_id, flags, internal_date,
@@ -294,18 +270,14 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM messages WHERE id = ? AND indexed = 0', id).toArray().length > 0;
   }
 
-  // Rebuilds the derived columns of one restored message. Holders use the same
-  // per-message holder ID, so re-holding a live reference is a no-op.
   async reindex(id: string, rawKey: string): Promise<void> {
     let prepared: Prepared;
     try {
       prepared = await this.holdAndStore({ id, rawKey, createdAt: 0 }, await this.parse(rawKey));
     } catch (error) {
-      if (!this.pendingReindex(id)) return; // Purged meanwhile.
+      if (!this.pendingReindex(id)) return;
       if (!(error instanceof PermanentMailError)) throw error;
       this.sql.exec('UPDATE messages SET indexed = 2 WHERE id = ? AND indexed = 0', id);
-      // A restored message the parser now refuses in bounded memory (M3-14b)
-      // is hidden like any unparseable one, and the mailbox alerts on it.
       const life = this.lifecycle<ReadyLife>();
       if (error.cause instanceof MailParseRefused && life?.state === 'ready') {
         this.setLifecycle({ ...life, restoreRefused: (life.restoreRefused ?? 0) + 1 });
@@ -322,13 +294,11 @@ export class MailboxIndex {
         message_id = ?, att_keys = ?, indexed = 1 WHERE id = ?`, prepared.size, prepared.sentDate, prepared.sender, prepared.to,
       prepared.cc, prepared.subject, prepared.snippet, prepared.messageId, JSON.stringify([...attKeys]), id);
       this.insertDerived(id, row.rowid, prepared);
-      // Members of a thread share its normalized subject, so any member can restore it.
       this.sql.exec(`UPDATE threads SET subject_norm = CASE WHEN subject_norm = '' THEN ?1 ELSE subject_norm END,
         subject_key = CASE WHEN subject_key = '' THEN ?2 ELSE subject_key END WHERE id = ?3`, prepared.subjectNorm, prepared.subjectKey, row.threadId);
       return true;
     });
     if (!kept && !this.sql.exec('SELECT 1 FROM messages WHERE id = ?', id).toArray().length) {
-      // Purged while its objects were being held again: drop those holds.
       const keys = new Set([rawKey, ...prepared.attachments.flatMap(a => a.key ? [a.key] : [])]);
       for (const key of keys) await this.objects.release(key, this.referenceFor(id));
     }
@@ -350,7 +320,6 @@ export class MailboxIndex {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('Invalid purge limit');
     const candidates = this.sql.exec<{ id: string }>(`SELECT m.id FROM message_labels l
       JOIN messages m ON m.id = l.message_id WHERE l.label_id = ? ORDER BY l.message_id LIMIT ?`, trashLabel, limit).toArray();
-    // No awaits during removal: a concurrent change cannot rescue a message after selection.
     const releases = this.storage.transactionSync(() => candidates.map(({ id }) => {
       const keys = this.messageObjectKeys(id);
       const event = { type: 'purge', id } as const;
@@ -364,14 +333,10 @@ export class MailboxIndex {
 
   async readObject(key: string): Promise<Uint8Array<ArrayBuffer>> { return this.objects.get(key); }
 
-  // M1 rows already have attachment links, so hydrate only the derived text
-  // and display projection. Do not re-register or rewrite object holders.
   async hydrateApiDisplay(id: string, rawKey: string): Promise<void> {
     let parsed: ParsedMail;
     try { parsed = await this.parse(rawKey); }
     catch (error) {
-      // A verified missing or invalid raw object cannot enrich this legacy
-      // row. Keep its existing index and let the rest of the thread load.
       if (error instanceof PermanentMailError) return;
       throw error;
     }
@@ -398,7 +363,6 @@ export class MailboxIndex {
   }
 
   async releaseDraft(ref: Pick<ApiDraftRef, 'rawKey' | 'holder'>, attachments: string[] = []): Promise<void> {
-    // Only preparations or commits known to have failed release here.
     for (const key of new Set([ref.rawKey, ...attachments])) await this.objects.release(key, ref.holder).catch(() => {});
   }
 
@@ -419,12 +383,10 @@ export class MailboxIndex {
     await this.objects.release(key, holder).catch(() => {});
   }
 
-  // Caller holds the work lane; membership/validation and all events commit together.
   changeMany(events: Iterable<Exclude<JournalEvent, MessageEvent>>, after?: () => void): void {
     this.storage.transactionSync(() => { this.commitEvents(events); after?.(); });
   }
 
-  // Also usable in an existing synchronous timer transaction.
   commitEvents(events: Iterable<Exclude<JournalEvent, MessageEvent>>): void {
     for (const event of events) { this.apply(event); this.journal.append(event); }
   }
@@ -471,10 +433,6 @@ export class MailboxIndex {
       const counts = { holder_rehold: 0, holder_released: 0, holder_lost_unreferenced: 0 };
       for (const [i, { seq, key, holder }] of rows.entries()) {
         const answer = answers[i];
-        // Recovery must not write an event into the restored journal history,
-        // but release must never read a lost source: mark it unusable in local
-        // state now, without the event or the alert. After ready, the live
-        // confirmation of this row journals the loss and raises the alert.
         if (answer === 'lost' && restoring) {
           this.sql.exec(`UPDATE mailbox_pending_confirmations SET lost_at = ?
             WHERE seq = ? AND object_key = ? AND holder = ? AND lost_at IS NULL`, Date.now(), seq, key, holder);
@@ -491,7 +449,6 @@ export class MailboxIndex {
         if (removed.length !== 1) continue;
         if (answer === 'rehold') counts.holder_rehold++;
         else if (answer === 'released') counts.holder_released++;
-        // A loss a restore marked only locally is journalled now.
         else if (answer === 'lost' && !this.markLostSource(key, holder, removed[0].lostAt !== null)) counts.holder_lost_unreferenced++;
       }
       return counts;
@@ -510,13 +467,10 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM mailbox_unusable_sources WHERE kind = ? AND id = ? AND holder = ?', kind, id, holder).toArray().length > 0;
   }
 
-  // The upload, draft or unfinished send that a lost object and holder belong to.
   private lostSource(key: string, holder: string): { kind: 'upload' | 'draft' | 'send'; id: string } | undefined {
     const upload = this.sql.exec<{ id: string }>('SELECT id FROM mailbox_api_uploads WHERE holder = ? AND object_key = ?', holder, key).toArray().at(0);
     const draft = !upload && this.sql.exec<{ id: string }>(`SELECT d.id FROM drafts d WHERE d.holder = ? AND
       (d.raw_key = ? OR EXISTS (SELECT 1 FROM mailbox_api_draft_objects a WHERE a.draft_id = d.id AND a.object_key = ?))`, holder, key, key).toArray()[0];
-    // A pending send keeps referencing its draft revision and its objects (section 2.7).
-    // A cancelled send never reads them again; its restored draft, or a later send of it, holds the reference.
     const send = !upload && !draft && this.sql.exec<{ id: string }>(`SELECT s.id FROM mailbox_sends s WHERE s.holder = ?
       AND s.state <> 'cancelled' AND (s.finish_pending = 1 OR s.state NOT IN ('sent', 'partial', 'failed'))
       AND (json_extract(s.record, '$.draft.rawKey') = ? OR EXISTS (SELECT 1 FROM json_each(s.record, '$.attachmentKeys') k WHERE k.value = ?))`,
@@ -538,8 +492,6 @@ export class MailboxIndex {
 
   pruneApiKeys(now: number): void {
     this.storage.transactionSync(() => {
-      // Rows written before M3-2 have no timer unless restored. Preserve the
-      // legacy cleanup for those rows, not for a key owned by idem_expiry.
       this.sql.exec(`DELETE FROM mailbox_api_idempotency WHERE key IN (SELECT k.key FROM mailbox_api_idempotency k
         WHERE expires_at <= ? AND NOT EXISTS (SELECT 1 FROM timers WHERE kind = ? AND ref = k.key)
           AND json_extract(result, '$.status') IS NULL
@@ -609,7 +561,6 @@ export class MailboxIndex {
         const table = event.kind === 'draft' ? 'drafts' : event.kind === 'send' ? 'mailbox_sends' : 'mailbox_api_uploads';
         const marked = this.sql.exec(`INSERT OR REPLACE INTO mailbox_unusable_sources(kind, id, holder)
           SELECT ?, id, holder FROM ${table} WHERE id = ? AND holder = ?`, event.kind, event.id, event.holder);
-        // A concurrent delete must not cancel an alert that has yet to be accepted.
         if (marked.rowsWritten) this.sql.exec("INSERT OR IGNORE INTO mailbox_alerts(code, since) VALUES ('holder_source_lost', ?)", Date.now());
         break;
       }
@@ -624,7 +575,6 @@ export class MailboxIndex {
       case 'flags': {
         if (!isDeliveryId(event.id) || !count(event.flags) || !Array.isArray(event.labels) || event.labels.length > 64 ||
             event.labels.some(id => !bounded(id, 256))) throw new Error('Invalid flags');
-        // Every folder change increments the message's folder_rev, in the same event as the folder.
         const updated = this.sql.exec(`UPDATE messages SET folder_rev = folder_rev + CASE WHEN (flags & ${FOLDER_MASK}) = (?1 & ${FOLDER_MASK}) THEN 0 ELSE 1 END,
           flags = ?1 WHERE id = ?2`, event.flags, event.id);
         if (!updated.rowsWritten) throw new Error('Missing message for flag change');
@@ -710,13 +660,11 @@ export class MailboxIndex {
         this.sql.exec('DELETE FROM messages WHERE id = ?', event.id);
         this.sql.exec('UPDATE threads SET count = count - 1 WHERE id = ?', row.threadId);
         if (event.caseRetention) this.sql.exec('DELETE FROM threads WHERE id = ? AND count = 0', row.threadId);
-        // Receipts survive deletion so pending queue retries cannot resurrect it.
         break;
       }
       case 'file_sent': {
         if (!isDeliveryId(event.id) || !isDeliveryId(event.messageId) || !count(event.folderRev)) throw new Error('Invalid sent-copy filing');
         this.sql.exec('INSERT INTO receipts VALUES (?)', event.id);
-        // Only this mailbox's own sent copy, only if nobody changed its folder since release.
         const copy = this.sql.exec<{ flags: number; rev: number }>(`SELECT m.flags, m.folder_rev AS rev FROM messages m
           WHERE m.id = ? AND EXISTS (SELECT 1 FROM mailbox_sends s WHERE s.message_id = m.id)`, event.messageId).toArray()[0];
         if (!copy || copy.rev !== event.folderRev || !(copy.flags & SENT) || (copy.flags & FOLDER_MASK) === 0) break;
@@ -732,10 +680,6 @@ export class MailboxIndex {
         JSON.stringify(send), this.journal.revision() + 1);
         for (const id of new Set(send.uploadIds)) this.sql.exec('INSERT INTO mailbox_send_uploads VALUES (?, ?)', send.id, id);
         this.insertSendLinks(send);
-        // The send keeps the revision, its objects and their pending
-        // confirmations: deleting the draft row releases nothing (section 2.7).
-        // A draft marked unusable (live sendDraft refuses one; a restore can mark it
-        // before replaying this event) passes its mark to the send, as send_undo passes it back.
         this.sql.exec(`INSERT OR REPLACE INTO mailbox_unusable_sources(kind, id, holder)
           SELECT 'send', ?, holder FROM mailbox_unusable_sources WHERE kind = 'draft' AND id = ? AND holder = ?`,
         send.id, send.draftId, send.draft.holder);
@@ -754,7 +698,6 @@ export class MailboxIndex {
         this.sql.exec('INSERT INTO mailbox_api_drafts VALUES (?, ?, ?)', row.draftId, event.revision, event.updatedAt);
         for (const key of new Set(attachmentKeys)) this.sql.exec('INSERT INTO mailbox_api_draft_objects VALUES (?, ?)', row.draftId, key);
         for (const id of new Set(uploadIds)) this.sql.exec('INSERT INTO mailbox_api_draft_uploads VALUES (?, ?)', row.draftId, id);
-        // The restored draft takes over the send's references.
         this.sql.exec('DELETE FROM mailbox_send_uploads WHERE send_id = ?', row.id);
         this.sql.exec('UPDATE mailbox_link_claims SET send_id = NULL WHERE draft_id = ? AND send_id = ?', row.draftId, row.id);
         this.sql.exec(`INSERT OR REPLACE INTO mailbox_unusable_sources(kind, id, holder)
@@ -771,7 +714,6 @@ export class MailboxIndex {
         break;
       }
       case 'send_queued': {
-        // Replay: the sent copy's non-derived row; reindex rebuilds the rest.
         const message = { ...event.message, type: 'message' as const };
         const { flags } = event.message;
         delete (message as Partial<SentCopy>).flags;
@@ -798,15 +740,12 @@ export class MailboxIndex {
         const row = validSendId(event.id) ? sendRow(this.sql, event.id) : undefined;
         if (!row || !row.finishPending || !TERMINAL.includes(row.state)) throw new Error('Invalid send finish');
         this.sql.exec('UPDATE mailbox_sends SET finish_pending = 0 WHERE id = ?', row.id);
-        // A cancelled send's restored draft keeps these holders; otherwise they
-        // go after this event is published, like any draft revision's.
         if (row.state !== 'cancelled') {
           const seq = this.journal.revision() + 1;
           for (const key of new Set([row.record.draft.rawKey, ...row.record.attachmentKeys])) this.enqueueRelease(seq, key, row.holder);
         }
         this.sql.exec('DELETE FROM mailbox_send_uploads WHERE send_id = ?', row.id);
         this.sql.exec("DELETE FROM mailbox_unusable_sources WHERE kind = 'send' AND id = ?", row.id);
-        // Finish step 4: its step 3 released every listed fence.
         this.sql.exec('DELETE FROM mailbox_send_release_list WHERE send_id = ?', row.id);
         break;
       }
@@ -817,7 +756,6 @@ export class MailboxIndex {
         break;
       }
       case 'link_state': {
-        // A revocation, or a deletion (which also revokes), of one link of a send; the first time of each stays.
         const { sendId, linkId, revokedAt, deletedAt, expiredAt } = event;
         if (!validSendId(sendId) || !isLinkId(linkId) || (revokedAt === undefined && expiredAt === undefined) ||
             (revokedAt !== undefined && !epochMs(revokedAt)) || (deletedAt !== undefined && (revokedAt === undefined || !epochMs(deletedAt))) ||
@@ -836,7 +774,6 @@ export class MailboxIndex {
         if (!row || row.queuedSeq === null || row.state === 'cancelled' || row.state === 'pending' || row.state === 'releasing' ||
             !['queued', 'sending', 'delayed', 'sent', 'partial', 'failed'].includes(event.state) ||
             (event.terminal !== undefined && event.terminal !== true)) throw new Error('Invalid send progress');
-        // `terminal` starts the finish rule; a terminal send changes only its reported state (a late confirmation).
         const terminal = TERMINAL.includes(row.state);
         if (event.terminal ? terminal || !final : terminal !== final) throw new Error('Invalid send progress');
         checkDispatch(event.dispatch);
@@ -884,7 +821,6 @@ export class MailboxIndex {
     }
   }
 
-  // A send's link rows, derived from its frozen record (M3-13).
   private insertSendLinks(send: SendRecord, cancelled = false): void {
     for (const [idx, link] of (send.links ?? []).entries()) {
       this.sql.exec('INSERT INTO mailbox_send_links (link_id, send_id, idx, created_at) VALUES (?, ?, ?, ?)', link.id, send.id, idx, send.createdAt);
@@ -897,22 +833,16 @@ export class MailboxIndex {
     }
   }
 
-  // Release step 4's state change, shared by the live commit and replay.
   private queuedState(id: string, messageId: string, kinds: SendRecipientKind[], rawKey: string): void {
     const row = validSendId(id) ? sendRow(this.sql, id) : undefined;
     if (!row || row.state !== 'releasing' || messageId !== sentCopyId(row.id) || parseObjectKey(rawKey)?.kind !== 'raw') throw new Error('Invalid queued send');
     checkKinds(kinds, row.record);
-    // The raw object stays the send's after its sent copy is deleted: the internal handoff delivers it (M3-8).
     this.sql.exec(`UPDATE mailbox_sends SET state = 'queued', message_id = ?, queued_seq = ?, raw_key = ? WHERE id = ?`,
       messageId, this.journal.revision() + 1, rawKey, row.id);
     this.sql.exec('DELETE FROM mailbox_send_recipients WHERE send_id = ?', row.id);
     for (const [idx, kind] of kinds.entries()) this.sql.exec(`INSERT INTO mailbox_send_recipients VALUES (?, ?, ?, 'pending', NULL)`, row.id, idx, kind);
   }
 
-  // Release step 4 (section 2.4), inside the caller's transaction: the sent
-  // copy's index row, fully derived from its verified bytes, the ledger and
-  // `queued`, journalled as one event. Every attachment stays inside the
-  // stored message: the send's registration covers every holder it needs.
   commitSentCopy(id: string, rawKey: string, createdAt: number, parsed: ParsedMail, flags: number, kinds: SendRecipientKind[]): void {
     const messageId = sentCopyId(id);
     if (this.sql.exec('SELECT 1 FROM messages WHERE id = ?', messageId).toArray().length) throw new Error('Sent copy already indexed');
@@ -924,8 +854,6 @@ export class MailboxIndex {
     this.journal.append(event);
   }
 
-  // Every object a message holds, including attachment generations recorded
-  // before its derived rows were rebuilt.
   messageObjectKeys(id: string): string[] {
     const message = this.sql.exec<{ key: string; attKeys: string }>(
       'SELECT raw_key AS key, att_keys AS attKeys FROM messages WHERE id = ?', id).toArray()[0];
@@ -950,8 +878,6 @@ export class MailboxIndex {
     }
   }
 
-  // Stage the non-derived snapshot in SQLite without holding a mailbox write lock
-  // over R2 requests. The staged rows are immutable until the next capture.
   captureSnapshot(): number {
     return this.storage.transactionSync(() => {
       this.sql.exec('DELETE FROM backup_capture');
@@ -1032,10 +958,6 @@ export class MailboxIndex {
 
   clearSnapshot() { this.sql.exec('DELETE FROM backup_capture'); }
 
-  // Call inside the transaction that also records the restore's first phase.
-  // Timer rows derive from the state being replaced; the journal_flush row is
-  // the restore's own schedule and stays. Each kind rebuilds its rows when the
-  // restore finishes.
   resetForRestore() {
     this.sql.exec(`DELETE FROM fts; DELETE FROM message_labels; DELETE FROM attachments; DELETE FROM messages; DELETE FROM mailbox_closed_cases; DELETE FROM threads;
       DELETE FROM receipts; DELETE FROM fingerprints; DELETE FROM labels; DELETE FROM drafts; DELETE FROM bayes;
@@ -1056,8 +978,6 @@ export class MailboxIndex {
     if (this.journal.revision() !== seq) throw new Error('Mailbox snapshot sequence mismatch');
   }
 
-  // Applies one snapshot row. Call inside the transaction that advances the
-  // restore cursor, so a resumed restore never applies a row twice.
   restoreSnapshotRow(row: SnapshotRow): PendingConfirmation | undefined {
     const value: unknown = JSON.parse(row.value);
     if (row.kind === 'message') {
@@ -1066,7 +986,6 @@ export class MailboxIndex {
       if (!count(message.flags) || (message.gmailId !== null && !bounded(message.gmailId, 256))) throw new Error('Invalid snapshot message');
       this.insertRestoredMessage({ ...message, type: 'message' }, 0, message.gmailId);
       this.apply({ type: 'flags', id: message.id, flags: message.flags, labels: message.labels, expiresAt: message.expiresAt });
-      // Applying the flags counted a folder change from the inserted row; the snapshot's count governs.
       if (message.folderRev !== undefined && !count(message.folderRev)) throw new Error('Invalid snapshot message');
       this.sql.exec('UPDATE messages SET folder_rev = ? WHERE id = ?', message.folderRev ?? 0, message.id);
     } else if (row.kind === 'thread') {
@@ -1089,7 +1008,6 @@ export class MailboxIndex {
         terminalSeq: number | null; messageId: string | null; reason: string | null; finishPending: number; rawKey?: string | null; releasedAt?: number | null };
       checkSendRecord(send.record);
       const seqs = [send.releaseSeq, send.queuedSeq, send.terminalSeq];
-      // send_window events only extend the undo deadline, so a restored row never has an earlier one than its record.
       if (send.id !== send.record.id || send.draftId !== send.record.draftId || send.holder !== send.record.draft.holder ||
           !epochMs(send.undoUntil) || send.undoUntil < send.record.undoUntil ||
           !['pending', 'releasing', 'queued', 'sending', 'delayed', ...TERMINAL].includes(send.state) || !count(send.createdSeq) ||
@@ -1134,7 +1052,6 @@ export class MailboxIndex {
     } else throw new Error('Invalid snapshot state row');
   }
 
-  // The consumer's state of a restored send (M3-5); its send row was restored before it.
   private restoreSendDispatch(kind: 'send_dispatch' | 'send_fence' | 'send_mark' | 'send_release', value: unknown): void {
     const { sendId, ...entry } = (value ?? {}) as { sendId?: unknown };
     const send = validSendId(sendId) ? sendRow(this.sql, sendId) : undefined;
@@ -1157,8 +1074,6 @@ export class MailboxIndex {
     }
   }
 
-  // Applies one journal row, idempotently. Returns the object references a purge
-  // released; release them after the enclosing transaction commits.
   replayRow(row: JournalRow): Array<{ key: string; holder: string }> {
     if (row.seq <= this.journal.revision()) {
       if (!this.journal.has(row.seq, row.event)) throw new Error('Conflicting mailbox journal');

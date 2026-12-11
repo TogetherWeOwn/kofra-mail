@@ -90,9 +90,9 @@ class Cloudflare:
             try:
                 return ts(body["seen"])
             except Exception:
-                pass  # unreadable marker: rewrite it below
+                pass
         elif code != 404:
-            return None  # cannot read: age unknown, keep it this run
+            return None
         if not mark:
             return None
         c, _ = self.http("PUT", url, self.t, json.dumps({"seen": now.strftime("%Y-%m-%dT%H:%M:%SZ")}).encode(), "text/plain")
@@ -145,7 +145,7 @@ def decide(groups, now, idle_h, max_h, pr_lookup, only=None):
             continue
         times_c = [i["created"] for i in items if i["created"]]
         times_m = [i["modified"] or i["created"] for i in items if (i["modified"] or i["created"])]
-        m = re.search(r"-pr(\d+)$", key)  # key has no hyphen after the prefix
+        m = re.search(r"-pr(\d+)$", key)
         state = pr_lookup(int(m.group(1))) if m else None
         if state in ("merged", "closed"):
             out[key] = f"PR {state}"

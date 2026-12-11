@@ -1,5 +1,4 @@
 {
-  // Local emulation only; the multi-worker tests provide local service fakes.
   "name": "mail-send-local",
   "main": "src/entry.ts",
   "compatibility_date": "2026-06-25",

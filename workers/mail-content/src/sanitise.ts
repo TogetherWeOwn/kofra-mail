@@ -12,7 +12,6 @@ export interface SanitisedBody {
   html: string;
   refs: ContentRef[];
   version: number;
-  /** The caller should fall back to plain text or a notice, not display this body. */
   unsafe?: 'ambiguous_markup' | 'output_too_large';
 }
 export interface SanitiseOptions {
@@ -34,13 +33,12 @@ function wrap(body: string, refs: ContentRef[] = []): SanitisedBody {
 }
 
 export function sanitisePlainText(text: string): SanitisedBody {
-  const rust = rustSanitisePlainText(text); // undefined unless MAIL_RUST_CONTENT is on
+  const rust = rustSanitisePlainText(text);
   if (rust !== undefined) return { html: rust, refs: [], version: SANITIZER_VERSION };
   // HTML consumes the first LF after a pre start tag.
   return wrap(`<pre>\n${escapeText(text)}</pre>`);
 }
 
-/** The plain-text page, or null if it would exceed `maxBytes`; a long text can come in pieces that never split a character. */
 export function boundedPlainText(text: string | Iterable<string>, maxBytes: number): string | null {
   const limit = maxBytes - prefix.length - suffix.length - '<pre>\n</pre>'.length;
   if (typeof text === 'string') {
@@ -49,14 +47,12 @@ export function boundedPlainText(text: string | Iterable<string>, maxBytes: numb
     return measureHtml(text, limit, 'text') === null ? null : sanitisePlainText(text).html;
   }
   if (Array.isArray(text)) {
-    // An array has no side effects to order, so Rust can take the pieces whole.
     const rust = rustBoundedPlainTextPieces(text, maxBytes);
     if (rust !== undefined) return rust;
   }
   const parts: string[] = [];
   let left = limit;
   for (const piece of text) {
-    // A lazy source must stop at the same piece as before, so each piece is measured as it arrives.
     const size = measureTextPiece(piece, left);
     if (size === null) return null;
     left -= size;
@@ -65,17 +61,14 @@ export function boundedPlainText(text: string | Iterable<string>, maxBytes: numb
   return sanitisePlainText(parts.join('')).html;
 }
 
-type RefContext = 'h' | 'a' | 's'; // HTML src attribute, CSS attribute, raw CSS
+type RefContext = 'h' | 'a' | 's';
 function slot(context: RefContext, index: number): string {
-  // NUL is never emitted from untrusted text, attributes or CSS. It reserves a
-  // disjoint namespace even when an email contains strings resembling slots.
   return `\0${context}${index}\0`;
 }
 
-/** `html` can be a stream: the rewriter reads it in chunks and stops at the output limit. */
 export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri = false, verdict }: SanitiseOptions = {}): Promise<SanitisedBody> {
   if (typeof html === 'string') {
-    const rust = rustSanitise(html, Boolean(ri), verdict); // undefined unless MAIL_RUST_CONTENT is on
+    const rust = rustSanitise(html, Boolean(ri), verdict);
     if (rust) {
       return rust.unsafe
         ? { html: rust.html, refs: [], version: SANITIZER_VERSION, unsafe: rust.unsafe }
@@ -118,7 +111,6 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
 
   function emitText(text: string) {
     if (!text) return;
-    // Keep already-encoded references, but prevent a new entity match across a discarded node.
     if (pendingEntity && /^[a-z\d#;]/i.test(text)) {
       emit(`&#${text.charCodeAt(0)};`);
       text = text.slice(1);
@@ -198,8 +190,6 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
     const cleaned = new HTMLRewriter().on('*', {
       element(element) {
         if (removed.has(element.tagName) || element.namespaceURI !== htmlNamespace) {
-          // Keep a lexical boundary for the second pass: text on opposite sides
-          // of a removed element must not be joined and reinterpreted as markup.
           element.replace('<!---->', { html: true });
         }
       },
@@ -211,7 +201,7 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
         if (removed.has(tag) || element.namespaceURI !== htmlNamespace) {
           throw new TypeError('Uncertain HTML structure');
         }
-        if (!kept.has(tag)) return; // unwrap; descend without copying the tag
+        if (!kept.has(tag)) return;
         if (tag === 'style') {
           const attrs = [...element.attributes];
           const block = style = { parts: [], bytes: 0, dropped: false };
@@ -224,7 +214,6 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
             emitCss(css(block.parts.join(''), false), false);
             emit('</style>');
           });
-          // An unclosed style is not emitted; no original raw text is copied.
           return;
         }
         let src = '';
@@ -272,12 +261,10 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
         }
       },
     }).transform(cleaned);
-    // The parser's copy is not the response. Drain it without materialising it.
     await parsed.body?.pipeTo(new WritableStream());
   } catch (error) {
     if (tooLarge) return { ...wrap(''), unsafe: 'output_too_large' };
     // workerd can refuse ambiguous raw-text parsing in malformed markup.
-    // Do not serve partial output; report the need for a plain-text fallback.
     if (error instanceof TypeError && (error.message.startsWith('Parser error:') || error.message === 'Uncertain HTML structure')) {
       return { ...wrap(''), unsafe: 'ambiguous_markup' };
     }
@@ -288,12 +275,11 @@ export async function sanitise(html: string | ReadableStream<Uint8Array>, { ri =
 
 type MintRef = (ref: ContentRef, index: number) => string | null | Promise<string | null>;
 
-/** Fill a trusted sanitiser result, with an optional UTF-8 byte ceiling before materialising it. */
 export function fillRefs(output: SanitisedBody, mint: MintRef): Promise<string>;
 export function fillRefs(output: SanitisedBody, mint: MintRef, maxBytes: number): Promise<string | null>;
 export async function fillRefs(output: SanitisedBody, mint: MintRef, maxBytes?: number): Promise<string | null> {
   const urls = await Promise.all(output.refs.map(mint));
-  const rust = rustFillRefs(output.html, urls, maxBytes); // undefined unless MAIL_RUST_CONTENT is on
+  const rust = rustFillRefs(output.html, urls, maxBytes);
   if (rust !== undefined) return rust;
   function replacement(_: string, context: RefContext, index: string): string {
     const url = urls[Number(index)];
@@ -314,8 +300,6 @@ export async function fillRefs(output: SanitisedBody, mint: MintRef, maxBytes?: 
     left -= size;
     return true;
   }
-  // First account for each literal and substitution. The expanded string is
-  // built once, after the whole document (including repeated refs) fits.
   for (const marker of output.html.matchAll(markers)) {
     if (!literal(offset, marker.index)) return null;
     let value = substitutions.get(marker[0]);

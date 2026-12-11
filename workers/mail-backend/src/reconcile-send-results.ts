@@ -1,12 +1,9 @@
 import { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
 import type { ResultNotice } from './send-consumer.ts';
 
-const PAGE = 128; // Includes an entire 100-row restoring prefix without starving the next mailbox.
+const PAGE = 128;
 const BATCH = 100; // Queues limit per sendBatch call.
 
-// Reserve the bounded page before enqueuing. Materializing the indexed, ordered
-// seek keeps the page fixed while the UPDATE moves rows forward in that index.
-// This advances the schedule even if the Worker dies or a notice is dropped.
 export const TAKE_SEND_NOTICES = `WITH due AS MATERIALIZED (
   SELECT workspace_id, mailbox_id, send_id, fence_epoch, fence_attempt
   FROM send_results INDEXED BY send_results_notify

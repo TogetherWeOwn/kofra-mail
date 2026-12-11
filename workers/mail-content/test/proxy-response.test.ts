@@ -11,7 +11,7 @@ test('an unread proxied image drops the transfer reservation at the 60-second de
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const response = new Response(result.body);
   try {
-    t.mock.timers.tick(60_000); // Time spent before handing off the response is not transfer time.
+    t.mock.timers.tick(60_000);
     assert.equal(remoteImageInFlight(), bytes.length);
     result.startTransfer();
     t.mock.timers.tick(59_999);
@@ -33,7 +33,6 @@ for (const end of ['finish', 'cancel'] as const) {
     assert.equal(remoteImageInFlight(), bytes.length);
     const response = new Response(result.body);
     result.startTransfer();
-    // No declared length: the concurrent fetch needs the whole budget.
     assert.deepEqual(await fetchRemoteImage(url, tight, fetcher), { ok: false, reason: 'size' });
     if (end === 'finish') assert.deepEqual(new Uint8Array(await response.arrayBuffer()), bytes);
     else await response.body!.cancel();

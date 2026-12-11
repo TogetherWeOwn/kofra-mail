@@ -5,7 +5,6 @@ import { ALL_OPS, fakeS3, MULTIPART_OPS, READ_OPS, type FakeS3Options, type S3Op
 import { LinkMultipart } from '../src/multipart.ts';
 import { objectUrl, s3Request } from '../src/s3.ts';
 
-// Synthetic values only; no real provider or credential.
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
 const WRITE = { accessKeyId: 'FAKEWRITEKEY002', secretAccessKey: 'fake-write-secret-value-0002' };
 const host = 's3.storage-fixture.test';
@@ -176,9 +175,14 @@ test('multipart completion reuses the same ETag across XML quote spellings', asy
   }
 });
 
+test('an object lists only its own multipart sessions, never another key under the same prefix', async () => {
+  const multipart = new LinkMultipart(fields, credentials.write, 'riaklo/object', async () => new Response('<ListMultipartUploadsResult>'
+    + '<Upload><Key>riaklo/object</Key><UploadId>own</UploadId></Upload><Upload><Key>riaklo/object-2</Key><UploadId>other</UploadId></Upload>'
+    + '<IsTruncated>false</IsTruncated></ListMultipartUploadsResult>'));
+  assert.deepEqual(await multipart.sessions(), { ids: ['own'], truncated: false });
+});
+
 test('a streamed part can finish after a simulated minute without exceeding its upload lease', async t => {
-  // Mock only the Workers stream constructor and the clock; the part still pipes
-  // through the real signer and Request body consumed by the provider port.
   const existing = Object.getOwnPropertyDescriptor(globalThis, 'FixedLengthStream');
   Object.defineProperty(globalThis, 'FixedLengthStream', { configurable: true, value: class extends TransformStream { constructor() { super(); } } });
   t.after(() => existing ? Object.defineProperty(globalThis, 'FixedLengthStream', existing) : Reflect.deleteProperty(globalThis, 'FixedLengthStream'));
@@ -190,7 +194,6 @@ test('a streamed part can finish after a simulated minute without exceeding its 
   const multipart = new LinkMultipart(fields, credentials.write, 'riaklo/slow-part', async request => {
     const reader = request.body!.getReader();
     assert.deepEqual((await reader.read()).value, Uint8Array.of(17));
-    // Advance between chunks without a wall-clock sleep in CI.
     if (deadline <= 61_000) timeout.abort(new Error('streamed part timed out after one minute'));
     assert.ok(deadline < 300_000, 'the provider deadline must precede the upload lease');
     stream.enqueue(Uint8Array.of(23));
@@ -209,11 +212,9 @@ test('in a versioned bucket every probe version is deleted, not hidden behind a 
   assert.deepEqual(s3.versions, []);
   assert.deepEqual(s3.markers, []);
   assert.equal(s3.objects.size, 0);
-  // The read key is refused both an ordinary and a version DELETE.
   assert.deepEqual(s3.calls.filter(({ signedBy, op }) => signedBy === READ.accessKeyId && op !== 'GetObject').map(({ op, status }) => [op, status]),
     [['PutObject', 403], ['DeleteObject', 403], ['DeleteObjectVersion', 403]]);
   assert.ok(s3.calls.filter(({ op }) => op === 'DeleteObjectVersion').length >= 2);
-  // A write key that may not delete versions fails, and leaves no probe it could have removed.
   const keys = { [READ.accessKeyId]: { secret: READ.secretAccessKey, ops: new Set<S3Op>(READ_OPS) },
     [WRITE.accessKeyId]: { secret: WRITE.secretAccessKey, ops: new Set<S3Op>(ALL_OPS.filter(op => op !== 'DeleteObjectVersion')) } };
   const limited = provider({ versioning: true, keys });
@@ -225,7 +226,6 @@ test('a read key that may write or delete, or is the write key, fails the check'
     await t.test(extra, async () => {
       const keys = { [READ.accessKeyId]: { secret: READ.secretAccessKey, ops: new Set<S3Op>([...READ_OPS, extra]) },
         [WRITE.accessKeyId]: { secret: WRITE.secretAccessKey, ops: new Set<S3Op>(ALL_OPS) } };
-      // A version DELETE only exists in a versioned bucket.
       for (const versioning of extra === 'DeleteObjectVersion' ? [true] : [false, true]) {
         const s3 = provider({ versioning, keys });
         assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch }), { ok: false, reason: 'read_key_writable' },
@@ -252,7 +252,6 @@ test('a public bucket fails the save check', async (t) => {
     await t.test(anonymous.join('+'), async () => {
       const s3 = provider({ anonymous });
       assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch }), { ok: false, reason: 'public_bucket' });
-      // The probe is still cleaned up.
       assert.equal(s3.objects.size, 0);
     });
   }
@@ -266,7 +265,6 @@ test('an endpoint that refuses unsigned requests with 400 (as R2 does) is privat
   for (const status of [404, 401, 403, 451]) {
     assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: provider({ anonymousRefusal: status }).fetch }), { ok: true }, String(status));
   }
-  // A 5xx, a timeout or a rate limit to an unsigned request says nothing about authorization: never a pass.
   for (const status of [503, 408, 429]) {
     const broken = provider({ anonymousRefusal: status });
     assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: broken.fetch }), { ok: false, reason: 'bucket' }, String(status));
@@ -301,14 +299,11 @@ test('refused hosts are refused before any request', async (t) => {
       assert.equal(sent, 0);
     });
   }
-  // A virtual-hosted bucket name that lands inside a refused zone.
   const nested = locationFields({ ...fields, endpoint: 'https://kofra-suite.test', bucket: 'mail', pathStyle: false }, refusedZones(['mail.kofra-suite.test']));
   assert.deepEqual(nested, { ok: false, field: '/endpoint', reason: 'endpoint' });
-  // An invalid refused-zone configuration refuses everything (fail closed).
   assert.equal(refusedZones(['not a zone']), undefined);
   assert.equal(linkEndpoint(`https://${host}`, refusedZones(['not a zone'])), undefined);
   assert.deepEqual(await checkLinkLocation(fields, credentials, undefined, { fetch: provider().fetch }), { ok: false, reason: 'endpoint' });
-  // An explicit :443 is the default port.
   assert.equal(linkEndpoint(`https://${host}:443`, zones), `https://${host}`);
 });
 
@@ -323,7 +318,6 @@ test('a 3xx is an error and is never followed', async (t) => {
         return s3.fetch(request);
       } });
       assert.deepEqual(result, { ok: false, reason: 'redirect' });
-      // The first request's redirect stops the check; only best-effort cleanup could follow, and there is none yet.
       assert.equal(sent, 1);
     });
   }

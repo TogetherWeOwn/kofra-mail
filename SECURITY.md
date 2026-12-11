@@ -7,12 +7,11 @@ Report vulnerabilities privately through GitHub:
 The rest of this file is for agents and maintainers auditing Riaklo Mail or triaging
 reports. It defines who is trusted with what, which boundaries a real finding
 crosses, and what is intended. The reasoning behind each boundary lives in
-[architecture](docs/internals/01_architecture.md), [content origin](docs/content-origin.md),
-in their area.
+[architecture](docs/internals/01_architecture.md) and [content origin](docs/content-origin.md).
 
 ## The model in one paragraph
 
-Mail content is hostile input. Message HTML, inline images, remote images and attachments are served only from a dedicated, cookie-free content origin on a separate registrable domain, sanitized, behind short-lived signed URLs, with remote images proxied only after explicit opt-in; the app never receives message HTML as API data ([content-origin.md](docs/content-origin.md)). The web app talks to the backend only through the versioned mail API contract. Outbound sending is gated by the sender allow-list and launch flags. Production credentials live only in the protected `production` environment and reach only the steps that need them.
+Mail content is hostile input. Message HTML, inline images, remote images and attachments are served only from a dedicated, cookie-free content origin on a separate registrable domain, sanitized, behind short-lived signed URLs, with remote images proxied only after explicit opt-in; the app never receives message HTML as API data ([content-origin.md](docs/content-origin.md)). The web app reaches mailbox data only with versioned mail API contract operations, over the mailbox Durable Object's RPC. Outbound sending is gated by the sender allow-list and launch flags. Production credentials live only in the protected `production` environment and reach only the steps that need them.
 
 
 ## How to audit and triage

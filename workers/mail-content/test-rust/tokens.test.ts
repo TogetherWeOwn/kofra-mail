@@ -1,16 +1,12 @@
 import assert from 'node:assert/strict';
 import { before, after, describe, test } from 'node:test';
-import { enableRustContent, installRustContent, rustStats } from '../src/rust-content.ts';
+import { loadContentUrlKeys } from '../src/keys.ts';
+import { enableRustContent, installRustContent, rustStats, withRust } from '../src/rust-content.ts';
 import { rustTokenStats } from '../src/rust-tokens.ts';
 import { checkToken, mint } from '../src/tokens.ts';
 import { runScenario, scenarios } from '../test/token-scenarios.ts';
 import { fuzzCheck, fuzzEdges, fuzzMint, makeWorld, type FuzzStats } from './token-fuzz.ts';
 import { installBuiltModule } from './rust-module.ts';
-
-// Slice 4 (signed content-URL tokens) in Rust: the C1 scenarios with MAIL_RUST_CONTENT on, and seeded
-// differential fuzzers that run the same input with the flag off (the TypeScript) and on (the Rust
-// module, with HMAC still in crypto.subtle) and require identical results. The scale is set by
-// TOKEN_FUZZ_SCALE (1 = the default of about 240,000 cases).
 
 const SCALE = Number(process.env.TOKEN_FUZZ_SCALE ?? '1');
 const SEEDS = [0x51ed270b, 0x9e3779b9, 0x2545f491, 0xc0ffee11];
@@ -73,6 +69,26 @@ describe('the flag', () => {
       assert.ok(rustStats.calls > calls, 'the module was reached');
       assert.equal(rustTokenStats.fallbacks, fallbacks, 'no mint or check was finished by the TypeScript');
       assert.equal(rustStats.failure, undefined);
+    } finally { enableRustContent('off'); }
+  });
+
+  test('module memory never holds the signing key, and keeps no copy of a token after a call', async () => {
+    const raw = crypto.getRandomValues(new Uint8Array(32));
+    const ids = { ws: crypto.randomUUID(), mb: crypto.randomUUID(), msg: crypto.randomUUID(), sub: crypto.randomUUID(), ep: 1 };
+    const now = 1_800_000_000;
+    enableRustContent('on');
+    const calls = rustStats.calls;
+    try {
+      const keys = await loadContentUrlKeys(JSON.stringify({ current: 'k1', keys: { k1: btoa(String.fromCharCode(...raw)) } }));
+      const token = await mint(keys, 'body', { ...ids, ri: false }, now);
+      assert.ok(await checkToken(keys, 'body', token, now + 1), 'a valid token is accepted');
+      assert.ok(rustStats.calls > calls, 'the module was reached');
+      const memory = Buffer.from(withRust((rust) => new Uint8Array(rust.memory.buffer).slice())!);
+      const units = (text: string) => Buffer.from(text, 'utf16le');
+      for (const [label, needle] of [['the key', Buffer.from(raw)], ['the key as code units', units(String.fromCharCode(...raw))],
+        ['the token', units(token)], ['a claim', units(ids.ws)]] as const) {
+        assert.equal(memory.indexOf(needle), -1, `${label} is in module memory`);
+      }
     } finally { enableRustContent('off'); }
   });
 

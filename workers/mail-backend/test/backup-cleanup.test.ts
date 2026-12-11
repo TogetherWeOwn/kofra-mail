@@ -7,7 +7,7 @@ import { Miniflare } from 'miniflare';
 import type { AlarmPlumbing } from './fixtures/mailbox-alarm-plumbing.ts';
 import type { FixtureMailbox } from './fixtures/mailbox-worker.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 
 async function setup(t: TestContext) {
   const bundle = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/mailbox-alarm-plumbing.ts', import.meta.url))],
@@ -74,11 +74,8 @@ test('cleanup keeps only live snapshot generations and safe deltas; restore stil
   const future = `${prefix}deltas/${current.incarnation}/${range(current.last_seq + 1)}`;
   const obsolete = `${prefix}deltas/${current.incarnation}/${range(1)}`;
   for (const key of [foreign, future, obsolete]) await bucket.put(key, 'unused');
-  // Without a snapshot switch nothing is superseded, so no listing runs.
   await source.run();
   assert.deepEqual(await keys(`${prefix}deltas/`), [foreign, current.delta_keys[0], future, obsolete].sort());
-  // The next switch supersedes the published delta and sweeps the orphans,
-  // keeping only this incarnation's not-yet-referenced range.
   await source.setSnapshotDeadline(0);
   await source.run();
   assert.deepEqual(await keys(`${prefix}deltas/`), [future]);
@@ -91,7 +88,7 @@ test('cleanup keeps only live snapshot generations and safe deltas; restore stil
 
 test('cleanup lists only after a snapshot switch or while a listing is unfinished', async t => {
   const { source, bucket, doId } = await setup(t);
-  await source.run(); // Publish the initial snapshot and finish its cleanup.
+  await source.run();
   const orphan = `journal/${doId}/snapshots/00000000-0000-4000-8000-000000000000/`;
   for (let i = 1; i <= 105; i++) await bucket.put(`${orphan}${i}.json`, 'unused');
   for (let i = 0; i < 2; i++) {
@@ -112,13 +109,25 @@ test('cleanup lists only after a snapshot switch or while a listing is unfinishe
   assert.equal(await source.listCalls(), 0, 'completed cleanup does not leave a cursor');
 });
 
+test('cleanup after another incarnation took the manifest deletes none of its unpublished work', async t => {
+  const { source, bucket, doId } = await setup(t);
+  const prefix = `journal/${doId}/`;
+  const incarnation = crypto.randomUUID();
+  const seq = '1'.padStart(16, '0');
+  const pending = [`${prefix}deltas/${incarnation}/${seq}-${seq}.json`, `${prefix}snapshots/${crypto.randomUUID()}/1.json`];
+  for (const key of pending) await bucket.put(key, '[]');
+  await source.addLabel('first');
+  await source.takeoverAfterNextSnapshotSwitch(incarnation);
+  await source.run();
+  for (const key of pending) assert.ok(await bucket.head(key), `${key} survives`);
+});
+
 test('losing the manifest and an uploaded page mid-snapshot republishes a complete snapshot', { timeout: 30_000 }, async t => {
   const { source, restored, bucket, doId } = await setup(t);
   const prefix = `journal/${doId}/`;
   const manifestKey = `${prefix}manifest.json`;
-  const labelCount = 8193; // 128 full pages of 64 rows, plus a page for the final row.
+  const labelCount = 8193;
   await source.seedLabels(labelCount);
-  // Flush all deltas first so journal backlog cannot explain a prompt alarm.
   await source.setSnapshotDeadline(Date.now() + 60_000);
   await source.run();
   await source.run();
@@ -157,4 +166,61 @@ test('losing the manifest and an uploaded page mid-snapshot republishes a comple
   const expected = JSON.parse(await source.labels());
   assert.equal(expected.length, labelCount);
   assert.deepEqual(JSON.parse(await restored.labels()), expected);
+});
+
+test('re-establishing a lost manifest never replaces one that appeared meanwhile', async t => {
+  const { source, bucket, doId } = await setup(t);
+  const manifestKey = `journal/${doId}/manifest.json`;
+  await source.addLabel('first');
+  await source.run();
+  await bucket.delete(manifestKey);
+  const rival = JSON.stringify({ version: 2, incarnation: crypto.randomUUID(), rev: 1, snapshot_key: null, delta_keys: [],
+    last_seq: 0, delivery_cursor: 0, last_chain: '' } satisfies MailboxManifest);
+  await source.rivalManifestAtNextSnapshotHead(rival);
+  await source.run();
+  assert.equal(await (await bucket.get(manifestKey))?.text(), rival);
+});
+
+test('a send barrier never re-establishes a lost manifest; only the backup lane does', async t => {
+  const { source, bucket, doId } = await setup(t);
+  const manifestKey = `journal/${doId}/manifest.json`;
+  await source.addLabel('first');
+  await source.run();
+  await bucket.delete(manifestKey);
+  await source.addLabel('second');
+  assert.equal(await source.publishBarrier(), false);
+  assert.equal(await bucket.head(manifestKey), null);
+  await source.run();
+  assert.ok(await bucket.head(manifestKey));
+});
+
+test('a barrier publish waits for the backup lane instead of racing its manifest ETag', async t => {
+  const { source } = await setup(t);
+  await source.addLabel('first');
+  await source.run();
+  await source.addLabel('second');
+  await source.holdNextDeltaPut();
+  const run = source.run();
+  await source.deltaPutHeld();
+  const barrier = source.publishBarrier();
+  await source.releaseDeltaPut();
+  await run;
+  assert.equal(await barrier, true);
+  assert.equal(await source.conflict(), null);
+});
+
+test('a publish in flight when another incarnation takes the mailbox cannot write its lifecycle back', async t => {
+  const { source } = await setup(t);
+  await source.addLabel('first');
+  await source.run();
+  await source.addLabel('second');
+  await source.holdNextDeltaPut();
+  const run = source.run();
+  await source.deltaPutHeld();
+  const incarnation = await source.reincarnate();
+  await source.releaseDeltaPut();
+  await run.catch(() => {});
+  const life = await source.lifecycle();
+  assert.equal(life?.state, 'restoring');
+  assert.equal(life?.incarnation, incarnation);
 });

@@ -1,12 +1,9 @@
-// Local alert bookkeeping, not send state. It never participates in fencing,
-// eligibility, the retry budget or the crash-loop cap.
 const STALL_AGE_MS = 24 * 60 * 60_000;
 export const PRE_MARK_EXPIRIES = 5;
 
 export class SendStalls {
   constructor(private readonly sql: SqlStorage) {}
 
-  // The drive reaches this only after the queued commit has been published.
   start(id: string, now: number): boolean {
     return this.sql.exec('INSERT OR IGNORE INTO mailbox_send_stalls (send_id, stall_since) VALUES (?, ?) RETURNING 1', id, now)
       .toArray().length > 0;
@@ -18,7 +15,6 @@ export class SendStalls {
   }
 
   mark(id: string): void {
-    // Mark proves the lease did not expire pre-Mark, not that dispatch reached EMAIL.
     this.sql.exec('UPDATE mailbox_send_stalls SET expiries = 0, lease_expires_at = NULL WHERE send_id = ?', id);
   }
 
@@ -27,8 +23,6 @@ export class SendStalls {
       ON CONFLICT (send_id) DO UPDATE SET stall_since = excluded.stall_since`, id, now);
   }
 
-  // Both the drive and a claim can observe the expired lease. Clearing the
-  // watch in the same local transaction counts that lease only once.
   expire(id: string, now: number): boolean {
     const [row] = this.sql.exec<{ expiries: number }>(`UPDATE mailbox_send_stalls SET expiries = expiries + 1, lease_expires_at = NULL
       WHERE send_id = ? AND lease_expires_at <= ? AND expiries < ? RETURNING expiries`, id, now, PRE_MARK_EXPIRIES).toArray();
@@ -36,8 +30,6 @@ export class SendStalls {
   }
 
   release(id: string, now: number, beforeMark: boolean, quotaUntil?: number): void {
-    // A deliberate quota wait is not stall time. Do not defer a condition that
-    // was already active when the quota wait began.
     this.sql.exec(`UPDATE mailbox_send_stalls SET lease_expires_at = NULL,
       expiries = CASE WHEN ? AND expiries < ? THEN 0 ELSE expiries END,
       stall_since = CASE WHEN stall_since + ? > ? THEN stall_since + ? ELSE stall_since END WHERE send_id = ?`,
@@ -46,9 +38,6 @@ export class SendStalls {
 
   clear(id: string): void { this.sql.exec('DELETE FROM mailbox_send_stalls WHERE send_id = ?', id); }
 
-  // A handoff still pending 24 hours after release raises the stall alert too
-  // (release step 6, M3-8), on its own clock: a mixed send's external activity,
-  // quota waits and restores never move it.
   handoffNext(): number {
     const first = this.sql.exec<{ since: number | null }>(`SELECT min(h.since) AS since FROM mailbox_send_handoffs h WHERE EXISTS (
       SELECT 1 FROM mailbox_send_recipients r WHERE r.send_id = h.send_id AND r.kind = 'internal' AND r.state = 'pending')`).one().since;

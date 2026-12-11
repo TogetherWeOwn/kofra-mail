@@ -10,16 +10,8 @@ import { CASES, EXCHANGE_FORWARD_COUNT, exchangeForwardPart, LARGE_RECIPIENT_COU
 import { parseMail as referenceParseMail } from './fixtures/parse-mail-reference.ts';
 import { installDigestStream } from './fixtures/digest-stream.ts';
 
-// M3-14b: text parts read in blocks (tokens), calendar parts re-encoded in
-// blocks, inline message/rfc822 parts parsed in place and long quoted-printable
-// lines decoded in windows must give exactly what PostalMime gives. Here every
-// text part is streamed (a text budget of 0), so each message goes through
-// those paths, and the expanded text and HTML, every attachment's bytes and
-// parseMail's output are compared with the unbounded parse.
-
 installDigestStream();
 const OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 } as const;
-// Every text part streamed: decoding one whole never fits.
 const streamed = (raw: Uint8Array) => ({ ...indexOptions(raw.byteLength), wholeTextCost: Infinity });
 const MiB = 1024 ** 2;
 const enc = new TextEncoder();
@@ -35,8 +27,6 @@ const bytesOfContent = (content: unknown) => content instanceof ArrayBuffer ? ne
 
 type Internals = { textContent?: Record<string, unknown>; textMap?: Map<unknown, { plain?: unknown[]; html?: Array<{ type: string; value: unknown }> }>;
   processNodeTree(): Promise<void> };
-// Whether PostalMime, at any nesting level, makes plain text of a non-empty
-// HTML part with htmlToText: the one case the streamed parse refuses.
 async function needsHtmlToText(raw: Uint8Array<ArrayBuffer>): Promise<boolean> {
   const proto = PostalMime.prototype as unknown as Internals;
   const original = proto.processNodeTree;
@@ -76,7 +66,6 @@ async function assertStreamed(raw: Uint8Array<ArrayBuffer>, label: string, count
   assert.equal((boundedError as Error | null)?.message, (stockError as Error | null)?.message, `${label}: parse error`);
   if (!stock || !bounded) return;
   const { parsed, contents, text, html } = bounded;
-  // The templates are empty exactly when the text is; expanded, they are the text.
   assert.equal(!!parsed.text, !!stock.text, `${label}: text present`);
   assert.equal(!!parsed.html, !!stock.html, `${label}: html present`);
   assert.equal(join(text.chunks()), stock.text ?? '', `${label}: text`);
@@ -95,7 +84,6 @@ async function assertStreamed(raw: Uint8Array<ArrayBuffer>, label: string, count
   }
 }
 
-// parseMail with every text part streamed against the reference parseMail.
 async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
   const key = await keyOf(raw);
   const cost = INDEX_OPTIONS.wholeTextCost;
@@ -106,7 +94,6 @@ async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
       let current: Awaited<ReturnType<typeof parseMail>> | undefined;
       const referenceError = await failure(async () => { reference = await referenceParseMail(raw, key, api); });
       const currentError = await failure(async () => { current = await parseMail(raw, key, api); });
-      // Streamed, only a part that needs htmlToText (which needs it whole) can refuse the parse.
       if (currentError instanceof MailParseRefused) {
         assert.equal(currentError.reason, 'html_to_text', `${label}: parseMail refusal`);
         assert.ok(await needsHtmlToText(raw), `${label}: parseMail refused without htmlToText`);
@@ -128,8 +115,6 @@ async function assertIndexed(raw: Uint8Array<ArrayBuffer>, label: string) {
   }
 }
 
-// The viewing parse gives PostalMime's result: its text and HTML read through
-// the tokens, and each part's bytes, first bytes and 64 KiB blocks decoded on read.
 async function assertViewed(raw: Uint8Array<ArrayBuffer>, label: string, { stock, stockError }: Stock) {
   let viewed: Awaited<ReturnType<typeof viewMime>> | undefined;
   const viewError = await failure(async () => { viewed = await viewMime(raw); });
@@ -164,11 +149,7 @@ const b64 = (bytes: Uint8Array, width = 76) => Buffer.from(bytes).toString('base
 const int = (r: Rng, n: number) => Math.floor(r() * n);
 const pick = <T>(r: Rng, items: readonly T[]): T => items[int(r, items.length)];
 
-// Text over several 256 KiB blocks, dense with what the text transforms look
-// at: line ends (CRLF, LF, bare CR), trailing and leading spaces, '-- '
-// signature lines, Unicode line separators and whitespace, characters textToHtml
-// escapes, and multi-byte characters that a block boundary can split. Lines
-// are long: PostalMime's format=flowed join copies the text per joined line.
+// Lines are long: PostalMime's format=flowed join copies the text per joined line.
 function fuzzText(r: Rng, size: number): string {
   const atoms = ['word', ' ', ' ', '  ', '\r', '--', '\u2028', '\u00A0', '\u3000', '\uFEFF', '<b>', '&amp;', '"', "'", '?',
     'é', '日本', '😀', '\t', '=', '=41'];
@@ -201,8 +182,6 @@ test('streamed text matches the unbounded parse on format=flowed, calendar and t
     const encoded = charset === 'utf-16le' ? new Uint8Array(Buffer.from(text, 'utf16le')) : charset === 'utf-8' ? bytesOf(text) : latin1(text);
     const flowed = pick(r, ['', '; format=flowed', '; format=flowed; delsp=yes', '; format=Flowed; DelSp=Yes']);
     const body = b64(encoded);
-    // As a plain body beside an alternative part (its HTML is textToHtml of the text),
-    // as a calendar attachment and as an HTML body.
     await assertAll(bytesOf(head + mixed('txt', [`Content-Type: text/plain; charset=${charset}${flowed}\r\nContent-Transfer-Encoding: base64\r\n\r\n${body}`,
       'Content-Type: multipart/alternative; boundary=alt\r\n\r\n--alt\r\nContent-Type: text/plain\r\n\r\nshort\r\n--alt\r\nContent-Type: text/html\r\n\r\n<p>short</p>\r\n--alt--'])),
     `plain ${seed}`, counts);
@@ -217,7 +196,6 @@ test('streamed text matches the unbounded parse on format=flowed, calendar and t
 test('streamed HTML finds remote images and index text across block boundaries', async t => {
   const counts = tally();
   const filler = (n: number) => '<p>caf&eacute; &#x1F600; &amp; text</p>\r\n'.repeat(n);
-  // A remote image, an entity and a tag that a 256 KiB block boundary splits.
   for (const [i, html] of [
     `<html><head><title>t</title><style>${'x'.repeat(300_000)}</style></head><body>${filler(10)}<img src="https://example.test/a.png"></body></html>`,
     `${filler(6_000)}<img srcset="data:x,y 1x, https://example.test/b.png 2x">${filler(10)}`,
@@ -233,8 +211,6 @@ test('streamed HTML finds remote images and index text across block boundaries',
   assert.ok(counts.htmls >= 10, JSON.stringify(counts));
 });
 
-// With the default options: PostalMime's text, HTML and attachment bytes, and
-// the reference parseMail, for a message whose HTML parts get htmlToText.
 async function assertDefault(raw: Uint8Array<ArrayBuffer>, label: string) {
   const { stock } = await stockParse(raw);
   const bounded = await boundedMime(raw);
@@ -255,7 +231,6 @@ test('an HTML part that needs htmlToText is decoded whole when its cost fits the
   const plain = 'a plain line before the html part\r\n'.repeat(Math.floor(900 * 1024 / 35));
   const newsletter = `<html><body>${'<p>news &amp; more</p>\r\n'.repeat(Math.floor(200 * 1024 / 24))}</body></html>`;
   for (const [name, raw] of Object.entries({
-    // The review's two 1.12 MiB messages: a plain part takes most of a shared budget first.
     '900 KiB plain beside 200 KiB html': bytesOf(head + mixedHtml(newsletter, plain)),
     '900 KiB plain beside a forwarded 200 KiB html-only newsletter': bytesOf(head + mixed('top', [`Content-Type: text/plain\r\n\r\n${plain}`,
       `Content-Type: message/rfc822\r\n\r\nSubject: newsletter\r\nContent-Type: text/html\r\n\r\n${newsletter}`])),
@@ -267,13 +242,11 @@ test('an HTML part that needs htmlToText is decoded whole when its cost fits the
     assert.ok(await needsHtmlToText(raw), name);
     await assertDefault(raw, name);
   }
-  // Over the pool: 3.1 MiB of HTML in a 3.2 MiB message costs 18 x 3.1 MiB > 45 - 3.2 MiB.
   const large = bytesOf(head + mixedHtml(`<p>${'html '.repeat(650_000)}</p>`));
   await assert.rejects(boundedMime(large), (error: unknown) => error instanceof MailParseRefused && error.reason === 'html_to_text');
   await assert.rejects(parseMail(large, await keyOf(large), true), /html_to_text/);
 });
 
-// Outermost parses (PostalMime.prototype.parse at nesting depth 0) while `run` runs.
 async function topParses<T>(run: () => Promise<T>): Promise<{ parses: number; result?: T; error?: unknown }> {
   const proto = PostalMime.prototype as unknown as { parse(this: { rfc822NestingDepth: number }, buf: unknown): Promise<Email> };
   const original = proto.parse;
@@ -281,46 +254,31 @@ async function topParses<T>(run: () => Promise<T>): Promise<{ parses: number; re
   proto.parse = function (buf) { if (!this.rfc822NestingDepth) parses++; return original.call(this, buf); };
   try { const result = await run(); return { parses, result }; } catch (error) { return { parses, error }; } finally { proto.parse = original; }
 }
-// Parts of exactly `size` decoded bytes (one line each, so no line break is dropped).
 const fill = (size: number, unit: string) => unit.repeat(Math.floor(size / unit.length)) + 'x'.repeat(size % unit.length);
 const plainPart = (size: number) => `Content-Type: text/plain\r\n\r\n${fill(size, 'a plain line beside the html parts. ')}`;
 const htmlPart = (size: number, n: number) => `Content-Type: text/html\r\n\r\n<p>${n}</p>${fill(size - `<p>${n}</p>`.length, '<p>news &amp; more</p>')}`;
-// An attachment of `lines` quoted-printable lines of 1,000,000 bytes dense with escapes.
 const qpDense = (lines: number) => `Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=q.bin\r\n` +
   `Content-Transfer-Encoding: quoted-printable\r\n\r\n${Array.from({ length: lines }, () => '=41x'.repeat(250_000)).join('\r\n')}`;
-// The HTML part size s at which the pool left beside the message is `ratio` HTML parts decoded whole.
 function htmlSizeFor(build: (s: number) => string, ratio: number): number {
   let s = 50_000;
   for (let i = 0; i < 30; i++) s = Math.floor((INDEX_OPTIONS.workingSet - bytesOf(build(s)).byteLength) / (INDEX_OPTIONS.wholeTextCost * ratio));
   return s;
 }
-// The review's 18.8 MB message: a plain part, then 16 HTML parts and a
-// quoted-printable attachment dense with escapes. With the pool left after the
-// plain part 15.5 HTML parts, a retry that reserved only the parts found as
-// tokens found one more each parse.
-// `twin` is the same message with one line of the attachment.
 const plainBesideHtml = (lines: number) => {
   const build = (s: number, count = lines) => head + mixed('big', [plainPart(Math.floor(0.7 * s)), ...Array.from({ length: 16 }, (_, n) => htmlPart(s, n)), qpDense(count)]);
   const s = htmlSizeFor(build, 16.2);
   return { raw: bytesOf(build(s)), twin: bytesOf(build(s, 1)) };
 };
-// Its 20.6 MB message: 18 HTML parts beside a plain part and the same attachment, 17.5 of them fitting the pool.
 const htmlBesidePlain = (lines: number) => {
   const build = (s: number) => head + mixed('big', ['Content-Type: text/plain\r\n\r\nA plain part.', ...Array.from({ length: 18 }, (_, n) => htmlPart(s, n)), qpDense(lines)]);
   return bytesOf(build(htmlSizeFor(build, 17.5)));
 };
 
 test('the HTML parts that need htmlToText are found in one parse, and the second parse is the last', async () => {
-  // A plain part decoded whole leaves the pool too small for the HTML part
-  // beside it, so the first parse makes it a token: the second decodes it
-  // whole, its cost reserved, and streams the plain part instead.
   const retry = bytesOf(head + mixed('mix', [plainPart(1.9 * MiB), htmlPart(0.7 * MiB, 0)]));
   assert.ok(await needsHtmlToText(retry));
   assert.equal((await topParses(() => boundedMime(retry))).parses, 2);
   await assertDefault(retry, 'first retry');
-  // The review's 3,023,767-byte message: plain parts that fill the pool, then
-  // 17 inline forwards, each a plain part beside an HTML part. Every nested
-  // HTML part is reserved after the first parse, not one forward per parse.
   const forward = (n: number) => `Content-Type: message/rfc822\r\n\r\nSubject: forward ${n}\r\nMIME-Version: 1.0\r\n` +
     mixed(`f${n}`, ['Content-Type: text/plain\r\n\r\nForwarded.', htmlPart(20_500, n)]);
   const forwards = bytesOf(head + mixed('top', [...Array.from({ length: 140 }, () => plainPart(19_000)), ...Array.from({ length: 17 }, (_, n) => forward(n))]));
@@ -329,8 +287,6 @@ test('the HTML parts that need htmlToText are found in one parse, and the second
   assert.equal(nested.error, undefined);
   assert.equal(nested.parses, 2);
   await assertDefault(forwards, '17 forwards');
-  // The 18.8 MB message is accepted in two parses, and the 20.6 MB one refused
-  // after one, its HTML parts costing more than the pool.
   const { raw: accepted, twin } = plainBesideHtml(17);
   assert.ok(accepted.byteLength > 18.6e6 && accepted.byteLength < 19e6, `${accepted.byteLength} bytes`);
   const big = await topParses(() => boundedMime(accepted));
@@ -353,11 +309,9 @@ test('HTML that PostalMime\'s htmlToText backtracks on converts in linear time, 
   const message = (html: string) => bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${html}`]));
   const shapes = { '<': '<', '<!--': '<!--', '<a href=x ': '<a href=x ', '<script>': '<script>', '<br': '<br' };
   for (const [name, unit] of Object.entries(shapes)) {
-    // Small enough for PostalMime: the same result.
     const small = message(unit.repeat(Math.ceil(8192 / unit.length)));
     assert.ok(await needsHtmlToText(small), name);
     await assertDefault(small, `${name}, 8 KiB`);
-    // The review's 256 KiB message took 31.8 s of CPU in PostalMime; 512 KiB is decoded whole too.
     const large = message(unit.repeat(Math.ceil(512 * 1024 / unit.length)));
     const started = process.cpuUsage();
     const parsed = await parseMail(large, await keyOf(large), true);
@@ -368,7 +322,6 @@ test('HTML that PostalMime\'s htmlToText backtracks on converts in linear time, 
 });
 
 test('HTML of deeply nested or unclosed tags is read in linear time', async () => {
-  // The review's 2 MiB of <b> took 65.5 s of CPU with htmlparser2's unbounded stack.
   for (const [name, html] of [['2 MiB of <b>', '<b>'.repeat(Math.ceil(2 * 1024 * 1024 / 3))], ['40,000 <b> then 1 MiB of </i>', `${'<b>'.repeat(40_000)}${'</i>'.repeat(262_144)}`]]) {
     const raw = bytesOf(`${head}Content-Type: text/html\r\n\r\n${html}<p>after</p><img src="https://e.test/i.png">`);
     const started = process.cpuUsage();
@@ -387,7 +340,6 @@ test('a format=flowed part decoded whole is read in linear time, as PostalMime r
     for (const delsp of ['yes', 'no']) {
       // Small enough for PostalMime's quadratic decodeFlowedText: the same result.
       await assertDefault(flowed(type, delsp, 2000), `${type} delsp=${delsp}, small`);
-      // The review's 2 MiB body took 58 s of CPU; it is decoded whole.
       const large = flowed(type, delsp, Math.floor(2 * 1024 * 1024 / 20));
       const started = process.cpuUsage();
       const bounded = await boundedMime(large);
@@ -412,8 +364,6 @@ test('a nested parse keeps no copy of its text or HTML', async () => {
   const raw = bytesOf(CASES['nested-forwards']());
   let bounded: Awaited<ReturnType<typeof boundedMime>>;
   try { bounded = await boundedMime(raw); } finally { proto.parse = original; }
-  // Three nested messages (each seen by PostalMime's sub-parser and by the
-  // parse in place), with text and HTML that PostalMime reads only as non-empty.
   assert.equal(new Set(nested).size, 3);
   for (const message of nested) assert.deepEqual([message.text, message.html], [' ', ' ']);
   const { stock } = await stockParse(raw);
@@ -429,7 +379,6 @@ const cpu = async (run: () => Promise<unknown>) => {
 };
 
 test('a calendar part is never decoded whole: its trailing newlines are rewritten in linear time', async () => {
-  // The review's case: a text/calendar attachment of CRLF lines, then 'x' (1 MB took 76.4 s in PostalMime).
   const calendar = (lines: number) => bytesOf(head + mixed('cal', ['Content-Type: text/plain\r\n\r\nInvite.',
     `Content-Type: text/calendar; method=REQUEST\r\nContent-Disposition: attachment; filename=invite.ics\r\n\r\n${'\r\n'.repeat(lines)}x\r\n${'\r\n'.repeat(lines)}`]));
   await assertDefault(calendar(2000), 'small calendar');
@@ -443,7 +392,6 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
   const message = (headers: string) => bytesOf(`${headers}MIME-Version: 1.0\r\nContent-Type: text/plain\r\n\r\nbody\r\n`);
   const folds = (bytes: number) => `Subject: x${'\r\n y'.repeat(Math.floor(bytes / 4))}\r\n`;
   const addresses = (bytes: number, unit: string) => `To: ${unit.repeat(Math.floor(bytes / unit.length))}x@y\r\n`;
-  // The review's shapes: 0.5 and 1 MiB of folds (6.2 s and 28.7 s in PostalMime), 0.5 and 1 MiB of 'b@c,' (15.2 s and 68.7 s), 1.9 MiB of '"a" <b@c>, ' (31.6 s).
   for (const [name, raw] of [['0.5 MiB of folds', message(folds(512 * 1024))], ['1 MiB of folds', message(folds(1024 * 1024))],
     ['0.5 MiB of b@c,', message(addresses(512 * 1024, 'b@c,'))], ['1 MiB of b@c,', message(addresses(1024 * 1024, 'b@c,'))],
     ['1.9 MiB of "a" <b@c>,', message(addresses(1.9 * 1024 * 1024, '"a" <b@c>, '))]] as const) {
@@ -451,7 +399,6 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
     assert.ok(run.error instanceof MailParseRefused && run.error.reason === 'headers', `${name}: ${String(run.error)}`);
     assert.ok(run.ms < 2000, `${name}: ${run.ms} ms of CPU`);
   }
-  // At the bounds: accepted, as PostalMime parses them, in bounded time.
   const { lines, nodeBytes, addressHeader, addresses: total } = HEADER_LIMITS;
   const namedAddress = '"Recipient Name" <recipient@example.test>,';
   const foldedAddresses = (bytes: number, name = 'To') => {
@@ -472,18 +419,15 @@ test('headers past the measured bounds are refused in bounded time, and ordinary
     t.diagnostic(`${name}: ${Math.round(run.ms)} ms of CPU`);
     await assertDefault(raw, name);
   }
-  // The count, per-node bytes, per-address-field bytes, or aggregate address bytes cross their individual limits.
   const over = [message(`Subject: x${'\r\n y'.repeat(lines)}\r\n`), message(foldedAddresses(addressHeader + 64)),
     message(`Subject: ${'x'.repeat(nodeBytes + 16)}\r\n`),
     message(foldedAddresses(addressHeader - 1024) + foldedAddresses(total - addressHeader + 2048, 'Cc'))];
   for (const raw of over) assert.equal(((await failure(() => boundedMime(raw))) as MailParseRefused | null)?.reason, 'headers');
-  // A real message with 200 recipients, a long Received chain and DKIM signatures passes.
   const recipients = Array.from({ length: 200 }, (_, i) => `"Recipient ${i}" <recipient.${i}@example.test>`);
   const real = bytesOf(`${Array.from({ length: 30 }, (_, i) => `Received: from mx${i}.example.test (mx${i}.example.test [192.0.2.${i}])\r\n\tby mx${i + 1}.example.test with ESMTPS id ${i}abc\r\n\tfor <a@example.test>; Thu, 01 Jan 2026 00:00:${String(i).padStart(2, '0')} +0000\r\n`).join('')}` +
     `DKIM-Signature: v=1; a=rsa-sha256; d=example.test; s=s1;\r\n\tb=${'A'.repeat(76)}\r\n\t${'B'.repeat(76)}\r\n${head}` +
     `To: ${recipients.slice(0, 100).join(',\r\n ')}\r\nCc: ${recipients.slice(100).join(',\r\n ')}\r\n` + mixed('m', ['Content-Type: text/plain\r\n\r\nHello.']));
   await assertDefault(real, '200 recipients');
-  // The 100 To recipients, after the To header of `head`.
   assert.equal((await boundedMime(real)).parsed.to?.length, 101);
 });
 
@@ -603,8 +547,6 @@ test('large recipient lists and inline Exchange forwards parse within the CPU bu
   for (let i = 0; i < EXCHANGE_FORWARD_COUNT; i++) {
     assert.ok(text.includes(`Forwarded body ${i}.`), `missing forward ${i}`);
   }
-  // Count only physical header line bytes, including both header blocks of
-  // each forward. Fill the remaining byte allowance using a non-address field.
   const headerBytes = (value: string) => Buffer.byteLength(value.replaceAll('\r\n', ''));
   const totalBytes = headerBytes(root + multipart.split('\r\n\r\n', 1)[0]) + parts.reduce((bytes, part) => {
     const [wrapper, message] = part.split('\r\n\r\n', 2);
@@ -620,10 +562,7 @@ test('large recipient lists and inline Exchange forwards parse within the CPU bu
 });
 
 test('an HTML part dense with <<b>hr> is charged for the <hr> matches htmlToText makes of it', async () => {
-  // htmlToText's inline-tag step turns '<<b>hr>' into '<hr>'. Sized at 18 B per
-  // decoded byte, as if no <hr> were charged (computed here, not with the
-  // fixtures' rule), the part is decoded whole only if the charge misses them.
-  // A 65-byte line decodes to 64 bytes: 18 x 64 per line beside the raw message's 65 fit 45 MiB.
+  // htmlToText's inline-tag step turns '<<b>hr>' into '<hr>'.
   const lines = Math.floor((45 * MiB - 4096) / (18 * 64 + 65));
   const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${`${'<<b>hr>'.repeat(9)}\r\n`.repeat(lines)}`]));
   assert.ok(18 * 64 * lines <= 45 * MiB - raw.byteLength, 'fits at 18 B per decoded byte');
@@ -632,7 +571,6 @@ test('an HTML part dense with <<b>hr> is charged for the <hr> matches htmlToText
 });
 
 test('the viewer pool covers a sub-MiB <hr>-dense message the index accepts', async () => {
-  // The review's 450 KiB message: refused by a (WHOLE_TEXT_COST + 6) x raw viewer pool, accepted by the index.
   const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nA plain part.', `Content-Type: text/html\r\n\r\n${`${'<hr>'.repeat(15)}\r\n`.repeat(Math.floor(450 * 1024 / 62))}`]));
   assert.ok(raw.byteLength > 440 * 1024 && raw.byteLength < 460 * 1024);
   await boundedMime(raw);
@@ -641,7 +579,6 @@ test('the viewer pool covers a sub-MiB <hr>-dense message the index accepts', as
   assert.ok(old instanceof MailParseRefused && old.reason === 'html_to_text');
 });
 
-// PostalMime's QPDecoder, from a MimeNode set up for quoted-printable.
 type QP = { chunks: Array<ArrayBuffer | Uint8Array | string>; decodeChunks(str: string): void };
 function qpDecoder(): QP {
   const root = (new PostalMime() as unknown as { root: { contentType: unknown; setupContentDecoder(encoding: string): void; contentDecoder: QP } }).root;
@@ -653,7 +590,6 @@ const qpBytes = (decoder: QP) => new Uint8Array(Buffer.concat(decoder.chunks.map
   : Buffer.from(chunk instanceof ArrayBuffer ? new Uint8Array(chunk) : chunk))));
 
 test('quoted-printable windows cut by safeCut decode to the bytes of the whole', () => {
-  // Soft breaks that join an '=' to hex digits ('==\n41', '=4=\n1'), escapes, CR, surrogate pairs.
   const atoms = ['=', '=', '4', '1', 'a', 'Z', 'x', '\n', '\r', '=\n', '=\r\n', '==\n', '=4=\n', '=41', '\u00e9', '\ud83d\ude00', ' '];
   const r = rng(77);
   let cuts = 0;
@@ -678,8 +614,6 @@ test('quoted-printable windows cut by safeCut decode to the bytes of the whole',
 });
 
 test('a long quoted-printable line after soft-broken lines decodes as a whole at every 64 KiB cut', async () => {
-  // A soft-broken line ending in '=' or '=4' just before the window size, then
-  // a long line: the break removal joins an escape across the cut point.
   for (const ending of ['=', '=4=', '==', '=\r']) {
     for (let width = 65_520; width <= 65_540; width++) {
       const lines = `${'x'.repeat(width)}${ending}\r\n41${'y'.repeat(150_000)}=\r\n${'z'.repeat(70_000)}`;
@@ -754,14 +688,10 @@ test('inline message/rfc822 parts parse in place, nested, encoded and empty', as
 test('an encoded inline message/rfc822 parses while the raw message and twice its decoded size fit the working set, and is refused above', async () => {
   const encoded = (decoded: number) => bytesOf(head + mixed('top', [`Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${
     b64(bytesOf(`Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(decoded / 27))}`))}`]));
-  // 6 MiB decoded in an 8.2 MiB message: 8.2 + 2 x 6 MiB fits 45 MiB.
   await assertDefault(encoded(6 * MiB), 'encoded 6 MiB');
-  // 16 MiB decoded in a 21.7 MiB message: 21.7 + 2 x 16 MiB does not.
   const raw = encoded(16 * MiB);
   assert.ok(raw.byteLength + 2 * 16 * MiB > 45 * MiB && raw.byteLength < MAX_RAW_BYTES);
   await assert.rejects(boundedMime(raw), (error: unknown) => error instanceof MailParseRefused && error.reason === 'rfc822_encoded');
-  // What text parts decoded whole already took counts: 1.5 MiB of plain text
-  // (18 x 1.5 MiB) leaves less than twice a 6 MiB forward.
   const inner = b64(bytesOf(`Subject: big\r\n\r\n${'line of the inner message\r\n'.repeat(Math.ceil(6 * MiB / 27))}`));
   const afterText = bytesOf(head + mixed('top', [`Content-Type: text/plain\r\n\r\n${'plain text before the forward\r\n'.repeat(Math.ceil(1.5 * MiB / 31))}`,
     `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: base64\r\n\r\n${inner}`]));
@@ -770,14 +700,12 @@ test('an encoded inline message/rfc822 parses while the raw message and twice it
 });
 
 test('the viewing parse reads a large body without refusing it, and refuses only what indexing refuses, with one fixed log line', async () => {
-  // 10 MiB of plain text: read in blocks, never refused.
   const text = bytesOf(`${head}Content-Type: text/plain\r\n\r\n${'a viewed line of text\r\n'.repeat(Math.ceil(10 * MiB / 23))}`);
   const mime = await viewMime(text);
   assert.equal(mime.text.whole, undefined);
   let size = 0;
   for (const chunk of mime.text.chunks()) size += chunk.length;
   assert.equal(size, Math.ceil(10 * MiB / 23) * 22);
-  // An HTML part over 3 MiB that would need htmlToText.
   const raw = bytesOf(head + mixed('mix', ['Content-Type: text/plain\r\n\r\nPlain part.', `Content-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>`]));
   const logged: unknown[] = [];
   const log = console.error;

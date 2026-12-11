@@ -1,5 +1,3 @@
-// Every string of the shared corpus that can reach the URL and CSS code: attribute values, <style> text, url()
-// arguments and href/src values, raw and entity-decoded. Both differential tests run all of them.
 import { decodeAttribute } from '../src/urls.ts';
 import { vectors } from '../test/corpus.ts';
 

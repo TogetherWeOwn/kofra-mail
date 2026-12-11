@@ -1,32 +1,21 @@
-//! Outbound MIME: the Rust port of `send-mime.ts` and `mailbox-send-mime.ts`
-//! (docs/rust-port-plan.md, slice 2).
-//!
-//! The TypeScript stays the specification. Every function here mirrors the TypeScript function of
-//! the same name, step for step and in the same order, so that a rejected input fails with the same
-//! error and an accepted one builds the same bytes (the frozen v1 and linked v2 layouts).
-//!
 //! Strings arrive as UTF-8 written by `TextEncoder`, which turns a lone surrogate into U+FFFD
-//! exactly as the TypeScript builder's own `encode` calls do, and every length the builder checks
-//! is the same in UTF-8 or UTF-16 for the ASCII text it can accept, so a `&str` is enough.
-//!
+//! exactly as the TypeScript builder's own `encode` calls do, so a `&str` is enough.
 //! Sizes are `f64`, as in JavaScript, so a size over 2^53 sums to the same rounded value.
 
-/// Byte-for-byte the TypeScript `CRLF`.
 const CRLF: &str = "\r\n";
 const TEXT_TYPE: &str = "Content-Type: text/plain; charset=UTF-8\r\n";
 const HTML_TYPE: &str = "Content-Type: text/html; charset=UTF-8\r\n";
 const QP_HEADER: &str = "Content-Transfer-Encoding: quoted-printable\r\n";
 const BASE64_HEADER: &str = "Content-Transfer-Encoding: base64\r\n";
 const OPAQUE_TYPE: &str = "application/octet-stream";
-/// `998 - 'In-Reply-To: '.length`, `MESSAGE_ID_MAX` in `contracts/mail-api/src/headers.ts`.
+/// RFC 5322's 998-character line limit less `In-Reply-To: `, as `MESSAGE_ID_MAX` in
+/// `contracts/mail-api/src/headers.ts`.
 const MESSAGE_ID_MAX: usize = 985;
-/// `REFERENCES_RECENT` in the same file.
 const REFERENCES_RECENT: usize = 10;
 
 pub const SEND_MIME_VERSION: f64 = 1.0;
 pub const LINK_SEND_MIME_VERSION: f64 = 2.0;
 
-/// What the caller wants back.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Mode {
     /// `encodedSentCopySize`: the exact size, with no size limit applied.
@@ -38,8 +27,6 @@ pub enum Mode {
     Request,
 }
 
-/// The numeric limits of `LIMITS` the builder reads. The caller passes them, because a test
-/// changes `LIMITS.outboundMessageBytes` in its own process.
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub outbound_message_bytes: f64,
@@ -67,7 +54,6 @@ pub struct Attachment {
 #[derive(Clone, Debug)]
 pub struct Input<'a> {
     pub mode: Mode,
-    /// `cleanMimeMessageV1` of `mailbox-send-mime.ts` runs first.
     pub clean: bool,
     pub version: f64,
     pub limits: Limits,
@@ -79,8 +65,6 @@ pub struct Input<'a> {
     pub to: Vec<Addr<'a>>,
     pub cc: Vec<Addr<'a>>,
     pub bcc: Vec<Addr<'a>>,
-    /// More than one is a frozen-record invariant failure in the mailbox adapter; the direct
-    /// builder passes at most its `frozenReplyTo`.
     pub reply_to: Vec<Addr<'a>>,
     pub subject: &'a str,
     pub text: &'a str,
@@ -90,16 +74,13 @@ pub struct Input<'a> {
     pub attachments: Vec<Attachment>,
 }
 
-/// A rejected input, as the TypeScript throws it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Failure {
-    /// `SendMimeError`: a problem code, optionally one field error and a limit.
     Mime {
         code: &'static str,
         field: Option<(String, &'static str)>,
         limit: Option<f64>,
     },
-    /// `SendMimeInvariantError`.
     Invariant(&'static str),
     /// An input the TypeScript would crash on (a missing frozen wire value). The caller runs the
     /// TypeScript, which throws what it has always thrown.
@@ -132,31 +113,21 @@ fn invalid<T>(field: String, code: &'static str) -> Res<T> {
     })
 }
 
-/// The skeleton of a built message: the bytes up to and including every part's header, with the
-/// places the attachment base64 goes.
 #[derive(Debug, Default)]
 pub struct Plan {
     pub encoded_size: f64,
     pub in_reply_to: Option<String>,
     pub references: Option<String>,
-    /// Each attachment's name (cleaned when `clean`) and the `attachmentType` of its type.
     pub files: Vec<(String, String)>,
-    /// Everything but the parts, in order.
     pub literal: Vec<u8>,
-    /// Where each part's base64 goes: an offset into `literal`, the attachment index, its size.
     pub parts: Vec<(usize, u32, f64)>,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Character classes
-
-/// `hasHeaderControl`: Unicode Cc other than horizontal tab.
 pub fn has_header_control(text: &str) -> bool {
     text.chars()
         .any(|c| matches!(c, '\u{0}'..='\u{8}' | '\u{a}'..='\u{1f}' | '\u{7f}'..='\u{9f}'))
 }
 
-/// `isSafeMessageId`.
 pub fn is_safe_message_id(id: &str) -> bool {
     let b = id.as_bytes();
     b.len() <= MESSAGE_ID_MAX
@@ -168,7 +139,6 @@ pub fn is_safe_message_id(id: &str) -> bool {
             .all(|&c| matches!(c, 0x21..=0x3b | 0x3d | 0x3f..=0x7e))
 }
 
-/// JavaScript's `\s`: WhiteSpace and LineTerminator.
 fn is_js_space(c: char) -> bool {
     matches!(
         c,
@@ -187,12 +157,10 @@ fn utf16_len(s: &str) -> usize {
     s.encode_utf16().count()
 }
 
-/// `exceedsUtf8`.
 fn exceeds_utf8(value: &str, max: f64) -> bool {
     utf16_len(value) as f64 > max || value.len() as f64 > max
 }
 
-/// `indexedAttachmentName`: Cc, Bidi_Control, `/` and `\` removed, at most 255 UTF-8 bytes.
 fn indexed_attachment_name(name: &str) -> String {
     let mut clean = String::new();
     let mut size = 0usize;
@@ -224,10 +192,6 @@ fn indexed_attachment_name(name: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// mailbox-send-mime.ts
-
-/// `fileName`.
 fn clean_file_name(name: &str) -> String {
     if !name.is_empty() && name.len() <= 255 && !has_header_control(name) && !name.contains('\t') {
         name.to_string()
@@ -236,7 +200,6 @@ fn clean_file_name(name: &str) -> String {
     }
 }
 
-/// `fileType`.
 fn clean_file_type(kind: &str) -> String {
     let trimmed = kind.trim_start_matches(is_js_space);
     let starts = |prefix: &str| {
@@ -253,8 +216,6 @@ fn clean_file_type(kind: &str) -> String {
     }
 }
 
-/// `cleanMimeMessageV1`, on the fields it changes (the subject's `toWellFormed` is already done
-/// by the caller's `TextEncoder`). Returns the cleaned `References`, which are a new string.
 fn clean_message(input: &mut Input) -> Option<String> {
     for a in &mut input.attachments {
         a.name = clean_file_name(&a.name);
@@ -267,9 +228,6 @@ fn clean_message(input: &mut Input) -> Option<String> {
         .unwrap_or_default();
     (!safe.is_empty()).then(|| safe.join(" "))
 }
-
-// ---------------------------------------------------------------------------------------------
-// Address and header checks
 
 fn check_header(value: &str, field: String, allow_tab: bool) -> Res<()> {
     if has_header_control(value) || (!allow_tab && value.contains('\t')) {
@@ -330,7 +288,6 @@ fn check_address(a: &Addr, field: &str, code: &'static str, limits: &Limits) -> 
             return invalid(format!("{field}/name"), "too_long");
         }
     }
-    // A bare ASCII dot-atom and DNS domain, matching the mail-core send contract.
     let mut parts = a.email.split('@');
     let local = parts.next().unwrap_or("");
     let domain = parts.next();
@@ -351,9 +308,6 @@ fn check_address(a: &Addr, field: &str, code: &'static str, limits: &Limits) -> 
     Ok(())
 }
 
-// ---------------------------------------------------------------------------------------------
-// Encodings
-
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 fn push_group(out: &mut Vec<u8>, chunk: &[u8]) {
@@ -372,7 +326,6 @@ fn push_group(out: &mut Vec<u8>, chunk: &[u8]) {
     }
 }
 
-/// `btoa` of bytes (no line breaks).
 fn base64_plain(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -381,17 +334,12 @@ fn base64_plain(bytes: &[u8]) -> String {
     String::from_utf8(out).unwrap_or_default()
 }
 
-/// `writeBase64`: frozen v1's 76-column base64, each line ending in CRLF. The empty input is one
-/// CRLF. `source` must be a whole attachment or a run of whole 57-byte lines followed by the
-/// attachment's last bytes, which is how the module's caller chunks a large attachment.
 pub fn write_base64_lines(source: &[u8], out: &mut Vec<u8>) {
     if source.is_empty() {
         out.extend_from_slice(b"\r\n");
         return;
     }
     out.reserve(source.len().div_ceil(3) * 4 + source.len().div_ceil(57) * 2);
-    // A whole line is 19 groups of three bytes: 76 columns and a CRLF, built on the stack and
-    // appended in one copy.
     let mut line = [0u8; 78];
     line[76] = b'\r';
     line[77] = b'\n';
@@ -415,7 +363,6 @@ pub fn write_base64_lines(source: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-/// `base64Size`.
 fn base64_size(length: f64) -> f64 {
     (length / 3.0).ceil() * 4.0 + (1.0f64).max((length / 57.0).ceil()) * 2.0
 }
@@ -485,7 +432,6 @@ fn address_list(addresses: &[Addr]) -> Vec<String> {
     out
 }
 
-/// `fold`: only between complete tokens; a long address or Message-ID stays intact.
 fn fold(name: &str, words: &[String]) -> Res<String> {
     let bare = format!("{name}:");
     let mut line = bare.clone();
@@ -562,7 +508,6 @@ fn content_disposition(name: &str) -> String {
     format!("Content-Disposition: attachment;{CRLF} filename={fallback};{CRLF}{extended}{CRLF}")
 }
 
-/// `quotedPrintable`: the encoding when it is smaller than `ceiling`, else `None`.
 fn quoted_printable(bytes: &[u8], ceiling: f64, framing: &str) -> Option<Vec<u8>> {
     let mut out: Vec<u8> = Vec::new();
     let mut line: Vec<u8> = Vec::with_capacity(80);
@@ -621,7 +566,6 @@ fn hex(nibble: u8) -> u8 {
     b"0123456789ABCDEF"[nibble as usize]
 }
 
-/// `canonicalMailText`, on UTF-8: CRLF, CR and LF all become CRLF.
 fn canonical_text(text: &str) -> Vec<u8> {
     let bytes = text.as_bytes();
     let mut out = Vec::with_capacity(bytes.len() + bytes.len() / 16 + 2);
@@ -642,20 +586,15 @@ fn canonical_text(text: &str) -> Vec<u8> {
     out
 }
 
-// ---------------------------------------------------------------------------------------------
-// Date
-
 const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 const MONTHS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
 ];
 
-/// `Number.isSafeInteger`.
 fn is_safe_integer(n: f64) -> bool {
     n.is_finite() && n.fract() == 0.0 && n.abs() <= 9_007_199_254_740_991.0
 }
 
-/// `date.toUTCString().replace('GMT', '+0000')` for a year in 1900..=9999, or `None` otherwise.
 fn http_date(date_at: f64) -> Option<String> {
     if !is_safe_integer(date_at) || date_at.abs() > 8.64e15 {
         return None;
@@ -663,7 +602,6 @@ fn http_date(date_at: f64) -> Option<String> {
     let ms = date_at as i64;
     let days = ms.div_euclid(86_400_000);
     let of_day = ms.rem_euclid(86_400_000) / 1000;
-    // Howard Hinnant's civil_from_days.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -689,10 +627,6 @@ fn http_date(date_at: f64) -> Option<String> {
     ))
 }
 
-// ---------------------------------------------------------------------------------------------
-// Threading
-
-/// `threadingHeaders`: `(In-Reply-To, References)`.
 fn threading_headers(input: &[&str], max: f64) -> (Option<String>, Option<String>) {
     let chain: Vec<&str> = input
         .iter()
@@ -718,7 +652,7 @@ fn threading_headers(input: &[&str], max: f64) -> (Option<String>, Option<String
         order
     };
     let mut kept = vec![false; chain.len()];
-    let mut total: i64 = -1; // No separator before the first id.
+    let mut total: i64 = -1;
     for i in order {
         let size = chain[i].len() as i64;
         if size as f64 > max {
@@ -726,7 +660,7 @@ fn threading_headers(input: &[&str], max: f64) -> (Option<String>, Option<String
         }
         if (total + 1 + size) as f64 > max {
             if i == 0 {
-                continue; // The first id did not fit next to the parent; the recent run may still.
+                continue;
             }
             break;
         }
@@ -745,29 +679,21 @@ fn threading_headers(input: &[&str], max: f64) -> (Option<String>, Option<String
     (in_reply_to, references)
 }
 
-/// `requestHeaders`.
 fn request_headers(input: &Input, references: Option<&str>) -> (Option<String>, Option<String>) {
     let mut chain: Vec<&str> = references
         .map(|r| r.split(' ').filter(|id| !id.is_empty()).collect())
         .unwrap_or_default();
     let parent = input.in_reply_to.unwrap_or("");
-    // The stored snapshot may already end in the parent. Keep an empty last slot when the parent
-    // is unknown so no ancestor becomes In-Reply-To.
     if chain.last().copied() != Some(parent) {
         chain.push(parent);
     }
     threading_headers(&chain, input.limits.header_value_bytes)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Wire values
-
-/// `sendMimeBoundary`.
 fn send_mime_boundary(send_id: &str) -> String {
     format!("=_km_{send_id}")
 }
 
-/// `sendMimeMessageId`.
 fn send_mime_message_id(send_id: &str, email: &str) -> String {
     let domain = match email.rfind('@') {
         Some(at) => &email[at + 1..],
@@ -776,7 +702,6 @@ fn send_mime_message_id(send_id: &str, email: &str) -> String {
     format!("<{send_id}@{domain}>")
 }
 
-/// `isSendMimeBoundary`.
 pub fn is_send_mime_boundary(boundary: &str) -> bool {
     let b = boundary.as_bytes();
     let bchar = |c: u8| c.is_ascii_alphanumeric() || b"'()+_,./:=?-".contains(&c);
@@ -794,7 +719,6 @@ fn valid_send_id(send_id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'-')
 }
 
-/// `attachmentType`.
 fn attachment_type(kind: &str) -> String {
     let ok = utf16_len(kind) <= 127 && {
         let mut halves = kind.splitn(2, '/');
@@ -818,7 +742,6 @@ fn attachment_type(kind: &str) -> String {
     }
 }
 
-/// `storedAttachmentType`.
 fn stored_attachment_type(kind: &str) -> String {
     let lower = kind.to_ascii_lowercase();
     if lower.starts_with("multipart/")
@@ -832,11 +755,6 @@ fn stored_attachment_type(kind: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The plan
-
-/// Collects the pieces of the message in order, counting their encoded size the way `planV1`'s
-/// `encodedSize` reduction does.
 struct Pieces {
     keep: bool,
     total: f64,
@@ -859,7 +777,6 @@ impl Pieces {
         }
     }
 
-    /// A text body sent as base64.
     fn base64(&mut self, source: &[u8]) {
         self.total += base64_size(source.len() as f64);
         if self.keep {
@@ -873,7 +790,6 @@ impl Pieces {
     }
 }
 
-/// `textPart`: the part headers and its body.
 fn text_part(pieces: &mut Pieces, value: &str, multipart: bool, kind: &str) {
     let bytes = canonical_text(value);
     let ceiling =
@@ -895,12 +811,10 @@ fn text_part(pieces: &mut Pieces, value: &str, multipart: bool, kind: &str) {
     }
 }
 
-/// `planV1`, with `checkedPlan`'s size limit and the cleaning of `mailbox-send-mime.ts`.
 pub fn plan(mut input: Input) -> Res<Plan> {
     let mut cleaned_references: Option<String> = None;
     if input.clean {
         cleaned_references = clean_message(&mut input);
-        // `inputFor` runs after the cleaning.
         if input.reply_to.len() > 1 {
             return Err(Failure::Invariant("More than one frozen Reply-To address"));
         }
@@ -912,7 +826,6 @@ pub fn plan(mut input: Input) -> Res<Plan> {
     };
     let limits = input.limits;
 
-    // `plan()`'s switch.
     let html = if input.version == SEND_MIME_VERSION {
         None
     } else if input.version == LINK_SEND_MIME_VERSION {
@@ -979,7 +892,6 @@ pub fn plan(mut input: Input) -> Res<Plan> {
     let message_id: String;
     match input.send_id {
         None => {
-            // A missing wire value makes the TypeScript throw a TypeError; it runs instead.
             boundary = input.boundary.ok_or(Failure::Unsupported)?.to_string();
             message_id = input.message_id.ok_or(Failure::Unsupported)?.to_string();
         }
@@ -1078,7 +990,6 @@ pub fn plan(mut input: Input) -> Res<Plan> {
         return fail_limit("message_too_large", limits.outbound_message_bytes);
     }
     if keep {
-        // The literal bytes and the parts' base64 must be exactly the size the plan promised.
         let parts: f64 = p
             .parts
             .iter()
@@ -1102,9 +1013,6 @@ pub fn plan(mut input: Input) -> Res<Plan> {
         parts: p.parts,
     })
 }
-
-// ---------------------------------------------------------------------------------------------
-// Wire format between the Worker and the module
 
 /// A cursor over the request bytes. A short or malformed buffer is the caller's bug and ends the
 /// call with `STATUS_BAD_INPUT`, so the TypeScript runs.
@@ -1162,7 +1070,6 @@ impl<'a> Reader<'a> {
 
     fn addrs(&mut self) -> Option<Vec<Addr<'a>>> {
         let n = self.u32()? as usize;
-        // Every address takes at least five bytes.
         if n > self.buf.len().saturating_sub(self.pos) / 5 {
             return None;
         }
@@ -1217,7 +1124,6 @@ pub fn parse_input(buf: &[u8]) -> Option<Input<'_>> {
     let in_reply_to = r.opt_str()?;
     let references = r.opt_str()?;
     let count = r.u32()? as usize;
-    // Each attachment is at least two string lengths and a size: 16 bytes.
     if count > buf.len().saturating_sub(r.pos) / 16 {
         return None;
     }
@@ -1372,7 +1278,6 @@ mod tests {
 
     #[test]
     fn dates_match_to_utc_string() {
-        // new Date(Date.UTC(2026, 0, 2, 3, 4, 5)).toUTCString()
         assert_eq!(
             http_date(1_767_323_045_000.0).unwrap(),
             "Fri, 02 Jan 2026 03:04:05 +0000"
@@ -1390,7 +1295,6 @@ mod tests {
         assert!(http_date(253_402_300_800_000.0).is_none());
         assert!(http_date(1.5).is_none());
         assert!(http_date(f64::NAN).is_none());
-        // A leap day.
         assert_eq!(
             http_date(1_709_164_800_000.0).unwrap(),
             "Thu, 29 Feb 2024 00:00:00 +0000"

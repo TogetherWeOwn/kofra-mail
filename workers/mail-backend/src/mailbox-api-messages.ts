@@ -10,15 +10,11 @@ import { normalizeSearch, type MessageDisplay } from './parse-mail.ts';
 import { sendByMessage, summaryState, unpublishedProgress, UnpublishedSend } from './mailbox-send-store.ts';
 
 const FOLDERS = ['inbox', 'archive', 'spam', 'trash'] as const;
-// M1 uses zero for new inbound mail. Reserve a separate bit range so its
-// existing numeric flags are not reinterpreted as new folder or keyword state.
 const FOLDER_SHIFT = 16;
 export const FOLDER_MASK = 3 << FOLDER_SHIFT;
 const READ = 1 << 18;
 const STARRED = 1 << 19;
-// A copy this mailbox wrote through the send path; folder changes keep it.
 export const SENT = 1 << 20;
-// The sent copy at release: read, in Archive (the self-send filing into Inbox is M3-8's).
 export const SENT_COPY_FLAGS = SENT | READ | (FOLDERS.indexOf('archive') << FOLDER_SHIFT);
 const DAY = 86_400_000;
 export const folderOf = (flags: number): Folder => FOLDERS[(flags & FOLDER_MASK) >> FOLDER_SHIFT];
@@ -137,7 +133,6 @@ export function getThread(sql: SqlStorage, id: string, now: number, state: strin
   const flushed = sql.exec<{ flushed: number }>('SELECT flushed FROM state WHERE id = 1').one().flushed;
   const messages = rows.map((row): Message => {
     const send = row.flags & SENT ? sendByMessage(sql, row.id) : undefined;
-    // A sent copy reports its send's state only once published, as getSend does.
     const unpublished = send ? unpublishedProgress(sql, [send.id]) : 0;
     if (unpublished) throw new UnpublishedSend(unpublished);
     const display = displayOf(row);
@@ -241,10 +236,7 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
       default: {
         const literal = op ? `${op}:${term}` : term;
         if (literal) {
-          // Quote every term; user input is never FTS syntax. For a literal
-          // operator or punctuation-only input, preserve punctuation exactly.
           if (!op && !literal.endsWith(':') && /[\p{L}\p{N}]/u.test(literal)) {
-            // A query cannot match the filename boundary, even when it explicitly includes it.
             const columns = literal.includes(ATTACHMENT_SEARCH_BOUNDARY) ? '-attachment_names : ' : '';
             const expression = `"${literal.replaceAll('"', '""')}"`;
             fts.push(`${columns}${expression}`);
@@ -255,8 +247,6 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
     }
   }
   if (fts.length) add('s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)', fts.join(' AND '));
-  // M1 rows have one concatenated attachment string. Only their unquoted
-  // searches can use that column until digest-verified hydration rewrites it.
   if (legacyPhrases.length) add(`(${hasDisplay} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, legacyPhrases.join(' AND '));
   for (const [terms, quoted] of [[literals, false], [literalPhrases, true]] as const) {
     if (!terms.size) continue;
@@ -300,8 +290,6 @@ export function threadPage(sql: SqlStorage, params: Record<string, string>, now:
       AND ${searchView} AND ${search.clauses.join(' AND ')})`;
     values.push(...search.values);
   }
-  // An index-backed range seeks to the cursor. A candidate must be the latest
-  // qualifying message in its thread (regardless of whether it matches search).
   const hits = sql.exec<{ id: string }>(`SELECT m.thread_id AS id FROM messages m INDEXED BY mailbox_api_recent
     WHERE ${active('m')} AND ${qualify} ${position ? 'AND (m.internal_date, m.thread_id) < (?, ?)' : ''}
     AND m.id = (SELECT v.id FROM messages v WHERE v.thread_id = m.thread_id AND ${active('v')} AND ${latest}

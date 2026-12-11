@@ -1,9 +1,5 @@
-// Deterministic helpers for the differential fuzzers: a seeded PRNG, pickers and an escaper that makes
-// every code unit (lone surrogates and NUL included) visible in an assertion message.
-
 export type Rng = () => number;
 
-/** mulberry32: a small seeded PRNG, so a failing case reproduces from its seed. */
 export function mulberry32(seed: number): Rng {
   let a = seed >>> 0;
   return () => {
@@ -19,7 +15,6 @@ export const int = (rng: Rng, below: number): number => Math.floor(rng() * below
 export const pick = <T>(rng: Rng, items: readonly T[]): T => items[int(rng, items.length)];
 export const chance = (rng: Rng, probability: number): boolean => rng() < probability;
 
-/** Shows every code unit outside printable ASCII as \uXXXX, so a lone surrogate or NUL is visible. */
 export function esc(value: string, max = 400): string {
   let out = '';
   for (let i = 0; i < value.length && out.length < max; i++) {
@@ -29,7 +24,6 @@ export function esc(value: string, max = 400): string {
   return value.length > 0 && out.length >= max ? `${out}... (${value.length} units)` : out;
 }
 
-/** Applies one random edit: insert a piece, delete a unit, duplicate a slice, swap two units, or replace one. */
 export function mutate(rng: Rng, value: string, pieces: readonly string[]): string {
   if (value.length === 0) return pick(rng, pieces);
   const at = int(rng, value.length + 1);

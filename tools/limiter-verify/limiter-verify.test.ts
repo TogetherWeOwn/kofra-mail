@@ -8,6 +8,7 @@ import { join, resolve } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
+import { ROUTES } from '../../contracts/mail-api/src/routes.ts';
 import { checkConfig } from './check-config.ts';
 import { isEntryPoint } from './cli.ts';
 import { EXPECTED_BUCKETS, bucketNames, type Bucket, refusalBand } from './expected-buckets.ts';
@@ -218,7 +219,6 @@ test('probe client accepts the band edges and fails no allowance, late or no ref
     if (bucket === 'undo_flood') return Response.json({ allowed: limit, refused: false });
     return Response.json({ allowed: limit, refused: true });
   }, async (ms) => { waits.push(ms); });
-  // No allowance, a late refusal or none is retried once; a bad answer never is.
   assert.deepEqual([...new Set(seen)], bucketNames);
   const calls = Object.fromEntries(bucketNames.map((bucket) => [bucket, seen.filter((b) => b === bucket).length]));
   assert.deepEqual(calls, { reads: 2, writes: 2, uploads: 1, sends: 1, undo: 2, undo_flood: 2, admin_writes: 1 });
@@ -266,7 +266,6 @@ test('HTTP check fails at the first bad answer and aborts the requests still in 
   const started = Date.now();
   const result = await checkHttp('https://mail.example.test', ['reads'], session, async (_url, init) => {
     if (calls++ === 0) return new Response('{}', { status: 500 });
-    // Every other request stalls until the attempt is aborted.
     return new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => { aborted++; reject(new Error('aborted')); }, { once: true });
     });
@@ -297,7 +296,6 @@ test('HTTP check fails at the first failed request and aborts the requests still
 });
 
 test('HTTP check fails a bad answer even in the batch with a valid refusal, or as the last request', async () => {
-  // reads is a parallel bucket, so the bad answer and the refusal share a batch.
   for (const [bucket, badAt, refuseAt] of [['reads', 601, 600], ['writes', refusalBand(EXPECTED_BUCKETS.writes.limit).max, -1]] as const) {
     const { period } = EXPECTED_BUCKETS[bucket];
     let calls = 0;
@@ -322,9 +320,6 @@ for (const bucket of ['reads', 'undo_flood'] as const) {
     let pending = 0;
     let peak = 0;
     const waits: number[] = [];
-    // The refusal is the first request of its batch and the other seven are
-    // admitted; with one admission as the floor and at most max + 1 requests per
-    // attempt, the whole batch still counts within the band.
     const result = await checkHttp('https://mail.example.test', [bucket], session, async () => {
       const index = calls++;
       peak = Math.max(peak, ++pending);
@@ -392,8 +387,6 @@ test('HTTP check retries when the only admissions share the refusal\'s parallel 
   const waits: number[] = [];
   const result = await checkHttp('https://mail.example.test', ['reads'], session, async () => {
     const index = calls++;
-    // First attempt: a saturated window refuses four, then a reset admits four, all in batch one.
-    // Retry: admissions, then a refusal at request 11.
     const refuse = retried ? index === 8 + 10 : index < 4;
     if (refuse) {
       return Response.json({ code: 'rate_limited', retryAfterSeconds: period }, { status: 429, headers: { 'retry-after': String(period) } });
@@ -439,7 +432,6 @@ async function fakeServer(mode: Mode, buckets: Bucket[]) {
       || request.headers.origin !== `http://${request.headers.host}`
       || request.headers['idempotency-key'] || request.headers['if-match']) { response.writeHead(403).end(); return; }
     const [bucket, , , baseline] = route;
-    // The number of requests a bucket admits before its first refusal.
     const admits = (limit: number) => {
       const { min, max } = refusalBand(limit);
       return { exact: limit, never: limit, 'none admitted': 0, late: max + 1, 'band low': min, 'band high': max, 'wrong retry-after': limit, 'wrong body period': limit, rollover: limit }[mode];
@@ -450,8 +442,6 @@ async function fakeServer(mode: Mode, buckets: Bucket[]) {
       limited = hit('undo_flood') > admits(EXPECTED_BUCKETS.undo_flood.limit);
     }
     const count = hit(bucket === 'undo' ? path : bucket);
-    // A rollover mid-run: the first attempt's max + 1 requests are all admitted,
-    // then the counter starts again and refuses past the limit.
     const firstRun = refusalBand(EXPECTED_BUCKETS[bucket].limit).max + 1;
     limited ||= mode === 'rollover' ? count > firstRun && count - firstRun > admits(EXPECTED_BUCKETS[bucket].limit)
       : count > admits(EXPECTED_BUCKETS[bucket].limit);
@@ -488,12 +478,10 @@ test('HTTP check passes exact sequences on all enabled buckets and separates the
 for (const mode of ['never', 'none admitted', 'late', 'wrong retry-after', 'wrong body period'] as const) {
   test(`HTTP check rejects ${mode} rate limiting`, async () => {
     const { limit } = EXPECTED_BUCKETS.writes;
-    const { min, max } = refusalBand(limit);
-    // A bucket this small goes one request at a time, and an attempt sends at most max + 1.
+    const { max } = refusalBand(limit);
     const { result, calls, waits } = await fakeServer(mode, ['writes']);
     assert.deepEqual(result, [{ bucket: 'writes', pass: false }]);
     assert.equal(calls, { never: 2 * (max + 1), 'none admitted': 2, late: max + 1 + 1, 'wrong retry-after': limit + 1, 'wrong body period': limit + 1 }[mode]);
-    // No admission, a late refusal or none is retried once, after one full period; a bad answer never is.
     assert.deepEqual(waits, mode === 'never' || mode === 'late' || mode === 'none admitted' ? [61_000] : []);
   });
 }
@@ -543,6 +531,16 @@ test('HTTP check rejects both undo checks in one invocation before sending reque
   const result = await fakeServer('exact', ['undo', 'undo_flood']);
   assert.equal(result.calls, 0);
   assert.deepEqual(result.result, [{ bucket: 'undo', pass: false }, { bucket: 'undo_flood', pass: false }]);
+});
+
+test('HTTP check sends nothing when a write route loses its precondition, so a probe can never write', async () => {
+  const route: { idempotency: 'required' | 'none' } = ROUTES.createDraft;
+  route.idempotency = 'none';
+  try {
+    const { result, calls } = await fakeServer('exact', ['writes']);
+    assert.equal(calls, 0);
+    assert.deepEqual(result, [{ bucket: 'writes', pass: false }]);
+  } finally { route.idempotency = 'required'; }
 });
 
 test('CLI entry points can run on Node releases without import.meta.main', () => {

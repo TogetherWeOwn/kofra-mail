@@ -4,10 +4,6 @@ import { Miniflare } from 'miniflare';
 import { SENDER_CHECK, senderActive, senderState, type SenderCheck } from '../src/mailbox-send-sender.ts';
 import { migrateDirectory } from './fixtures/directory-db.ts';
 
-// The one directory statement of section 1 (docs/m3-outbound-plan.md): the
-// sender check that sendDraft, release, each claim and authorizeDispatch run.
-// It requires, together, the workspace, the mailbox, the submitting user as
-// its owner and `from` as an active identity of that mailbox.
 const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
 let db: D1Database;
 before(async () => {

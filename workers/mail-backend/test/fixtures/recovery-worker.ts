@@ -60,10 +60,8 @@ export class RecoveryMailbox extends Mailbox {
     await this.ctx.storage.deleteAll();
   }
 
-  // Suppress timer-driven runs except when a test explicitly requests one.
   private publicationAlarmArmed = false;
 
-  // Advance an existing alarm; do not supply a wake-up the Mailbox dropped.
   async expeditePublicationAlarm() {
     if (await this.ctx.storage.getAlarm() === null) throw new Error('Mailbox has no publication alarm to advance');
     this.publicationAlarmArmed = true;
@@ -76,7 +74,6 @@ export class RecoveryMailbox extends Mailbox {
     const refused = this.manifestPut.refused;
     await super.alarm();
     if (this.manifestPut.refused > refused) {
-      // Keep an existing retry from firing while Node inspects the failed commit.
       const retry = await this.ctx.storage.getAlarm();
       if (retry !== null) await this.ctx.storage.setAlarm(Math.max(retry, Date.now() + 60_000));
     }
@@ -189,7 +186,6 @@ export default {
           });
         }
         try {
-          // Exercise the production consumer, but control each queue delivery and its ID.
           await handleQueue({
             queue: env.DELIVERY_QUEUE_NAME, messages: [{
               id: url.searchParams.get('owner')!, body: id,
@@ -204,8 +200,6 @@ export default {
       case '/scheduled':
         await handleScheduled({} as ScheduledController, env);
         return new Response(null, { status: 204 });
-      // M3-14b: shrink the index parse's working set, so that a message the
-      // parser accepted at delivery is refused when a restore replays it.
       case '/parser-working-set':
         INDEX_OPTIONS.workingSet = url.searchParams.get('bytes') === 'default' ? WORKING_SET_BYTES : Number(url.searchParams.get('bytes'));
         return new Response(null);

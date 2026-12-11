@@ -15,8 +15,6 @@ export function createQuery(http: HttpMailboxWrite, upload: boolean): Record<str
 }
 
 export function checkReplayInput(error: unknown, committed: boolean): never {
-  // A committed result came from a valid bounded request. If the retry cannot
-  // supply a comparable input under those bounds, it cannot claim that key.
   if (committed && error instanceof ApiFault &&
       ['invalid_request', 'unknown_field', 'unsupported_media_type', 'payload_too_large'].includes(error.problem.code)) {
     return fail('idempotency_key_reused');

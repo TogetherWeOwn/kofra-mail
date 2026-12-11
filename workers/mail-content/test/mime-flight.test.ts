@@ -2,11 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { setImmediate as next } from 'node:timers/promises';
 import { MailParseRefused, WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
+import { sha256 } from '../../mail-backend/src/bytes.ts';
 import { MimeBusy, mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
 import { shareMime } from '../src/mime-flight.ts';
-import type { MailMime } from '../src/object-reader.ts';
+import { readOnlyObjects, type MailMime } from '../src/object-reader.ts';
 
-// Only the HTML template stands in for a parsed message here.
 const fixture = (html: string) => ({ html: { template: html } }) as unknown as MailMime;
 const mail = fixture('<p>fixture</p>');
 
@@ -163,7 +163,7 @@ for (const cancelled of [false, true]) test(`a lost continuation ${cancelled ? '
     async (install: (release: () => void) => void, _: number, signal = member.signal) => {
       install((await reserveMime(16, signal))());
       entered.resolve();
-      await settle.promise; // Simulate a continuation that never observes cancellation.
+      await settle.promise;
       return mail;
     }, () => 'unexpected');
   let outcome = 'pending';
@@ -232,7 +232,7 @@ for (const bothFit of [true, false]) test(`a follower re-leads at 27 seconds and
     async (install: (release: () => void) => void, _: number, controller = signal) => {
       install((await reserveMime(oldBytes, controller))());
       entered.resolve();
-      await lost.promise; // The old producer is not available to observe its timeout.
+      await lost.promise;
       return mail;
     }, () => 'stale response', 'cid');
   const leaderDone = leader.then(() => {}, () => {});
@@ -361,4 +361,33 @@ test('a request arriving after load waits for the previous prepare then starts a
   } finally { settle.resolve(); await first; await observed; }
   assert.equal(outcome, 'second');
   assert.equal(loads, 2);
+});
+
+test('two workspaces naming the same raw key each read their own bucket', async () => {
+  const raw = new Uint8Array(Buffer.from('Subject: fixture\r\n\r\nfixture\r\n'));
+  const key = `raw/${await sha256(raw)}/01Z00000000000000000000000`;
+  const env = { CONTENT_S3_ENDPOINT: 'https://objects.example', CONTENT_S3_ACCESS_KEY_ID: 'fixture', CONTENT_S3_SECRET_ACCESS_KEY: 'fixture' };
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const paths: string[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async (input: RequestInfo | URL) => {
+    const path = new URL(input instanceof Request ? input.url : input).pathname;
+    paths.push(path);
+    if (!path.startsWith('/mail-alpha/')) return new Response(null, { status: 404 });
+    reached.resolve();
+    await release.promise;
+    return new Response(raw, { headers: { 'content-length': String(raw.byteLength) } });
+  };
+  try {
+    const signal = new AbortController().signal;
+    const alpha = readOnlyObjects(env, 'alpha', signal).withMime(key, 'user-a', 'body', () => 'alpha');
+    await reached.promise;
+    const beta = readOnlyObjects(env, 'beta', signal).withMime(key, 'user-b', 'body', () => 'beta');
+    release.resolve();
+    const [first, second] = await Promise.allSettled([alpha, beta]);
+    assert.deepEqual(first, { status: 'fulfilled', value: 'alpha' });
+    assert.equal(second.status, 'rejected', 'the second workspace has no such object in its bucket');
+    assert.deepEqual(paths.sort(), [`/mail-alpha/${key}`, `/mail-beta/${key}`]);
+  } finally { release.resolve(); globalThis.fetch = realFetch; }
 });

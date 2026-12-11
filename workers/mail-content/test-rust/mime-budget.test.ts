@@ -12,8 +12,6 @@ const mib = 1024 * 1024;
 
 await installBuiltModule();
 
-// Part 1: the five tests of test/mime-budget.test.ts, run against the Rust-backed implementation.
-
 const rustTest = (name: string, body: (t: test.TestContext) => Promise<void>) => test(name, async t => {
   enableRustContent('on');
   resetRustMimeBudgetForTests();
@@ -92,8 +90,6 @@ rustTest('a cancelled waiter never takes capacity and cannot strand the next wai
   (await third)()();
 });
 
-// A trap in the sanitiser or the tokens retires the one module instance they share with the budget, and a
-// new instance starts with no limit, queue or grants. The budget must notice, not carry on against an empty one.
 const trapSharedModule = () => assert.equal(withRust(() => { throw new Error('a trap in another caller'); }), undefined);
 const afterLoss = (name: string, body: (t: test.TestContext) => Promise<void>) => test(name, async t => {
   enableRustContent('on');
@@ -109,7 +105,7 @@ afterLoss('a trap in another caller of the module fails the queued waiters and h
   await next();
   assert.equal(outcome, 'pending');
   trapSharedModule();
-  held(); // the grant belongs to the lost instance: releasing it is a no-op, and it notices the loss
+  held();
   await waiter;
   assert.ok((outcome as unknown) instanceof MimeBusy, 'the waiter must fail, not hang');
   assert.equal(rustMimeBudget.usage(), undefined, 'the TypeScript implementation is latched');
@@ -142,12 +138,6 @@ afterLoss('after such a trap a waiter reaches its deadline with MimeBusy', async
   await waiter;
   assert.ok((outcome as unknown) instanceof MimeBusy);
 });
-
-// Part 2: a model-based differential fuzzer. Each seeded sequence of operations runs against the
-// TypeScript implementation (flag off) and the Rust-backed one (flag on), each in its own freshly
-// imported module instance, on the same fake clock. After every operation the observable state is
-// recorded: the usage, and which promises settled, in what order and at which microtask tick, with
-// which error. The two traces must be identical.
 
 type Budget = typeof import('../src/mime-budget.ts');
 type Release = () => void;
@@ -286,7 +276,6 @@ const realSetTimeout = globalThis.setTimeout;
 const realClearTimeout = globalThis.clearTimeout;
 let importSerial = 0;
 
-/** Runs one operation sequence against a freshly imported module instance and returns its trace. */
 async function run(ops: Op[], rust: boolean): Promise<{ trace: string[]; stats: Map<string, number> }> {
   const clock = new Clock();
   const stats = new Map<string, number>();
@@ -380,8 +369,6 @@ async function run(ops: Op[], rust: boolean): Promise<{ trace: string[]; stats: 
           break;
         }
       }
-      // Let every microtask run one tick at a time, so a promise that settles a tick later in one
-      // implementation shows up as a different trace.
       for (tick = 0; tick < 12; tick++) await undefined;
       tick = 99;
       const usage = budget.mimeBudgetUsage();
@@ -392,7 +379,6 @@ async function run(ops: Op[], rust: boolean): Promise<{ trace: string[]; stats: 
       trace.push(`  usage ${usage.inFlight}/${usage.peak} timers-next=${clock.nextDue() === undefined ? 'none' : clock.nextDue()! - clock.now}`);
       if (sync.endsWith('threw AbortError') || /threw/.test(sync)) count('claim threw');
     }
-    // Run the clock out so every waiter settles, then check the end state too.
     clock.advance(10_000);
     for (tick = 0; tick < 12; tick++) await undefined;
     await next();
@@ -435,7 +421,6 @@ test('the Rust-backed budget matches the TypeScript budget on seeded random oper
   assert.equal(rustStats.failure, undefined);
   console.log(`mime-budget differential: ${SEQUENCES} sequences, ${operations} operations run on each implementation, ${steps} trace lines compared`);
   console.log([...totals].sort(([a], [b]) => a.localeCompare(b)).map(([key, value]) => `  ${key}: ${value}`).join('\n'));
-  // The fuzzer must reach every interesting path, or it proves nothing.
   for (const key of ['op reserve', 'op claim', 'op release', 'op abort', 'op advance', 'op advanceToDeadline', 'claim threw']) {
     assert.ok((totals.get(key) ?? 0) > 100, `${key} reached ${totals.get(key) ?? 0} times`);
   }

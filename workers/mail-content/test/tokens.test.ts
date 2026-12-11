@@ -9,7 +9,6 @@ import { runScenario, scenarios, type ScenarioResult } from './token-scenarios.t
 function assertClean(result: ScenarioResult) {
   assert.equal(result.error, undefined);
   assert.ok(result.ok);
-  // Section 6 item 6: nothing is logged on any path, so no token, MAC or claim value can be.
   assert.deepEqual(result.logs, []);
   assert.ok(result.sensitive.length > 0, 'the scenario registered the values it must not log');
 }

@@ -30,13 +30,14 @@ import { markSendHeld, SendApi, sendDrive, sendRequestFor, type SendCommit, type
 import { SEND_DRIVE, sendRow, UnpublishedSend, unpublishedProgress, validSendId } from './mailbox-send-store.ts';
 import { SendStalls } from './mailbox-send-stalls.ts';
 import {
-  SendDispatcher, sendClockSkewMs, type AbandonAnswer, type AuthorizeAnswer, type ClaimAnswer, type DelayAnswer, type MarkAnswer, type ProviderResult,
+  SendDispatcher, CLOCK_SKEW_MS, type AbandonAnswer, type AuthorizeAnswer, type ClaimAnswer, type DelayAnswer, type MarkAnswer, type ProviderResult,
   type ReportAnswer, type RequestAnswer, type StoredAnswer,
 } from './mailbox-send-dispatch.ts';
 import { accountSendQuota, validFence, type QuotaPort, type SendFence } from './mailbox-send-quota.ts';
 import { HANDOFF_CALL_MS, type HandoffPorts, type HandoffStep } from './internal-handoff.ts';
 import { isDeliveryId, Outbox, PRUNE_PAGE } from './outbox.ts';
-import { isLinkId, isLinkUploadId, linkTestExpirySeconds, linkTokenHash } from './file-links.ts';
+import { isLinkId, linkTestExpirySeconds, linkTokenHash } from './file-links.ts';
+import { isLinkUploadId } from './link-values.ts';
 import { LINK_UPLOAD_OPS, linkObject, linkUploadGate, objectMultipart, runLinkUpload, storedLink } from './link-uploads.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { chargeLink, fileLink, linkBudget, linkPage, linkRow, linkStateEvent, linkTarget, liveLink, type ChargeAnswer, type LinkTarget } from './mailbox-links.ts';
@@ -44,13 +45,11 @@ import type { LinkDisposition } from './link-sweep.ts';
 import { sha256 } from './bytes.ts';
 import { RETENTION_MS } from './reconcile.ts';
 import { mailNamespace, staffInboxOperation, staffInboxScope, staffInboxThreadChange } from './staff-inbox.ts';
-import { enabled, mailboxName, type Env } from './worker.ts';
+import { enabled, type Env } from './worker.ts';
+import { mailboxName } from './mailbox-name.ts';
 import { enableRustMime, enableRustSendMime } from './rust-mime.ts';
 import { enableRustContract } from './rust-contract.ts';
 
-// `deferred`: the mailbox is not ready (first initialization or restore) and the
-// delivery must be retried later without spending a processing attempt.
-// `rejected`: the stored message can never be indexed.
 export type MailboxDeliveryResult = 'indexed' | 'deferred' | 'rejected';
 
 const HELD_RECHECK_MS = 15 * 60_000;
@@ -64,28 +63,15 @@ const backoff = (failures: number) => Math.min(MAX_FAILURE_BACKOFF_MS, 5_000 * 2
 export class Mailbox extends DurableObject<Env> {
   private readonly work = new MailboxWork();
   private readonly backups = new MailboxWork();
-  // Stage one bounded upload at a time without gating delivery or publication.
   private readonly uploads = new MailboxWork();
   private readonly jsonWrites = new MailboxWork();
-  // Wall-clock budget of one restore run and messages rebuilt per backup run.
   protected restoreSliceMs = 10_000;
   protected reindexBatch = 16;
-  // Set when a call asked for an immediate wake-up; consumed by the alarm run.
   private wakeRequested = false;
-  // Timer kinds by name. journal_flush is the backup and restore lane; its row
-  // survives a restore reset, so it needs no rebuild.
   private readonly timerKinds = new Map<string, TimerKind>([[JOURNAL_FLUSH, { run: async () => { await this.runLaneIfDue(); } }]]);
-  // Handler calls still running in this isolate, by kind and ref, including
-  // ones that lost their race; an evicted isolate takes its calls with it.
-  // An entry blocks a new start for TIMER_LEASE_MS at most.
   private readonly inFlight = new Map<string, { started: number; id: string; token: string }>();
-  // Resolved when a write moves the journal_flush deadline earlier, so a
-  // running dispatcher re-evaluates the race it is waiting on.
   private laneMoved: PromiseWithResolvers<void> | null = null;
-  // One publish at a time per mailbox: the backup lane's and every barrier's
-  // (docs/m3-outbound-plan.md, section 2.1), so two never race the manifest ETag.
   protected readonly publishes = new MailboxWork();
-  // The send path's MIME builders (M3-3's port; M3-4 supplies the real one).
   protected sendMime: SendMimeBuilders = defaultMimeBuilders();
   protected timerHandlerBudgetMs = TIMER_HANDLER_BUDGET_MS;
   protected timerRunBudgetMs = TIMER_RUN_BUDGET_MS;
@@ -109,8 +95,6 @@ export class Mailbox extends DurableObject<Env> {
         if (this.lowerJournal(timers, this.timerNow() + SETTINGS_FLUSH_MS - PUBLISH_BUDGET_MS)) this.laneMoved?.resolve();
       },
     };
-    // A disabled feature still restores schedules for existing outbound state.
-    // Hold its due jobs without changing that state until the feature is on again.
     const register = (kind: string, handler: TimerKind) => this.registerTimerKind(kind, {
       ...handler,
       run: outbound ? handler.run : timer => timer.local(timers => {
@@ -123,8 +107,6 @@ export class Mailbox extends DurableObject<Env> {
     register(UPLOAD_EXPIRY, uploadExpiry(ports));
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
     this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
-    // The send path holds its due drive rows, like other outbound kinds, while it is off,
-    // and marks a held pending send for a fresh undo window when the path is on again.
     const sending = env.MAIL_SEND_ENABLED === 'on';
     const drive = sendDrive(this.sendPorts());
     this.registerTimerKind(SEND_DRIVE, {
@@ -140,15 +122,6 @@ export class Mailbox extends DurableObject<Env> {
     void ctx.blockConcurrencyWhile(() => this.adoptArmedAlarm());
   }
 
-  // On every start, before the object serves any call, restore alarm =
-  // MIN(due_at) after another version may have armed it:
-  // - a stored alarm earlier than every row (or, with no rows, for a mailbox
-  //   past init) is the journal lane's deadline, so lower the lane to it. This
-  //   version never arms earlier than its earliest row except the
-  //   disabled-backend fallback, where lowering only runs the lane early;
-  // - with the backend enabled, a missing alarm or one later than the
-  //   earliest row is re-armed at that row. A disabled backend keeps its held
-  //   recheck.
   private async adoptArmedAlarm(): Promise<void> {
     const state = storedLifecycle<Lifecycle>(this.ctx.storage)?.state;
     const armed = await this.ctx.storage.getAlarm();
@@ -188,13 +161,13 @@ export class Mailbox extends DurableObject<Env> {
       get linkRoutes() { return self.linkRouteDatabase(); },
       linkFloorMs: typeof linkTestExpirySeconds(this.env) === 'number' ? 30_000 : undefined,
       headLink: async (scope, link) => {
-        if (!link.uploadId) return true; // M3-13's already frozen link format.
+        if (!link.uploadId) return true;
         const db = this.linkDatabase();
         const row = await linkObject(db, scope.workspaceId, scope.mailboxId, link.uploadId);
         if (!row || row.state === 'retiring' || row.state === 'deleted' || row.object_key !== link.key || row.fingerprint !== link.fingerprint) return false;
         const head = await (await objectMultipart(db, this.env, row)).head();
         if (!head || head.size !== link.size) return false;
-        if (row.etag === null) return head.version === row.version_id; // Uploads completed before the ETag migration.
+        if (row.etag === null) return head.version === row.version_id;
         // R2 can return an opaque version on Complete that it omits on HEAD.
         return head.etag === row.etag && (head.version === null || head.version === row.version_id);
       },
@@ -202,10 +175,8 @@ export class Mailbox extends DurableObject<Env> {
     };
   }
 
-  // The database release step 4b writes file links' routing rows to (M3-13); a test seam for an outage.
   protected linkRouteDatabase(): D1Database { return this.env.DIRECTORY; }
 
-  // The internal handoff and the pipeline's expansion (M3-8), in the directory database.
   protected handoffPorts(): HandoffPorts {
     return {
       db: this.handoffDatabase(),
@@ -217,15 +188,11 @@ export class Mailbox extends DurableObject<Env> {
     };
   }
 
-  // The bound on the drive handler's inline expansion of an accepted handoff.
   protected handoffCallMs = HANDOFF_CALL_MS;
 
-  // The database the handoff writes; a test seam for an outbox outage.
   protected handoffDatabase(): D1Database { return this.env.DIRECTORY; }
-  // A test seam at each handoff and expansion step; does nothing here.
   protected async handoffCheckpoint(_step: HandoffStep): Promise<void> {}
 
-  // Without the account quota binding, a release or reset lookup is retried.
   protected sendQuota(): QuotaPort | undefined {
     const { SEND_QUOTA } = this.env;
     return SEND_QUOTA && accountSendQuota(SEND_QUOTA);
@@ -261,7 +228,6 @@ export class Mailbox extends DurableObject<Env> {
       alert: (code, occurredAt) => this.sendOperatorEvent(code, occurredAt),
       buildRequest: (record, recipients) => {
         const life = storedLifecycle<Lifecycle>(this.ctx.storage);
-        // Reads stop once the mailbox is no longer the ready incarnation the request started on.
         const sources = () => {
           const now = storedLifecycle<Lifecycle>(this.ctx.storage);
           if (life?.state !== 'ready' || now?.state !== 'ready' || now.incarnation !== life.incarnation) throw new Error('Mailbox changed during the send request');
@@ -269,29 +235,20 @@ export class Mailbox extends DurableObject<Env> {
         };
         return sendRequestFor(sources, this.sendMime, record, recipients);
       },
-      clockSkewMs: sendClockSkewMs(this.env.MAIL_SEND_CLOCK_SKEW_SECONDS),
+      clockSkewMs: CLOCK_SKEW_MS,
       now: () => this.mailApiNow(),
       sending: this.env.MAIL_SEND_ENABLED === 'on',
     });
   }
 
-  // A test seam inside the work lane, before and after authorizeDispatch's directory statement.
   protected async sendSenderCheckpoint(_phase: 'before' | 'after'): Promise<void> {}
-  // A test seam before recordResult acts.
   protected async sendRecordCheckpoint(_fence: SendFence): Promise<void> {}
   protected async sendRecordCommittedCheckpoint(): Promise<void> {}
-  // A test seam between a claim's release-only quota call and the removal of those fences.
   protected async sendReleaseCheckpoint(): Promise<void> {}
-  // A test seam right after a stored result's row is deleted.
   protected async sendResultDeleteCheckpoint(): Promise<void> {}
-  // A test seam right after a poll selected its stored rows.
   protected async sendStoredSelectCheckpoint(): Promise<void> {}
-  // A test seam right after a poll took a flagged row's recheck.
   protected async sendRecheckTakeCheckpoint(): Promise<void> {}
 
-  // Holds the work lane across `io`, then runs `step` in a transaction and
-  // re-arms without reading the alarm first, so `io` is the last await before
-  // the step's commit.
   private exclusiveStep<A, T>(io: () => Promise<A>, step: (timers: TimerTable, value: A) => T): Promise<T> {
     return this.work.run(async () => {
       const value = await io();
@@ -306,7 +263,6 @@ export class Mailbox extends DurableObject<Env> {
     });
   }
 
-  // The send consumer's RPCs (docs/m3-outbound-plan.md, section 2.4; M3-5a).
   async claimSend(workspaceId: string, mailboxId: string, sendId: string): Promise<ClaimAnswer> {
     return this.sendDispatcher().claim({ workspaceId, mailboxId }, sendId);
   }
@@ -321,7 +277,6 @@ export class Mailbox extends DurableObject<Env> {
     return this.sendDispatcher().authorize({ workspaceId, mailboxId }, sendId, fence, recipients, quotaDayEnd);
   }
 
-  // Consumer step 3a: the send() request for the fence's Mark set, from the send's frozen inputs.
   async sendRequest(workspaceId: string, mailboxId: string, sendId: string, fence: SendFence): Promise<RequestAnswer> {
     return this.sendDispatcher().request({ workspaceId, mailboxId }, sendId, fence);
   }
@@ -330,8 +285,6 @@ export class Mailbox extends DurableObject<Env> {
     return this.sendDispatcher().record({ workspaceId, mailboxId }, sendId, fence, result);
   }
 
-  // `gate`: our own gate refused the reservation, with the refusing gate's `resetAt`;
-  // `provider_daily`: the provider's daily-limit error.
   async delaySend(workspaceId: string, mailboxId: string, sendId: string, fence: SendFence, cause: 'gate' | 'provider_daily',
     resetAt?: number): Promise<DelayAnswer> {
     return this.sendDispatcher().delay({ workspaceId, mailboxId }, sendId, fence, cause, resetAt);
@@ -365,7 +318,6 @@ export class Mailbox extends DurableObject<Env> {
     } catch { console.error({ code: 'send_alert_store_failed' }); }
   }
 
-  // Service-only RPC for errors in the dispatch Worker (quota is called there).
   async recordSendEvent(workspaceId: string, mailboxId: string, code: unknown): Promise<void> {
     this.verifyScope({ workspaceId, mailboxId });
     if (!isSendEventCode(code)) throw new Error('Invalid send alert code');
@@ -375,13 +327,9 @@ export class Mailbox extends DurableObject<Env> {
     }
   }
 
-  // Shared by the drive handler and result notices; a notice passes its fence,
-  // and that row is recorded whatever its notify_after.
   async recordStoredResults(workspaceId: string, mailboxId: string, sendId: string, fence?: SendFence): Promise<StoredAnswer> {
     this.verifyScope({ workspaceId, mailboxId });
     if (enabled(this.env) && fence && validFence(fence) && validSendId(sendId)) {
-      // Recheck directory absence in the same statement as the keyed delete.
-      // A non-ready mailbox still in the directory may recover the send.
       const orphan = await this.env.DIRECTORY.prepare(`DELETE FROM send_results
         WHERE workspace_id = ? AND mailbox_id = ? AND send_id = ? AND fence_epoch = ? AND fence_attempt = ?
         AND NOT EXISTS (SELECT 1 FROM mailboxes WHERE workspace_id = ? AND id = ?) RETURNING 1`)
@@ -394,30 +342,19 @@ export class Mailbox extends DurableObject<Env> {
     return this.sendDispatcher().recordStored({ workspaceId, mailboxId }, sendId, fence);
   }
 
-  // A test seam after each release step; does nothing here.
   protected async sendCheckpoint(_step: SendStep): Promise<void> {}
 
   private journalDue(timers: TimerTable): void {
     if (this.lowerJournal(timers, this.timerNow() + SETTINGS_FLUSH_MS - PUBLISH_BUDGET_MS)) this.laneMoved?.resolve();
   }
 
-  // The publish barrier (section 2.1): resolves true once a publish covers
-  // `seq`. Joins the publish in flight or waits for it, then publishes the
-  // remainder. Never call it inside the work lane: the publish reads the
-  // journal outside the lane, and deliveries must not wait on R2.
-  // `wake` false leaves the covered-work wake-up to the caller (scheduleCoveredWake),
-  // so it can queue its own lane work first.
   protected async publishThrough(seq: number, wake = true): Promise<boolean> {
     const journal = () => this.ctx.storage.sql.exec<{ flushed: number }>('SELECT flushed FROM state WHERE id = 1').one().flushed;
-    // An answer never waits past this: a stalled publish ahead of the barrier
-    // ends the wait (409 for the API, a later drive run for the handler), and
-    // the publish it joined finishes on its own.
     const deadline = Date.now() + this.barrierBudgetMs;
     for (let round = 0; round < 64 && journal() < seq; round++) {
       let progressed = false;
       try {
         const done = await this.beforeDeadline(deadline, () => this.publishes.run(async () => {
-          // The publish this barrier queued behind may already cover it.
           if (journal() >= seq) { progressed = true; return true; }
           const life = storedLifecycle<Lifecycle>(this.ctx.storage);
           if (life?.state !== 'ready') return false;
@@ -428,8 +365,6 @@ export class Mailbox extends DurableObject<Env> {
           progressed = journal() > before;
           return true;
         }));
-        // Out of time or not ready: the coverage check below decides, since
-        // the publish ahead may have published this commit before its other work.
         if (!done) break;
       } catch { return false; }
       if (!progressed) break;
@@ -439,14 +374,11 @@ export class Mailbox extends DurableObject<Env> {
     return true;
   }
 
-  // A covered caller never waits for this wake-up or fails on it: a lost one
-  // leaves the work to the backup lane's own run.
   private scheduleCoveredWake(): void {
     this.ctx.waitUntil(this.work.run(() => this.wakeCoveredWork()).catch(() =>
       console.error({ code: 'barrier_lane_wakeup' })));
   }
 
-  // In the work lane: confirmations and releases a publish covered are the lane's work; bring it forward.
   protected async wakeCoveredWork(): Promise<void> {
     const through = this.ctx.storage.sql.exec<{ flushed: number }>('SELECT flushed FROM state WHERE id = 1').one().flushed;
     if (this.ctx.storage.sql.exec(`SELECT EXISTS (SELECT 1 FROM mailbox_pending_releases WHERE seq <= ?)
@@ -455,16 +387,12 @@ export class Mailbox extends DurableObject<Env> {
     }
   }
 
-  // `published`: a read already waited once for the publish of its sends' consumer changes.
   private async sendApi(scope: Scope, operation: 'sendDraft' | 'undoSend' | 'getSend' | 'listSends', params: Record<string, string>,
     options: MailboxApiOptions, published = false): Promise<MailboxApiResult> {
     const index = this.index(scope.workspaceId);
     const outcome = await this.work.run(async (): Promise<{ result: MailboxApiResult } | { commit: SendCommit } | { reread: number }> => {
       if (!await this.ready(index, scope)) return fail('mailbox_restoring', { retryAfterSeconds: 1 });
       const life = index.lifecycle<Lifecycle>();
-      // Undo and send reads use only send rows, never the message index, so they
-      // serve as soon as a restore is ready: the restored send's fresh undo
-      // window must not run out while restored messages are still reindexed.
       if (life?.state !== 'ready' || (operation === 'sendDraft' && index.unindexed('', 1).length)) {
         return fail('mailbox_restoring', { retryAfterSeconds: 1 });
       }
@@ -476,7 +404,6 @@ export class Mailbox extends DurableObject<Env> {
           this.sendMime, this.env.DIRECTORY, () => this.mailApiNow(), table => this.journalDue(table), this.env.LINK_HOST, linkTestExpirySeconds(this.env));
         if (operation === 'getSend' || operation === 'listSends') {
           const body = operation === 'getSend' ? api.getSend(params) : await api.listSends(params, options.cursorScope);
-          // A send's consumer state is reported only once published (section 2.1), like its terminal state.
           const unpublished = api.unpublishedProgress('items' in body ? body.items.map(({ id }) => id) : [body.id]);
           if (!unpublished) return { result: { body } };
           return published ? fail('mailbox_restoring', { retryAfterSeconds: 1 }) : { reread: unpublished };
@@ -504,10 +431,7 @@ export class Mailbox extends DurableObject<Env> {
       if (!await this.publishThrough(outcome.reread)) return { error: { code: 'mailbox_restoring', retryAfterSeconds: 1 } };
       return this.sendApi(scope, operation, params, options, true);
     }
-    // The action has taken effect; until a publish covers it, the client retries the same key.
     if (!await this.publishThrough(outcome.commit.seq, false)) return { error: { code: 'idempotency_in_progress', retryAfterSeconds: 1 } };
-    // The answer is queued in the work lane ahead of the covered-work wake-up, so it never waits for it.
-    // A send it reports shows consumer changes only once published, as getSend does.
     const { sendId } = outcome.commit;
     const answer = () => this.work.run(async (): Promise<MailboxApiResult | { unpublished: number }> => {
       const unpublished = sendId ? unpublishedProgress(this.ctx.storage.sql, [sendId]) : 0;
@@ -526,9 +450,6 @@ export class Mailbox extends DurableObject<Env> {
     return { error: { code: 'idempotency_in_progress', retryAfterSeconds: 1 } };
   }
 
-  // The sender's file links (M3-13): a page of them, or a revocation or deletion.
-  // A change answers only after a publish covers it (the publish barrier), so a
-  // restore can never bring back a link its sender was told is revoked.
   private async linkApi(scope: Scope, operation: 'listLinks' | 'revokeLink' | 'deleteLink', params: Record<string, string>,
     options: MailboxApiOptions): Promise<MailboxApiResult> {
     const index = this.index(scope.workspaceId);
@@ -562,9 +483,6 @@ export class Mailbox extends DurableObject<Env> {
     return body ? { body } : { error: { code: 'not_found' } };
   }
 
-  // In the work lane: journals a link's revocation (or deletion) and returns the
-  // seq a publish must cover before the answer; undefined when the link is not
-  // this mailbox's to change.
   private async commitLinkState(scope: Scope, index: MailboxIndex, linkId: string, now: number, deleting: boolean): Promise<number | undefined> {
     const sql = this.ctx.storage.sql;
     const event = linkStateEvent(sql, linkId, now, deleting);
@@ -572,7 +490,6 @@ export class Mailbox extends DurableObject<Env> {
     const row = linkRow(sql, linkId);
     const uploadId = row && sendRow(sql, row.sendId)?.record.links?.[row.idx]?.uploadId;
     if (uploadId) await this.rescheduleLinkObjects(scope, [uploadId]);
-    // Already revoked: the answer still waits for the publish that covers it.
     if (event === null) return index.journal.revision();
     const timers = this.timerTable();
     try {
@@ -581,7 +498,6 @@ export class Mailbox extends DurableObject<Env> {
     return index.journal.revision();
   }
 
-  /** Registry sweeps see the same serialized, published ownership that a restore can recover. */
   async linkObjectDisposition(workspaceId: string, mailboxId: string, uploadId: string): Promise<LinkDisposition> {
     const scope = { workspaceId, mailboxId };
     if (!isLinkUploadId(uploadId) || !this.scoped(scope)) return { state: 'retry' };
@@ -622,10 +538,6 @@ export class Mailbox extends DurableObject<Env> {
     return !!row && (row.state === 'complete' || row.state === 'deleting') && row.object_key === link.key && row.fingerprint === link.fingerprint;
   }
 
-  // mail-content's view of a link (M3-13), through ContentLookup only: whether
-  // it is live, and what to show and serve. `tokenHash` must match the frozen
-  // token, so a routing row can never open another link. It never initializes
-  // or restores a mailbox; one that is not ready answers `unavailable`.
   async fileLinkTarget(workspaceId: string, mailboxId: string, linkId: string, tokenHash: string): Promise<LinkTarget | { status: 'gone' | 'unavailable' }> {
     if (!enabled(this.env) || this.env.MAIL_CONTENT_ENABLED !== 'on' || !this.scoped({ workspaceId, mailboxId }) || !isLinkId(linkId)) {
       return { status: 'gone' };
@@ -634,7 +546,6 @@ export class Mailbox extends DurableObject<Env> {
     const sql = this.ctx.storage.sql;
     const token = liveLink(sql, linkId, this.mailApiNow())?.link.token;
     if (!token || await linkTokenHash(token) !== tokenHash) return { status: 'gone' };
-    // Read again after the hash: a revocation that committed meanwhile is seen.
     if (this.lifecycleState() !== 'ready') return { status: 'unavailable' };
     const before = liveLink(sql, linkId, this.mailApiNow());
     if (!before) return { status: 'gone' };
@@ -646,8 +557,6 @@ export class Mailbox extends DurableObject<Env> {
     return live?.link.token === before.link.token ? linkTarget(live, sql, now, linkBudget(this.env)) : { status: 'gone' };
   }
 
-  // Charges a download response's bytes to a live link (M3-13): one synchronous
-  // check-and-increment, never interleaved with another charge.
   async chargeFileLink(workspaceId: string, mailboxId: string, linkId: string, bytes: number): Promise<ChargeAnswer | 'unavailable'> {
     if (!enabled(this.env) || this.env.MAIL_CONTENT_ENABLED !== 'on' || !this.scoped({ workspaceId, mailboxId }) || !isLinkId(linkId) ||
         !Number.isSafeInteger(bytes) || bytes < 0) return 'gone';
@@ -660,8 +569,6 @@ export class Mailbox extends DurableObject<Env> {
     return chargeLink(this.ctx.storage.sql, linkId, bytes, this.mailApiNow(), linkBudget(this.env));
   }
 
-  // The operator's revocation of one link (M3-13), found by id or token hash in
-  // the routing table; answered after a publish covers it.
   async operatorRevokeLink(workspaceId: string, mailboxId: string, linkId: string): Promise<'revoked' | 'not_found' | 'retry'> {
     const scope = { workspaceId, mailboxId };
     this.verifyScope(scope);
@@ -677,7 +584,6 @@ export class Mailbox extends DurableObject<Env> {
     return await this.publishThrough(seq) ? 'revoked' : 'retry';
   }
 
-  // Registers a timer kind. Call from the constructor.
   protected registerTimerKind(kind: string, handler: TimerKind): void {
     if (!validTimerKind(kind) || this.timerKinds.has(kind)) throw new Error('Invalid mailbox timer kind');
     this.timerKinds.set(kind, handler);
@@ -693,16 +599,12 @@ export class Mailbox extends DurableObject<Env> {
     return row?.state ?? null;
   }
 
-  // Runs an operation in the mailbox work lane, in order with deliveries, API calls and timer handlers.
   protected workLane<T>(operation: () => Promise<T>): Promise<T> { return this.work.run(operation); }
 
   private registeredKind(kind: string): void {
-    // The journal_flush row is moved only by armFor, armSoon and its own lane.
     if (kind === JOURNAL_FLUSH || !this.timerKinds.has(kind)) throw new Error('Unknown mailbox timer kind');
   }
 
-  // Sets a row's due time (or, with lowerOnly, never moves it later) and
-  // re-arms. Call in the work lane: from a timer handler or a mailbox operation.
   protected async setTimer(kind: string, ref: string, at: number, lowerOnly = false): Promise<void> {
     this.registeredKind(kind);
     const timers = this.timerTable();
@@ -712,7 +614,6 @@ export class Mailbox extends DurableObject<Env> {
     });
   }
 
-  // Deletes a row and re-arms. Call in the work lane.
   protected async deleteTimer(kind: string, ref: string): Promise<void> {
     this.registeredKind(kind);
     const timers = this.timerTable();
@@ -733,7 +634,6 @@ export class Mailbox extends DurableObject<Env> {
     } else if (current !== at) await this.ctx.storage.setAlarm(at);
   }
 
-  // Moves the journal_flush row to `at` unless it is already earlier, and re-arms. Call in the work lane.
   private async lowerLane(at: number): Promise<void> {
     const timers = this.timerTable();
     let moved = false;
@@ -747,13 +647,11 @@ export class Mailbox extends DurableObject<Env> {
     return before === null || at < before;
   }
 
-  // Inside the transaction that finishes a restore: each kind recreates its rows from the restored state.
   private rebuildTimers(now: number): void {
     const timers = this.timerTable();
     try {
       for (const kind of this.timerKinds.values()) {
         const result: unknown = kind.rebuild?.(timers, now);
-        // Its deferred writes would miss the transaction that sets the mailbox ready.
         if (thenable(result)) {
           result.then(undefined, () => {});
           throw new Error('Timer rebuilds must be synchronous');
@@ -791,8 +689,6 @@ export class Mailbox extends DurableObject<Env> {
     const outbound = this.env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     if (!outbound && (operation === 'createUpload' || operation === 'deleteUpload')) return { error: { code: 'not_implemented' } };
     try {
-      // The executing operation durably reserves its key before awaiting the
-      // object write. A retry can observe this without waiting in the work lane.
       if ((isIdempotentCreate(operation) || operation === 'createLinkUpload') && isId(options.idempotencyKey) && storedLifecycle<Lifecycle>(this.ctx.storage)?.state === 'ready' &&
           this.ctx.storage.sql.exec(`SELECT 1 FROM mailbox_api_in_progress p WHERE p.key = ? AND p.expires_at > ?
             AND NOT EXISTS (SELECT 1 FROM mailbox_api_idempotency r WHERE r.key = p.key AND r.expires_at > ?)`,
@@ -805,7 +701,6 @@ export class Mailbox extends DurableObject<Env> {
       }
       if (operation === 'listLinks' || operation === 'revokeLink' || operation === 'deleteLink') return await this.linkApi(scope, operation, params, options);
       if (operation === 'createLinkUpload') return await this.createRegisteredLinkUpload(scope, input, options, now);
-      // Only the create's small JSON goes through the mailbox. File bytes never do.
       if (LINK_UPLOAD_OPS.has(operation)) return { error: { code: 'feature_unavailable' } };
       const http = options.httpWrite;
       if (operation === 'createUpload') return await this.createUpload(scope, params, http ?? input as UploadBody, options.idempotencyKey, now, http);
@@ -820,7 +715,6 @@ export class Mailbox extends DurableObject<Env> {
         return result;
       }
       catch (error) {
-        // A thread whose sent copy reports an unpublished send state: publish, then read once more.
         if (!(error instanceof UnpublishedSend)) throw error;
         if (!await this.publishThrough(error.seq)) return { error: { code: 'mailbox_restoring', retryAfterSeconds: 1 } };
         try { return await this.executeMailApi(scope, operation, params, input, options); }
@@ -861,7 +755,6 @@ export class Mailbox extends DurableObject<Env> {
     const reservation = await this.work.run(async () => {
       if (!await this.ready(index, scope) || index.unindexed('', 1).length) return fail('mailbox_restoring', { retryAfterSeconds: 1 });
       const held = reserveApiKey(sql, key, this.mailApiNow());
-      // Link creation commits its result in D1, so a committed mailbox result here belongs to another operation.
       return 'row' in held ? fail('idempotency_key_reused') : held;
     });
     try {
@@ -961,7 +854,6 @@ export class Mailbox extends DurableObject<Env> {
     });
     try {
       const query = http ? createQuery(http, true) : params;
-      // Only a replay must read the body before validating its filename.
       const reserved = 'row' in reservation ? reservation : { ...reservation, name: uploadName(query.name) };
       const deadline = 'row' in reserved ? now + IN_PROGRESS_TTL_MS : reserved.expiresAt;
       return await this.uploads.run(async () => {
@@ -1013,8 +905,6 @@ export class Mailbox extends DurableObject<Env> {
   async contentRecord(workspaceId: string, mailboxId: string, messageId: string): Promise<MailboxContentRecord | null> {
     if (!enabled(this.env) || this.env.MAIL_CONTENT_ENABLED !== 'on' || !isId(messageId) ||
         !this.scoped({ workspaceId, mailboxId }) || this.lifecycleState() !== 'ready') return null;
-    // A cold DO still runs its existing constructor schema/alarm self-repair.
-    // This RPC itself never initializes, restores, indexes or arms a mailbox.
     return contentRecord(this.ctx.storage.sql, messageId, this.mailApiNow());
   }
 
@@ -1030,7 +920,6 @@ export class Mailbox extends DurableObject<Env> {
       return await this.work.run(async () => {
         const index = this.index(workspaceId);
         const life = index.lifecycle<Lifecycle>();
-        // A content request never initializes or restores a mailbox.
         if (life?.state !== 'ready') return { error: { code: 'not_found' } };
         return new MailboxApi(index, this.ctx.storage.sql, workspaceId, mailboxId, life.incarnation, this.mailApiNow())
           .content(messageId, part);
@@ -1063,12 +952,8 @@ export class Mailbox extends DurableObject<Env> {
   }
 
   private async armSoon(): Promise<void> {
-    // An alarm run in progress re-reads this before arming its next wake-up.
     this.wakeRequested = true;
     const now = Date.now();
-    // A journal wake-up already due within a second, with the platform alarm
-    // armed that soon, is soon enough. A held fallback alarm (for example
-    // after a disabled period) is not: re-arm from the rows.
     const due = this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
     if (due !== null && due <= now + 1000) {
       const armed = await this.ctx.storage.getAlarm();
@@ -1077,17 +962,10 @@ export class Mailbox extends DurableObject<Env> {
     await this.lowerLane(now);
   }
 
-  // Call in the work lane. A mailbox is ready only after a durable backup
-  // baseline exists for its incarnation, so no delivery is acknowledged into a
-  // state that a later restore could not reproduce.
   private async ready(index: MailboxIndex, scope: Scope): Promise<boolean> {
     let life = index.lifecycle<Lifecycle>();
     if (life?.state === 'ready') return true;
     if (life && life.state !== 'init') {
-      // The alarm lane keeps its own wake-up (and restart or failure backoff)
-      // for restoring and missing mailboxes; only replace a lost alarm, so
-      // client and delivery traffic cannot cancel that backoff.
-      // The journal row is checked on its own: another kind's row may hold the alarm.
       if (this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF) === null || await this.ctx.storage.getAlarm() === null) {
         await this.lowerLane(Date.now());
       }
@@ -1101,13 +979,10 @@ export class Mailbox extends DurableObject<Env> {
     const now = Date.now();
     let current = await recovery.read();
     if (!current) {
-      // An absent manifest is a new mailbox only if it never had a baseline and no
-      // delivery was ever completed for it; otherwise its backups were lost.
       const outbox = new Outbox(this.env.DIRECTORY);
       const established = await outbox.backupInitialized(scope.workspaceId, scope.mailboxId) ||
         await outbox.deliveryCursor(scope.workspaceId, scope.mailboxId) > 0;
       if (established) {
-        // Rows the lost backups covered are again the only replay record.
         await outbox.resetBackupWatermark(scope.workspaceId, scope.mailboxId);
         index.setLifecycle({ state: 'missing', scope: life.scope, incarnation: life.incarnation, since: now, failures: 0 });
         await this.armSoon();
@@ -1115,7 +990,6 @@ export class Mailbox extends DurableObject<Env> {
       }
       const etag = await recovery.create(life.incarnation);
       if (etag) {
-        // Recorded outside this object and the manifest before any write is acknowledged.
         await new Outbox(this.env.DIRECTORY).markBackedUp(scope.workspaceId, scope.mailboxId);
         index.setLifecycle(readyLife(life.scope, life.incarnation, etag, 1, now));
         return true;
@@ -1125,22 +999,16 @@ export class Mailbox extends DurableObject<Env> {
     }
     const { manifest } = current;
     if (manifest.incarnation === life.incarnation && manifest.rev === 1 && manifest.last_seq === 0 && index.journal.revision() === 0) {
-      // Our own baseline; its reply was lost.
       await new Outbox(this.env.DIRECTORY).markBackedUp(scope.workspaceId, scope.mailboxId);
       index.setLifecycle(readyLife(life.scope, life.incarnation, current.etag, 1, now));
       return true;
     }
-    // Backups exist but this object's state is gone: restore, never overwrite them.
-    // Pruning stays frozen for the whole restore window; the manifest the restore
-    // depends on could still disappear before takeover. Publication re-advances it.
     await new Outbox(this.env.DIRECTORY).resetBackupWatermark(scope.workspaceId, scope.mailboxId);
     index.setLifecycle(restoringLife(life.scope, life.incarnation, now));
     await this.armSoon();
     return false;
   }
 
-  // Arms before committing. Further edits coalesce with the earliest deadline;
-  // a stream of edits must not push the first one past its recovery point.
   private async armFor(delay: number): Promise<void> {
     await this.lowerLane(Date.now() + delay - PUBLISH_BUDGET_MS);
   }
@@ -1158,7 +1026,6 @@ export class Mailbox extends DurableObject<Env> {
       if (!await this.ready(index, scope)) return 'deferred';
       await this.armFor(FLAGS_FLUSH_MS);
       try {
-        // A child of an internal handoff (M3-8): its kind and source come only from the row the expansion wrote.
         if (row.kind === 'file_sent') index.fileSent(row.id, row.fileMessageId!, row.fileFolderRev!);
         else await index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
       } catch (error) {
@@ -1194,9 +1061,6 @@ export class Mailbox extends DurableObject<Env> {
     return this.mutate(workspaceId, mailboxId, FLAGS_FLUSH_MS, index => index.setFlags(id, flags, labels));
   }
 
-  // Starts or resumes a restore; the alarm runs it in bounded slices. `bootstrap`
-  // is the explicit operator decision to restart a mailbox whose backups are gone
-  // from the completed deliveries that are still retained.
   async restoreFromBackup(workspaceId: string, mailboxId: string, bootstrap = false): Promise<Lifecycle['state']> {
     if (!enabled(this.env) || this.env.MAIL_RECOVERY_ENABLED !== 'on') throw new Error('Mailbox restore is disabled');
     const scope = { workspaceId, mailboxId };
@@ -1213,8 +1077,6 @@ export class Mailbox extends DurableObject<Env> {
         if (!bootstrap) return 'missing';
         index.setLifecycle(restoringLife(life.scope, life.incarnation, Date.now(), true));
       } else if (life.state === 'restoring' && bootstrap && !life.bootstrap) {
-        // Recorded in any phase: it takes effect only if the manifest this restore
-        // depends on is confirmed missing.
         index.setLifecycle({ ...life, bootstrap: true });
       }
       await this.armSoon();
@@ -1244,29 +1106,20 @@ export class Mailbox extends DurableObject<Env> {
         const now = this.timerNow();
         const lane = timers.due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
         const laneDue = lane !== null && lane <= now;
-        // A due journal_flush always runs first and takes one of the batch's places.
         const due: TimerRow[] = timers.dueRows(now, TIMER_BATCH - (laneDue ? 1 : 0), JOURNAL_FLUSH);
-        // With nothing due (an early, retried or held wake-up) the journal lane
-        // runs anyway and decides for itself what is due, as every alarm did before timers.
         if (laneDue || !due.length) due.unshift({ due_at: lane ?? now, kind: JOURNAL_FLUSH, ref: JOURNAL_FLUSH_REF });
-        // A row still claimed by a call that is running within its lease stays
-        // that call's: its late failure keeps its retry. A replaced row has no
-        // claim and gets a new token, so a stale call can never move it.
         const running = new Set([...this.inFlight.values()].filter(entry => now - entry.started < TIMER_LEASE_MS).map(entry => entry.token));
         const claimed: TimerClaim[] = due.map(({ due_at, kind, ref, claim }) => {
           const retained = !!claim && running.has(claim);
           return { due_at, kind, ref, retained, token: retained ? claim! : crypto.randomUUID(),
             until: now + (kind === JOURNAL_FLUSH ? SETTINGS_FLUSH_MS : this.timerRetryMs) };
         });
-        // More than one batch due re-arms at once.
         await this.rearm(() => this.ctx.storage.transactionSync(() => {
           for (const row of claimed) timers.claim(row.kind, row.ref, row.until, row.token);
         }), true);
         return claimed;
       });
-      // Rows dispatched by this call, journal_flush runs included; at most TIMER_BATCH.
       let dispatched = 0;
-      // Whether another kind ran since the lane last ran in this call.
       let handlerRan = false;
       for (let i = 0; i < claims.length; i++) {
         const claim = claims[i];
@@ -1275,8 +1128,6 @@ export class Mailbox extends DurableObject<Env> {
           await this.runLane(claim.token);
           continue;
         }
-        // A journal_flush deadline that fell due since the claim (or during
-        // another handler) never waits behind the next handler.
         if (dispatched < TIMER_BATCH && await this.runLaneIfDue()) {
           dispatched++;
           handlerRan = false;
@@ -1290,7 +1141,6 @@ export class Mailbox extends DurableObject<Env> {
           await this.releaseClaims(claims.slice(i));
           break;
         }
-        // journal_flush fell due while this claim waited for the work lane: run it, then reconsider the claim.
         if (result === 'lane') {
           i--;
           continue;
@@ -1305,12 +1155,10 @@ export class Mailbox extends DurableObject<Env> {
     });
   }
 
-  // Unstarted rows go back to their due time, so the final re-arm wakes the next call at once.
   private async releaseClaims(claims: TimerClaim[]): Promise<void> {
     await this.work.run(async () => {
       const timers = this.timerTable();
       await this.rearm(() => this.ctx.storage.transactionSync(() => {
-        // A claim kept for a still-running call stays that call's: its deferred retry is already set.
         for (const claim of claims) if (!claim.retained) timers.setIfOwned(claim.kind, claim.ref, claim.token, claim.due_at);
       }));
     });
@@ -1321,7 +1169,6 @@ export class Mailbox extends DurableObject<Env> {
     return due !== null && due <= this.timerNow();
   }
 
-  // Runs journal_flush now if its row is due, claiming it first like any due row.
   private async runLaneIfDue(): Promise<boolean> {
     if (!this.laneDue()) return false;
     const token = crypto.randomUUID();
@@ -1333,8 +1180,6 @@ export class Mailbox extends DurableObject<Env> {
     return true;
   }
 
-  // The lane takes the work lane for each step that touches the index and
-  // keeps its backup I/O outside it, so deliveries never wait on R2.
   private async runLane(token: string): Promise<void> {
     try {
       await this.flushLane(token);
@@ -1346,9 +1191,6 @@ export class Mailbox extends DurableObject<Env> {
     }
   }
 
-  // One synchronous storage step of a timer handler, in the work lane. The
-  // table it gets is revoked when the step returns, so a write the step
-  // defers past an await cannot land outside the transaction.
   private localStep<T>(step: (timers: TimerTable) => T): Promise<T> {
     return this.work.run(async () => {
       let value!: T;
@@ -1359,12 +1201,9 @@ export class Mailbox extends DurableObject<Env> {
           try {
             result = step(timers);
           } finally {
-            // Before anything the step deferred can run.
             timers.revoke();
           }
-          // A promise here would hold the step open across I/O; refuse it and roll back.
           if (thenable(result)) {
-            // Its own later failure (for example a write to the revoked table) is expected; do not leave it unhandled.
             result.then(undefined, () => {});
             throw new Error('Timer steps must be synchronous');
           }
@@ -1377,8 +1216,6 @@ export class Mailbox extends DurableObject<Env> {
 
   private readonly local = ((step: (timers: TimerTable) => unknown) => this.localStep(step)) as TimerRun['local'];
 
-  // Starts one claimed row of another kind. Returns 'lane' when journal_flush
-  // fell due before the handler could start, so the caller runs it first.
   private async runTimer(claim: TimerClaim, runDeadline: number): Promise<'ran' | 'skipped' | 'lane' | 'budget'> {
     const handler = this.timerKinds.get(claim.kind);
     const key = JSON.stringify([claim.kind, claim.ref]);
@@ -1386,23 +1223,15 @@ export class Mailbox extends DurableObject<Env> {
     const start = await this.work.run(async () => {
       const timers = this.timerTable();
       const now = this.timerNow();
-      // Replaced or deleted since the claim: its new schedule governs.
       if (!timers.owned(claim.kind, claim.ref, claim.token)) return 'skipped';
-      // A call still running in this isolate is not started twice within its lease; the row waits for its claim.
       const running = this.inFlight.get(key);
       if (running && now - running.started < TIMER_LEASE_MS) return 'skipped';
-      // Checked again here, just before the handler starts: this step may have waited behind other work.
       if (this.laneDue()) return 'lane';
       if (now >= runDeadline) return 'budget';
-      // Other kinds act on mailbox state, which is complete only while ready.
-      // A kind this version does not know (for example after a rollback) waits too.
       if (!handler || this.lifecycleState() !== 'ready') {
         await this.rearm(() => timers.setIfOwned(claim.kind, claim.ref, claim.token, now + HELD_RECHECK_MS));
         return 'skipped';
       }
-      // This claim kept an earlier call's token, and that call has since settled
-      // or its lease ran out: the new call gets its own token, so the earlier
-      // call's queued retry cannot touch it. Only now, when a call really starts.
       if (claim.retained) {
         claim.token = crypto.randomUUID();
         claim.retained = false;
@@ -1416,18 +1245,14 @@ export class Mailbox extends DurableObject<Env> {
     const call = (async () => handler.run({ ref: claim.ref, now, local: this.local }))();
     const outcome = call.then(() => ({ failed: false }), () => ({ failed: true }));
     void outcome.then(() => {
-      // A later call may hold the entry after this one's lease ran out.
       if (this.inFlight.get(key)?.id === id) this.inFlight.delete(key);
     });
     const result = await this.race(outcome, now + this.timerHandlerBudgetMs);
     if (result === 'failed') await this.retryFailed(claim);
-    // A call that lost its race and fails later still gets its retry, unless its row was rescheduled since.
     else if (result === 'lost') void outcome.then(({ failed }) => failed ? this.retryFailed(claim) : undefined).catch(() => {});
     return 'ran';
   }
 
-  // A failing handler neither blocks the remaining rows nor spins: a row still
-  // claimed for its call waits TIMER_RETRY_MS from the failure.
   private async retryFailed(claim: TimerClaim): Promise<void> {
     await this.work.run(async () => {
       const timers = this.timerTable();
@@ -1435,8 +1260,6 @@ export class Mailbox extends DurableObject<Env> {
     });
   }
 
-  // Waits for a handler until the earlier of its budget and the journal_flush
-  // deadline, re-reading that deadline whenever a write moves it earlier.
   private async race(outcome: Promise<{ failed: boolean }>, budget: number): Promise<'settled' | 'failed' | 'lost'> {
     for (;;) {
       const lane = this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
@@ -1456,10 +1279,7 @@ export class Mailbox extends DurableObject<Env> {
     }
   }
 
-  // The journal_flush row's handler: the backup and restore lane. Its row
-  // carries the deadline this lane computes, which the alarm used to carry.
   private async flushLane(token: string): Promise<void> {
-    // Requests made before this run are being served by it.
     this.wakeRequested = false;
     const life = storedLifecycle<Lifecycle>(this.ctx.storage);
     if (!life || life.state === 'init') {
@@ -1469,11 +1289,7 @@ export class Mailbox extends DurableObject<Env> {
         const timers = this.timerTable();
         const state = this.lifecycleState();
         await this.rearm(() => {
-          // A call during this run made the mailbox ready (or started a
-          // restore). Keep the deadline it armed; if it armed none past the
-          // claim, the lane has work now.
           if (state && state !== 'init') timers.settleIfOwned(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, token, Date.now());
-          // Nothing to publish or restore; keep a deadline a call set during this run.
           else if (held) timers.setIfOwned(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, token, Date.now() + HELD_RECHECK_MS);
           else timers.deleteIfOwned(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, token);
         }, true);
@@ -1501,9 +1317,7 @@ export class Mailbox extends DurableObject<Env> {
     try { next = Math.min(next, await this.checkBackupAlerts(index)); }
     catch { next = Math.min(next, Date.now() + HELD_RECHECK_MS); }
     await this.work.run(async () => {
-      // A change committed during this run must not wait for the next deadline.
       const current = index.lifecycle<Lifecycle>();
-      // A failed run retries unpublished changes within the settings recovery point, not the backoff.
       const pending = current?.state === 'ready' && index.journal.flushed() < index.journal.revision();
       const soon = Date.now() + (failed ? SETTINGS_FLUSH_MS - PUBLISH_BUDGET_MS : 1000);
       const requested = this.wakeRequested ? Date.now() : Infinity;
@@ -1538,14 +1352,11 @@ export class Mailbox extends DurableObject<Env> {
     const holderLost = life?.state === 'ready' && sql.exec(`SELECT EXISTS (SELECT 1 FROM mailbox_unusable_sources)
       OR EXISTS (SELECT 1 FROM mailbox_alerts WHERE code = 'holder_source_lost' AND sent_at IS NULL) AS active`).one().active !== 0;
     const breach = life?.state === 'ready' && sql.exec('SELECT EXISTS (SELECT 1 FROM mailbox_send_breaches) AS active').one().active !== 0;
-    // A send held after repeated crashes of our own waits for an operator.
     const held = life?.state === 'ready' && sql.exec(`SELECT EXISTS (SELECT 1 FROM mailbox_send_dispatch d JOIN mailbox_sends s ON s.id = d.send_id
       WHERE d.held_at IS NOT NULL AND s.state NOT IN ('sent', 'partial', 'failed', 'cancelled')) AS active`).one().active !== 0;
-    // A stored acceptance that cannot be recorded: an invariant breach.
     const resultAlert = (code: string) => life?.state === 'ready' &&
       sql.exec('SELECT EXISTS (SELECT 1 FROM mailbox_send_result_alerts WHERE code = ?) AS active', code).one().active !== 0;
     const unapplied = resultAlert('unapplied');
-    // A stored result that can apply but keeps failing to record.
     const stuck = resultAlert('stuck');
     const stalls = new SendStalls(sql);
     const stallAt = life?.state === 'ready' && this.env.MAIL_SEND_ENABLED === 'on' ? Math.min(stalls.next(), stalls.handoffNext()) : Infinity;
@@ -1571,9 +1382,7 @@ export class Mailbox extends DurableObject<Env> {
       } catch { next = Math.min(next, Date.now() + HELD_RECHECK_MS); continue; }
       const sentAt = Date.now();
       sql.exec('UPDATE mailbox_alerts SET sent_at = ? WHERE code = ?', sentAt, code);
-      // A skipped-delivery report is sent once per restore.
       if (code === 'restore_skipped' && index && life?.state === 'ready') index.setLifecycle({ ...life, restoreSkipped: 0 });
-      // So is a report of restored messages the parser refused (read again: the line above may have just written it).
       const current = index?.lifecycle<Lifecycle>();
       if (code === 'restore_refused' && index && current?.state === 'ready') index.setLifecycle({ ...current, restoreRefused: 0 });
       next = Math.min(next, sentAt + ALERT_COOLDOWN_MS);
@@ -1607,12 +1416,11 @@ export class Mailbox extends DurableObject<Env> {
     const refs = this.sweeper(workspaceId);
     const deadline = Date.now() + this.restoreSliceMs;
     let life: Lifecycle = start;
-    // Each step performs I/O, so the clock advances between steps. At least one step runs.
+    // The Workers clock advances only across I/O, and each step performs I/O.
     do {
       const restarts = life.restarts ?? 0;
       life = await recovery.restoreStep(life, {
         now: Date.now,
-        // Claims taken before this point can no longer complete (stale index state).
         fence: () => outbox.bumpRecoveryEpoch(workspaceId, mailboxId),
         replayPage: after => outbox.replayPage(workspaceId, mailboxId, after),
         release: (key, holder) => refs.release(key, holder),
@@ -1623,13 +1431,9 @@ export class Mailbox extends DurableObject<Env> {
         },
         rebuild: now => this.rebuildTimers(now),
       });
-      // A restart means the manifest vanished under this restore. Each restart
-      // counts against restore_blocked and backs off, so a manifest that keeps
-      // disappearing cannot spin fence and baseline writes in a silent loop.
       if (life.state === 'restoring' && (life.restarts ?? 0) > restarts) return Date.now() + backoff(life.restarts ?? 1);
     } while (life.state === 'restoring' && Date.now() < deadline);
     if (life.state === 'ready') {
-      // Rows rebuilt by the finishing transaction are armed before anything else runs.
       await this.work.run(() => this.rearm());
       await outbox.markBackedUp(workspaceId, mailboxId).catch(() => {});
     }
@@ -1663,7 +1467,6 @@ export class Mailbox extends DurableObject<Env> {
       WHERE retry_at <= ? AND seq <= ? ORDER BY retry_at, seq, object_key, holder LIMIT 64`, Date.now(), lastSeq).toArray();
     if (!rows.length) return;
     const sweeper = this.sweeper(workspaceId);
-    // An unhealthy sweeper cannot hold this tail past the next journal deadline.
     const timeLeft = Math.min(PUBLISH_BUDGET_MS, journalDeadline - Date.now());
     if (timeLeft <= 0) return;
     let timeout: ReturnType<typeof setTimeout> | undefined;
@@ -1672,16 +1475,12 @@ export class Mailbox extends DurableObject<Env> {
       for (let offset = 0; offset < rows.length && Date.now() < journalDeadline; offset += 6) {
         const batch = await this.work.run(async () => this.ctx.storage.transactionSync(() => {
           const retryAt = Date.now() + TIMER_RETRY_MS;
-          // Attempted rows sort behind older attempts and rows that have not
-          // yet run, even if a suspended or failed release never acknowledges.
           return rows.slice(offset, offset + 6).filter(row => sql.exec(`UPDATE mailbox_pending_releases SET retry_at = ?
             WHERE seq = ? AND object_key = ? AND holder = ? AND retry_at = ?`, retryAt, row.seq, row.key, row.holder, row.retry_at).rowsWritten);
         }));
         if (Date.now() >= journalDeadline) break;
         const acks = Promise.allSettled(batch.map(async ({ seq, key, holder }) => {
           await sweeper.release(key, holder, this.env.MAIL_STAFF_WORKSPACE_ID === workspaceId && holder.startsWith('message:'));
-          // Preserve each independent acknowledgement even if its sibling is
-          // still running when the tail runs out of time.
           await this.work.run(async () => {
             sql.exec('DELETE FROM mailbox_pending_releases WHERE seq = ? AND object_key = ? AND holder = ?', seq, key, holder);
           });
@@ -1695,8 +1494,6 @@ export class Mailbox extends DurableObject<Env> {
     const outbox = new Outbox(this.env.DIRECTORY);
     const { workspaceId, mailboxId } = life.scope;
     const recovery = this.recovery(index);
-    // A completion is marked done only after its index commit, so every done row
-    // at or below this cursor has its journal event at or below this revision.
     const mark = await this.work.run(async () => {
       const cursor = await outbox.deliveryCursor(workspaceId, mailboxId);
       return { cursor, seq: index.journal.revision() };
@@ -1704,48 +1501,37 @@ export class Mailbox extends DurableObject<Env> {
     let published: Awaited<ReturnType<MailboxRecovery['publish']>>;
     try {
       published = await this.publishes.run(async () => {
-        // A barrier may have published since this run read the lifecycle.
         const stored = index.lifecycle<Lifecycle>();
         if (stored?.state !== 'ready' || stored.incarnation !== life.incarnation) throw new Error('Mailbox lifecycle changed');
         life = !stored.upload && index.casePurgeSequence() > (stored.caseCompactedSeq ?? 0)
           ? { ...stored, nextSnapshotAt: now } : stored;
         return recovery.publish(life, now, () => this.work.run(async () => {
-          // Every done row at or below the cursor is present in the capture.
           const deliveryCursor = await outbox.deliveryCursor(workspaceId, mailboxId);
           return { deliveryCursor, seq: index.captureSnapshot() };
         }), () => outbox.resetBackupWatermark(workspaceId, mailboxId).catch(() => {}));
       });
     } catch (error) {
-      // Never write over a manifest this state cannot have produced; raise an alert.
       if (error instanceof BackupConflict) {
         const stored = index.lifecycle<Lifecycle>();
         if (stored?.state === 'ready') index.setLifecycle({ ...stored, conflict: error.message });
       }
       throw error;
     }
-    // The published backup was gone. onMissing above cleared the informational
-    // coverage before any re-establishment write; clear it again in case that
-    // reset failed, until the re-established manifest commits.
     if (published.reestablishing) await outbox.resetBackupWatermark(workspaceId, mailboxId).catch(() => {});
-    // Only now may completed rows up to the cursor be pruned: the published
-    // backup is confirmed to cover them. A failure only delays pruning.
     let prunedPage = false;
     if (published.lastSeq >= mark.seq) {
       try {
         await outbox.markBackedUp(workspaceId, mailboxId, mark.cursor);
         prunedPage = await outbox.pruneCovered(workspaceId, mailboxId, Date.now() - RETENTION_MS, mark.cursor) === PRUNE_PAGE;
-      } catch { /* retried on a later run */ }
+      } catch {}
     }
     let current = published.life;
     let cleanupPending = false;
     let cleanupRetry = false;
     try {
       let prior = await this.ctx.storage.get<CleanupCursor>('backupCleanup');
-      // Artifacts are superseded only by a snapshot switch (or a recreated
-      // manifest), so scan after one and while a scan is unfinished, not every run.
       const switched = current.upload === null && (life.upload !== null || current.lastSnapshotAt !== life.lastSnapshotAt);
       if (switched && !prior) {
-        // Record the obligation first, so a failed first scan is retried on the next run.
         prior = { incarnation: current.incarnation, snapshot: null, snapshots: '', deltas: '' };
         await this.ctx.storage.put('backupCleanup', prior);
       }
@@ -1755,12 +1541,8 @@ export class Mailbox extends DurableObject<Env> {
         cleanupPending = true;
       } else if (prior) await this.ctx.storage.delete('backupCleanup');
     } catch {
-      // Publication already succeeded; retry the scan soon rather than at the next switch.
       cleanupRetry = true;
     }
-    // Search and message text of restored messages are rebuilt in the background.
-    // The cursor keeps one message that cannot be fetched yet from starving the rest.
-    // Reindex failures back off on their own clock and never delay publication.
     const reindexDue = (current.reindexRetryAt ?? 0) <= Date.now();
     const pending = reindexDue ? index.unindexed(current.reindexAfter, this.reindexBatch) : [];
     let reindexError: unknown = null;
@@ -1773,7 +1555,6 @@ export class Mailbox extends DurableObject<Env> {
     const failures = published.snapshotError ? current.failures : 0;
     if (reindexAfter !== current.reindexAfter || failures !== current.failures ||
         reindexFailures !== (current.reindexFailures ?? 0) || reindexRetryAt !== (current.reindexRetryAt ?? 0)) {
-      // Start from the stored lifecycle: a barrier may have published (and moved its ETag) since.
       const stored = index.lifecycle<Lifecycle>();
       current = { ...(stored?.state === 'ready' ? stored : current), reindexAfter, failures, reindexFailures, reindexRetryAt };
       index.setLifecycle(current);
@@ -1783,14 +1564,12 @@ export class Mailbox extends DurableObject<Env> {
     const next = Math.min(Math.max(current.nextSnapshotAt, soon), reindexAt, cleanupRetry ? Date.now() + 60_000 : Infinity);
     const more = published.more || cleanupPending || prunedPage || index.casePurgeSequence() > (current.caseCompactedSeq ?? 0) ||
       (reindexDue && !reindexError && pending.length > 0);
-    // Deltas were still published; retry only the snapshot, with backoff.
     const deadline = published.snapshotError ? Math.min(Date.now() + backoff(current.failures), reindexAt) : more ? soon : next;
     const armed = this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
     const holderNow = Date.now();
     const holderDeadline = Math.min(deadline, armed ?? Infinity, holderNow + this.holderIoBudgetMs);
     const releasable = this.ctx.storage.sql.exec(`SELECT 1 FROM mailbox_pending_releases
       WHERE retry_at <= ? AND seq <= ? LIMIT 1`, holderNow, published.lastSeq).toArray().length !== 0;
-    // Confirm first, but a stuck confirmation must leave time for releases.
     const confirmDeadline = releasable ? holderNow + Math.floor((holderDeadline - holderNow) / 2) : holderDeadline;
     await this.confirmPublishedHolders(index, workspaceId, published.lastSeq, confirmDeadline);
     await this.releasePublishedHolders(workspaceId, published.lastSeq, holderDeadline);

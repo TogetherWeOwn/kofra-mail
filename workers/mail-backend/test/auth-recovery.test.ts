@@ -27,7 +27,6 @@ test('stores the authentication verdict in the message, journal and snapshot and
   const id = '01KBN8ZJ7G0000000000000000';
   const results = 'mx.example; dmarc=pass header.from=example.test';
   const bytes = new TextEncoder().encode(`From: sender@example.test\r\nAuthentication-Results: ${results}\r\n\r\nbody`);
-  // Register the generation with the fixture sweeper, as ingress does, so restore can hold it.
   const sweeps = await runtime.getDurableObjectNamespace('SWEEP') as unknown as {
     getByName(name: string): { register(kind: 'raw', digest: string, holder: string): Promise<string>; release(key: string, holder: string): Promise<void> };
   };

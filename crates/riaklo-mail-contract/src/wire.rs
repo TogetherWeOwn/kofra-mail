@@ -1,7 +1,3 @@
-//! Port of `contracts/mail-api/src/wire.ts`.
-//!
-//! Request types refuse unknown fields; response types ignore them.
-
 use std::fmt;
 
 use serde::de::{self, Deserializer, Visitor};
@@ -78,8 +74,6 @@ pub struct DraftRecipient {
     pub email: String,
 }
 
-// ---------------------------------------------------------------- session
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionUser {
     pub id: Id,
@@ -150,8 +144,6 @@ pub struct Features {
     pub staff_inbox: Option<bool>,
 }
 
-// ---------------------------------------------------------------- views, threads, messages
-
 string_enum!(
     /// Where a message lives, in the declaration order of the TypeScript union.
     Folder { Inbox => "inbox", Archive => "archive", Spam => "spam", Trash => "trash" }
@@ -169,7 +161,6 @@ string_enum!(
     }
 );
 
-/// `VIEWS`.
 pub const VIEWS: [View; 7] = [
     View::Inbox,
     View::Starred,
@@ -230,7 +221,6 @@ pub struct ThreadQuery {
     pub limit: Option<u64>,
 }
 
-/// `{ cursor?, limit? }`, the query of the paged listings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PageQuery {
@@ -448,20 +438,16 @@ pub struct ContentUrl {
     pub expires_at: UTCDate,
 }
 
-/// `{ remoteImages }`, the body of `getBodyUrl`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BodyUrlInput {
     pub remote_images: bool,
 }
 
-/// `{ state }`, the result of `updateThreads`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StateResponse {
     pub state: State,
 }
-
-// ---------------------------------------------------------------- labels, identities, settings
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Label {
@@ -469,14 +455,12 @@ pub struct Label {
     pub name: String,
 }
 
-/// `{ items: Label[]; state }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LabelList {
     pub items: Vec<Label>,
     pub state: State,
 }
 
-/// `{ name }`, the body of `createLabel` and `renameLabel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LabelInput {
@@ -502,7 +486,6 @@ pub struct Identity {
     pub send_as: IdentitySendAs,
 }
 
-/// `{ items: Identity[] }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentityList {
     pub items: Vec<Identity>,
@@ -576,7 +559,6 @@ pub struct Settings {
     pub reply_from_received_address: bool,
 }
 
-/// `Partial<Settings>`, the body of `updateSettings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SettingsPatch {
@@ -605,8 +587,6 @@ pub struct SettingsPatch {
     )]
     pub reply_from_received_address: Option<bool>,
 }
-
-// ---------------------------------------------------------------- drafts, uploads, sends
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -941,8 +921,6 @@ pub struct DriveSave {
     pub name: String,
 }
 
-// ---------------------------------------------------------------- admin
-
 string_enum!(ServiceState { Off => "off", Pending => "pending", Active => "active" });
 
 string_enum!(DomainKind { Primary => "primary", Secondary => "secondary", Alias => "alias" });
@@ -962,7 +940,6 @@ pub struct Domain {
     pub sending: ServiceState,
 }
 
-/// `{ items: Domain[] }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainList {
     pub items: Vec<Domain>,

@@ -1,4 +1,8 @@
 const assert = require("node:assert/strict");
+const { execFileSync, spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
 const { test } = require("node:test");
 const { inspect } = require("./check-migration-safety.cjs");
 
@@ -54,4 +58,35 @@ test("DEFAULT and NOT NULL are read from the column, not from quoted text or CHE
 test("a table created after its drop is a rebuild of a live table, not exempt", () => {
   assert.deepEqual(kinds("DROP TABLE live; CREATE TABLE live (k TEXT);"), ["reference:live"]);
   assert.deepEqual(kinds("CREATE TABLE fresh (k TEXT); DROP TABLE fresh;"), []);
+});
+
+test("a table is dropped only in the release after the one that stops using it", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "migration-safety-"));
+  const git = (...args) =>
+    execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", ...args], {
+      cwd: dir,
+      encoding: "utf8",
+      env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@example.test", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@example.test" },
+    }).trim();
+  const commit = (files) => {
+    for (const [name, text] of Object.entries(files)) {
+      fs.mkdirSync(path.dirname(path.join(dir, name)), { recursive: true });
+      fs.writeFileSync(path.join(dir, name), text);
+    }
+    git("add", ".");
+    git("commit", "-qm", "release");
+    return git("rev-parse", "HEAD");
+  };
+  const check = (base) =>
+    spawnSync(process.execPath, [path.join(__dirname, "check-migration-safety.cjs"), base], { cwd: dir, encoding: "utf8" }).status;
+  try {
+    git("init", "-q");
+    const live = commit({ "migrations/0001.sql": "CREATE TABLE legacy_thing (id TEXT);\n", "app.ts": "read('legacy_thing');\n" });
+    const stopped = commit({ "app.ts": "read('other');\n" });
+    commit({ "migrations/0002.sql": "DROP TABLE legacy_thing;\n" });
+    assert.equal(check(live), 1);
+    assert.equal(check(stopped), 0);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });

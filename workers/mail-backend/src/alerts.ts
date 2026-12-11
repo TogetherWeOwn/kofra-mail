@@ -29,7 +29,6 @@ const TITLE: Record<Event['code'], string> = {
   view_refused: 'A stored message cannot be shown within the parser memory bounds',
 };
 
-// Every code mailAlert sends, as the source `mail:<code>`.
 export const MAIL_ALERT_CODES: readonly string[] = [...Object.keys(TITLE), ...SEND_EVENT_CODES, SUPPRESSION_DIGEST, 'send_dlq'];
 
 export function mailAlert(binding?: AlertBinding) {
@@ -50,14 +49,12 @@ export function mailAlert(binding?: AlertBinding) {
     } else {
       const key = 'key' in event ? event.key
         : event.deliveryId ? (event.occurrence ? `${event.deliveryId}:${event.occurrence}` : event.deliveryId) : 'invalid-delivery';
-      // A view refusal is reported once per message and reason; sent again after a lost acknowledgement, it counts once.
       if (event.code === 'view_refused') headers['idempotency-key'] = key;
       body = { source, key, title: TITLE[event.code] };
     }
     const response = await binding.fetch('https://alerts.internal/v1/alert', {
       method: 'POST', redirect: 'manual', headers, body: JSON.stringify(body), signal,
     });
-    // Do not read or log a response from the alert service.
     void response.body?.cancel().catch(() => {});
     signal?.throwIfAborted();
     if (response.status < 200 || response.status >= 300) throw new Error(`Mail alert not accepted (${response.status})`);

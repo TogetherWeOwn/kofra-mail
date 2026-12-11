@@ -1,9 +1,5 @@
-// Seeded generators for the sanitiser differential tests. Everything here is deterministic in the seed,
-// is synthetic (no real mail, address, name or secret), and runs both in Node and in the workerd fixture.
-
 export type Rand = () => number;
 
-/** mulberry32: a small seeded PRNG. */
 export function mulberry32(seed: number): Rand {
   let state = seed >>> 0;
   return () => {
@@ -15,7 +11,6 @@ export function mulberry32(seed: number): Rand {
   };
 }
 
-/** The generator for case `index` of a stream: each case has its own seed so a failure replays alone. */
 export function caseRand(seed: number, index: number): Rand {
   return mulberry32((Math.imul(seed ^ 0x9e3779b9, 0x85ebca6b) + Math.imul(index + 1, 0xc2b2ae35)) >>> 0);
 }
@@ -125,7 +120,7 @@ function startTag(rand: Rand, tag: string): string {
     out += `${pick(rand, [' ', ' ', ' ', '\n', '\t', '  ', '/'])}${name}=${quote(rand, raw)}`;
   }
   if (chance(rand, 0.06)) out += '/';
-  if (chance(rand, 0.03)) return out; // an unterminated tag
+  if (chance(rand, 0.03)) return out;
   return `${out}${pick(rand, ['>', '>', '>', ' >', '\n>'])}`;
 }
 
@@ -201,7 +196,6 @@ function mutate(rand: Rand, html: string): string {
 
 export interface HtmlCase { html: string; ri: boolean; verdict: string | undefined }
 
-/** One sanitiser input. `corpus` is a pool of known inputs to mutate (the checked-in vectors). */
 export function genHtmlCase(rand: Rand, corpus: readonly string[]): HtmlCase {
   let html: string;
   if (corpus.length > 0 && chance(rand, 0.2)) {
@@ -218,8 +212,6 @@ export function genHtmlCase(rand: Rand, corpus: readonly string[]): HtmlCase {
   return { html, ri, verdict };
 }
 
-// Plain text.
-
 const plainChars = ['a', 'b', ' ', '\n', '&', '<', '>', '"', "'", '\u0000', 'é', '߿', 'ࠀ', '￿', '😀', '\ud83d', '\ude00', '�', ' ', '﻿', 'x', 'Z', '0', '\t', '\r'];
 
 export function genPlainText(rand: Rand): string {
@@ -229,7 +221,6 @@ export function genPlainText(rand: Rand): string {
   return out;
 }
 
-/** Splits a text into pieces; sometimes at a surrogate pair (the text then has lone surrogates in its pieces). */
 export function genPieces(rand: Rand, text: string): string[] {
   const pieces: string[] = [];
   let at = 0;
@@ -243,8 +234,6 @@ export function genPieces(rand: Rand, text: string): string[] {
   if (chance(rand, 0.15)) pieces.splice(int(rand, pieces.length + 1), 0, '');
   return pieces;
 }
-
-// fillRefs.
 
 const markerPool = ['\0h0\0', '\0h1\0', '\0h2\0', '\0a0\0', '\0a1\0', '\0s0\0', '\0s2\0', '\0h00\0', '\0h000000000000000000001\0', '\0h99999999999999999999999\0', '\0h4294967296\0', '\0h9007199254740993\0',
   '\0x1\0', '\0H1\0', '\0h\0', '\0h1', 'h1\0', '\0h1\0h2\0', '\0\0h1\0', '\0h1\0\0', '\0h١\0', '\0h-1\0', '\0h1.5\0', '\0h 1\0', '\0\0', '\0', '\0a\0', '\0s1x\0', '\0h12\0', '\0h3\0'];
@@ -264,7 +253,6 @@ export function genFillCase(rand: Rand): FillCase {
   return { html, urls, boundKind: int(rand, 12) };
 }
 
-/** Candidate `maxBytes` for a filled page of `bytes` UTF-8 bytes (undefined means the unbounded overload). */
 export function pickBound(kind: number, bytes: number): number | undefined {
   switch (kind) {
     case 0: return undefined;

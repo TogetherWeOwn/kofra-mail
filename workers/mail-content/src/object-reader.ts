@@ -12,7 +12,6 @@ const keyOf = (value: unknown, kind: 'raw' | 'att'): value is string =>
   typeof value === 'string' && value.length === kind.length + 1 + 64 + 1 + 26 && parseObjectKey(value)?.kind === kind;
 const levels = new Set<VerdictLevel>(['none', 'spam', 'suspicious', 'phishing']);
 
-/** RPC is a boundary: check the complete projection before any object read. */
 export function checkedRecord(value: unknown): MessageRecord | null {
   if (!value || typeof value !== 'object') return null;
   const { rawKey, attachments, verdict } = value as Record<string, unknown>;
@@ -46,8 +45,6 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
   async function get(key: string, kind: 'raw' | 'att', ownerSignal: AbortSignal) {
     if (!keyOf(key, kind)) throw new Error('invalid mail object key');
     const headersDeadline = kind === 'att' ? new AbortController() : undefined;
-    // Raw reads use the flight's total deadline. Part streams still have
-    // their own header timeout and per-chunk idle deadline below.
     const signal = headersDeadline ? AbortSignal.any([ownerSignal, headersDeadline.signal]) : ownerSignal;
     const timer = headersDeadline && setTimeout(() => headersDeadline.abort(new DOMException('object header timeout', 'TimeoutError')), 60_000);
     let response: Response;
@@ -69,7 +66,6 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
   }
   return {
     withMime<T>(rawKey: string, sub: string, purpose: 'body' | 'att' | 'cid', prepare: (mail: MailMime) => T | Promise<T>): Promise<T> {
-      // Equal raw keys in different buckets must not share an object read.
       return shareMime(`${bucket}/${rawKey}`, sub, requestSignal, async (install, byteWaitMs, flightSignal) => {
         const { stream, size, signal } = await get(rawKey, 'raw', flightSignal);
         try {
@@ -79,7 +75,6 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
           signal.throwIfAborted();
           if (await sha256(raw) !== parseObjectKey(rawKey)?.digest) throw new Error('mail object digest mismatch');
           signal.throwIfAborted();
-          // The parse that indexed the part numbers, in bounded memory.
           return await viewMime(raw, { textPool });
         } catch (error) {
           void stream.cancel().catch(() => {});
@@ -100,26 +95,14 @@ export function readOnlyObjects(env: ContentStoreConfig, ws: string, requestSign
 
 export type MailMime = ViewMime;
 
-/**
- * What a viewing parse of a `rawBytes` message may spend on text parts decoded
- * whole (including those htmlToText needs) and on encoded inline forwards. It
- * is charged with the raw message to the isolate's working set, so concurrent
- * parses together stay within it: enough for everything the index path's pool
- * allows, since text parts total at most the raw size (each decoded byte
- * costing at most MAX_TEXT_COST) and the encoded forwards of each nesting
- * level too (each costing twice its decoded size), but no more
- * than the working set leaves beside the raw message. Larger text is read in blocks.
- */
 export const viewTextPool = (rawBytes: number) => Math.max(0,
   Math.min(WORKING_SET_BYTES - rawBytes, (MAX_TEXT_COST + 2 * MIME_OPTIONS.maxRfc822NestingDepth) * rawBytes));
 
-/** Admits a viewing parse of a `rawBytes` message: its raw message and text pool, from the isolate's working set. */
 export async function admitView(rawBytes: number, signal: AbortSignal, waitMs?: number) {
   const textPool = viewTextPool(rawBytes);
   return { textPool, claim: await reserveMime(rawBytes + textPool, signal, waitMs) };
 }
 
-/** The HTML for the sanitiser: the string itself, or, if it holds a large text part, a stream of it. */
 export function htmlInput(html: TextResult): string | ReadableStream<Uint8Array> {
   if (html.whole !== undefined) return html.whole;
   const chunks = html.chunks();
@@ -142,10 +125,6 @@ export type AttachmentProof = { key: string; size: number; blocks: readonly stri
 
 const hex = (digest: ArrayBuffer) => Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('');
 
-/**
- * Keep only digests, not the decoded MIME part, for the response transfer. The
- * part is decoded from the raw message one 64 KiB block at a time.
- */
 export async function proveAttachment(key: string, part: ViewPart): Promise<AttachmentProof> {
   const whole = new crypto.DigestStream('SHA-256');
   const writer = whole.getWriter();
@@ -184,7 +163,6 @@ export function verifiedAttachmentStream(stream: ReadableStream<Uint8Array>, pro
           controller.close();
           return;
         }
-        // Read no more than one bounded block before authenticating and emitting it.
         const length = Math.min(proofBlockBytes, proof.size - offset);
         let block = new Uint8Array(length);
         let filled = 0;

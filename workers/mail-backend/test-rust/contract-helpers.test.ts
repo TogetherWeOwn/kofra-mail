@@ -8,10 +8,6 @@ import { isObjectDigest, parseObjectKey } from '../src/object-key.ts';
 import { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from '../src/send-result-backoff.ts';
 import { loadContract, type Contract } from './contract-module.ts';
 
-// Differential tests of the slice 3 helpers: each case goes through the wasm module and the real
-// TypeScript function (the flag is not enabled in this process, so the imports above are the
-// TypeScript), and the results must be identical. Seeded, so a failure repeats.
-
 let c: Contract;
 before(async () => { c = await loadContract(); });
 
@@ -39,8 +35,6 @@ function prng(seed: number) {
   };
 }
 
-// ---------------------------------------------------------------- authVerdict
-
 const SPEC_CASES: Array<[string, string | null, string, string]> = [
   ['aligned pass', 'mx.example; dmarc=pass header.from=example.test', 'alice@example.test', 'pass'],
   ['unaligned pass', 'mx.example; dmarc=pass header.from=other.test', 'alice@example.test', 'unaligned'],
@@ -61,7 +55,6 @@ test('authVerdict: the cases of test/auth-verdict.test.ts', () => {
 });
 
 const WS = [' ', ' ', '\t', '\n', '\r\n', '\v', '\f', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', '　', '﻿',
-  // Not JavaScript whitespace.
   '\u0085', '᠎', '​', '⁠'];
 const HOSTS = ['example.test', 'EXAMPLE.TEST', 'Example.Test', 'example.test:25', '(example.test)', 'example.test(comment)', 'example.test)', 'exämple.test',
   'EXÄMPLE.TEST', 'xn--exmple-cua.test', 'İstanbul.test', 'i̇stanbul.test', 'I', 'ı', 'İ', 'K', 'K', 'Ω', 'µ', 'ΑΣ', 'ας', 'ασ',
@@ -130,7 +123,6 @@ test('authVerdict: grammar fuzz, 200,000 cases', () => {
   }
   console.log(`authVerdict fuzz outcomes ${JSON.stringify(seen)}, unsupported ${unsupported}`);
   for (const key of ['pass', 'unaligned', 'none', 'other']) assert.ok((seen[key] ?? 0) > 5000, `the fuzzer reaches ${key}`);
-  // Non-ASCII domains that are not identical are left to the TypeScript; the fuzzer must still send some there.
   assert.ok(unsupported > 0 && unsupported < 40_000, `unsupported ${unsupported}`);
 });
 
@@ -142,7 +134,6 @@ test('authVerdict: every code point, alone and in Final_Sigma and case-ignorable
   const mismatches: string[] = [];
   const probe = (t: string, cp: number) => {
     const lower = t.toLowerCase();
-    // The header.from side has to be one token; the From side is the domain after the last '@'.
     for (const [hf, domain] of [[t, t.toUpperCase()], [t, lower], [lower, t], [t.toUpperCase(), lower]] as const) {
       const results = `dmarc=pass header.from=${hf}`;
       const from = `u@${domain}`;
@@ -164,12 +155,8 @@ test('authVerdict: every code point, alone and in Final_Sigma and case-ignorable
   }
   console.log(`code points whose Rust lower-casing is reported unsupported: ${unsupported.size}`);
   assert.deepEqual(mismatches, []);
-  // Rust answers only when the two sides are the same units or both ASCII; every other comparison is left to the
-  // TypeScript, so no Unicode data of this Node or of workerd can make the answers differ.
   assert.ok(unsupported.size > 100_000, `unsupported ${unsupported.size}`);
 });
-
-// ---------------------------------------------------------------- object keys
 
 const HEX = '0123456789abcdef';
 const ULID = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
@@ -231,8 +218,6 @@ test('objectKey: fuzz, 100,000 cases', () => {
   assert.ok(valid > 30_000 && valid < 95_000, `valid keys: ${valid}`);
 });
 
-// ---------------------------------------------------------------- mailboxName
-
 test('mailboxName: fuzz over every JSON escape class, 100,000 cases', () => {
   const r = prng(0x5eed0003);
   const alphabet = ['a', 'Z', '0', '-', '_', '/', ':', '"', '\\', '\b', '\f', '\n', '\r', '\t', '\0', '\x01', '\x0b', '\x1f', ' ', '\x7f', '\x80', '\u009f', ' ', 'é', ' ', ' ',
@@ -249,13 +234,11 @@ test('mailboxName: fuzz over every JSON escape class, 100,000 cases', () => {
   }
 });
 
-// ---------------------------------------------------------------- link values
-
 test('linkValues: boundaries', () => {
   const label = (n: number) => 'a'.repeat(n);
   const hosts = ['', 'a', 'a.b', 'a.b.c', 'a.', '.a', 'a..b', 'a.b.', `${label(63)}.a`, `${label(64)}.a`, `a.${label(63)}`, `a.${label(64)}`, `${label(1)}.${label(2)}`, 'a-b.c', '-a.b', 'a-.b', 'a--b.c', 'a.b-c',
     'A.b', 'a.B', 'a.1', 'a.12', 'a.1a', 'a.a1', '1.1', '1.2.3.4', 'a.b:80', 'a_b.c', 'a b.c', 'a.b\n', 'é.a', 'a.١', 'a.b\ud800', 'xn--a.b', '0.a', 'a.0'];
-  const long253 = `${[label(63), label(63), label(63), label(61)].join('.')}`; // 63*3 + 61 + 3 dots = 253
+  const long253 = `${[label(63), label(63), label(63), label(61)].join('.')}`;
   assert.equal(long253.length, 253);
   hosts.push(long253, `${long253}a`, long253.slice(0, -1), `${label(1)}.${label(1)}.`.repeat(60) + 'a.b', `${label(63)}.${label(63)}.${label(63)}.${label(62)}`, `${label(63)}.${label(63)}.${label(63)}.${label(63)}`);
   for (const host of hosts) {
@@ -340,9 +323,6 @@ test('linkValues: fuzz, 100,000 cases each', () => {
   for (const [k, v] of Object.entries(tally)) assert.ok(v > 5000 && v < 95_000, `${k} accepted ${v}`);
 });
 
-// ---------------------------------------------------------------- bytes
-
-// readExact's size check, as written there.
 const tsValid = (size: number, limit: number) => !(!Number.isSafeInteger(size) || size <= 0 || size > limit);
 
 test('bytes: the size check over special doubles', () => {
@@ -397,12 +377,9 @@ test('bytes: ExactReader against the real readExact over 8,000 seeded chunk sequ
   }
   console.log(`ExactReader outcomes ${JSON.stringify(outcomes)}`);
   for (const message of ['ok', ...Object.values(MESSAGES)]) assert.ok((outcomes[message] ?? 0) > 300, `${message}: ${outcomes[message]}`);
-  // With no accounting open, push and finish say so instead of guessing.
   assert.equal(c.exactPush(1), 4);
   assert.equal(c.exactFinish(), 4);
 });
-
-// ---------------------------------------------------------------- constants
 
 test('constants equal the TypeScript exports, and an unknown id is NaN', () => {
   assert.equal(c.constant(0), MAX_RAW_BYTES);
@@ -413,8 +390,6 @@ test('constants equal the TypeScript exports, and an unknown id is NaN', () => {
   for (const id of [5, 6, 100, 0xffffffff]) assert.ok(Number.isNaN(c.constant(id)), String(id));
   count('constants', 10);
 });
-
-// ---------------------------------------------------------------- memory
 
 test('memory: 50,000 calls leave the module bounded and the result slot empty', () => {
   const r = prng(0x5eed0007);

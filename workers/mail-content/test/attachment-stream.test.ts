@@ -7,7 +7,6 @@ import { proveAttachment, verifiedAttachmentStream } from '../src/object-reader.
 // Workers have crypto.DigestStream; Node does not.
 installDigestStream();
 
-// A part held whole, read in 64 KiB blocks as the viewer reads a decoded part.
 const part = (bytes: Uint8Array<ArrayBuffer>) => ({
   size: bytes.byteLength,
   head: (n: number) => bytes.slice(0, n),

@@ -1,7 +1,3 @@
-// S3 credentials for link storage. A credential never serialises its secret:
-// JSON, `String()` and Node's inspector all show only the key id's last 4
-// characters, so an accidental log line or response cannot carry it.
-
 export type CredentialRole = 'read' | 'write';
 
 const keyIdPattern = /^[\x21-\x7e]{8,128}$/;
@@ -28,7 +24,6 @@ export class S3Credentials {
     return new S3Credentials(accessKeyId, secretAccessKey);
   }
 
-  /** The only part of a credential the API ever returns. */
   get keyIdLast4(): string { return this.#accessKeyId.slice(-4); }
 
   /** For signing and sealing only. */

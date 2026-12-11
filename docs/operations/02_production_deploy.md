@@ -8,7 +8,7 @@ Every merge to `main` deploys production through [`.github/workflows/deploy-prod
 
 A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced push never deploys. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
 
-The deploy does not wait for CI. Required checks and review gate the merge, not the deploy. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
+The deploy does not wait for CI. The required checks gate the merge, not the deploy; no approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
 
 `MAIL_S3_PHASE` selects the phase: leave it unset for S2 (setting it to `s2` is rejected), or set `bootstrap` or `verified`. In S2, stage the staff inbox storage scope with access off first; every deploy checks that the staff mailbox stays in its configured scope.
 
@@ -24,7 +24,7 @@ Watch errors and health after each deploy. To undo a bad release, merge a revert
 
 ### Previews
 
-Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry); the hourly test-site sweep is the backstop. Previews never touch a production domain, route, database or queue.
+Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry); the hourly test-site sweep is the backstop. Previews never touch a production domain, route, database or queue. The preview job runs the pull request's own code with account credentials, so the `preview` environment's `PREVIEW_CLOUDFLARE_API_TOKEN` must be scoped to test sites only, never the production token.
 
 `mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
 
@@ -39,3 +39,5 @@ The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) invent
 ## Approvals
 
 Live sending, real sender allow-list promotion, the monthly sending ceiling, and a Cloudflare billing renewal day other than the first need launch approval. Production environment variables keep launch features off until then.
+
+Running a tool that touches production needs the owner's approval, and such a tool prints only pass or fail results, never values.

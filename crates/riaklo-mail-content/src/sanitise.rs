@@ -1,24 +1,14 @@
-//! Port of `workers/mail-content/src/sanitise.ts`: the HTML sanitiser for the content origin.
-//!
-//! The TypeScript is the specification. This module produces the same output for every input,
-//! including its quirks, which the notes below call out. It uses `lol_html`, the engine behind
-//! the Workers `HTMLRewriter`, configured as workerd configures it (strict, UTF-8, a 3 MiB memory
-//! limit, 1 KiB preallocated), and runs the same two passes: pass one replaces removed and
-//! non-HTML elements with `<!---->`, pass two builds the output.
-//!
-//! Quirks kept on purpose (the differential tests in `workers/mail-content/test-rust` fuzz them):
-//! * Input is a JavaScript string. It reaches the parser as `new Response(string)` delivers it: UTF-8,
-//!   except that a lone surrogate is its three-byte form, which the parser reads as three U+FFFD.
+//! Port of `sanitise.ts` on `lol_html`, the engine behind the Workers `HTMLRewriter`, configured as
+//! workerd configures it (strict, UTF-8, a 3 MiB memory limit, 1 KiB preallocated). Quirks it keeps:
+//! * Input reaches the parser as `new Response(string)` delivers it: UTF-8, except that a lone
+//!   surrogate is its three-byte form, which the parser reads as three U+FFFD.
+//! * Character classes are ASCII only, as JavaScript regular expressions are without the `u` flag.
+//! * `trimEnd` uses the JavaScript white-space set, not Unicode `White_Space`.
+//! * `maxBytes` and the plain-text limit are doubles: NaN means no limit and a fraction floors, as
+//!   the `>` comparisons in the TypeScript do.
 //! * Workerd's `lol_html` stops at 16,385 open elements: its element stack, which grows by doubling,
 //!   cannot be charged for the next doubling within 3 MiB where an element is about 100 bytes. This
 //!   build's elements are smaller (wasm32), so the same limit is enforced by counting open elements.
-//! * Only the last `&` of an emitted text run matters for the pending-entity check, and the
-//!   character classes are ASCII only, as the JavaScript regular expressions are without the `u` flag.
-//! * `trimEnd` uses the JavaScript white-space set, not Unicode `White_Space`.
-//! * A `fillRefs` marker is `\0` `h|a|s` digits `\0`; matches do not overlap, and an index outside
-//!   the minted URLs reads as a missing URL, whatever its digit count.
-//! * `maxBytes` and the plain-text limit are IEEE-754 doubles, so NaN means "no limit" and a
-//!   fractional limit floors, as the `>` comparisons in the TypeScript do.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -36,13 +26,9 @@ use crate::urls::{
     is_remote_image_url, is_web_url, measure_html, trim_url, HtmlEscape,
 };
 
-/// `SANITIZER_VERSION`.
 pub const SANITIZER_VERSION: u32 = 2;
-/// `maxBodyHtmlBytes`.
 pub const MAX_BODY_HTML_BYTES: i64 = 8 * 1024 * 1024;
-/// `maxStyleBytes`.
 pub const MAX_STYLE_BYTES: i64 = 1024 * 1024;
-/// The most remote images one message may reference.
 pub const MAX_REMOTE_IMAGES: usize = 100;
 /// The `lol_html` memory limit workerd sets on an HTMLRewriter.
 const REWRITER_MEMORY_LIMIT: usize = 3 * 1024 * 1024;
@@ -161,21 +147,18 @@ const GLOBAL_ATTRS: &[&str] = &[
     "title",
 ];
 
-/// `ContentRef`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ContentRef {
     Cid(Vec<u16>),
     Img(Vec<u16>),
 }
 
-/// `SanitisedBody.unsafe`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unsafe {
     AmbiguousMarkup,
     OutputTooLarge,
 }
 
-/// A sanitiser result: the page, the references in slot order, and why the body must not be shown (if so).
 #[derive(Debug, PartialEq, Eq)]
 pub struct Sanitised {
     pub html: Vec<u16>,
@@ -195,8 +178,8 @@ fn suffix_units() -> usize {
     SUFFIX.len()
 }
 
-/// A JavaScript `>` comparison against a double limit, as an integer limit for `measure_html`.
-/// The value lengths and sizes compared are integers, so flooring is exact; NaN never trips.
+/// A JavaScript `>` comparison against a double limit, as an integer limit: the values compared
+/// are integers, so flooring is exact; NaN never trips.
 pub fn limit_of(limit: f64) -> i64 {
     if limit.is_nan() || limit >= 9.0e18 {
         i64::MAX
@@ -207,7 +190,6 @@ pub fn limit_of(limit: f64) -> i64 {
     }
 }
 
-/// JavaScript `WhiteSpace` and `LineTerminator`, the set `String.prototype.trimEnd` removes.
 fn is_js_space(unit: u16) -> bool {
     matches!(
         unit,
@@ -227,15 +209,12 @@ fn is_ascii_alnum(unit: u16) -> bool {
     matches!(unit, 0x30..=0x39 | 0x41..=0x5a | 0x61..=0x7a)
 }
 
-/// `/^[a-z\d#;]/i` on the first code unit.
 fn starts_entity_tail(text: &[u16]) -> bool {
     text.first().is_some_and(|&unit| {
         is_ascii_alnum(unit) || unit == u16::from(b'#') || unit == u16::from(b';')
     })
 }
 
-/// `/&(?:[a-z\d]*|#[a-z\d]*)$/i`: an `&` followed to the end by ASCII letters and digits, or by `#` and then those.
-/// An earlier `&` cannot match, since `&` is outside both classes.
 fn ends_with_open_entity(text: &[u16]) -> bool {
     let Some(at) = text.iter().rposition(|&unit| unit == u16::from(b'&')) else {
         return false;
@@ -245,7 +224,6 @@ fn ends_with_open_entity(text: &[u16]) -> bool {
     rest.iter().all(|&unit| is_ascii_alnum(unit))
 }
 
-/// `slot(context, index)`.
 fn slot(context: u8, index: usize) -> Vec<u16> {
     let mut out = vec![0, u16::from(context)];
     out.extend(index.to_string().encode_utf16());
@@ -253,7 +231,6 @@ fn slot(context: u8, index: usize) -> Vec<u16> {
     out
 }
 
-/// The sanitiser stopped at its output limit.
 #[derive(Debug)]
 struct Abort;
 
@@ -272,7 +249,6 @@ struct StyleBlock {
     dropped: bool,
 }
 
-/// Where a `ref` is used: `h` an HTML `src` attribute, `a` a CSS attribute, `s` raw CSS.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RefContext {
     H,
@@ -329,7 +305,6 @@ impl State {
         }
     }
 
-    /// `measure`: the size, or the output-limit abort.
     fn measure(
         &mut self,
         value: &[u16],
@@ -345,7 +320,6 @@ impl State {
         }
     }
 
-    /// `emit`: the range of `out` that was appended.
     fn emit(
         &mut self,
         value: &[u16],
@@ -385,7 +359,6 @@ impl State {
         Ok(())
     }
 
-    /// `ref`: the slot (or the CSS or HTML placeholder) for a reference.
     fn reference(&mut self, context: RefContext, value: ContentRef) -> Vec<u16> {
         match &value {
             ContentRef::Img(_) => {
@@ -409,7 +382,6 @@ impl State {
         slot(context.letter(), self.refs.len() - 1)
     }
 
-    /// `css`: the sanitised parts without trailing white space.
     fn css(input: &[u16], inline: bool) -> Vec<CssPart> {
         let mut parts = sanitise_css(input, inline);
         while let Some(CssPart::Text(last)) = parts.last_mut() {
@@ -448,7 +420,6 @@ impl State {
         Ok(())
     }
 
-    /// `boundedDecode`.
     fn bounded_decode(&mut self, raw: &[u16]) -> Result<Option<Vec<u16>>, Abort> {
         self.measure(raw, MAX_BODY_HTML_BYTES, None)?;
         Ok(decode_attribute(raw))
@@ -493,7 +464,6 @@ impl State {
         Ok(())
     }
 
-    /// The pass-two element callback.
     fn element(
         this: &Rc<RefCell<State>>,
         el: &mut Element<'_, '_>,
@@ -510,7 +480,7 @@ impl State {
             return Err("Uncertain HTML structure".into());
         }
         if !KEPT.contains(&tag.as_str()) {
-            return Ok(()); // unwrap; descend without copying the tag
+            return Ok(());
         }
         let attrs: Attrs = el
             .attributes()
@@ -542,7 +512,6 @@ impl State {
                 state.emit_str("</style>")?;
                 Ok(())
             }))?;
-            // An unclosed style is not emitted; no original raw text is copied.
             return Ok(());
         }
         let mut src: Vec<u16> = Vec::new();
@@ -592,7 +561,6 @@ impl State {
         Ok(())
     }
 
-    /// The pass-two text callback.
     fn text(&mut self, text: &[u16], last_in_text_node: bool) -> Result<(), Abort> {
         if let Some(style) = &mut self.style {
             if style.dropped {
@@ -625,7 +593,6 @@ impl State {
     }
 }
 
-/// How the first pass or the second failed.
 enum Failure {
     Ambiguous,
     TooLarge,
@@ -661,7 +628,6 @@ fn rewriter_memory() -> MemorySettings {
     }
 }
 
-/// Pass one: replace each removed or non-HTML element with a comment, so text on its two sides stays apart.
 fn strip_removed(input: &[u8]) -> Result<Vec<u8>, Failure> {
     let mut output: Vec<u8> = Vec::with_capacity(input.len());
     let settings = Settings {
@@ -680,7 +646,6 @@ fn strip_removed(input: &[u8]) -> Result<Vec<u8>, Failure> {
     Ok(output)
 }
 
-/// Whether `input` has enough tags to hold more than `MAX_OPEN_ELEMENTS` elements open at once.
 fn could_nest_too_deep(input: &[u8]) -> bool {
     input.iter().filter(|&&byte| byte == b'<').count() > MAX_OPEN_ELEMENTS
 }
@@ -744,7 +709,6 @@ fn encode_input(html: &[u16]) -> Vec<u8> {
     bytes
 }
 
-/// `sanitise`, for a string input. `ri` is the member's remote-image choice and `phishing` the verdict.
 pub fn sanitise(html: &[u16], ri: bool, phishing: bool) -> Sanitised {
     let bytes = encode_input(html);
     let state = Rc::new(RefCell::new(State::new(ri && !phishing, phishing)));
@@ -799,14 +763,12 @@ fn run(bytes: &[u8], state: &Rc<RefCell<State>>) -> Result<(), Failure> {
         memory_settings: rewriter_memory(),
         ..Settings::new()
     };
-    // The parser's copy is not the response: it goes nowhere.
     let mut rewriter = HtmlRewriter::new(settings, |_: &[u8]| {});
     rewriter.write(&cleaned).map_err(|_| Failure::Ambiguous)?;
     rewriter.end().map_err(|_| Failure::Ambiguous)?;
     Ok(())
 }
 
-/// `wrap`'s page: the prefix, `body`, the suffix.
 fn wrap(body: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(prefix_units() + body.len() + suffix_units());
     out.extend(PREFIX.encode_utf16());
@@ -815,7 +777,6 @@ fn wrap(body: &[u16]) -> Vec<u16> {
     out
 }
 
-/// `sanitisePlainText`.
 pub fn sanitise_plain_text(text: &[u16]) -> Vec<u16> {
     // HTML consumes the first LF after a pre start tag.
     let mut body = units("<pre>\n");
@@ -824,12 +785,10 @@ pub fn sanitise_plain_text(text: &[u16]) -> Vec<u16> {
     wrap(&body)
 }
 
-/// `boundedPlainText` limit for `max_bytes`: what is left for the text itself.
 pub fn plain_text_limit(max_bytes: f64) -> f64 {
     max_bytes - prefix_units() as f64 - suffix_units() as f64 - "<pre>\n</pre>".len() as f64
 }
 
-/// `boundedPlainText` for a string: the page, or `None` if it would exceed `max_bytes`.
 pub fn bounded_plain_text(text: &[u16], max_bytes: f64) -> Option<Vec<u16>> {
     measure_html(
         text,
@@ -839,7 +798,6 @@ pub fn bounded_plain_text(text: &[u16], max_bytes: f64) -> Option<Vec<u16>> {
     Some(sanitise_plain_text(text))
 }
 
-/// `boundedPlainText` for pieces that are all in hand: each is measured against what the earlier ones left.
 pub fn bounded_plain_text_pieces(pieces: &[&[u16]], max_bytes: f64) -> Option<Vec<u16>> {
     let mut left = plain_text_limit(max_bytes);
     let mut joined: Vec<u16> = Vec::with_capacity(pieces.iter().map(|piece| piece.len()).sum());
@@ -851,7 +809,6 @@ pub fn bounded_plain_text_pieces(pieces: &[&[u16]], max_bytes: f64) -> Option<Ve
     Some(sanitise_plain_text(&joined))
 }
 
-/// The marker `\0([has])(\d+)\0` at `at`: its context, its digits and its length.
 fn marker_at(html: &[u16], at: usize) -> Option<(u8, &[u16], usize)> {
     if html.get(at) != Some(&0) {
         return None;
@@ -876,8 +833,6 @@ fn marker_at(html: &[u16], at: usize) -> Option<(u8, &[u16], usize)> {
     Some((context, &html[digits_start..end], end + 1 - at))
 }
 
-/// Every marker in `html`, left to right and not overlapping: its start, its length, its context and its digits.
-/// Lazy, so a page full of markers does not need a list of them in memory.
 fn markers(html: &[u16]) -> impl Iterator<Item = (usize, usize, u8, &[u16])> + '_ {
     let mut at = 0;
     std::iter::from_fn(move || {
@@ -893,7 +848,6 @@ fn markers(html: &[u16]) -> impl Iterator<Item = (usize, usize, u8, &[u16])> + '
     })
 }
 
-/// `urls[Number(index)]` for a digit string: `None` when it is past the end, whatever its length.
 fn minted<'a>(urls: &'a [&'a [u16]], digits: &[u16]) -> Option<&'a [u16]> {
     let significant = &digits[digits
         .iter()
@@ -908,7 +862,6 @@ fn minted<'a>(urls: &'a [&'a [u16]], digits: &[u16]) -> Option<&'a [u16]> {
     urls.get(index).copied()
 }
 
-/// `replacement` in `fillRefs`.
 fn replacement(urls: &[&[u16]], context: u8, digits: &[u16]) -> Vec<u16> {
     let none = || {
         if context == b'h' {
@@ -935,15 +888,12 @@ fn replacement(urls: &[&[u16]], context: u8, digits: &[u16]) -> Vec<u16> {
     }
 }
 
-/// What a fill produced: the page, `null` (over the byte ceiling), or a page larger than the caller allows the
-/// module to build (the caller then runs the TypeScript, which gives the same answer from its own memory).
 pub enum Filled {
     Page(Vec<u16>),
     OverBytes,
     OverUnits,
 }
 
-/// `fillRefs` without a ceiling. `urls[i]` is the URL minted for reference `i` (empty for none).
 pub fn fill_refs(html: &[u16], urls: &[&[u16]]) -> Vec<u16> {
     match fill_refs_capped(html, urls, None, usize::MAX) {
         Filled::Page(page) => page,
@@ -951,7 +901,6 @@ pub fn fill_refs(html: &[u16], urls: &[&[u16]]) -> Vec<u16> {
     }
 }
 
-/// `fillRefs` with a UTF-8 byte ceiling: the filled page, or `None` if it would not fit.
 pub fn fill_refs_bounded(html: &[u16], urls: &[&[u16]], max_bytes: f64) -> Option<Vec<u16>> {
     match fill_refs_capped(html, urls, Some(max_bytes), usize::MAX) {
         Filled::Page(page) => Some(page),
@@ -960,10 +909,6 @@ pub fn fill_refs_bounded(html: &[u16], urls: &[&[u16]], max_bytes: f64) -> Optio
     }
 }
 
-/// `fillRefs`, with an optional UTF-8 byte ceiling and a cap on the length of the page, in code units, that
-/// this module will build. A repeated reference fills to its whole URL each time, so the page can be far
-/// larger than the input: the length is worked out first (each distinct marker once) and nothing is built
-/// when it is over `max_units`.
 pub fn fill_refs_capped(
     html: &[u16],
     urls: &[&[u16]],
@@ -973,7 +918,6 @@ pub fn fill_refs_capped(
     let mut left = max_bytes;
     let mut offset = 0;
     let mut length = 0usize;
-    // The text, and its UTF-8 size when a ceiling asks for it, for each distinct marker.
     let mut cache: HashMap<&[u16], (Vec<u16>, usize)> = HashMap::new();
 
     let literal = |left: &mut Option<f64>, start: usize, end: usize| -> bool {
@@ -990,8 +934,6 @@ pub fn fill_refs_capped(
         }
     };
 
-    // First account for each literal and substitution. The expanded string is
-    // built once, after the whole document (including repeated refs) fits.
     for (start, marker_length, context, digits) in markers(html) {
         if !literal(&mut left, offset, start) {
             return Filled::OverBytes;
@@ -1040,9 +982,6 @@ pub fn fill_refs_capped(
     Filled::Page(out)
 }
 
-// The exports. Each reads its input at `ptr` for `units` code units and publishes a result with
-// `abi::publish`; see the TypeScript in `workers/mail-content/src/rust-sanitise.ts`.
-
 const FLAG_REMOTE_IMAGES: i32 = 1;
 const FLAG_PHISHING: i32 = 2;
 
@@ -1058,7 +997,6 @@ fn publish_status_and_text(status: u16, text: &[u16]) {
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_sanitise(ptr: *const u16, units: usize, flags: i32) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let result = sanitise(
         input,
@@ -1090,7 +1028,6 @@ pub unsafe extern "C" fn rmc_sanitise(ptr: *const u16, units: usize, flags: i32)
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_sanitise_plain_text(ptr: *const u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     abi::publish(sanitise_plain_text(input));
 }
@@ -1102,7 +1039,6 @@ pub unsafe extern "C" fn rmc_sanitise_plain_text(ptr: *const u16, units: usize) 
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_bounded_plain_text(ptr: *const u16, units: usize, max_bytes: f64) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     match bounded_plain_text(input, max_bytes) {
         Some(html) => publish_status_and_text(0, &html),
@@ -1121,7 +1057,6 @@ pub unsafe extern "C" fn rmc_bounded_plain_text_pieces(
     units: usize,
     max_bytes: f64,
 ) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let Some(pieces) = abi::unpack(input) else {
         return publish_status_and_text(2, &[]);
@@ -1139,7 +1074,6 @@ pub unsafe extern "C" fn rmc_bounded_plain_text_pieces(
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_measure_text(ptr: *const u16, units: usize, limit: f64) -> f64 {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     measure_html(input, limit_of(limit), Some(HtmlEscape::Text)).map_or(-1.0, |size| size as f64)
 }
@@ -1167,7 +1101,6 @@ fn publish_filled(filled: Filled) {
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_fill_refs(ptr: *const u16, units: usize, max_units: f64) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let Some((html, urls)) = abi::unpack(input).and_then(|fields| {
         fields
@@ -1190,7 +1123,6 @@ pub unsafe extern "C" fn rmc_fill_refs_bounded(
     max_bytes: f64,
     max_units: f64,
 ) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let Some((html, urls)) = abi::unpack(input).and_then(|fields| {
         fields
@@ -1207,7 +1139,6 @@ pub unsafe extern "C" fn rmc_fill_refs_bounded(
     ));
 }
 
-/// A cap from the caller, a JS number: anything that is not a usable length means no room at all.
 fn cap_of(max_units: f64) -> usize {
     if max_units >= 0.0 && max_units < (usize::MAX as f64) {
         max_units as usize
@@ -1273,7 +1204,6 @@ mod tests {
         let url = u("https://c.example/x");
         let urls: Vec<&[u16]> = vec![&url];
         let marker = slot(b'h', 0);
-        // 1,000 references to one URL: the page is a thousand times the marker's own length.
         let html: Vec<u16> = (0..1000).flat_map(|_| marker.clone()).collect();
         let whole = fill_refs(&html, &urls);
         assert!(whole.len() > html.len() * 5);
@@ -1287,7 +1217,6 @@ mod tests {
                 _ => panic!("a page that fits its cap exactly"),
             }
         }
-        // A cap of nothing refuses any page with a marker, and an unfilled page that is empty still fits.
         assert!(matches!(
             fill_refs_capped(&html, &urls, None, 0),
             Filled::OverUnits
@@ -1296,7 +1225,6 @@ mod tests {
             fill_refs_capped(&[], &urls, None, 0),
             Filled::Page(page) if page.is_empty()
         ));
-        // The byte ceiling is still answered first by its own status when the page is over it and within the cap.
         assert!(matches!(
             fill_refs_capped(&html, &urls, Some(10.0), usize::MAX),
             Filled::OverBytes
@@ -1325,7 +1253,6 @@ mod tests {
             u16::from(b'2'),
             0,
         ];
-        // `\0h1\0` consumes the NUL that would start `\0a2\0`, so the second does not match.
         assert_eq!(markers(&html).count(), 1);
         let two = [
             0,

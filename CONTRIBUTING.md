@@ -7,7 +7,7 @@ Riaklo Mail is webmail for the Riaklo suite, built on Cloudflare Workers. Bug re
 Help us find things we can close.
 
 - **Duplicates.** Comment with a link to the original issue or PR.
-- **Fixed bugs.** If an open issue no longer happens on the latest release, say so and give the version.
+- **Fixed bugs.** If an open issue no longer happens on `main`, say so and give the commit.
 - **Dead PRs.** If a PR is superseded or abandoned, link what replaced it.
 
 A +1 on an existing PR is ALWAYS better than another PR. Search the open PRs before you start. If one
@@ -36,7 +36,7 @@ A maintainer can ask you to open a PR that is not a bug fix. Link the request.
 <a id="vouched-features"></a>
 
 Vouched contributors in [.github/VOUCHED.td](.github/VOUCHED.td) can also open a small, focused
-feature PR without a request. Everything else on the list above is still closed: large rewrites, new dependencies, new mail providers, and changes to the deploy pipeline.
+feature PR without a request. These are still closed: large rewrites, new dependencies, new mail providers, and changes to the deploy pipeline.
 
 You can have 3 of these feature PRs open. A fourth is closed. Get one merged or closed, then open it
 again. Bug fix PRs do not count.

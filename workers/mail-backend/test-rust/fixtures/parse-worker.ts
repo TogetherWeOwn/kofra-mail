@@ -2,7 +2,6 @@ import rustMime from '../../src/rust/riaklo_mail_parse.wasm';
 import { parseMail } from '../../src/parse-mail.ts';
 import { enableRustMime, installRustMime, rustStats } from '../../src/rust-mime.ts';
 
-// The Worker entry's wiring (src/entry.ts) around parseMail, for the workerd test.
 installRustMime(rustMime);
 
 export default {

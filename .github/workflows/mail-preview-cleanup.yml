@@ -1,10 +1,5 @@
 name: Clean up mail preview
 
-# Tears down test site `ts-kofra-mail-pr<n>-web` when `preview` is removed or the PR closes,
-# and retries teardown for closed labeled PRs on a schedule. A label stays on a
-# PR only while its teardown is outstanding, so the scheduled retry lists
-# exactly the failures.
-#
 # This runs under pull_request_target, so the workflow and the preview tooling
 # come from the default branch. No PR code runs here, which is why it needs no
 # reviewer approval and why a PR cannot edit its own teardown to reach secrets.
@@ -47,10 +42,6 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ github.event.pull_request.number }}
     steps:
-      # The group lock is taken before this runs, so the PR is read as it is now.
-      # On a closed event, a PR reopened since the event (a deploy may be running
-      # or queued for it) or already cleaned up (no `preview` label) is left alone.
-      # An unlabeled event always tears down.
       - name: Confirm the PR is still closed and labeled
         id: eligible
         run: |
@@ -93,15 +84,11 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.PREVIEW_CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.PREVIEW_CLOUDFLARE_API_TOKEN }}
 
-      # Only reached after a successful destroy. A failed one keeps the label,
-      # so the scheduled retry picks the PR up again.
       - name: Clear the teardown marker
         if: github.event.action == 'closed' && steps.eligible.outputs.eligible == 'yes'
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
 
-      # An unlabeled event has already removed the label, so a failed teardown
-      # must put it back or no retry will ever see the test site. Labels added with
-      # GITHUB_TOKEN do not start new runs, so this does not redeploy.
+      # Labels added with GITHUB_TOKEN do not start new runs, so this does not redeploy.
       - name: Restore the teardown marker after a failed destroy
         if: failure() && github.event.action == 'unlabeled'
         run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --add-label preview
@@ -114,8 +101,7 @@ jobs:
     outputs:
       numbers: ${{ steps.list.outputs.numbers }}
     steps:
-      # The issues endpoint is paginated by gh, so there is no listing cap. Pull
-      # requests appear there with a `pull_request` key.
+      # The issues endpoint lists pull requests too; they carry a `pull_request` key.
       - name: List closed PRs labeled preview
         id: list
         env:
@@ -140,8 +126,6 @@ jobs:
       max-parallel: 4
       matrix:
         number: ${{ fromJSON(needs.list_closed_previews.outputs.numbers) }}
-    # Same group as the deploy and teardown for this PR, so a reopened PR's
-    # deploy cannot run concurrently with a teardown of its previous test site.
     concurrency:
       group: kofra-mail-preview-${{ matrix.number }}
       cancel-in-progress: false
@@ -154,9 +138,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PR_NUMBER: ${{ matrix.number }}
     steps:
-      # The lock above is taken before this runs, so the state read here is
-      # current. An open PR, including one reopened since the listing, is left
-      # alone. GitHub reports merged PRs as MERGED, so anything not OPEN counts.
+      # GitHub reports merged PRs as MERGED, so anything not OPEN counts.
       - name: Confirm the PR is not open
         id: eligible
         run: |

@@ -6,9 +6,6 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { sha256 } from '../src/bytes.ts';
 
-// The Worker with the real wasm module import, in workerd: the flag off never calls Rust, the flag on
-// does, and the parse result is the same.
-
 const WASM = fileURLToPath(new NodeURL('../src/rust/riaklo_mail_parse.wasm', import.meta.url));
 const enc = new TextEncoder();
 const body = '<html><body><p>Hello <b>there</b> &amp; <a href="https://e.test/a">link</a> &#x1F600;</p><ul><li> one</li></ul></body></html>';
@@ -37,10 +34,9 @@ test('the Worker runs the Rust module only with MAIL_RUST_PARSE on, and parses i
     } finally { await mf.dispose(); }
   };
   const off = await run(undefined);
-  const explicitOff = await run('off');
   const on = await run('on');
   assert.equal(off.calls, 0);
-  assert.equal(explicitOff.calls, 0);
+  for (const flag of ['off', 'ON', 'true', '1', '']) assert.equal((await run(flag)).calls, 0, `flag "${flag}" must not reach Rust`);
   assert.ok(on.calls > 0, `the flag on reached the Rust module in workerd (failure: ${String(on.failure)}, text: ${JSON.stringify(on.rest.text)})`);
   const { calls: _a, failure: _c, ...offResult } = off;
   const { calls: _b, failure: _d, ...onResult } = on;

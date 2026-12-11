@@ -73,7 +73,6 @@ export class RegressionMailbox extends Mailbox {
       } },
     });
     this.io = io;
-    // Capture the first deadline before the real callback can replace its alarm.
     const storage = ctx.storage;
     const setAlarm = storage.setAlarm.bind(storage);
     Object.defineProperty(storage, 'setAlarm', { value: (...args: Parameters<typeof setAlarm>) => {
@@ -109,7 +108,6 @@ export class RegressionMailbox extends Mailbox {
   async seedPublishedEdits(count: number) {
     const index = this.localIndex();
     const sql = this.ctx.storage.sql;
-    // The same label edit repeated produces a compact snapshot but a long contiguous journal.
     index.transaction(() => {
       index.setLabel('seed', 'Seed');
       sql.exec(`INSERT INTO journal(seq, event)
@@ -117,7 +115,6 @@ export class RegressionMailbox extends Mailbox {
           SELECT n FROM seq) JOIN journal ON seq = 1`, count);
       sql.exec('UPDATE state SET modseq = ?, flushed = ? WHERE id = 1', count, count);
     });
-    // The published history chain through `count`, as the manifest records it.
     let chain = '';
     const { event } = sql.exec<{ event: string }>('SELECT event FROM journal WHERE seq = 1').one();
     const encoder = new TextEncoder();
@@ -126,7 +123,6 @@ export class RegressionMailbox extends Mailbox {
       return Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
     };
     for (let at = 1; at <= count; at++) chain = await hash(`${chain}\n${at}\n${event}`);
-    // Make the synthetic history verifiable by both the original tip check and the chain check.
     return { last_chain: chain, last_event: await hash(event) };
   }
 
@@ -146,7 +142,6 @@ export class RegressionMailbox extends Mailbox {
 
   async wipe() { await this.ctx.storage.deleteAll(); }
 
-  // Model a SQLite rewind to the baseline bookmark, without rewinding R2.
   async rewindToBaseline() {
     const life = this.bookmark;
     if (!life) throw new Error('Fixture bookmark is missing');
@@ -191,8 +186,6 @@ export class RegressionMailbox extends Mailbox {
     return JSON.stringify({ modseq: journal.revision(), flushed: journal.flushed() });
   }
 
-  // This branch's fence port is a no-op. Drive the real reset and fence steps
-  // with a D1 round-trip in the fence port to reproduce the reconciliation race.
   async runThroughFence() {
     const index = this.localIndex();
     const life = index.lifecycle<Lifecycle>();
@@ -243,7 +236,6 @@ export class RegressionMailbox extends Mailbox {
 
   async scheduledAlarmDelay() { return this.scheduledDelay; }
 
-  // Shorten an existing alarm's wait without manufacturing a wake-up if it was lost.
   async expediteScheduledAlarm() {
     if (await this.alarmAt() === null) throw new Error('Fixture has no scheduled alarm');
     await this.allowNextScheduledRun();
@@ -255,7 +247,6 @@ export class RegressionMailbox extends Mailbox {
     await this.schedulerRun.promise;
   }
 
-  // Other tests drive the handler explicitly for deterministic I/O checkpoints.
   override async alarm() {
     if (!this.useScheduler) {
       this.ignoredAlarm?.resolve();

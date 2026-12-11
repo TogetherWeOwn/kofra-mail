@@ -5,10 +5,7 @@ import { enableRustContent, RUST_MAX_MEMORY_BYTES, RUST_MAX_UNITS, withRust } fr
 import { rustFillRefs, rustSanitise, rustSanitisePlainText, sanitiseLimits } from '../src/rust-sanitise.ts';
 import { installBuiltModule } from './rust-module.ts';
 
-// Wasm memory never shrinks, so one sender's worst-case message sets the module's size for the life of the
-// isolate, on top of the 45 MiB MIME working set. These run the inputs that grow it most, at the production
-// caps, each on a fresh instance, and hold the module to RUST_MAX_MEMORY_BYTES.
-
+// Wasm memory never shrinks, so one sender's worst-case message sets the module's size for the life of the isolate.
 const MiB = 1024 * 1024;
 const peak = () => withRust(rust => rust.memory.buffer.byteLength)!;
 
@@ -46,8 +43,6 @@ test('markup-dense inputs at the input cap', async () => {
 });
 
 test('fillRefs on what the sanitiser makes of a page that is all references', async () => {
-  // Each `cid:` image is a marker that fills to the whole minted URL, so a page at the input cap grows to many
-  // times its size. The module declines a page past the fill cap (the TypeScript fills it) and otherwise answers.
   const page = fit('', '<img src="cid:a">', '', RUST_MAX_UNITS);
   const remote = Array.from({ length: 100 }, (_, i) => `<img src="https://s.example/${i}">`).join('');
   for (const [name, html, ri, length, answers] of [

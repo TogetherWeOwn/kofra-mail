@@ -6,11 +6,6 @@ import type { DispatchOutcome } from '../src/send-consumer.ts';
 import type { EmailBehaviour, EmailCall } from './fixtures/send-consumer.ts';
 import { startMailHttpFixture, type SendStateView } from './fixtures/mail-http.ts';
 
-// The send consumer's dispatch core (docs/m3-outbound-plan.md, section 2.4,
-// consumer steps 1 to 6 and the error classes; M3-5b), run in local workerd
-// against the real Mailbox object, the recording quota fake, a scripted fake
-// EMAIL binding and the real send_results table. After every test the
-// harness checks the dispatch-fencing invariant over every EMAIL call.
 type Fixture = Awaited<ReturnType<typeof startMailHttpFixture>>;
 type Outcome = DispatchOutcome | { crashed: true; outcome: DispatchOutcome };
 const second = 1000, minute = 60 * second, hour = 60 * minute;
@@ -23,9 +18,6 @@ const draftInput = (from: string, patch: Partial<DraftInput> = {}): DraftInput =
   from, to: [{ email: 'friend@example.net' }], cc: [], bcc: [], subject: 'Hello', body: 'Body text', attachments: [], ...patch,
 });
 
-// Across all of these (plan, M3-5 "Dispatch fencing"): no EMAIL call starts
-// after its authorization deadline or under a fence whose lease_until has passed.
-// `forged`: how many calls a test deliberately made under a grant the mailbox never gave.
 async function checkFencing(h: Fixture, forged: number) {
   const calls = await h.consumer<EmailCall[]>('emailCalls');
   const states = new Map<string, SendStateView>();
@@ -54,9 +46,7 @@ async function withConsumer(run: (h: Fixture, mail: MailService, from: string) =
   } finally { await fixture.close(); }
 }
 
-// A send released and enqueued.
 async function queued(h: Fixture, mail: MailService, from: string, token: string, patch: Partial<DraftInput> = {}): Promise<string> {
-  // After a restore the mailbox reindexes its restored messages in alarm slices before it takes new drafts.
   let draft;
   for (let slice = 0; !draft; slice++) {
     try { draft = await mail.createDraft(draftInput(from, patch), key(`draft-${token}`)); }
@@ -76,7 +66,6 @@ const consume = (h: Fixture, sendId: string) => h.consumer<Outcome>('consume', d
 const drain = (h: Fixture) => h.consumer<Outcome[]>('drain', WS, MB);
 const script = (h: Fixture, ...behaviours: EmailBehaviour[]) => h.consumer('scriptEmail', behaviours);
 const calls = (h: Fixture) => h.consumer<EmailCall[]>('emailCalls');
-// The stored consumer state without the journal positions, which background publishes may move.
 const core = ({ flushed: _flushed, ...state }: SendStateView) => state;
 const ledgerOf = (state: SendStateView) => state.ledger.map(({ state: s, reason }) => reason ? `${s}:${reason}` : s);
 const step = (outcome: Outcome) => 'crashed' in outcome ? `crashed:${outcome.outcome.step}` : outcome.step;
@@ -147,24 +136,19 @@ const MIXED = { to: [{ email: 'friend@example.net' }, { email: 'other@example.co
 const THREE = { to: [{ email: 'friend@example.net' }, { email: 'second@example.net' }], cc: [{ email: 'third@example.net' }] };
 const scope = (sendId: string) => ({ workspaceId: WS, mailboxId: MB, sendId });
 const until = async (h: Fixture, at: number) => h.advance(Math.max(0, (Number.isFinite(at) ? at : 0) - await h.sends.now()));
-// Outcomes that did something: a queue may also hold earlier messages, which are acknowledged.
 const acted = (s: string) => s !== 'not_now' && s !== 'refused';
-// Calls per recipient address, across To, Cc and Bcc.
 const perRecipient = (list: EmailCall[]) => {
   const counts: Record<string, number> = {};
   for (const call of list) for (const address of [...call.to, ...call.cc, ...call.bcc]) counts[address] = (counts[address] ?? 0) + 1;
   return counts;
 };
-// The internal handoff (M3-8) waits while the outbox is down, and completes on the next drive run after it recovers.
 const outbox = (h: Fixture, down: boolean) => h.box('member', 'setOutboxDown', down);
 const changeOwner = (h: Fixture) => h.directoryChange("UPDATE mailboxes SET user_id = 'new-admin' WHERE workspace_id = ? AND id = ?", WS, MB);
 const logged = (h: Fixture, code: string) => h.logs().filter(line => line.includes(`'${code}'`));
-// The quota fake's day rolls only when told: the next day starts at the old day's end.
 const nextDay = async (h: Fixture) => {
   const end = await h.quota<number>('resetAt');
   await h.quota('setDay', `day-${end}`, end + 24 * hour);
 };
-// A restore also wipes the fixture's record of enqueued messages.
 const restore = async (h: Fixture) => {
   await h.restore();
   await h.consumer('resetDrain', WS, MB);
@@ -187,8 +171,6 @@ const leaseOf = async (h: Fixture, id: string, outcome: Outcome) => {
 
 test('a retry sends to pending recipients and to attempting ones whose lease expired, never to terminal ones', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'retry', THREE);
-  // A scripted earlier consumer: fence A marks recipient 0 only and is accepted;
-  // fence B marks recipient 1, is authorized, and its consumer disappears.
   const scripted = async (marked: number[], accept: boolean) => {
     const claim = await h.sendRpc<{ status: string; fence: { epoch: number; attempt: number }; leaseUntil: number; release: unknown[] }>('claimSend', id);
     assert.equal(claim.status, 'claimed');
@@ -307,7 +289,6 @@ test('a rate-limit backoff shorter than the lease: the lease ends with the repor
 }));
 
 test('restore matrix around send(): a restore during delayed, during sending, and between send() and its published result', () => withConsumer(async (h, mail, from) => {
-  // During delayed: the quota gate is closed, the send waits for its reset across the restore.
   const delayedId = await queued(h, mail, from, 'restore-delayed');
   await h.quota('setExhausted', true);
   assert.equal(step(await consume(h, delayedId)), 'delayed');
@@ -320,7 +301,6 @@ test('restore matrix around send(): a restore during delayed, during sending, an
   await until(h, delayedUntil);
   assert.deepEqual((await drain(h)).map(step).filter(acted), ['recorded']);
 
-  // During sending: Mark is published, then a restore raises the epoch before the authorization.
   const sendingId = await queued(h, mail, from, 'restore-sending', { to: [{ email: 'second@example.net' }] });
   await pauseAt(h, 'before:authorizeDispatch');
   const sending = consume(h, sendingId);
@@ -333,7 +313,6 @@ test('restore matrix around send(): a restore during delayed, during sending, an
   await until(h, await leaseOf(h, sendingId, refused) + SKEW);
   assert.deepEqual((await drain(h)).map(step).filter(acted), ['recorded']);
 
-  // Between send() and its published result: once the result still arrives, once it is lost.
   const resultId = await queued(h, mail, from, 'restore-result', { to: [{ email: 'third@example.net' }] });
   await pauseAt(h, 'before:recordResult');
   const recorded = consume(h, resultId);
@@ -407,7 +386,6 @@ test('a held mixed send whose externals a late confirmation ended finishes when 
   }
   assert.deepEqual(await consume(h, id), { ack: true, step: 'not_now' });
   assert.ok((await h.sendState(id)).dispatch?.held_at, 'held');
-  // The last authorized call did reach the provider: its confirmed result arrives late, under a stale fence.
   assert.deepEqual(await h.sendRpc('recordResult', id, fence, { kind: 'accepted', messageId: 'late-provider-id' }), { status: 'recorded' });
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent', 'pending'], 'only the internal row is open');
   await outbox(h, false);
@@ -427,7 +405,6 @@ test('recordResult throws once after an accepted send(): the stored result is re
   assert.deepEqual(await h.directoryRows('SELECT kind, message_id, detail, fence_epoch, fence_attempt FROM send_results WHERE send_id = ?', id),
     [{ kind: 'accepted', message_id: 'provider-1', detail: null, fence_epoch: fence.epoch, fence_attempt: fence.attempt }]);
   assert.deepEqual(await h.consumer('resultNotices'), [{ kind: 'result', ws: WS, mb: MB, sendId: id, fence }]);
-  // The drive row at the lease expiry records it (a notice would do the same).
   await until(h, await leaseOf(h, id, stored) + SKEW);
   assert.deepEqual((await drain(h)).map(step).filter(acted), []);
   await h.advance(minute);
@@ -500,8 +477,6 @@ test('invalid_sender at the claim, and an alias removed while delayed, make no E
   await finished(h, other);
   assert.equal((await calls(h)).length, 0, 'no EMAIL call');
 }));
-
-// Dispatch fencing (plan, M3-5 acceptance), with the consumer's clock and the mailbox's clock under test control.
 
 test('a restore starts while the quota confirmation stalls: no EMAIL call under the old fence, and the restored recipients are claimed only after the old lease_until', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'restore-confirm');
@@ -576,10 +551,7 @@ test('the consumer stalls after authorizeDispatch past its deadline: no EMAIL ca
   assert.equal((await calls(h)).length, 1);
 }));
 
-// Brings a consumer to the last allowed authorization of its lease: Mark set
-// lease_until L, and authorizeDispatch runs at L - (10 s + clockSkew).
 async function lastMomentAuthorization(h: Fixture, id: string) {
-  // Paused before the consumer reads t0 for the authorization.
   await pauseAt(h, 'after:sendRequest');
   await pauseAt(h, 'after:authorizeDispatch');
   const run = consume(h, id);
@@ -590,7 +562,6 @@ async function lastMomentAuthorization(h: Fixture, id: string) {
   await pausedAt(h, 'after:authorizeDispatch');
   return { run, leaseUntil };
 }
-// Moves the mailbox's clock ahead of real time by `lead`, as a reclaiming object on another machine.
 const reclaimingClock = async (h: Fixture, lead: number) => {
   const { mailbox } = await h.consumer<{ mailbox: number }>('leads');
   await h.consumer('setLeads', { mailbox: lead });
@@ -601,7 +572,6 @@ const real = async (h: Fixture) => (await h.consumer<{ real: number }>('leads'))
 test('independent clocks: with the reclaiming clock 55 s ahead, no two calls for one recipient have overlapping dispatch windows', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'clock-55');
   const { run, leaseUntil: L } = await lastMomentAuthorization(h, id);
-  // The old consumer calls at the last moment of its window.
   await h.advance(10 * second - 1);
   await crashAt(h, 'before:recordResult');
   await resumeAt(h, 'after:authorizeDispatch');
@@ -639,7 +609,6 @@ test('independent clocks: the consumer\'s clock stepping back 20 s during author
   const id = await queued(h, mail, from, 'clock-step');
   const { run, leaseUntil: L } = await lastMomentAuthorization(h, id);
   await h.consumer('setLeads', { consumer: -20 * second });
-  // The deadline is on the consumer's clock: it can now call until real time L - 10 s.
   await h.advance(30 * second - 1);
   await crashAt(h, 'before:recordResult');
   await resumeAt(h, 'after:authorizeDispatch');
@@ -718,8 +687,6 @@ test('an empty claim: a duplicate dispatch for a mixed send whose external recip
   assert.equal((await calls(h)).length, 1);
 }));
 
-// The send() classification (section 2.4, step 6; the error table).
-
 test('only the settled send() promise is classified: a synchronous throw is a rejection, and a fulfilled call without a message id is accepted', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'sync-throw');
   await script(h, { result: 'throw', code: 'E_RATE_LIMIT_EXCEEDED' });
@@ -776,12 +743,9 @@ test('try-later and our-outage codes go through their own result kinds; an outag
   assert.equal(logged(h, 'send_outage').length, 2);
 }));
 
-// The request (step 3a): built by the mailbox from the send's frozen inputs, never from the sent copy.
-
 test('a structured reply to a sent copy threads by the delivered parent ID', () => withConsumer(async (h, mail, from) => {
   const parent = await queued(h, mail, from, 'parent');
   const localParentId = (await h.sentHeaders(parent))['message-id'];
-  // The sent copy exists before the provider result, so this draft captures the local ID.
   const reply = await mail.createDraft(draftInput(from, { subject: 'Re: Hello', body: 'First reply', inReplyTo: parent }), key('reply'));
   const deliveredParentId = '<provider-parent@example.net>';
   const deliveredReplyId = '<provider-reply@example.net>';
@@ -930,7 +894,6 @@ test('a refusal under a stale fence releases only that fence\'s reservation, onc
     const slow = consume(h, id);
     await pausedAt(h, 'email');
     await until(h, (await h.sendState(id)).fences.at(-1)!.lease_until + SKEW);
-    // A newer fence claims, reserves and is authorized; for the finished case its call is accepted.
     await pauseAt(h, 'after:authorizeDispatch');
     const newer = consume(h, id);
     await pausedAt(h, 'after:authorizeDispatch');
@@ -979,7 +942,6 @@ test('a refusal stored while it cannot be recorded, then replayed after a restor
   const charge = async () => (await h.quota<{ sendId: string; epoch: number; attempt: number; charges: number }[]>('balances'))
     .filter(row => row.sendId === id && row.epoch === fence.epoch && row.attempt === fence.attempt).reduce((sum, row) => sum + row.charges, 0);
   assert.equal(await charge(), 1, 'storing a refusal releases nothing yet');
-  // The restore raises the epoch, so the replayed refusal is stale; its notice replays it.
   await restore(h);
   assert.deepEqual(await h.sendRpc('recordStoredResults', id, fence), { status: 'recorded', recorded: 1 });
   assert.deepEqual(await h.directoryRows('SELECT 1 FROM send_results WHERE send_id = ?', id), [], 'replayed and deleted');
@@ -996,7 +958,6 @@ test('the sendRequest answer is checked again after its reads: a fence that expi
   const { draft } = JSON.parse((await h.sends.row(id))!.record) as { draft: { rawKey: string } };
   const read = h.pauseNextGet(new RegExp(`/${draft.rawKey}$`));
   const pending = h.sendRpc<{ status: string }>('sendRequest', id, claim.fence);
-  // A request that returns before reading the draft fails at once instead of waiting for the read.
   await Promise.race([read.started, pending.then(answer => assert.fail(`answered before its read: ${JSON.stringify(answer)}`))]);
   try { await until(h, leaseUntil); }
   finally { read.release(); }
@@ -1018,7 +979,6 @@ test('a request the frozen inputs can no longer build is abandoned with the long
     text: 'See attached', attachments: [{ name: 'plan.txt', type: 'text/plain', bytes: new TextEncoder().encode('plan bytes') }] });
   const part = (await mail.getThread(parent.threadId)).messages[0].attachments[0].part;
   const id = await queued(h, mail, from, 'invalid-request', { attachments: [{ kind: 'message', messageId: parent.messageId, part }] });
-  // The frozen digest of the forwarded part no longer matches its source: an invariant breach after release.
   await h.sends.changePartDigest(id);
   const outcome = await consume(h, id);
   assert.deepEqual(outcome, { ack: true, step: 'abandoned', fence: fenceOf(outcome), cause: 'request_invalid' });
@@ -1029,14 +989,11 @@ test('a request the frozen inputs can no longer build is abandoned with the long
   assert.equal((await calls(h)).length, 0);
 }));
 
-// One request build that outlives its lease (the draft read is held until the lease ends).
-// `dies`: the consumer dies right after the stale answer, so the attempt has no report.
 async function slowBuild(h: Fixture, id: string, dies: boolean, label: string) {
   const { draft } = JSON.parse((await h.sends.row(id))!.record) as { draft: { rawKey: string } };
   const read = h.pauseNextGet(new RegExp(`/${draft.rawKey}$`));
   if (dies) await crashAt(h, 'after:sendRequest');
   const run = consume(h, id);
-  // A held send never reaches the request: fail at once instead of waiting for its read.
   await Promise.race([read.started, run.then(outcome => assert.fail(`${label}: no request was built, the claim answered ${JSON.stringify(outcome)}`))]);
   const leaseUntil = (await h.sendState(id)).fences.at(-1)!.lease_until;
   try { await until(h, leaseUntil); }
@@ -1072,13 +1029,11 @@ test('slow request builds whose consumer dies before reporting count as unfinish
 test('an abandon never resets the crash streak: authorized expiries alternating with stale-request abandons hold the send after five', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'mixed-streak');
   for (let round = 0; round < 5; round++) {
-    // An accepted call whose consumer dies before recordResult: an unfinished authorized attempt.
     await crashAt(h, 'before:recordResult');
     const lost = await consume(h, id);
     assert.equal(step(lost), 'crashed:store_failed', `round ${round}`);
     await until(h, await leaseOf(h, id, lost) + SKEW);
     if (round === 4) break;
-    // A live consumer whose request build outlives the lease reports with abandonClaim.
     await slowBuild(h, id, false, `abandon ${round}`);
     await until(h, Number((await h.sendState(id)).dispatch?.next_attempt_at));
   }
@@ -1096,7 +1051,6 @@ test('a gate delay never resets the crash streak either: authorized expiries alt
     assert.equal(step(lost), 'crashed:store_failed', `round ${round}`);
     await until(h, await leaseOf(h, id, lost) + SKEW);
     if (round === 4) break;
-    // Our own gate is closed: delaySend('gate') before any send() under the new fence.
     await h.quota('setExhausted', true);
     assert.equal(step(await consume(h, id)), 'delayed', `gate ${round}`);
     await h.quota('setExhausted', false);
@@ -1135,7 +1089,6 @@ test('a stale request answer abandons the claim at once: the recipients go back 
 }));
 
 test('a stored acceptance the mailbox answers stale is kept and flagged on replay; one whose send is gone is deleted as an orphan', () => withConsumer(async (h, mail, from) => {
-  // Stale: an authorization the mailbox never recorded, so the real recordResult refuses the acceptance.
   const staleId = await queued(h, mail, from, 'stale-acceptance');
   await h.consumer('forgeNextAuthorization');
   const stale = await consume(h, staleId);
@@ -1148,7 +1101,6 @@ test('a stored acceptance the mailbox answers stale is kept and flagged on repla
     'kept and flagged');
   assert.ok(logged(h, 'send_result_unapplied').length >= 1, 'and alerted');
 
-  // Gone: the stored row names a send the ready mailbox no longer has.
   const goneId = await queued(h, mail, from, 'gone-acceptance', { to: [{ email: 'second@example.net' }] });
   await h.consumer('answerNextRecord', 'gone');
   const gone = await consume(h, goneId);
@@ -1163,7 +1115,6 @@ test('a stored acceptance the mailbox answers stale is kept and flagged on repla
 
 test('the provider\'s daily-limit answer to a call ends the crash streak', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'daily-streak');
-  // An unreported marked expiry: the consumer dies after Mark.
   await crashAt(h, 'after:markSend');
   const crashed = await consume(h, id);
   await until(h, await leaseOf(h, id, crashed) + SKEW);
@@ -1188,7 +1139,6 @@ test('real quota: dispatch at the reset releases the old charge and dispatches i
   const id = await queued(h, mail, from, 'quota-reset');
   await h.pauseSenderCheck('after');
   const old = consume(h, id);
-  // If the attempt does not reach the directory, show its outcome rather than hanging.
   await Promise.race([h.senderCheckPaused(), old.then(outcome => assert.fail(`Authorization never reached the directory: ${step(outcome)}`))]);
   assert.equal((await quotaBalances(h))[0]?.day, '2026-11-16');
   await h.advance(reset + second - await h.sends.now(), 'clock-only');
@@ -1198,7 +1148,6 @@ test('real quota: dispatch at the reset releases the old charge and dispatches i
   assert.equal('cause' in delayed && delayed.cause, 'quota_window');
   assert.equal(await chargeFor(h, id, fenceOf(delayed).attempt), 0);
   assert.deepEqual(await calls(h), []);
-  // abandonClaim clamps retryAfter to at least one minute from now.
   const retryAt = reset + second + minute;
   assert.equal((await h.sendState(id)).dispatch?.next_attempt_at, retryAt);
   await until(h, retryAt);
@@ -1273,8 +1222,6 @@ for (const crashMiddle of [false, true]) {
     await Promise.race([pausedAt(h, 'after:confirm'), old.then(outcome => assert.fail(`Confirmation did not finish: ${step(outcome)}`))]);
     const first = (await h.sendState(id)).fences[0];
     await until(h, first.lease_until + SKEW);
-    // Commit another claim while A is still paused. If A resumed first, its
-    // own abandon would release the charge and the successor would not test the release list.
     if (crashMiddle) await crashAt(h, 'before:reserve');
     else await pauseAt(h, 'before:reserve');
     const successor = consume(h, id);

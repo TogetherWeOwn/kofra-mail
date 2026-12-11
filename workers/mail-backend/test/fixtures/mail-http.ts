@@ -36,7 +36,6 @@ const accounts: Record<Principal | 'invited' | 'demo', FixturePrincipal> = {
   invited: { userId: 'invited', name: 'An invitee', ws: 'w1', role: 'member', address: 'invited@example.com', status: 'invited' },
   demo: { userId: 'demo', name: 'Alex Morgan', ws: 'w1', role: 'admin', mailboxId: 'mailbox-demo', address: 'alex@example.com' },
 };
-// Two mailboxes whose workspace and mailbox ids have the longest supported lengths (58 and 128).
 export const LONG_WS = `long-${'w'.repeat(53)}`;
 const longMailbox = (n: number) => `mailbox-${'m'.repeat(119)}${n}`;
 const longAccounts: Record<'longSender' | 'longRecipient', FixturePrincipal> = {
@@ -132,30 +131,22 @@ interface FixtureOptions {
   startedAt?: number;
   realContent?: { appOrigin: string; contentOrigin: string };
   inlineCids?: boolean;
-  // The send path (M3-3) with fake SEND and EMAIL bindings and manual alarms.
   send?: boolean;
   configureWorkers?: (backend: WorkerOptions, workers: WorkerOptions[]) => void;
   realQuota?: { daily?: string; monthly?: string; reset?: string };
   fixedSendId?: string;
-  // Adds the longSender and longRecipient accounts.
   longIds?: boolean;
-  // File links (M3-13): the link host on the real content Worker, a deployment and a
-  // workspace link location on local fake S3 endpoints, and a controllable flood bucket.
   fileLinks?: FileLinkOptions;
 }
 
 export type FileLinkOptions = {
   uploads?: boolean;
   deploymentOnly?: boolean;
-  // Extra hosts the content Worker serves links on (the Playwright bridge's host).
   hosts?: string[];
   hourlyFactor?: number;
   totalFactor?: number;
-  // Extra headers the fake providers add to every object GET.
   objectHeaders?: Record<string, string>;
-  // Simulate an R2 workspace override that returns an ID only on writes.
   workspaceVersionIdsOnly?: boolean;
-  // mail-content's LINK_REFUSED_ZONES (a JSON array); null leaves the binding out.
   refusedZones?: string | null;
 };
 export const LINK_HOST = 'files.example.test';
@@ -167,7 +158,6 @@ const LINK_KEK = JSON.stringify({ current: '1', keys: { 1: Buffer.alloc(32, 7).t
 export const DEPLOYMENT_LOCATION: LinkLocationFields = { endpoint: 'https://links.example.test', region: 'auto', bucket: 'riaklo-links', prefix: 'files/', pathStyle: true };
 export const WORKSPACE_LOCATION: LinkLocationFields = { endpoint: 'https://ws-links.example.test', region: 'auto', bucket: 'workspace-files', prefix: '', pathStyle: true };
 export const WORKSPACE_LOCATION_ID = 'abcdefghijklmnopqrstuvwxyz';
-// The flood bucket: a cap per key that a test sets, and every key it was asked about.
 const FLOOD_WORKER = `import { WorkerEntrypoint } from 'cloudflare:workers';
 let cap = Infinity; const counts = new Map(); const calls = [];
 export class Flood extends WorkerEntrypoint {
@@ -179,7 +169,6 @@ export default { async fetch(req) {
   if (pathname === '/calls') return Response.json(calls);
   return new Response(null, { status: 404 });
 } };`;
-// The operator alert Worker: records what each alert POST carries.
 const ALERT_WORKER = `const received = [];
 export default { async fetch(req) {
   const { pathname } = new URL(req.url);
@@ -190,7 +179,6 @@ export default { async fetch(req) {
 
 export async function startMailHttpFixture({ demo = false, draftsUploads: uploads = false, startedAt = Date.now(), realContent: content, inlineCids = false,
   send = false, configureWorkers, realQuota, fixedSendId, longIds = false, fileLinks }: FixtureOptions = {}) {
-  // File links are served by the real content Worker.
   const realContent = content ?? (fileLinks ? { appOrigin: 'https://mail.example', contentOrigin: 'https://content.example' } : undefined);
   const linkStores = fileLinks && {
     deployment: fakeS3({ host: 'links.example.test', bucket: DEPLOYMENT_LOCATION.bucket, objectHeaders: fileLinks.objectHeaders,
@@ -206,19 +194,16 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
   const { outputFiles } = await (bundle ??= compiled());
   let contents = outputFiles[0].text;
   if (fixedSendId) {
-    // Force two independently created sends to collide, without adding a production injection point.
     const generator = /const (\w+) = ulid\(at\);(?=\s*const mimeId = \1\.toLowerCase\(\);)/g;
     assert.equal([...contents.matchAll(generator)].length, 1, 'expected exactly one send ID generator');
     contents = contents.replace(generator, (_, name: string) => `const ${name} = ${JSON.stringify(fixedSendId)};`);
   }
   const objects = new Map<string, ArrayBuffer>();
-  // Object paths whose GET answers 503, a transient object store failure.
   const failingReads = new Set<string>();
   const watchedReads = new Map<string, number>();
   const writes: { key: string; holders: string[] }[] = [];
   let inspectPut: ((pathname: string) => Promise<void>) | undefined;
   let nextPut: { start: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> } | undefined;
-  // Holds the next object GET whose path matches, until released.
   let nextGet: { match: RegExp; start: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> } | undefined;
   let watchedBody: PromiseWithResolvers<void> | undefined;
   let contentRawReads = 0;
@@ -299,8 +284,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
     const [content, account] = await Promise.all([contentBundle ??= compiled(contentEntry), accountBundle ??= compiled(accountEntry)]);
     let contentScript = content.outputFiles[0].text;
     if (inlineCids) {
-      // Instrument only the browser test bundle. The storage stub waits for
-      // six actual admissions, not a guess at browser or runner timing.
       const admission = 'const member = (await admit(key, sub, signal, purpose))();';
       assert.equal(contentScript.split(admission).length, 2, 'expected one MIME admission instrumentation point');
       contentScript = contentScript.replace(admission,
@@ -362,7 +345,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       { name: 'link-alerts', compatibilityDate: '2026-07-30', modules: [{ type: 'ESModule', path: 'alerts.mjs', contents: ALERT_WORKER }] });
   }
   configureWorkers?.(backend, workers);
-  // The send path's structured log events (alert codes and metrics), recorded for assertions.
   const logs: string[] = [];
   const mf = new Miniflare({ host: '127.0.0.1', port: 0, workers, ...((inlineCids || send || fileLinks) && {
     handleStructuredLogs: ({ message }: { message: string }) => {
@@ -398,7 +380,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
     // Wait for native D1 setup in the fixture worker rather than going through
     // Miniflare's synchronous Node binding proxy for each prepared statement.
     await controlAction('seed-directory', JSON.stringify(await directoryMigrationBatches({ localApi: true })));
-    // A workspace link location of w1 (M3-15a's row, sealed under the fixture KEK).
     if (fileLinks && !fileLinks.deploymentOnly) {
       const kek = await linkKek(LINK_KEK);
       const db = await mf.getD1Database('DIRECTORY', 'mail-backend');
@@ -447,7 +428,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       failNextEpilogue: () => controlAction('fail-next-epilogue'),
       bumpBuilder: () => controlAction('bump-builder'),
       builds: () => readControl<{ version: number; parts: number[]; types: string[]; inReplyTo?: string }[]>('mime-builds'),
-      // The builder version of each send() request built through the MIME builder port.
       requests: () => readControl<number[]>('mime-requests'),
       shortHandlerBudget: () => controlAction('short-handler-budget'),
       row: (id: string) => readControl<{ id: string; state: string; undo_until: number; created_seq: number; release_seq: number | null;
@@ -459,7 +439,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
         index_holder: string | null; released: string | null } | null>('send-registration', sendId),
       generation: (key: string) => readControl<{ key: string; holder_count: number; retry_at: number | null; deleted_at: number | null } | null>('generation', key),
       activateAlias: (address: string) => controlAction('activate-alias', address),
-      // Runs one directory statement on the next sendDraft, after the API layer's reads and before the mailbox's.
       beforeMailboxSend: (statement: string, ...binds: unknown[]) => controlAction('before-mailbox-send', JSON.stringify({ statement, binds })),
       forceLost: (holder: string) => controlAction('force-lost', holder),
       stallPublish: () => controlAction('stall-publish'),
@@ -477,13 +456,10 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
         controlAction('rate-cap', JSON.stringify({ binding, cap })),
       releaseFailure: (failing: boolean) => controlAction('send-release-failure', String(failing)),
       driver: (id: string) => readControl<{ send_id: string; backoff: number; held: number } | null>('send-driver', id),
-      // Holds the next publishThrough(seq) of a send run before it starts.
       pausePublishThrough: (seq: number) => controlAction('pause-publish-through', String(seq)),
       publishThroughPaused: () => controlAction('publish-through-paused'),
       resumePublishThrough: () => controlAction('resume-publish-through'),
-      // Waits for every send_drive run in the mailbox's isolate, also one the alarm returned from.
       driveIdle: () => controlAction('drive-idle'),
-      // Persists MAIL_SEND_ENABLED for the mailbox and restarts it, like a deploy that changes the flag.
       switchPath: (enabled: boolean) => controlAction('send-switch', String(enabled)),
       activeAlerts: () => readControl<string[]>('active-alerts'),
       breaches: () => readControl<string[]>('send-breaches'),
@@ -501,7 +477,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       dropSyntheticMark: (messageId: string) => controlAction('drop-synthetic-mark', messageId),
       changeAttachmentMeta: (messageId: string, part: number, name: string, type: string) =>
         controlAction('change-attachment-meta', JSON.stringify({ messageId, part, name, type })),
-      // The fixture's clock as API calls read it; an advance moves it before its alarms run.
       now: () => readControl<number>('now'),
       seedForwardDraft: (input: { from: string; messageId: string; part: number; delta: number; to?: string[] }) =>
         readControl<{ id: string; revision: string }>('seed-forward-draft', JSON.stringify(input)),
@@ -591,9 +566,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       blockLaterDelta: (after: number) => controlAction('block-later-delta', String(after)),
       exposesLegacyWriter: () => readControl<boolean>('exposes-legacy-writer'),
       seedLegacyLabel: () => readControl<{ id: string; name: string }>('seed-legacy-label'),
-      // The mailbox's send consumer RPCs (M3-5a), the fake quota object, and the stored consumer state.
       sendRpc: <T>(method: string, ...args: unknown[]) => readControl<T>('send-rpc', JSON.stringify({ method, args })),
-      // The same call with another mailbox's scope, on the member mailbox's object.
       sendRpcAs: (mb: string, method: string, ...args: unknown[]) => call('send-rpc', JSON.stringify({ method, args, mb })),
       pauseSenderCheck: (phase: 'before' | 'after' = 'before') => controlAction('pause-sender-check', phase),
       senderCheckPaused: () => controlAction('sender-check-paused'),
@@ -602,7 +575,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       crashAfterRecordCommit: () => controlAction('crash-after-record-commit'),
       crashAfterClaimRelease: () => controlAction('crash-after-claim-release'),
       crashAfterResultDelete: () => controlAction('crash-after-result-delete'),
-      // Holds the next pass through a seam ('select', or 'record:<attempt>') until resumed.
       pauseAt: (point: string) => controlAction('pause-at', point),
       armArrival: (method: string) => controlAction('arm-arrival', method),
       arrived: (method: string) => controlAction('arrived', method),
@@ -610,9 +582,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       pausedAt: (point: string) => controlAction('paused-at', point),
       resumeAt: (point: string) => controlAction('resume-at', point),
       quota: <T>(method: string, ...args: unknown[]) => readControl<T>('quota', JSON.stringify({ method, args })),
-      // The send consumer's dispatch core (M3-5b) in the fixture worker, and its fakes.
       consumer: <T>(method: string, ...args: unknown[]) => readControl<T>('consumer', JSON.stringify({ method, args })),
-      // Structured log lines of the send fixture, in order.
       logs: () => [...logs],
       sendState: (id: string, mb?: string) => readControl<SendStateView>('send-state', id, mb && { 'x-fixture-send-mailbox': mb } || undefined),
       pauseNextEnqueue: () => controlAction('pause-enqueue'),
@@ -630,9 +600,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       contentRawReads: () => contentRawReads,
       links: linkStores && {
         stores: linkStores,
-        // Puts a link object at `key` (the full key, prefix included) in a location's fake bucket.
         put: (kind: 'deployment' | 'workspace', key: string, bytes: Uint8Array<ArrayBuffer>) => { linkStores[kind].objects.set(key, bytes); },
-        // A request to the link host, as a recipient's browser makes it.
         fetch: (path: string, init: RequestInit & { ip?: string } = {}) => {
           const headers = new Headers(init.headers);
           headers.set('cf-connecting-ip', init.ip ?? '192.0.2.1');
@@ -640,14 +608,11 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
         },
         floodCap: async (cap: number) => { await (await mf.getWorker('link-flood')).fetch('http://flood/cap', { method: 'POST', body: String(cap) }); },
         floodCalls: async () => (await (await mf.getWorker('link-flood')).fetch('http://flood/calls')).json() as Promise<string[]>,
-        // Every operator alert the backend posted.
         alerts: async () => (await (await mf.getWorker('link-alerts')).fetch('http://alerts/received')).json() as Promise<Record<string, unknown>[]>,
         control: <T>(method: string, args: unknown[] = [], principal?: string) => readControl<T>('links', JSON.stringify({ method, args, principal })),
       },
       fetchContent: contentWorker ? (path: string, method = 'GET') => contentWorker.fetch(`${contentOrigin}${path}`, { method }) : undefined,
       sentHeaders: (messageId: string) => readControl<Record<string, string>>('sent-headers', messageId),
-      // Internal delivery (M3-8): the pipeline's queue consumer for every pending delivery, the reconciler's
-      // handoff part (with a bound on each call), a second expander, a principal's mailbox and a workspace's sweeper.
       runDeliveries: () => readControl<string[]>('run-deliveries'),
       handoffCron: (callMs?: number, failTake?: number) => readControl<{ errors: number }>('handoff-cron',
         `${callMs ?? ''}${failTake === undefined ? '' : `,${failTake}`}`),

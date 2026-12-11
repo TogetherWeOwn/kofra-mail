@@ -21,7 +21,6 @@ export default {
 
     try {
       const { binding, limit } = EXPECTED_BUCKETS[bucket];
-      // At most one call past the band, so an unlimited binding cannot run long.
       const { max } = refusalBand(limit);
       const limiter = env[binding];
       if (!limiter || typeof limiter.limit !== 'function') return empty(503);

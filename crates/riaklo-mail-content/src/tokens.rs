@@ -1,19 +1,3 @@
-//! Port of `workers/mail-content/src/tokens.ts` minus the HMAC, which stays in the Worker.
-//!
-//! The signing key never enters this module: the Worker verifies and signs with `crypto.subtle`
-//! and keeps `keys.ts` as it is. The module owns the rest: the token structure and size limits,
-//! strict canonical unpadded base64url, UTF-8 and JSON decoding of the claims (`JSON.parse`
-//! semantics), the claim rules of `validClaims`, the `JSON.stringify` serialisation of minted
-//! claims, the domain-separated signing input and the `iat` / `exp` time rule.
-//!
-//! Every refusal is the same `None` (the TypeScript returns `undefined` or throws one error with
-//! no reason), so the order of independent checks is not observable.
-//!
-//! Tokens and claims carry workspace, mailbox and user ids. Scratch buffers that hold them are
-//! zeroed when dropped, and the published result lives in this module's own slot
-//! (`rmc_token_result_*`), which is zeroed when the Worker releases it. The module logs nothing and
-//! no refusal carries a claim value.
-
 use std::cell::RefCell;
 use std::ops::Deref;
 use std::sync::atomic::{compiler_fence, Ordering};
@@ -25,28 +9,20 @@ const MAX_ID_UNITS: usize = 256;
 const MAC_UNITS: usize = 43;
 const MAC_BYTES: usize = 32;
 const MAX_KID_UNITS: usize = 32;
-/// `MAX_TOKEN_CHARS`: kid, dot, payload, dot, MAC.
 const MAX_TOKEN_UNITS: usize = MAX_KID_UNITS + 1 + MAX_PAYLOAD_UNITS + 1 + MAC_UNITS;
 const MAX_IMAGE_URL_BYTES: usize = 2048;
 const CONTENT_URL_SECONDS: f64 = 300.0;
 const IAT_SKEW_SECONDS: f64 = 30.0;
-/// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 const DOMAIN: &[u8] = b"kofra-mail-content/v1";
-/// The claim names every purpose has, in `COMMON_CLAIMS` order; the purpose's own claim is slot 8.
 const COMMON_CLAIMS: [&str; 8] = ["v", "ws", "mb", "msg", "sub", "ep", "iat", "exp"];
 const EXTRA_SLOT: usize = 8;
 
-// Scratch buffers --------------------------------------------------------------------------
-
-/// A buffer that is overwritten with zeros when it is dropped (the writes are volatile, so the
-/// compiler cannot remove them).
 pub struct Scratch<T: Copy + Default>(Vec<T>);
 
 impl<T: Copy + Default> Drop for Scratch<T> {
     fn drop(&mut self) {
         for slot in self.0.iter_mut() {
-            // SAFETY: `slot` is a valid, aligned, exclusive reference to an initialised `T`.
             unsafe { std::ptr::write_volatile(slot, T::default()) };
         }
         compiler_fence(Ordering::SeqCst);
@@ -60,9 +36,6 @@ impl<T: Copy + Default> Deref for Scratch<T> {
     }
 }
 
-// Purposes ---------------------------------------------------------------------------------
-
-/// `Purpose`; the Worker passes the code (`body` 0, `cid` 1, `att` 2, `img` 3).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Purpose {
     Body,
@@ -91,7 +64,6 @@ impl Purpose {
         }
     }
 
-    /// `EXTRA_CLAIM`.
     fn extra(self) -> &'static str {
         match self {
             Self::Body => "ri",
@@ -101,14 +73,10 @@ impl Purpose {
     }
 }
 
-// Claim rules ------------------------------------------------------------------------------
-
-/// `isId`: non-empty (the pattern has `+`), at most 256 units, no U+0000-U+001F or U+007F unit.
 fn is_id(units: &[u16]) -> bool {
     !units.is_empty() && units.len() <= MAX_ID_UNITS && units.iter().all(|&u| u > 0x1f && u != 0x7f)
 }
 
-/// `isCount`: `Number.isSafeInteger(value) && value >= 0` (`-0` passes).
 fn is_count(value: f64) -> bool {
     value.is_finite() && value.trunc() == value && value.abs() <= MAX_SAFE_INTEGER && value >= 0.0
 }
@@ -120,18 +88,13 @@ fn encoded_len(units: &[u16]) -> usize {
     })
 }
 
-/// `isImageUrl` rule of `validClaims` for `u`: non-empty and at most 2,048 UTF-8 bytes.
 fn is_image_url(units: &[u16]) -> bool {
     !units.is_empty() && encoded_len(units) <= MAX_IMAGE_URL_BYTES
 }
 
-/// Step 3: `iat - 30 <= now < exp`, and `0 < exp - iat <= 300`. Plain IEEE-754 doubles, as in
-/// JavaScript, so a NaN `now` is never in time.
 pub fn in_time(iat: f64, exp: f64, now: f64) -> bool {
     iat - IAT_SKEW_SECONDS <= now && now < exp && exp > iat && exp - iat <= CONTENT_URL_SECONDS
 }
-
-// Base64url --------------------------------------------------------------------------------
 
 fn sextet(unit: u16) -> Option<u32> {
     match u8::try_from(unit).ok()? {
@@ -144,8 +107,6 @@ fn sextet(unit: u16) -> Option<u32> {
     }
 }
 
-/// `decode`: strict unpadded base64url. Only the canonical spelling of a non-empty byte string
-/// decodes (no padding, no leftover bits set, length not 1 mod 4).
 fn decode_base64url(text: &[u16]) -> Option<Scratch<u8>> {
     if text.is_empty() || text.len() % 4 == 1 {
         return None;
@@ -162,13 +123,11 @@ fn decode_base64url(text: &[u16]) -> Option<Scratch<u8>> {
             acc &= (1 << bits) - 1;
         }
     }
-    // The bits that do not fill a byte must be zero, or the text is not the canonical encoding.
     (acc == 0).then_some(out)
 }
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// `encode`: unpadded base64url.
 fn encode_base64url(bytes: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(bytes.len() / 3 * 4 + 4);
     for chunk in bytes.chunks(3) {
@@ -185,21 +144,18 @@ fn encode_base64url(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
-// JSON.parse -------------------------------------------------------------------------------
-
 enum Value {
     Num(f64),
     Str(Scratch<u16>),
     Bool,
-    /// `null`, an array or an object: none of them is a valid claim, but a later duplicate key
-    /// can replace it, so it must still parse.
+    /// `null`, an array or an object: not a valid claim, but `JSON.parse` lets a later duplicate key
+    /// replace it, so it must still parse.
     Other,
 }
 
 /// A strict RFC 8259 reader over text that is already valid UTF-8, matching V8's `JSON.parse`:
 /// only space, tab, line feed and carriage return are whitespace (so a byte order mark is a
 /// syntax error), no trailing commas, no leading zeros, no raw control characters in strings.
-/// Nesting is walked with an explicit stack, so depth costs heap, never call stack.
 struct Json<'a> {
     text: &'a str,
     bytes: &'a [u8],
@@ -291,7 +247,6 @@ impl Json<'_> {
         }
     }
 
-    /// `-?(0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?`, converted to the nearest double.
     fn number(&mut self) -> Option<f64> {
         let start = self.at;
         if self.peek() == Some(b'-') {
@@ -330,7 +285,6 @@ impl Json<'_> {
         Some(())
     }
 
-    /// An object member's key and colon.
     fn member_key(&mut self) -> Option<()> {
         self.string()?;
         self.skip_ws();
@@ -349,11 +303,9 @@ impl Json<'_> {
         }
     }
 
-    /// Checks one array or object (at the opening bracket) and everything inside it.
     fn skip_container(&mut self) -> Option<()> {
         let mut open: Vec<u8> = Vec::new();
         loop {
-            // A value starts here.
             self.skip_ws();
             match self.peek()? {
                 b'{' => {
@@ -388,7 +340,6 @@ impl Json<'_> {
                 b'n' => self.literal(b"null")?,
                 _ => return None,
             }
-            // A value is complete: close what it ends, or move on to the next element.
             loop {
                 let Some(&top) = open.last() else {
                     return Some(());
@@ -414,7 +365,6 @@ impl Json<'_> {
     }
 }
 
-/// The slot of a claim name for this purpose, or `None` for a name `validClaims` refuses.
 fn slot_index(purpose: Purpose, key: &[u16]) -> Option<usize> {
     let is = |name: &str| {
         name.len() == key.len() && name.bytes().zip(key).all(|(b, &u)| u16::from(b) == u)
@@ -425,8 +375,6 @@ fn slot_index(purpose: Purpose, key: &[u16]) -> Option<usize> {
         .or_else(|| is(purpose.extra()).then_some(EXTRA_SLOT))
 }
 
-/// Parses `text` as `JSON.parse` would and applies `validClaims` for `purpose`: a plain object
-/// with exactly the nine claims (the last of any duplicate key wins), each with its type and bound.
 fn claims_valid(purpose: Purpose, text: &str) -> bool {
     parse_claims(purpose, text).is_some()
 }
@@ -451,7 +399,6 @@ fn parse_claims(purpose: Purpose, text: &str) -> Option<()> {
             json.eat(b':')?;
             json.skip_ws();
             let value = json.value()?;
-            // A name outside the claim set makes `Object.keys` differ from it: refused either way.
             *slots.get_mut(slot_index(purpose, &key)?)? = Some(value);
             json.skip_ws();
             match json.peek()? {
@@ -487,9 +434,6 @@ fn parse_claims(purpose: Purpose, text: &str) -> Option<()> {
     (common && own).then_some(())
 }
 
-// Verify: steps 1 of docs/content-origin.md 2.3 ----------------------------------------------
-
-/// What `checkToken` needs from a well-formed token before it asks `crypto.subtle`.
 pub struct ParsedToken {
     kid: Vec<u16>,
     text: Scratch<u16>,
@@ -501,9 +445,6 @@ fn is_kid(kid: &[u16]) -> bool {
     !kid.is_empty() && kid.len() <= MAX_KID_UNITS && kid.iter().all(|&u| sextet(u).is_some())
 }
 
-/// Every format check of step 1 that needs no key: size, three parts, kid pattern, payload and MAC
-/// lengths, strict base64url, MAC byte length, UTF-8 (a byte order mark is kept, so it later fails
-/// as JSON), JSON and the claim rules for `purpose`.
 pub fn parse_token(purpose: Purpose, token: &[u16]) -> Option<ParsedToken> {
     if token.len() > MAX_TOKEN_UNITS {
         return None;
@@ -536,8 +477,6 @@ pub fn parse_token(purpose: Purpose, token: &[u16]) -> Option<ParsedToken> {
     })
 }
 
-/// `signed`: `"kofra-mail-content/v1\n" + purpose + "\n" + payload` as bytes. The payload is
-/// base64url text, so every unit is one ASCII byte.
 fn signing_input(purpose: Purpose, payload: &[u16]) -> Option<Scratch<u8>> {
     let mut bytes = Scratch(Vec::with_capacity(DOMAIN.len() + 8 + payload.len()));
     bytes.0.extend_from_slice(DOMAIN);
@@ -550,31 +489,22 @@ fn signing_input(purpose: Purpose, payload: &[u16]) -> Option<Scratch<u8>> {
     Some(bytes)
 }
 
-// Mint -------------------------------------------------------------------------------------
-
-/// The values `sign` hands over after its own JavaScript-side handling: the type checks are done,
-/// the ranges are not.
 pub struct MintInput<'a> {
     pub purpose: Purpose,
     pub ws: &'a [u16],
     pub mb: &'a [u16],
     pub msg: &'a [u16],
     pub sub: &'a [u16],
-    /// `u`, for an `img` token.
     pub url: &'a [u16],
-    /// `ri`, for a `body` token.
     pub ri: bool,
-    /// `part`, for a `cid` or `att` token.
     pub part: f64,
     pub ep: f64,
     pub iat: f64,
     pub exp: f64,
     pub now: f64,
-    /// The latest `iat` this signer may issue: `floor(now)`, or infinity for a derived token.
     pub latest_iat: f64,
 }
 
-/// A minted payload and its signing input.
 pub struct Minted {
     payload: Scratch<u8>,
     signed: Scratch<u8>,
@@ -619,10 +549,7 @@ fn push_json_string(out: &mut Vec<u8>, units: &[u16]) {
     out.push(b'"');
 }
 
-/// A claim number the rules above accept (a safe integer, `-0` included), as `JSON.stringify`
-/// prints it: plain decimal.
 fn push_count(out: &mut Vec<u8>, value: f64) {
-    // Truncation is exact: the value is a non-negative safe integer.
     let mut n = value as u64;
     let mut digits = [0u8; 20];
     let mut at = digits.len();
@@ -637,8 +564,6 @@ fn push_count(out: &mut Vec<u8>, value: f64) {
     out.extend_from_slice(&digits[at..]);
 }
 
-/// `sign`'s validation, serialisation and encoding: refuses anything the verifier would refuse at
-/// `now`, or an `iat` after `latest_iat`, or a payload over 4,096 characters.
 pub fn mint(input: &MintInput) -> Option<Minted> {
     let extra_valid = match input.purpose {
         Purpose::Body => true,
@@ -657,7 +582,6 @@ pub fn mint(input: &MintInput) -> Option<Minted> {
     {
         return None;
     }
-    // At most six bytes per unit (a control character or a lone surrogate escape).
     let units = [input.ws, input.mb, input.msg, input.sub, input.url]
         .iter()
         .map(|s| s.len())
@@ -706,16 +630,11 @@ pub fn mint(input: &MintInput) -> Option<Minted> {
     Some(Minted { payload, signed })
 }
 
-// Result slot and exports ------------------------------------------------------------------
-
 thread_local! {
-    /// The last result. It is this module's own slot, not `abi::publish`, so releasing it can
-    /// zero it: the result carries ids and claims.
     static RESULT: RefCell<Scratch<u16>> = const { RefCell::new(Scratch(Vec::new())) };
 }
 
 fn set_result(result: Vec<u16>) {
-    // Assigning drops (and zeroes) the previous result.
     RESULT.with(|slot| *slot.borrow_mut() = Scratch(result));
 }
 
@@ -754,7 +673,6 @@ pub extern "C" fn rmc_token_release() {
 #[no_mangle]
 pub unsafe extern "C" fn rmc_token_parse(ptr: *const u16, units: usize, purpose: u32) -> u32 {
     set_result(Vec::new());
-    // SAFETY: the caller upholds the contract above.
     let token = unsafe { abi::input(ptr, units) };
     let Some(parsed) = Purpose::from_code(purpose).and_then(|purpose| parse_token(purpose, token))
     else {
@@ -796,7 +714,6 @@ pub unsafe extern "C" fn rmc_token_mint(
     latest_iat: f64,
 ) -> u32 {
     set_result(Vec::new());
-    // SAFETY: the caller upholds the contract above.
     let framed = unsafe { abi::input(ptr, units) };
     let Some(purpose) = Purpose::from_code(purpose) else {
         return 0;
@@ -1016,7 +933,6 @@ mod tests {
     fn json_follows_json_parse() {
         assert!(accepts(Purpose::Body, BODY));
         assert!(accepts(Purpose::Body, &format!(" \t\r\n{BODY}\n ")));
-        // Duplicate keys: the last wins.
         assert!(accepts(
             Purpose::Body,
             r#"{"v":2,"v":1,"ws":"w","mb":"m","msg":"g","ri":false,"sub":"s","ep":0,"iat":5,"exp":6}"#
@@ -1029,7 +945,6 @@ mod tests {
             Purpose::Body,
             r#"{"v":[1,{"a":[]}],"v":1,"ws":"w","mb":"m","msg":"g","ri":false,"sub":"s","ep":0,"iat":5,"exp":6}"#
         ));
-        // Numbers in other spellings.
         assert!(accepts(
             Purpose::Body,
             &BODY.replace(r#""v":1"#, r#""v":1.0"#)
@@ -1094,7 +1009,6 @@ mod tests {
             Purpose::Body,
             &BODY.replace(r#""ep":0"#, &format!(r#""ep":0e{}"#, "9".repeat(40)))
         ));
-        // Syntax errors.
         assert!(!accepts(Purpose::Body, &format!("\u{feff}{BODY}")));
         assert!(!accepts(Purpose::Body, &format!("{BODY}x")));
         assert!(!accepts(Purpose::Body, &format!("{BODY}\u{0}")));
@@ -1133,7 +1047,6 @@ mod tests {
         assert!(!accepts(Purpose::Body, ""));
         assert!(!accepts(Purpose::Body, "{}"));
         assert!(!accepts(Purpose::Body, "[]"));
-        // Escapes.
         assert!(accepts(Purpose::Body, BODY));
         assert!(accepts(
             Purpose::Body,
@@ -1183,7 +1096,6 @@ mod tests {
                 &format!("\"ws\":\"{}\"", "\u{1f600}".repeat(129))
             )
         ));
-        // Keys.
         assert!(!accepts(
             Purpose::Body,
             &BODY.replace(r#""sub":"s""#, r#""sub":"s","extra":1"#)
@@ -1197,7 +1109,6 @@ mod tests {
             Purpose::Body,
             &BODY.replace(r#""ri":false"#, r#""__proto__":{}"#)
         ));
-        // Nesting is walked iteratively and bounded by the payload size.
         let deep = format!("{}1{}", "[".repeat(1400), "]".repeat(1400));
         assert!(accepts(
             Purpose::Body,
@@ -1263,7 +1174,6 @@ mod tests {
         )
         .is_some());
         assert!(parse_token(Purpose::Body, &units(&good.to_uppercase())).is_none());
-        // Invalid UTF-8 and a lone surrogate encoding are refused.
         for bytes in [
             &b"{\"v\":1}\xff"[..],
             b"\xed\xa0\x80",
@@ -1273,7 +1183,6 @@ mod tests {
             let token = units(&format!("k1.{}.{mac}", b64(bytes)));
             assert!(parse_token(Purpose::Body, &token).is_none());
         }
-        // The limits: payload 4096 characters, token 4173 units.
         assert!(parse_token(
             Purpose::Body,
             &units(&format!("k1.{}.{mac}", "A".repeat(4097)))
@@ -1305,7 +1214,6 @@ mod tests {
     fn exports_publish_and_zero_their_result() {
         let ids = ids();
         let fields = abi::pack(&[&ids[0], &ids[1], &ids[2], &ids[3], &[]]);
-        // SAFETY: `fields` is a live slice of the stated length.
         let ok = unsafe {
             rmc_token_mint(
                 fields.as_ptr(),
@@ -1328,7 +1236,6 @@ mod tests {
         assert_eq!(parts.len(), 2);
         rmc_token_release();
         assert_eq!(rmc_token_result_len(), 0);
-        // SAFETY: as above.
         let refused = unsafe {
             rmc_token_mint(
                 fields.as_ptr(),

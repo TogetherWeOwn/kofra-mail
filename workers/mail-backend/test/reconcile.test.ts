@@ -138,7 +138,6 @@ test('the eighth rejected message is terminal and alerted; failed raw holders ar
     }
   }
   assert.equal((await outbox.get(id(3)))?.state, 'failed');
-  // The eighth rejection records its alert obligation in the same batch as the transition.
   assert.deepEqual((await db.prepare("SELECT key, source, sent_at AS sentAt FROM mail_alerts").all()).results,
     [{ key: `delivery_failed:${id(3)}`, source: 'mail:delivery_failed', sentAt: null }]);
   assert.deepEqual(await outbox.alertDue(), []);
@@ -161,7 +160,6 @@ test('the eighth rejection rolls back if its alert obligation cannot be written,
   const kept = await outbox.get(id(10));
   assert.deepEqual([kept?.state, kept?.attempts], ['pending', 7], 'the transition must roll back with the alert write');
   assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
-  // The queue retries the same message; the claim resumes and the rejection now commits with its obligation.
   await outbox.reject(id(10), claim.lease, 'final-attempt', 100);
   assert.deepEqual([(await outbox.get(id(10)))?.state, (await outbox.get(id(10)))?.attempts], ['failed', 8]);
   assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, [{ key: `delivery_failed:${id(10)}` }]);
@@ -189,7 +187,6 @@ test('repeated inbound mailbox resets expire at five days without spending proce
   assert.deepEqual([pending?.state, pending?.attempts, pending?.retries], ['pending', 2, 2]);
   assert.deepEqual((await db.prepare('SELECT key FROM mail_alerts').all()).results, []);
 
-  // Make the retry due exactly at the boundary, as if its backoff ended then.
   await db.prepare('UPDATE deliveries SET next_attempt_at = ? WHERE id = ?').bind(deadline, id(11)).run();
   p.now = () => deadline;
   await deliver(id(11), p, 'reset-at-deadline');
@@ -214,7 +211,6 @@ test('repeated inbound mailbox resets expire at five days without spending proce
 test('the cutoff leaves initial, internal and ordinary transient failures pending and permits late success', async () => {
   const now = fiveDays + 101;
   for (const n of [12, 13, 14, 15, 16]) await insert(n);
-  // The reconciler may increment retries before the mailbox has ever been called.
   await reconcile(ports(now));
   await db.prepare("UPDATE deliveries SET source = 'internal' WHERE id = ?").bind(id(13)).run();
   await deliver(id(12), { ...ports(now), index: resetMailbox }, 'initial');
@@ -357,7 +353,6 @@ test('the UTC suppression digest reports a count once, with a stable count and k
   const dayStart = Math.floor(now / SEND_ALERT_DAY_MS) * SEND_ALERT_DAY_MS;
   assert.equal(await mailAlerts.reserveSend(today, now + SEND_ALERT_DAY_MS, dayStart + SEND_ALERT_DAY_MS), false);
 
-  // Move the test day's facts and marker back one day to close the bucket without waiting for midnight.
   await db.batch([
     db.prepare('UPDATE mail_alerts SET source = ?, sent_at = sent_at - ? WHERE source = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
     db.prepare('UPDATE mail_alerts SET key = ?, created_at = created_at - ? WHERE key = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
@@ -366,7 +361,6 @@ test('the UTC suppression digest reports a count once, with a stable count and k
   const alerts: Record<string, unknown>[] = [];
   const sendAlert = mailAlert({ fetch: async (_url: RequestInfo | URL, init?: RequestInit) => {
     alerts.push(JSON.parse(String(init?.body)));
-    // The first acknowledgement is lost after the receiver sees the digest.
     return new Response(null, { status: alerts.length === 1 ? 503 : 204 });
   } });
   await reconcile({ ...ports(now), mailAlerts, sendAlert });
@@ -410,7 +404,6 @@ test('a view refusal sent again after a lost acknowledgement counts once at the 
       const body = JSON.parse(String(init.body)) as { source: string; key: string };
       keys.push(key);
       occurrences.add(`${body.source}:${key ?? crypto.randomUUID()}`);
-      // The first acknowledgement is lost after the receiver recorded the alert.
       if (keys.length === 1) throw new Error('connection reset');
       return new Response(null, { status: 204 });
     } },
@@ -450,7 +443,6 @@ test('scheduled terminal alerts persist until the bound service accepts the POST
   } as Env;
   const unsent = () => db.prepare("SELECT key FROM mail_alerts WHERE sent_at IS NULL AND key LIKE 'delivery_failed:%'").all();
   await handleScheduled({} as ScheduledController, env);
-  // The obligation moved into the persisted alert queue; the refused POST left it unsent.
   assert.deepEqual(await outbox.alertDue(), []);
   assert.deepEqual((await unsent()).results, [{ key: `delivery_failed:${id(8)}` }]);
   await handleScheduled({} as ScheduledController, env);
@@ -537,12 +529,9 @@ test('completed rows are pruned only past retention and at or below a confirmed 
   await insert(5);
   await deliver(id(5), ports(200), 'complete');
   const doneAt = (await outbox.get(id(5)))!.doneAt!;
-  // The cron no longer prunes deliveries at all.
   await reconcile(ports(doneAt + RETENTION_MS));
   assert.equal((await outbox.get(id(5)))?.state, 'done');
-  // Covered but not past retention: kept.
   assert.equal(await outbox.pruneCovered('workspace', 'mailbox', doneAt - 1, doneAt), 0);
-  // Past retention but not covered by the confirmed cursor: kept.
   assert.equal(await outbox.pruneCovered('workspace', 'mailbox', doneAt, doneAt - 1), 0);
   assert.equal((await outbox.get(id(5)))?.state, 'done');
   assert.equal(await outbox.pruneCovered('workspace', 'mailbox', doneAt, doneAt), 1);

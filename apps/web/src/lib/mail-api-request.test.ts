@@ -53,3 +53,11 @@ test('unavailable local outbound operations fail with a typed problem', async ()
   assert.equal(res.headers.get('content-type'), 'application/problem+json');
   assert.deepEqual((await res.json()).code, 'not_implemented');
 });
+
+test('an unexpected error answers internal without its details', async () => {
+  const res = await handleMailApi(request('/session'), { ...env, MAIL_RATE_READS: { async limit() { return { success: true }; } },
+    MAILBOX: { getByName: () => ({ mailApi: async () => { throw new Error('database fixture detail'); } }) } });
+  const text = await res.text();
+  assert.deepEqual([res.status, JSON.parse(text).code], [500, 'internal']);
+  assert.doesNotMatch(text, /database fixture detail/);
+});

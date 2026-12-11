@@ -49,7 +49,6 @@ function mimeFilename(name: string): string {
   return `filename*=UTF-8''${encoded}`;
 }
 
-// The sent copy's header fields, lower-case names, folded as they are written. Bcc addresses are envelope recipients, never headers.
 function foldedHeaderFields(draft: Pick<Draft, 'to' | 'cc' | 'subject'>, from: Address, threading: ThreadingHeaders, messageId: string, date: string): Record<string, string> {
   return {
     from: mimeAddress(from), subject: mimeHeaderText(draft.subject),
@@ -65,7 +64,6 @@ function foldedHeaderFields(draft: Pick<Draft, 'to' | 'cc' | 'subject'>, from: A
 const unfolded = (fields: Record<string, string>) => Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, value.replace(/\r\n(?=[ \t])/g, '')]));
 const headerName = (name: string) => name.replace(/(^|-)([a-z])/g, (_, dash: string, letter: string) => dash + letter.toUpperCase());
 
-// Count a representative encoded MIME message without materializing the body or file bytes.
 function outboundMimeBytes(draft: Draft, from: Address, threading: ThreadingHeaders): number {
   const fields = foldedHeaderFields(draft, from, threading, '<demo-00000000@mail.example>', '2026-11-22T12:00:00Z');
   const lines = Object.entries(fields).map(([name, value]) => `${headerName(name)}: ${value}`);
@@ -133,17 +131,13 @@ function validEmail(email: string): boolean {
 interface StoredMessage {
   message: Message;
   indexedText: string;
-  /** The `Message-ID` header, bracketed. */
   messageIdHeader: string;
-  /** The `References` chain, bracketed ids, oldest first. */
   references: string[];
-  /** Sent copies only: the stored MIME header fields. */
   headers?: Record<string, string>;
   expires?: number;
 }
 interface StoredSend {
   send: Send;
-  /** `ownerUserId` is the mailbox owner who submitted the send; release re-checks it. */
   pending?: { draft: Draft; size: number; from: Address; references: string[]; ownerUserId: Id };
 }
 interface Replay {
@@ -154,11 +148,8 @@ interface Replay {
 interface ReplayScope {
   committed: Map<string, Replay>;
   inProgress: Set<string>;
-  /** Keys whose action may have taken effect without a recorded result, pinned to their fingerprint. */
   pinned: Map<string, { fingerprint: string; expires: number }>;
-  /** In-progress markers a crash left behind, with the time they lapse (and turn into pins). */
   stranded: Map<string, number>;
-  /** Re-checks access after replay's await (the mailbox may have changed owner meanwhile). */
   recheck?: () => void;
 }
 const replayScope = (): ReplayScope => ({ committed: new Map(), inProgress: new Set(), pinned: new Map(), stranded: new Map() });
@@ -177,15 +168,12 @@ interface Mailbox {
   messages: Map<Id, StoredMessage>;
   labels: Map<Id, Label>;
   drafts: Map<Id, Draft>;
-  /** Parent Message-ID chain copied when a draft's `inReplyTo` is first set. */
   replyRefs: Map<Id, string[]>;
   sends: Map<Id, StoredSend>;
   uploads: Map<Id, Upload>;
   keys: ReplayScope;
-  /** Idempotency scopes of routes that act for the account user (Save to Drive). */
   userKeys: Map<Id, ReplayScope>;
   training: Map<string, { spam: number; ham: number }>;
-  /** Stand-in for the user's Drive: its files, and the operation ids it has deduplicated durably. */
   driveFiles: Map<Id, { owner: Id; name: string; size: number; type: string }>;
   driveOperations: Map<string, { driveFileId: Id; name: string }>;
   settings: Settings;
@@ -232,8 +220,6 @@ function dateBoundary(date: string, zone?: Intl.DateTimeFormat): number {
     const [, sign, hours, minutes, seconds = '0'] = match;
     return (Number(hours) * 3600 + Number(minutes) * 60 + Number(seconds)) * second * (sign === '-' ? -1 : 1);
   };
-  // Try the offsets on both sides of midnight. Use the earlier instant on an
-  // overlap; in a gap use the pre-transition offset to move midnight forward.
   const candidates = [-day, 0, day].map((delta) => midnight - offsetAt(midnight + delta));
   const exact = candidates.filter((instant) => instant + offsetAt(instant) === midnight);
   return exact.length ? Math.min(...exact) : Math.max(...candidates);
@@ -375,13 +361,11 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     if (keys.inProgress.has(key)) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const lapse = keys.stranded.get(key);
     if (lapse !== undefined && lapse > now) fail('idempotency_in_progress', { retryAfterSeconds: Math.ceil((lapse - now) / second) });
-    // Reserve the key before fingerprinting can start reading an upload stream.
     keys.inProgress.add(key);
     try {
       const fingerprint = await getFingerprint();
       const pin = keys.pinned.get(key);
       if (pin && pin.fingerprint !== fingerprint) fail('idempotency_key_reused');
-      // Mutate and record the success synchronously; no caller sees one without the other.
       keys.recheck?.();
       const value = run(fingerprint);
       keys.committed.set(key, { fingerprint, expires: now + limits.idempotencyRetentionSeconds * second, value: copy(value) });
@@ -401,7 +385,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     }));
     const implicit = [...box.workspace.domains.values()].filter((d) => d.kind === 'alias' && d.routing === 'active')
       .flatMap((d) => [primary, ...explicit].filter((source) => source.email.endsWith(`@${d.aliasOf}`)).map((source): Identity => ({
-        // Alias-domain addresses are not entries in the sending allow-list.
         name, email: `${source.email.split('@')[0]}@${d.name}`, kind: 'alias_domain', primary: false, sendAs: 'pending',
       })));
     return [primary, ...explicit, ...implicit];
@@ -461,7 +444,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     if (typeof input.from === 'string' && hasHeaderControl(input.from)) badHeader('/from');
     const from = sender(box, input.from, false).email;
     checkCounts(input);
-    // Control characters are refused on the raw text, before any length check or normalisation.
     if (typeof input.subject === 'string' && hasHeaderControl(input.subject)) badHeader('/subject');
     boundedText(input.subject, limits.subjectBytes, '/subject');
     boundedText(input.body, limits.bodyBytes, '/body');
@@ -490,7 +472,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
         case 'message': {
           fields(ref, ['kind', 'messageId', 'part']);
           const { messageId, part: number } = ref;
-          // The draft can keep its own snapshot after expiry, but cannot acquire a new reference to an expired source.
           const retained = previous?.attachments.find((a) => a.kind === 'message' && a.messageId === messageId && a.part === number);
           if (retained?.kind === 'message') return retained;
           const { name, type, size } = part(box, messageId, number);
@@ -510,14 +491,12 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
           fields(ref, ['kind', 'linkUploadId', 'expiry']);
           if (ref.expiry !== undefined && !isLinkExpiry(ref.expiry, limits)) invalid(`${field}/expiry`);
           if (typeof ref.linkUploadId !== 'string') invalid(`${field}/linkUploadId`);
-          // The fake has no link storage (features.fileLinks is off): no link upload exists.
           return need<DraftAttachment>(undefined);
         }
         default: return invalid(`${field}/kind`);
       }
     });
     const to = cleanAddresses('to'), cc = cleanAddresses('cc'), bcc = cleanAddresses('bcc');
-    // Commit the parent's threading chain only once the whole draft is valid.
     if (inReplyTo === undefined) box.replyRefs.delete(draftId);
     else if (inReplyTo !== previous?.inReplyTo) box.replyRefs.set(draftId, replyReferences(box, inReplyTo));
     return {
@@ -564,12 +543,9 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     bump(box);
     return message;
   }
-  // The parent's chain plus its own id. Count-trimmed for storage; `threadingHeaders` trims by bytes at send.
   function replyReferences(box: Mailbox, messageId: Id | undefined): string[] {
     const parent = messageId === undefined ? undefined : box.messages.get(messageId);
     if (!parent) return [];
-    // Stored bounded and safe: the first and the last 10 safe ids. An unsafe parent id is never stored;
-    // an empty marker takes its place, so threadingHeaders omits In-Reply-To instead of naming an ancestor.
     const parentSafe = isSafeMessageId(parent.messageIdHeader);
     const safe = [...parent.references.filter(isSafeMessageId), ...(parentSafe ? [parent.messageIdHeader] : [])];
     const kept = safe.length > 11 ? [safe[0], ...safe.slice(-10)] : safe;
@@ -598,7 +574,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     const { send, pending } = stored;
     if (!pending) return;
     const { draft, size, from, references, ownerUserId } = pending;
-    // Release re-checks the submitter and the sender: a reassigned mailbox or a removed identity never sends.
     const stillActive = identities(box).some((identity) => identity.email === from.email && identity.sendAs === 'active');
     if (box.directory.ownerUserId !== ownerUserId || !stillActive) {
       send.state = 'failed';
@@ -658,7 +633,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     const payload = Buffer.from(JSON.stringify({
       v: 1, ws: box.workspace.id, mb: box.directory.id, msg, ...claims, sub: box.directory.ownerUserId, ep: 1, iat, exp,
     })).toString('base64url');
-    // This fake does not sign tokens; the key id and MAC are format-only placeholders.
     return { url: `${contentOrigin}/v1/${purpose}/demo.${payload}.ZmFrZQ`, expiresAt: iso(exp * second) };
   }
   function labelName(box: Mailbox, value: string, except?: Id): string {
@@ -684,7 +658,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
     if (ownerBox(workspace, userId)) invalid('/ownerUserId', 'not_allowed');
   }
   function displayName(name: string): string {
-    // The mailbox name is every identity's From display name.
     if (typeof name === 'string' && hasHeaderControl(name)) badHeader('/displayName');
     boundedText(name, limits.displayNameBytes, '/displayName');
     if (!name.trim()) invalid('/displayName', 'required');
@@ -704,10 +677,8 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       if (!box) fail('forbidden');
       return box;
     };
-    // The mailbox's idempotency scope, re-checking that this session still owns it when replay resumes.
     const recheck = (box: Mailbox) => () => { if (resolveMailbox() !== box) fail('forbidden'); };
     const owned = (box: Mailbox): ReplayScope => ({ ...box.keys, recheck: recheck(box) });
-    // Save to Drive acts in the user's own Drive, so its keys are scoped to (mailbox, account user).
     const ownedByUser = (box: Mailbox): ReplayScope => {
       let keys = box.userKeys.get(user.id);
       if (!keys) box.userKeys.set(user.id, keys = replayScope());
@@ -813,8 +784,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
         if (!drive) fail('feature_unavailable');
         const scope = ownedByUser(box);
         return replay(scope, opts, 'saveAttachmentToDrive', [messageId, number], null, (fingerprint) => {
-          // A stable operation id that Drive deduplicates durably. A retry asks Drive first, so a lost reply
-          // returns the stored file even if the source message expired in between.
           const operation = createHash('sha256').update(`${user.id}\n${box.directory.id}\n${opts.idempotencyKey}\n${fingerprint}`).digest('hex');
           let saved = box.driveOperations.get(operation);
           if (saved === undefined) {
@@ -825,15 +794,12 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
           }
           if (crashNextDriveSave) {
             crashNextDriveSave = false;
-            // Mail crashed after Drive stored the file: only the in-progress marker, with its fingerprint, remains.
-            // It lapses after 5 minutes into the pin, never into nothing.
             scope.stranded.set(opts.idempotencyKey, now + 5 * 60 * second);
             scope.pinned.set(opts.idempotencyKey, { fingerprint, expires: now + limits.idempotencyRetentionSeconds * second });
             fail('unavailable', { retryAfterSeconds: 1 });
           }
           if (loseNextDriveSaveReply) {
             loseNextDriveSaveReply = false;
-            // Drive may have the file: the key stays bound to this action until it is retried or expires.
             scope.pinned.set(opts.idempotencyKey, { fingerprint, expires: now + limits.idempotencyRetentionSeconds * second });
             fail('unavailable', { retryAfterSeconds: 1 });
           }
@@ -932,7 +898,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
           const draft = need(box.drafts.get(draftId));
           checkRevision(draft, opts);
           checkCounts(draft);
-          // Drafts are checked at save; the send re-checks before anything is built.
           if (hasHeaderControl(draft.subject)) badHeader('/subject');
           for (const field of ['to', 'cc', 'bcc'] as const) {
             for (const [i, { email, name }] of draft[field].entries()) {
@@ -953,7 +918,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
           };
           box.drafts.delete(draftId);
           box.replyRefs.delete(draftId);
-          // The authenticated submitter, never the directory's current owner.
           box.sends.set(send.id, { send, pending: { draft, size, from, references, ownerUserId: user.id } });
           bump(box);
           return copy(send);
@@ -989,7 +953,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
         let digest: string;
         const fingerprint = async () => {
           if (!(blob instanceof Blob)) return [name, type, null];
-          // An oversized body cannot match a committed upload. Don't open its stream.
           if (blob.size > limits.uploadBytes) return [name, type, { oversized: true }];
           digest = await sha256(blob);
           return [name, type, digest];
@@ -1011,11 +974,9 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       async importFromDrive(input, opts) {
         const box = mailbox();
         if (!drive) fail('feature_unavailable');
-        // A pick is the chooser's grant, so its replays are scoped to (mailbox, account user) too.
         return replay(ownedByUser(box), opts, 'importFromDrive', [], input, () => {
           fields(input, ['pickId', 'mode']);
           const pick = need(picks.get(input.pickId));
-          // A pick is the choosing user's grant for this mailbox; it does not pass to a later owner.
           if (pick.mailboxId !== box.directory.id || pick.userId !== user.id) fail('not_found');
           if (input.mode === 'link') return { attachments: [{ kind: 'link', url: 'https://example.com/drive/demo', name: driveFile.name }] };
           if (input.mode !== 'copy') invalid('/mode');
@@ -1030,7 +991,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
           if (input.aliasOf !== undefined && typeof input.aliasOf !== 'string') invalid('/aliasOf');
           const name = input.name.trim().toLowerCase();
           if (!validDomain(name)) invalid('/name');
-          // Inbound delivery must resolve a domain to a single workspace.
           if (workspaces.some((candidate) => candidate.domains.has(name))) fail('domain_exists');
           const { kind } = input;
           const aliasOf = input.aliasOf?.trim().toLowerCase();
@@ -1093,9 +1053,7 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
         const items = [...members.values()].map((m): Member => ({ ...m, hasMailbox: ownerBox(workspace, m.id) !== undefined }));
         return page(items, workspace.id, 'listMembers', query, (m) => [m.name, m.id], ascending);
       },
-      // The fake has no link storage: no deployment config and no save check to run.
       async listLinkLocations() { return { deployment: false, items: [] }; },
-      // No link storage in the fake: uploads are unavailable and no link exists.
       async createLinkUpload() { return fail('feature_unavailable'); },
       async getLinkUpload() { return fail('feature_unavailable'); },
       async putLinkPart() { return fail('feature_unavailable'); },
@@ -1112,7 +1070,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       async rotateLinkLocationCredentials() { return fail('feature_unavailable'); },
       async deleteLinkLocation() {},
     };
-    // All callers get detached snapshots; access checks precede route validation and replay.
     return new Proxy(service, {
       get(target, op: Operation) {
         if (!Object.hasOwn(ROUTES, op)) return undefined;
@@ -1167,7 +1124,6 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       driveFaults: {
         async loseNextSaveReply() { loseNextDriveSaveReply = true; },
         async crashNextSaveAfterDrive() { crashNextDriveSave = true; },
-        // Files in member's own Drive, wherever they were saved from.
         async savedFiles() {
           return workspaces.flatMap((workspace) => [...workspace.boxes.values()])
             .reduce((count, box) => count + [...box.driveFiles.values()].filter(({ owner }) => owner === 'member').length, 0);

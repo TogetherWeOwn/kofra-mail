@@ -1,15 +1,13 @@
-// Workflow safety rules, checked on every pull request (node --test, no dependencies).
-// Generic form of the template repo's workflow-credentials.test.cjs: a reviewer
-// cannot reliably spot these mistakes in YAML, so a test does it.
 const assert = require("node:assert/strict");
+const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { decide } = require("./ci-changes.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  // Comment lines are dropped so prose such as "reach secrets." is not read as code.
   .map((f) => ({
     file: f,
     text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
@@ -55,7 +53,8 @@ for (const { file, text } of workflows) {
     const top = text.split(/^jobs:\n/m)[0];
     assert.doesNotMatch(top, /secrets\./, "workflow-level env holds a secret");
     for (const [name, block] of Object.entries(jobs(text))) {
-      if (/^ {4}uses: /m.test(block)) continue; // reusable workflow call passes secrets: explicitly
+      // A job that calls a reusable workflow takes no env:; it passes secrets: explicitly.
+      if (/^ {4}uses: /m.test(block)) continue;
       const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
       assert.doesNotMatch(env, /secrets\./, `${name} puts a secret in job-level env`);
     }
@@ -90,4 +89,28 @@ test("every job that checks out code does not keep the token unless it pushes", 
       }
     }
   }
+});
+
+test("ci.yml: Check needs every other job, always runs, and fails a job skipped without a reason", () => {
+  const ci = jobs(workflows.find((w) => w.file === "ci.yml").text);
+  const check = ci.check;
+  assert.match(header(check), /^ {4}name: Check$/m);
+  assert.match(header(check), /^ {4}if: \$\{\{ always\(\) \}\}$/m);
+  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(header(check))[1].split(",").map((s) => s.trim()).filter(Boolean);
+  assert.deepEqual(needs.sort(), Object.keys(ci).filter((name) => name !== "check").sort());
+  const filter = /jq -e --arg event "\$EVENT" '([^']*)'/.exec(check)[1];
+  const passes = (results, event = "pull_request") =>
+    spawnSync("jq", ["-e", "--arg", "event", event, filter], { input: JSON.stringify(results) }).status === 0;
+  const all = (result, test = "true") =>
+    Object.fromEntries(needs.map((name) => [name, { result, outputs: { typecheck: "true", build: "true", test } }]));
+  assert.equal(passes(all("success")), true);
+  assert.equal(passes({ ...all("success"), rust_content: { result: "cancelled" } }), false);
+  assert.equal(passes({ ...all("success"), rust_content: { result: "skipped" } }), false);
+  assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
+});
+
+test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
+  assert.deepEqual(decide([".github/workflows/deploy-production.yml"], false).affected, ["everything"]);
+  assert.deepEqual(decide(null, false).affected, ["everything"]);
+  assert.deepEqual(decide(["docs/guide.md"], false).affected, []);
 });

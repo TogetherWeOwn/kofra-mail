@@ -84,11 +84,9 @@ export interface Limits {
  */
 export const LIMITS = {
   inboundMessageBytes: 25 * MiB,
-  // M3-0: 24 MiB is the measured provider-safe ceiling for the tested shape
-  // (Cloudflare caps its assembly at 26,214,400 bytes; about 1.3% expansion).
-  // Keep 5 MiB until both the serializer and mail parser measure at or below
-  // a 64 MiB peak at the larger size. The server checks encodedSize, not the
-  // client hint from attachmentBudget.
+  // Cloudflare caps outbound assembly at 26,214,400 bytes; 24 MiB measured provider-safe.
+  // Keep 5 MiB until the serializer and mail parser measure at or below a 64 MiB peak
+  // at the larger size.
   outboundMessageBytes: 5 * MiB,
   recipientsPerMessage: 50,
   attachmentsPerMessage: 32,
@@ -163,10 +161,7 @@ export function attachmentBudget(limits: Pick<Limits, 'outboundMessageBytes'>, b
   const canonical = typeof body === 'string' ? canonicalMailText(body) : undefined;
   let bodyBytes = canonical === undefined ? body as number : encoder.encode(canonical).length;
   if (fileLinks > 0) {
-    // A byte count alone cannot tell how much HTML-escaping expands the text.
     const htmlBytes = canonical === undefined ? bodyBytes * 6 : encoder.encode(mailTextHtml(canonical)).length;
-    // A 255-byte name (escaped in HTML), the longest configured host and
-    // token (twice in the HTML link), size, expiry and markup fit this bound.
     bodyBytes += htmlBytes + 256 + fileLinks * 3 * KiB;
   }
   const encoded = (raw: number) => Math.ceil((raw * 4 * 78) / (3 * 76));

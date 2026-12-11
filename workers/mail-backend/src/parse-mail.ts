@@ -8,7 +8,6 @@ import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type Threadin
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../contracts/mail-api/src/wire.ts';
 
-export { boundedMime, decodedAttachment, MailParseRefused, type PartSource } from './bounded-mime.ts';
 
 const EXTERNAL_ATTACHMENT_BYTES = 256 * 1024;
 export const MAX_INDEXED_ATTACHMENTS = 512;
@@ -45,8 +44,6 @@ function wireAddresses(input: Address[] | undefined): WireAddress[] {
     .map(x => ({ email: x.address!.slice(0, 512), name: x.name.slice(0, 512) }));
 }
 
-// Bytes that do not match their raw/ key's digest: with the length enforced by
-// the read, the stored object is corrupt for good.
 export class RawDigestMismatch extends Error { constructor() { super('Raw message digest mismatch'); } }
 
 async function verifyRaw(raw: Uint8Array<ArrayBuffer>, rawKey: string): Promise<void> {
@@ -79,13 +76,10 @@ export async function partDigest(source: PartSource): Promise<string> {
   return hex(await digest);
 }
 
-// The part's bytes for a PUT under `digest`. The last block is released only
-// once the bytes match the digest, so a mismatch errors the stream before it ends.
 export function partStream(source: PartSource, digest: string): ReadableStream<Uint8Array> {
   const blocks = sourceBlocks(source);
   const check = new crypto.DigestStream('SHA-256');
   const writer = check.getWriter();
-  // Read only after a clean close; an abort rejects it with nobody waiting.
   const checked = check.digest;
   checked.catch(() => {});
   let held: Uint8Array<ArrayBuffer> | null = null;
@@ -127,8 +121,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     throw error;
   }
   const { parsed, contents, text, html } = bounded;
-  // PostalMime keeps only the first From address; DMARC alignment needs to know
-  // whether the message named exactly one author.
+  // PostalMime keeps only the first From address.
   const fromFields = parsed.headers.filter(header => header.key === 'from');
   const fromMailboxes = fromFields.length === 1
     ? addressParser(fromFields[0].value).flatMap(x => x.group ? x.group : [x]).filter(x => x.address).length : 0;
@@ -139,11 +132,9 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
-  // parsed.text and parsed.html are templates, empty exactly when the text is.
   const body = bodyFromChunks(parsed.text ? text.chunks() : undefined, parsed.html ? html.chunks() : undefined);
   const count = parsed.attachments.length;
   const kept = count > MAX_INDEXED_ATTACHMENTS ? MAX_INDEXED_ATTACHMENTS - 1 : count;
-  // A measured part is decoded again only when it is stored.
   const sizeOf = (content: Uint8Array | PartSource) => content instanceof Uint8Array ? content.byteLength : content.size;
   const attachments = parsed.attachments.slice(0, kept).map((attachment, index) => {
     const size = sizeOf(contents[index]);
@@ -198,12 +189,8 @@ export function remoteSrcset(value: string): boolean {
 
 // HTML whitespace (the `space` class), by UTF-16 code unit.
 const isSpace = (c: number) => c === 0x20 || c === 0x09 || c === 0x0a || c === 0x0c || c === 0x0d;
-// The longest start remoteImageUrl can match ('https://').
 const URL_START = 8;
 
-// remoteSrcset over a value read in pieces, holding of each URL only its
-// first URL_START characters and its last. value() is '//' when remoteSrcset
-// of the whole value is true, else '' (remoteSrcset gives the same of either).
 export function srcsetReader(): ValueReader {
   let state: 'between' | 'url' | 'descriptors' = 'between';
   let start = '';
@@ -238,14 +225,11 @@ export function srcsetReader(): ValueReader {
   };
 }
 
-// What hasRemoteImages reads of each attribute.
 export const imageAttributes = (name: string, tag: string): AttributeUse =>
   name === 'src' && tag === 'img' ? 'start' : name === 'srcset' && (tag === 'img' || tag === 'source') ? srcsetReader() : 'none';
 
 function hasRemoteImages(html: Iterable<string>): boolean {
   let remote = false;
-  // Only the start of an img's src value (after leading whitespace) and what
-  // remoteSrcset finds in an img's or source's srcset are read.
   const parser = new ChunkedHtmlParser({
     onopentag(name, attrs) {
       if (name !== 'img' && name !== 'source') return;
@@ -261,7 +245,6 @@ function hasRemoteImages(html: Iterable<string>): boolean {
   return remote;
 }
 
-// encodeInto(text, new Uint8Array(limit)).read < text.length, over the text in pieces.
 function textOverflows(text: Iterable<string>, limit: number): boolean {
   const buffer = new Uint8Array(limit);
   const encoder = new TextEncoder();
@@ -280,12 +263,8 @@ function buildDisplay(parsed: Email, text: TextResult, html: TextResult, subject
   const from = wireAddresses(parsed.from ? [parsed.from] : [])[0] ?? { name: '', email: '' };
   const to = wireAddresses(parsed.to);
   const cc = wireAddresses(parsed.cc);
-  // Reply headers only repeat whole, safe IDs, not tokens extracted from
-  // malformed fields as the dedupe and inbound thread index still do.
   const messageIdFields = parsed.headers.filter(header => header.key === 'message-id');
   const parent = messageIdFields.length === 1 ? messageIdFields[0].value.trim() : '';
-  // References can have adjacent IDs or separators between them. Start at
-  // bracket boundaries without extracting an ID from a malformed nested token.
   const references = parsed.references?.slice(0, 8192)
     .match(/(?<![^\s,)>])<[^<>\s]+>(?![^\s,<(])/g)?.filter(isSafeMessageId) ?? [];
   const encoder = new TextEncoder();

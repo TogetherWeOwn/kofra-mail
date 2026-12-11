@@ -31,4 +31,3 @@ showToolCalls: true
 - Message HTML never reaches the app origin or API data; content is served only from the content origin.
 - Durable Object and D1 migrations are append-only.
 - Logs, errors and test data hold no real addresses, credentials or production identifiers.
-- A Rust parser change ships with the rebuilt wasm.

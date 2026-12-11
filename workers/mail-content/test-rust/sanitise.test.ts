@@ -3,9 +3,6 @@ import { after, before, test } from 'node:test';
 import { vectors } from '../test/corpus.ts';
 import { startPool, type Pool } from './sanitise-harness.ts';
 
-// The Rust sanitiser against the TypeScript one, in workerd (HTMLRewriter exists only there): the checked-in
-// corpus, the limits, plain text and fillRefs. The random cases are in sanitise-fuzz.test.ts.
-
 const SIZE = 12;
 let pool: Pool;
 before(async () => { pool = await startPool(SIZE); });
@@ -83,9 +80,6 @@ const shapes: Array<[string, Record<string, unknown>]> = [
   ['plain text over its byte limit', { shape: 'plain', n: 100_000, bound: 200_000 }],
   ['plain text at the cap', { shape: 'plain', n: 349_000 }],
 ];
-// The limits these shapes reach (output size, depth, dropped styles) need inputs larger than the production
-// input caps, which keep the module's memory small (memory.test.ts), so the cases raise the caps. Production
-// caps are exercised by the oversize and memory tests below and in memory.test.ts.
 const RAISED = { maxUnits: 9_000_000, maxFillUnits: 40_000_000 };
 for (const [name, options] of shapes) {
   test(`limits: ${name}`, async () => {

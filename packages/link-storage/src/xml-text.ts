@@ -1,6 +1,5 @@
 const named: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 
-/** Reads one XML element's text, decoding references once (including numeric references). */
 export function xmlText(xml: string, name: string): string | undefined {
   const raw = new RegExp(`<${name}>([^<>]*)</${name}>`).exec(xml)?.[1];
   if (raw === undefined) return undefined;

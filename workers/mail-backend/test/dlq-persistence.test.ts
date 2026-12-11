@@ -51,7 +51,6 @@ test('DLQ alerts recover after more failed receiver calls than queue retries', a
   for (let i = 0; i < 12; i++) await cron();
   assert.deepEqual(calls, Array.from({ length: 12 }, () => expected(deliveryId)));
   const deferred = await row(key);
-  // A refused alert stays unsent and moves behind newer ones.
   assert.ok(deferred && deferred.sent_at === null && deferred.created_at >= inserted.created_at);
   assert.deepEqual({ ...deferred, created_at: inserted.created_at }, inserted);
   receiver.status = 202;
@@ -76,7 +75,6 @@ test('twelve refused DLQ alerts do not starve a newer alert', async t => {
   receiver.status = 202;
   for (const [offset, id] of ids.entries()) {
     assert.deepEqual(await enqueue(id), { ack: 1, retry: 0 });
-    // Separate the original timestamps regardless of queue and cron clock granularity.
     await db.prepare('UPDATE mail_alerts SET created_at = ? WHERE key = ?').bind(100 + offset, `delivery_dlq:${id}`).run();
   }
   for (const id of refused) receiver.refused.add(id);

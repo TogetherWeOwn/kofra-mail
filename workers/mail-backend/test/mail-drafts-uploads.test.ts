@@ -66,6 +66,8 @@ test('case 11: keys replay labels, deleted drafts and uploads, but not changed b
   assert.equal(uploadReplay.headers.get('idempotency-replayed'), 'true');
   assert.deepEqual(await uploadReplay.json(), uploaded);
   assert.equal(h.writes.filter(write => write.key.startsWith('att/')).length, 1);
+  assert.equal((await mail.createUpload({ ...upload(), type: 'Text/Plain; name="other.html"' }, key('typed'))).type, 'text/plain');
+  assert.equal((await mail.createUpload({ ...upload(), type: 'not a media type' }, key('untyped'))).type, 'application/octet-stream');
 }));
 
 function pausedDraftRequest(h: Awaited<ReturnType<typeof startMailHttpFixture>>, input: DraftInput, csrfToken: string, idempotencyKey: string) {
@@ -261,7 +263,7 @@ test('case 15: an expired upload is unavailable unless a draft still refers to i
   const draft = await mail.createDraft(withUpload(retained.id), key('draft'));
   assert.ok(!(await h.timers()).some(row => row.kind === 'upload_expiry' && row.ref === retained.id));
   await h.advance(ttl);
-  await h.advance(60_000); // The deletion must be published before releasing the object.
+  await h.advance(60_000);
   assert.ok(!(await h.holders(uploaded.key)).some(holder => uploadHolderFor(holder, loose.id)));
   assert.ok((await h.holders(uploaded.key)).some(holder => uploadHolderFor(holder, retained.id)));
   await assert.rejects(mail.createDraft(withUpload(loose.id), key('expired')), (e) => isMailApiError(e, 'not_found'));
@@ -407,6 +409,13 @@ test('R4: enabled label and draft retry rows still expire after uploads are swit
   await h.advance(day);
   assert.deepEqual(await Promise.all(['ordinary-label', 'ordinary-draft'].map(h.hasIdempotency)), [false, false]);
   assert.ok(!(await h.timers()).some(row => row.kind === 'idem_expiry' && row.ref.startsWith('ordinary-')));
+}));
+
+test('a legacy retry row that has no expiry timer still expires', () => withMail(async (h) => {
+  await h.seedLegacyLabel();
+  assert.ok(!(await h.timers()).some(row => row.kind === 'idem_expiry' && row.ref === 'legacy'));
+  await h.advance(ttl);
+  assert.equal(await h.hasIdempotency('legacy'), false);
 }));
 
 test('a rebuilt legacy retry row still expires after uploads are switched off', () => withMail(async (h) => {
@@ -701,12 +710,9 @@ test('a lost generation does not block restore and is journalled as unusable onl
   assert.ok(holder.expires_at);
   await h.sweepAt(holder.expires_at);
   await h.sweepAt(holder.expires_at + RETENTION_MS);
-  // The second delete, a day after the first, drops the retired row.
   await h.sweepAt(holder.expires_at + RETENTION_MS + 24 * 60 * 60_000);
   assert.deepEqual(await h.holderDetails(objectKey), []);
   await h.confirmFailure(false);
-  // The restore marks the source unusable locally, which raises the alert once
-  // ready; keep it undelivered so the deletion below meets a pending alert.
   await h.alertFailure(true);
   await h.restore();
   assert.equal((await h.confirmations()).length, 1);

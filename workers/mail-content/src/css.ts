@@ -4,9 +4,6 @@ export type CssPart = string | { url: string };
 type Delimiter = ';' | '{' | '}';
 interface Statement { value: string; end?: Delimiter }
 
-// Recognize structural delimiters only outside strings, comments and functions.
-// Keep escapes intact here so they cannot change where a declaration ends;
-// declarations and selectors with escapes are discarded when validated below.
 function statements(input: string): Statement[] | undefined {
   const result: Statement[] = [];
   let value = '';
@@ -46,8 +43,6 @@ function statements(input: string): Statement[] | undefined {
   return result;
 }
 
-// These functions operate on literal CSS values; deliberately exclude URL
-// alternatives and any mechanism for substituting a property value later.
 const functions = new Set(`rgb rgba hsl hsla hwb lab lch oklab oklch color color-mix
   calc min max clamp repeat minmax fit-content
   linear-gradient radial-gradient conic-gradient repeating-linear-gradient repeating-radial-gradient repeating-conic-gradient
@@ -99,8 +94,6 @@ function declarationValue(property: string, value: string): CssPart[] | undefine
 }
 
 function decodePositionKeyword(value: string): string {
-  // Decode only for comparison with the closed keyword list. Other values
-  // still reject escapes; no decoded punctuation is serialized into CSS.
   return value.replace(/\\(?:([\da-f]{1,6})(?:\r\n|[ \t\r\n\f])?|([^\r\n\f]))/gi, (_, hex?: string, char?: string) => {
     if (!hex) return char!;
     const code = parseInt(hex, 16);
@@ -149,7 +142,6 @@ function rules(items: Statement[], level = 0): CssPart[] {
     i = close;
     const media = /^@media\s*([\w\s.:()/,%-]+)$/i.exec(value);
     if (media && level < 4) {
-      // The closing brace may itself carry the last text in the block.
       const nested = rules(block.slice(0, -1), level + 1);
       if (nested.length) {
         result.push(`@media ${media[1].trim()} { `);

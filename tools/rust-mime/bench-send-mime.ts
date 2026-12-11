@@ -1,10 +1,3 @@
-// CPU per message of outbound MIME, TypeScript against the Rust module (docs/rust-port-plan.md,
-// slice 2). Run from the repository root after tools/rust-mime/build-wasm.sh:
-//   node tools/rust-mime/bench-send-mime.ts
-// Each scenario builds the way the send path does: the size at send, the sent copy at release and
-// the structured request for the provider, from the same message. The CPU time is process user plus
-// system time over many iterations on this machine (not a Workers measurement); the median of
-// seven alternating rounds is printed so a noisy round does not decide.
 import { readFile } from 'node:fs/promises';
 import { defaultMimeBuilders, type SendMimeMessage } from '../../workers/mail-backend/src/mailbox-send-mime.ts';
 import { enableRustSendMime, installRustMime, rustStats } from '../../workers/mail-backend/src/rust-mime.ts';
@@ -38,7 +31,6 @@ function once(s: Scenario): void {
   const builder = defaultMimeBuilders().get(s.version)!;
   builder.encodedSize(s.message);
   const parts = async (i: number) => s.parts[i];
-  // build and request are async only through the part reader, which is already resolved.
   pending.push(builder.build(s.message, parts), builder.request(s.message, parts));
 }
 let pending: Promise<unknown>[] = [];

@@ -115,7 +115,6 @@ export class LinkMultipart {
   }
 
   async sessions(): Promise<{ ids: string[]; truncated: boolean }> {
-    // Prefix matching alone must never abort another object's multipart session.
     const xml = await this.xml(await this.call('GET', { uploads: '', prefix: this.key, 'max-uploads': '32' }, undefined, undefined, true), 'ListMultipartUploadsResult');
     const ids = [];
     for (const [, part] of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {

@@ -8,6 +8,7 @@ import { Outbox } from '../src/outbox.ts';
 import { sha256 } from '../src/bytes.ts';
 import { deltaRange, journalPrefix } from '../src/journal-backup.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
+import { mailNamespace, staffInboxThreadChange } from '../src/staff-inbox.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
 import type { QueueFixtureMailbox, QueueFixtureSweeper } from './fixtures/queue-worker.ts';
 
@@ -116,8 +117,12 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort());
       assert.equal((await mf.dispatchFetch(`http://fixture.local/read?attachment=${privacy.id}`)).status, 404);
       assert.deepEqual((await control({ now: expiredAt, expires: true }) as string[]).sort(), [support.id, replyId].sort());
+      const doneAt = (await db.prepare('SELECT done_at FROM deliveries WHERE id = ?').bind(privacy.id).first<{ done_at: number }>())!.done_at;
+      await db.prepare("UPDATE deliveries SET state = 'pending', done_at = NULL WHERE id = ?").bind(privacy.id).run();
+      assert.equal(await control({ now: expiredAt, deliver: privacy.id }), 'indexed');
+      await db.prepare("UPDATE deliveries SET state = 'done', done_at = ? WHERE id = ?").bind(doneAt, privacy.id).run();
+      assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort(), 'a queue retry cannot resurrect a purged message');
       await control({ backup: true });
-      // The sweep is asynchronous after the backup commits the purge event.
       await completed(swept.promise, 'Case object sweep');
       assert.equal(await state.get(privacy.key), null);
       assert.ok(await state.get(support.key));
@@ -257,7 +262,6 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
       const beginning = Date.now();
       await mailbox.setFlags(row.workspaceId, mailboxId, row.id, 1, []);
       const flagDeadline = await mailbox.alarmTime();
-      // Allow 15 seconds for the alarm to publish before the one-hour deadline.
       const flagsDelay = (60 * 60 - 15) * 1000;
       assert.ok(flagDeadline && flagDeadline >= beginning + flagsDelay && flagDeadline <= Date.now() + flagsDelay);
       const settingsStart = Date.now();
@@ -265,7 +269,6 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
       const settingsDeadline = await mailbox.alarmTime();
       const settingsDelay = (60 - 15) * 1000;
       assert.ok(settingsDeadline && settingsDeadline >= settingsStart + settingsDelay && settingsDeadline <= Date.now() + settingsDelay);
-      // Make a reset observable even on a fast clock: the second RPC must be later.
       await setTimeout(10);
       assert.ok(Date.now() + settingsDelay > settingsDeadline);
       await mailbox.setSetting(row.workspaceId, mailboxId, 'send-as', 'identity', '{"enabled":true}');
@@ -326,4 +329,21 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
   } finally {
     await mf.dispose();
   }
+});
+
+type Namespace = { name: string; jurisdiction?(region: 'eu'): Namespace };
+
+test('staff mail keeps its EU placement while the staff inbox is switched off for a rollback', () => {
+  const eu: Namespace = { name: 'eu' };
+  const binding: Namespace = { name: 'global', jurisdiction: region => { assert.equal(region, 'eu'); return eu; } };
+  for (const env of [{ MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'staff' }, { MAIL_STAFF_INBOX_ENABLED: 'off', MAIL_STAFF_WORKSPACE_ID: 'staff' },
+    { MAIL_STAFF_WORKSPACE_ID: 'staff' }]) {
+    assert.equal(mailNamespace(env, 'staff', binding), eu, JSON.stringify(env));
+  }
+  assert.equal(mailNamespace({ MAIL_STAFF_WORKSPACE_ID: 'staff' }, 'other', binding), binding);
+});
+
+test('a staff thread change cannot move mail to trash or spam; case retention owns deletion', () => {
+  for (const folder of ['inbox', 'archive']) assert.equal(staffInboxThreadChange({ set: { folder } }), true, folder);
+  for (const folder of ['trash', 'spam']) assert.equal(staffInboxThreadChange({ set: { folder } }), false, folder);
 });

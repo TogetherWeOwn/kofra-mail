@@ -1,5 +1,3 @@
-//! `mailbox-name.ts`: `JSON.stringify([workspaceId, mailboxId])` over UTF-16 units.
-
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 fn unicode_escape(unit: u16, out: &mut Vec<u16>) {

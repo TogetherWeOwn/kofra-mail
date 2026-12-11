@@ -32,7 +32,9 @@ body:
         - workers/mail-backend
         - workers/mail-send
         - workers/mail-content
+        - workers/mail-observability
         - contracts/mail-api
+        - packages
         - crates
         - tools
         - Build, CI, or release tooling
@@ -47,7 +49,7 @@ body:
       label: Steps to reproduce
       description: Provide a minimal, deterministic repro.
       placeholder: |
-        1. Run the local demo (`node tests/fixtures/mail-app.mjs` in apps/web).
+        1. Run the local demo (README, Run locally).
         2. Open "Floor plan revisions" and choose Show images.
         3. Reload the page.
 

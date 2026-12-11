@@ -1,4 +1,5 @@
-import { handleEmail, handleQueue, mailboxName, type Env } from '../../src/worker.ts';
+import { handleEmail, handleQueue, type Env } from '../../src/worker.ts';
+import { mailboxName } from '../../src/mailbox-name.ts';
 import { Mailbox, Sweeper } from '../../src/entry.ts';
 import { mailNamespace } from '../../src/staff-inbox.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
@@ -83,8 +84,10 @@ export default {
       const mb = env.MAIL_STAFF_MAILBOX_ID;
       const mailbox = mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)) as unknown as QueueFixtureMailbox;
       if (request.method === 'POST') {
-        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown };
+        const command = await request.json() as { now?: number; expires?: boolean; backup?: boolean; restore?: boolean; update?: unknown;
+          deliver?: string };
         await mailbox.setCaseClock(command.now);
+        if (command.deliver) return Response.json(await mailbox.deliver(command.deliver));
         if (command.update) return Response.json(await mailbox.mailApi(ws, mb, 'updateThreads', {}, command.update, { canSendAs: [] }));
         if (command.expires) await mailbox.runCaseAlarm();
         if (command.backup) await mailbox.runBackupAlarm();
@@ -118,7 +121,6 @@ export default {
     });
     const control = await notify('/before-queue');
     if (control.status === 202) {
-      // Seed the row before workerd starts the fault-injected queue invocation.
       await env.DIRECTORY.prepare('UPDATE deliveries SET attempts = 7 WHERE id = ?').bind(id).run();
       const directory = env.DIRECTORY;
       const prepare = (sql: string) => {

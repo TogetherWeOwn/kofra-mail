@@ -20,7 +20,6 @@ anything.
 - [00 · Glossary](./internals/00_glossary.md)
 - [01 · Architecture](./internals/01_architecture.md)
 - [15 · Testing](./internals/15_testing.md)
-- [17 · Scripts](./internals/17_scripts.md)
 
 Design specs: [content origin](./content-origin.md), [M3 outbound plan](./m3-outbound-plan.md), [Rust port plan](./rust-port-plan.md).
 

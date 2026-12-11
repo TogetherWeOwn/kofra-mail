@@ -2,12 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import { floodKey, keyWithin, linkHosts, parseRange, serveFileLink, type FileLinkEnv } from '../src/file-link.ts';
-import { escapeHtml, limitPage, LINK_PAGE_CSP, linkDisposition, linkPage, visibleText } from '../src/link-page.ts';
-
-// The link host's page and routing (docs/m3-outbound-plan.md, M3-13), without
-// workerd: escaping, bidi removal, headers, ranges, and that the flood bucket
-// runs before any lookup. The end-to-end acceptance runs in
-// workers/mail-backend/test/file-links.test.ts against the real mailbox.
+import { escapeHtml, limitPage, linkDisposition, linkPage, visibleText } from '../src/link-page.ts';
 
 const RLO = String.fromCodePoint(0x202e), LRI = String.fromCodePoint(0x2066), PDI = String.fromCodePoint(0x2069), ALM = String.fromCodePoint(0x061c);
 const TOKEN = 'abcdefghijklmnopqrstuA';
@@ -127,11 +122,12 @@ test('the flood bucket runs before any lookup, keyed by the client IP, and fails
 });
 
 test('every link answer carries the page policy, nosniff, no-referrer and no-store', async () => {
+  const noScriptInlineStyleSelfForms = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
   const { env } = stubEnv(true);
   for (const path of [`/f/${TOKEN}`, '/f/bad', '/other']) {
     const response = await serveFileLink(new Request(`https://files.example.test${path}`), env);
     assert.equal(response.status, 404);
-    assert.equal(response.headers.get('content-security-policy'), LINK_PAGE_CSP);
+    assert.equal(response.headers.get('content-security-policy'), noScriptInlineStyleSelfForms);
     assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
     assert.equal(response.headers.get('referrer-policy'), 'no-referrer');
     assert.equal(response.headers.get('cache-control'), 'private, no-store');

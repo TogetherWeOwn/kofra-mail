@@ -89,8 +89,6 @@
             ? `You can attach up to ${limits.attachmentsPerMessage} files.`
             : 'This file is too large to upload as an attachment.');
           if (linkCount >= limits.fileLinksPerMessage) throw new Error('Too many download links on this draft.');
-          // The first link adds an HTML copy of the body. Never convert files
-          // already attached inline; give the sender room to adjust the draft.
           if (inlineBytes > attachmentBudget(limits, outboundBody, linkCount + 1)) {
             throw new Error('This draft is too large with a download link. Shorten the message or remove an inline attachment and try again.');
           }
@@ -121,7 +119,6 @@
   function attachmentRef(attachment: DraftAttachment): DraftAttachmentRef {
     if (attachment.kind === 'upload') return { kind: attachment.kind, uploadId: attachment.uploadId };
     if (attachment.kind === 'message') return { kind: attachment.kind, messageId: attachment.messageId, part: attachment.part };
-    // A file link keeps its upload and expiry choice when the draft is saved again.
     if (attachment.kind === 'file_link') return { kind: attachment.kind, linkUploadId: attachment.linkUploadId, expiry: attachment.expiry };
     return { kind: attachment.kind, url: attachment.url, name: attachment.name };
   }
@@ -190,8 +187,6 @@
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
-        // The draft may already be consumed. Retry sendDraft with the same
-        // revision and key before attempting to write the draft again.
         if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
           (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;

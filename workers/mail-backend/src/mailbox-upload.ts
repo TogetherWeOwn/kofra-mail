@@ -16,7 +16,6 @@ export type UploadRow = {
 const columns = 'id, object_key AS objectKey, name, media_type AS mediaType, size, expires_at AS expiresAt, holder';
 export const uploadRow = (sql: SqlStorage, id: string): UploadRow | undefined =>
   sql.exec<UploadRow>(`SELECT ${columns} FROM mailbox_api_uploads WHERE id = ?`, id).toArray()[0];
-// A draft or an unfinished send refers to it (a send keeps its draft's uploads until it finishes).
 export const uploadReferenced = (sql: SqlStorage, id: string): boolean =>
   sql.exec(`SELECT 1 FROM mailbox_api_draft_uploads WHERE upload_id = ?1
     UNION ALL SELECT 1 FROM mailbox_send_uploads WHERE upload_id = ?1 LIMIT 1`, id).toArray().length !== 0;
@@ -44,15 +43,10 @@ export function uploadName(value: unknown): string {
 
 export function uploadMediaType(value: string): string {
   const type = value.split(';', 1)[0].trim().toLowerCase();
-  // Store a MIME type, not a raw header supplied by the client.
   if (type.length > 127 || !/^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/.test(type)) return 'application/octet-stream';
   return type;
 }
 
-// The final generation key requires the complete digest before its holder can
-// be registered. Read a bounded, rewindable body, hashing each chunk as it
-// arrives; then stream those same chunks into the signed PUT. Never write an
-// untracked staging object or tee a body into an unbounded queue.
 export async function readUpload({ stream, contentLength }: UploadBody, compareCommitted: boolean, remainingMs: number): Promise<{
   digest: string; size: number; bytes: ReadableStream<Uint8Array>;
 }> {
@@ -61,8 +55,6 @@ export async function readUpload({ stream, contentLength }: UploadBody, compareC
     void stream?.cancel().catch(() => {});
     return fail('unavailable', { retryAfterSeconds: 1 });
   }
-  // No committed upload exceeded the cap, so an oversized retry is already
-  // known to differ without buffering or hashing the rest of its body.
   const tooLarge = () => compareCommitted ? fail('idempotency_key_reused') : fail('payload_too_large', { limit: max });
   if (contentLength !== null && Number(contentLength) > max) {
     void stream?.cancel().catch(() => {});
@@ -73,10 +65,8 @@ export async function readUpload({ stream, contentLength }: UploadBody, compareC
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   const hash = new crypto.DigestStream('SHA-256');
   const writer = hash.getWriter();
-  // A failed/aborted upload must not leave the digest rejection unobserved.
   void hash.digest.catch(() => {});
   const reader = stream?.getReader();
-  // An abandoned body cannot occupy the upload staging lane beyond its key lease.
   let timedOut = false;
   const timeout = reader && setTimeout(() => {
     timedOut = true;
@@ -90,8 +80,6 @@ export async function readUpload({ stream, contentLength }: UploadBody, compareC
       if (size > max) return tooLarge();
       if (!value.byteLength) continue;
       await writer.write(value);
-      // Coalesce arbitrary inbound chunk boundaries so tiny chunks cannot
-      // inflate object overhead without also consuming the byte budget.
       for (let start = 0; start < value.byteLength;) {
         if (!chunks.length || offset === chunks.at(-1)!.byteLength) {
           chunks.push(new Uint8Array(Math.min(64 * 1024, max - (size - value.byteLength + start))));

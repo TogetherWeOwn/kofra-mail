@@ -5,10 +5,6 @@ import { PROBE_PATH, PROBE_SECRET_HEADER } from './probe-protocol.ts';
 type Outcome = 'pass' | 'late' | 'fail';
 const wait = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 
-// The probe confirms that each binding is wired and enforcing: at least one
-// call allowed, then a refusal by 150% of the limit. No allowance, a later
-// refusal or none can come from a counter window boundary or a saturated
-// window, so it gets one retry with a fresh key after a full period.
 export async function checkProbe(baseUrl: string | undefined, secret: string | undefined, request = fetch,
   sleep = wait): Promise<Verdict[]> {
   const origin = targetOrigin(baseUrl);
@@ -33,13 +29,11 @@ export async function checkProbe(baseUrl: string | undefined, secret: string | u
         if (!result.refused || allowed > max) return 'late';
         return allowed < min ? 'late' : 'pass';
       } catch {
-        // A failed request is a verdict, not a reason to print upstream details.
         return 'fail';
       }
     };
     let outcome = await attempt();
     if (outcome === 'late') {
-      // A failed wait is this bucket's failure, never a reason to drop the others.
       try {
         await sleep((period + 1) * 1000);
         outcome = await attempt();

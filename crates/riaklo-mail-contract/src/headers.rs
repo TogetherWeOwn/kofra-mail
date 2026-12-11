@@ -1,10 +1,3 @@
-//! Port of `contracts/mail-api/src/headers.ts`.
-//!
-//! All inputs are `&str`, so valid Unicode. A JavaScript string may hold a lone surrogate, which a
-//! Rust `&str` cannot; the behaviour for such input is not specified here and the function vectors
-//! never contain one. (`attachmentDisposition` turns lone surrogates into U+FFFD in TypeScript;
-//! that step has nothing to do here.)
-
 use serde::Serialize;
 
 /// The longest id we repeat: `In-Reply-To: <id>` must fit one 998-octet line.
@@ -103,15 +96,15 @@ pub fn threading_headers(input: &[&str], header_value_bytes: u64) -> ThreadingHe
         [vec![parent, 0], recent[1..].to_vec()].concat()
     };
     let mut kept = vec![false; chain.len()];
-    let mut total: i64 = -1; // No separator before the first id.
+    let mut total: i64 = -1;
     for i in order {
-        let size = chain[i].len() as i64; // Safe ids are ASCII.
+        let size = chain[i].len() as i64;
         if size > max {
             continue;
         }
         if total + 1 + size > max {
             if i == 0 {
-                continue; // The first id did not fit next to the parent; the recent run may still.
+                continue;
             }
             break;
         }
@@ -131,7 +124,6 @@ pub fn threading_headers(input: &[&str], header_value_bytes: u64) -> ThreadingHe
     }
 }
 
-/// `encodeURIComponent` followed by the extra escaping of `'`, `(`, `)` and `*`.
 fn percent_encode(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for &b in text.as_bytes() {
@@ -144,7 +136,6 @@ fn percent_encode(text: &str) -> String {
     out
 }
 
-/// The `Content-Disposition` of a download.
 pub fn attachment_disposition(filename: &str) -> String {
     let name = indexed_attachment_name(filename);
     let fallback: String = name

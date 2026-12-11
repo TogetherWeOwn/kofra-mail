@@ -1,12 +1,5 @@
 name: Deploy mail preview
 
-# Labeling a same-repository PR `preview` deploys its web Worker to the test site
-# `ts-kofra-mail-pr<n>-web` on workers.dev: no route, custom domain, production
-# binding or production data (tools/preview). Stage-style staging is gone; the
-# hourly test-site sweep is the backstop for a missed teardown.
-# This job runs the PR's own code with account credentials, so the `preview`
-# environment must hold PREVIEW_CLOUDFLARE_API_TOKEN and PREVIEW_CLOUDFLARE_ACCOUNT_ID, a token scoped to test sites only, never the
-# production token. Teardown is in mail-preview-cleanup.yml and never runs PR code.
 on:
   pull_request:
     types: [labeled, synchronize, reopened]
@@ -64,7 +57,6 @@ jobs:
       - name: Install dependencies
         run: npm ci --ignore-scripts --no-audit --no-fund
 
-      # Built before any credential is in the environment.
       - name: Build the web Worker
         run: npm run build
 

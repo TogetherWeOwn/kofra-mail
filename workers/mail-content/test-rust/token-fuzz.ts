@@ -1,20 +1,11 @@
-// Seeded differential fuzzers for the content-token Rust port (slice 4), shared by the Node test
-// (tokens.test.ts) and the workerd fixture worker (tokens-fixture-worker.ts), so this file imports
-// nothing from Node. The TypeScript is the spec: with MAIL_RUST_CONTENT off the code in src/tokens.ts
-// runs, with it on the Rust module runs, and the two must agree on every input. The keys, clock and
-// input are the same for both runs of a case. Everything here is synthetic: keys are generated per
-// run, ids are made-up words, and nothing is logged.
 import { enableRustContent, RUST_MAX_UNITS, rustStats } from '../src/rust-content.ts';
 import { rustTokenStats } from '../src/rust-tokens.ts';
 import { loadContentUrlKeys, type ContentUrlKeys } from '../src/keys.ts';
 import { checkToken, mint, mintForWeb, signDerived, type Purpose } from '../src/tokens.ts';
 
-// ---- deterministic randomness ----------------------------------------------------------------
-
 export class Rng {
   private a: number;
   constructor(seed: number) { this.a = seed >>> 0; }
-  /** mulberry32 */
   next(): number {
     this.a = (this.a + 0x6d2b79f5) >>> 0;
     let t = this.a;
@@ -27,10 +18,8 @@ export class Rng {
   chance(p: number): boolean { return this.next() < p; }
   pick<T>(items: readonly T[]): T { return items[this.int(items.length)]; }
 }
-/** The generator of case `index` under `seed`, so a failure reproduces from the two numbers alone. */
 const caseRng = (seed: number, index: number) => new Rng((seed ^ Math.imul(index + 1, 0x9e3779b1)) >>> 0);
 
-/** Escapes everything outside printable ASCII so a failing input can be read and pasted back. */
 export function esc(text: unknown): string {
   if (typeof text !== 'string') return `<${typeof text}>`;
   let out = '';
@@ -40,8 +29,6 @@ export function esc(text: unknown): string {
   }
   return out.length > 1800 ? `${out.slice(0, 1800)}...(${text.length} units)` : out;
 }
-
-// ---- the world: keys, clock and encoders -----------------------------------------------------
 
 const DOMAIN = 'kofra-mail-content/v1';
 const enc = new TextEncoder();
@@ -81,13 +68,10 @@ async function macOf(world: World, kid: string, purpose: string, payload: string
   const signer = world.signers.get(kid) ?? world.signers.get('k1')!;
   return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', signer, enc.encode(`${DOMAIN}\n${purpose}\n${payload}`))));
 }
-/** A token whose MAC is right for exactly this payload text, canonical or not. */
 async function forgeText(world: World, kid: string, purpose: string, payload: string, macKid = kid): Promise<string> {
   return `${kid}.${payload}.${await macOf(world, macKid, purpose, payload)}`;
 }
 const forgeBytes = (world: World, kid: string, purpose: string, bytes: Uint8Array) => forgeText(world, kid, purpose, b64url(bytes));
-
-// ---- case results ----------------------------------------------------------------------------
 
 type Outcome = { value: unknown } | { threw: string };
 const describeError = (error: unknown) => `${(error as Error)?.name}: ${(error as Error)?.message}`;
@@ -112,8 +96,6 @@ export class Mismatch extends Error {}
 
 export interface FuzzStats { name: string; cases: number; accepted: number; refused: number; threw: number; rustCalls: number }
 
-// ---- id, number and JSON text generators ------------------------------------------------------
-
 const ID_CHARS = [
   ...'abcdefghijklmnopqrstuvwxyz0123456789', '-', '_', '.', '/', ' ', '"', '\\', '{', '}', '~', '\u0080', '\u009f', '\u00a0', '\u00e9', '\u0131', '\u0130', '\u2028',
   '\u2029', '\ufeff', '\ufffd', '\uffff', '\u6f22', '\u{1f600}', '\ud800', '\udbff', '\udc00', '\udfff', '\ud83d', '\u200b', '\u0085',
@@ -126,7 +108,6 @@ function genId(rng: Rng, valid = true): string {
   const wanted = valid ? Math.min(256, Math.max(1, length)) : length;
   let out = '';
   while (out.length < wanted) out += rng.chance(0.55) ? String.fromCharCode(97 + rng.int(26)) : rng.pick(ID_CHARS);
-  // Units, not code points: cut to the exact unit length (always when valid, half the time otherwise).
   if ((valid || rng.chance(0.5)) && wanted > 0) out = out.slice(0, wanted);
   if (!valid) {
     const at = rng.int(out.length + 1);
@@ -134,13 +115,11 @@ function genId(rng: Rng, valid = true): string {
   }
   return out;
 }
-/** What the TypeScript allows as an id (the only filter is the length and the control-character class). */
 const idOk = (text: string) => text.length >= 1 && text.length <= 256 && !/[\u0000-\u001f\u007f]/.test(text);
 
 const SAFE = Number.MAX_SAFE_INTEGER;
 const COUNT_EDGES = [0, 1, 2, 3, 255, 65535, 2 ** 31, 2 ** 32, 2 ** 52, SAFE - 1, SAFE, SAFE + 1, 2 ** 53 + 2, 2 ** 60, 1e21, 1e300, -1, -0, 0.5, 1.5, NaN, Infinity, -Infinity];
 
-/** Spellings of the number `n`, some of them the same number in other notation, some close but different. */
 function numberTexts(rng: Rng, n: number): string {
   if (!Number.isFinite(n)) return rng.pick(['1e400', '-1e400', '1E999', 'null', 'NaN', 'Infinity', '-Infinity', '"1"']);
   const plain = Object.is(n, -0) ? '-0' : String(n);
@@ -168,7 +147,6 @@ function ws(rng: Rng, clean = false): string {
   return out;
 }
 
-/** A JSON string literal for `value`, spelled in one of several equivalent (or nearly equivalent) ways. */
 function stringText(rng: Rng, value: string, benign = false): string {
   const mode = rng.int(benign ? 8 : 10);
   if (mode < 5) return JSON.stringify(value);
@@ -178,8 +156,8 @@ function stringText(rng: Rng, value: string, benign = false): string {
     const hex4 = c.toString(16).padStart(4, '0');
     if (mode === 5 || (mode === 6 && rng.chance(0.3))) out += `\\u${rng.chance(0.5) ? hex4 : hex4.toUpperCase()}`;
     else if (mode === 7 && value[i] === '/') out += '\\/';
-    else if (mode === 8 && c < 0x20 && c !== 0x0a) out += String.fromCharCode(c); // a raw control character: a syntax error
-    else if (mode === 9 && (value[i] === '"' || value[i] === '\\')) out += value[i]; // an unescaped quote or backslash
+    else if (mode === 8 && c < 0x20 && c !== 0x0a) out += String.fromCharCode(c);
+    else if (mode === 9 && (value[i] === '"' || value[i] === '\\')) out += value[i];
     else out += value[i] === '"' ? '\\"' : value[i] === '\\' ? '\\\\' : c < 0x20 ? `\\u${hex4}` : value[i];
   }
   return `${out}"`;
@@ -243,7 +221,6 @@ function genSpec(rng: Rng, clean = false, nowBase = NOW): Spec {
   return { purpose, extraKey, entries };
 }
 
-/** An equivalent spelling of the safe integer `n`. */
 function benignNumber(rng: Rng, n: number): string {
   const plain = String(n);
   const trimmed = plain.replace(/0+$/, '');
@@ -252,7 +229,6 @@ function benignNumber(rng: Rng, n: number): string {
     trimmed && zeros > 0 ? `${trimmed}e${zeros}` : plain, zeros > 1 ? `${trimmed}.0e${zeros}` : plain, `${plain}0e-1`, `0.${plain}e${plain.length}`]);
 }
 
-/** One spelling of the value `value` of claim `key`; with `noise` it may be wrong in the way the generator chooses, otherwise only spelled differently. */
 function valueText(rng: Rng, key: string, value: unknown, noise = true): string {
   if (!noise) {
     if (typeof value === 'string') return stringText(rng, value, true);
@@ -276,7 +252,6 @@ function keyText(rng: Rng, key: string): string {
   return JSON.stringify(key);
 }
 
-/** A JSON text for the spec, with zero or more of the mutations the fuzzer knows. Returns the text and the entries it was built from. */
 function genPayloadText(rng: Rng, spec: Spec, clean: boolean): string {
   let entries: Array<[string, string]> = spec.entries.map(([key, value]) => [key, valueText(rng, key, value, !clean)]);
   for (let m = clean ? (rng.chance(0.5) ? 0 : 1) : rng.chance(0.4) ? 0 : rng.range(1, 3); m > 0; m--) {
@@ -309,7 +284,6 @@ function genPayloadText(rng: Rng, spec: Spec, clean: boolean): string {
   return text;
 }
 
-/** The text as UTF-8 bytes, sometimes with a byte-level defect the strict decoder must refuse (or, for a BOM, keep). */
 function genPayloadBytes(rng: Rng, text: string): Uint8Array {
   let bytes = enc.encode(text);
   if (!rng.chance(0.06)) return bytes;
@@ -323,7 +297,6 @@ function genPayloadBytes(rng: Rng, text: string): Uint8Array {
   return Uint8Array.from([...bytes.subarray(0, at), ...defect, ...bytes.subarray(Math.min(bytes.length, at + replaced))]);
 }
 
-/** Flips low bits in the last character of a base64url segment (the bits that carry nothing) or appends a character. */
 function nonCanonical(rng: Rng, segment: string): string {
   const mask = segment.length % 4 === 2 ? 0xf : segment.length % 4 === 3 ? 0x3 : 0;
   if (segment.length === 0 || mask === 0) return segment + rng.pick(ALPHA.split(''));
@@ -332,8 +305,6 @@ function nonCanonical(rng: Rng, segment: string): string {
   if (index < 0) return segment;
   return segment.slice(0, -1) + ALPHA[index ^ rng.range(1, mask)];
 }
-
-// ---- checkToken ----------------------------------------------------------------------------------
 
 interface PoolToken { purpose: Purpose; token: string; iat: number; exp: number }
 
@@ -353,9 +324,7 @@ async function buildPool(world: World, rng: Rng, perPurpose: number): Promise<Po
       try {
         const token = await mint(world.keys, purpose, claims as never, iat + rng.int(5));
         pool.push({ purpose, token, iat, exp });
-      } catch {
-        // an id the TypeScript refuses (a long url, for instance); the pool just has one fewer
-      }
+      } catch {}
     }
   }
   if (pool.length < 8) throw new Mismatch(`the token pool is too small (${pool.length})`);
@@ -393,14 +362,13 @@ function mutateToken(rng: Rng, token: string, pool: PoolToken[]): string {
       case 13: parts[seg] = text + rng.pick(['=', '==', ' ', '\n', '\r\n', '.', '\u0000', '\u2029']); break;
       case 14: parts[seg] = text.replace(/-/g, '+').replace(/_/g, '/'); break;
       default: {
-        // byte-level change inside the payload, re-encoded canonically (the MAC then fails, after the format checks)
         if (parts.length === 3 && parts[1].length > 0) {
           try {
             const bytes = unb64url(parts[1]);
             const j = rng.int(bytes.length);
             bytes[j] = rng.pick([0xff, 0xc0, 0x80, bytes[j] ^ 1, 0x00, 0xef]);
             parts[1] = b64url(bytes);
-          } catch { /* keep the segment */ }
+          } catch {}
         }
       }
     }
@@ -449,7 +417,6 @@ async function genCheckCase(rng: Rng, world: World, pool: PoolToken[]): Promise<
         : `${kid}..${mac}`;
     return { purpose: rng.pick(PURPOSES), token, now: NOW, kind: 'garbage' };
   }
-  // Size boundaries: the payload is padded with JSON whitespace to land on a chosen decoded length.
   const spec = genSpec(rng);
   const text = JSON.stringify(Object.fromEntries(spec.entries));
   const target = rng.pick([3068, 3069, 3070, 3071, 3072, 3072, 3073, 3074, 3075, 3076, 3078]);
@@ -497,8 +464,6 @@ export async function fuzzCheck(seed: number, count: number, world?: World): Pro
   if (stats.accepted < count * 0.15) throw new Mismatch(`checkToken seed=${seed}: only ${stats.accepted} of ${count} cases were accepted, the generator is too hostile to test acceptance (${JSON.stringify(acceptedKinds)})`);
   return stats;
 }
-
-// ---- mint, mintForWeb and signDerived ------------------------------------------------------------
 
 type Desc =
   | { t: 'str'; v: string } | { t: 'num'; v: number } | { t: 'bool'; v: boolean } | { t: 'null' } | { t: 'undef' } | { t: 'bigint' } | { t: 'sym' }
@@ -596,7 +561,6 @@ function genMintCase(rng: Rng): MintCase {
     else if (extraKey === 'u') add('u', rng.chance(0.93) ? { t: 'str', v: genUrl(rng, !rng.chance(0.1)) } : rng.pick(ODD_DESCS));
     else add(extraKey, { t: 'num', v: 1 });
   }
-  // iat and exp: usually omitted (the default applies); otherwise near the clock, on the skew and 300 s edges.
   if (rng.chance(0.4)) {
     const iat = flooredNow + rng.pick([0, 0, -1, -30, -300, -301, 1, 29, 30, 31, -1000, 0.5, 1e9]);
     add('iat', rng.chance(0.07) ? rng.pick(ODD_DESCS) : { t: 'num', v: iat });
@@ -609,7 +573,6 @@ function genMintCase(rng: Rng): MintCase {
   const wrapRoll = rng.next();
   const wrap: ClaimSpec['wrap'] = wrapRoll < 0.9 ? 'plain' : wrapRoll < 0.95 ? 'proxy' : wrapRoll < 0.96 ? 'nullproto' : wrapRoll < 0.97 ? 'frozen'
     : rng.pick(['array', 'string', 'number', 'null', 'undefined', 'function', 'date']);
-  // A few cases must be solid, so the minted tokens (not just refusals) are exercised heavily.
   if (rng.chance(0.25)) {
     const solid: Field[] = [];
     for (const key of ['ws', 'mb', 'msg', 'sub']) solid.push({ key, desc: { t: 'str', v: genId(rng) }, style: 'data' });
@@ -657,7 +620,6 @@ export async function fuzzMint(seed: number, count: number, world?: World): Prom
     if (off.calls !== 0 || !sameOutcome(off.outcome, on.outcome) || !logsSame) {
       throw new Mismatch(`mint seed=${seed} case=${index} ${describeMint(c)}\n  off: ${show(off.outcome)} log=${off.log.join(',')}\n  on:  ${show(on.outcome)} log=${on.log.join(',')} (rust calls ${on.calls})`);
     }
-    // A token that minted must also verify the same way under both flags.
     if (!('threw' in off.outcome) && typeof off.outcome.value === 'string' && index % 7 === 0) {
       const purpose = c.purpose as Purpose;
       const checkNow = typeof c.now === 'number' ? c.now : NOW;
@@ -675,15 +637,9 @@ export async function fuzzMint(seed: number, count: number, world?: World): Prom
   return stats;
 }
 
-// ---- hand-written edge cases, with the answer the specification gives -----------------------------
-
 const EDGE_BASE = (ws = '"w"', extra = '"ri":true', iat = String(NOW), exp = String(NOW + 300), ep = '1') =>
   `{"v":1,"ws":${ws},"mb":"m","msg":"g",${extra},"sub":"s","ep":${ep},"iat":${iat},"exp":${exp}}`;
 
-/**
- * Tokens with a correct MAC over payloads chosen to sit on a rule's edge, each with the answer
- * section 2 of docs/content-origin.md and the TypeScript give. Both flag settings must give that answer.
- */
 export async function fuzzEdges(seed: number, world?: World): Promise<FuzzStats> {
   const w = world ?? await makeWorld(seed);
   const stats: FuzzStats = { name: 'edges', cases: 0, accepted: 0, refused: 0, threw: 0, rustCalls: 0 };
@@ -764,7 +720,6 @@ export async function fuzzEdges(seed: number, world?: World): Promise<FuzzStats>
       if (accepted !== expected) throw new Mismatch(`edge "${name}" (kid ${kid}): the TypeScript ${accepted ? 'accepts' : 'refuses'} it but the specification says ${expected ? 'accept' : 'refuse'}\n  token=${esc(token)}`);
     }
   }
-  // The wrong purpose, the wrong key, a bad MAC and a MAC with a set unused bit.
   const good = await forgeBytes(w, 'k1', 'body', bytesOfText(EDGE_BASE()));
   const [kid, payload, mac] = good.split('.');
   const other = await forgeBytes(w, 'k2', 'body', bytesOfText(EDGE_BASE()));

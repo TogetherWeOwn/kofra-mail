@@ -57,7 +57,6 @@ const textEscapes: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&
 const escapeRules = {
   text: { pattern: /[&<>\0]/g, values: textEscapes },
   attribute: { pattern: /[&<>"'\0]/g, values: { ...textEscapes, '"': '&quot;', "'": '&#39;' } },
-  // The original references stay references in already-encoded input.
   encodedAttribute: { pattern: /[<>"\0]/g, values: { '<': '&lt;', '>': '&gt;', '"': '&quot;', '\0': '\ufffd' } },
   rewriterText: { pattern: /[<\0]/g, values: { '<': '&lt;', '\0': '\ufffd' } },
 } as const satisfies Record<string, { pattern: RegExp; values: Record<string, string> }>;
@@ -69,7 +68,6 @@ export function escapeHtml(value: string, mode: HtmlEscape): string {
   return value.replace(rule.pattern, char => values[char]);
 }
 
-/** Count UTF-8 bytes without allocating the escaped form; stop at the ceiling. */
 export function measureHtml(value: string, limit: number, mode?: HtmlEscape): number | null {
   if (value.length > limit) return null;
   const values: Record<string, string> | undefined = mode && escapeRules[mode].values;
@@ -109,9 +107,7 @@ export function getContentId(value: string): string | undefined {
   try {
     const id = decodeURIComponent(value.slice(4));
     if (id && !badUrlChar.test(id) && !/[<>]/.test(id)) return id;
-  } catch {
-    // Ignore malformed percent encoding.
-  }
+  } catch {}
 }
 
 const dataLimit = 64 * 1024;

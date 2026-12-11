@@ -1,8 +1,3 @@
-// Seeded MIME messages for the parser equivalence test: random trees of
-// multipart, text, binary, calendar and message/rfc822 parts, with the
-// encodings, charsets, filenames, line endings and boundary damage seen in
-// real and hostile mail.
-
 export type Rng = () => number;
 
 export function rng(seed: number): Rng {
@@ -35,22 +30,22 @@ const WORDS = ['report', 'Grüße', 'café', '日本語', 'naïve', 'Ωmega', 'p
 function content(r: Rng, large: boolean): Uint8Array {
   const size = large ? 256 * 1024 + int(r, 64 * 1024) : pick(r, [0, 1, 2, 3, 57, 58, 100, int(r, 4000), int(r, 20_000)]);
   switch (int(r, 4)) {
-    case 0: { // binary
+    case 0: {
       const bytes = new Uint8Array(size);
       for (let i = 0; i < size; i++) bytes[i] = int(r, 256);
       return bytes;
     }
-    case 1: { // UTF-8 text with line breaks
+    case 1: {
       let text = '';
       while (text.length < size) text += pick(r, WORDS) + pick(r, [' ', ' ', '\r\n', '\n', '\t', '=', '.']);
       return utf8(text.slice(0, size));
     }
-    case 2: { // ASCII text with long lines
+    case 2: {
       let text = '';
       while (text.length < size) text += chance(r, 0.02) ? '\r\n' : String.fromCharCode(32 + int(r, 95));
       return latin1(text);
     }
-    default: { // 8-bit latin-1 text
+    default: {
       let text = '';
       while (text.length < size) text += chance(r, 0.05) ? '\n' : String.fromCharCode(int(r, 2) ? 32 + int(r, 95) : 160 + int(r, 96));
       return latin1(text);
@@ -61,9 +56,9 @@ function content(r: Rng, large: boolean): Uint8Array {
 function base64(r: Rng, bytes: Uint8Array, eol: string): string {
   let encoded = Buffer.from(bytes).toString('base64');
   const variant = int(r, 10);
-  if (variant === 0) encoded = encoded.replace(/=+$/, ''); // missing padding
-  if (variant === 1 && encoded.length > 8) encoded = encoded.slice(0, encoded.length - 1 - int(r, 3)); // odd length
-  if (variant === 2 && encoded.length > 8) { // garbage characters
+  if (variant === 0) encoded = encoded.replace(/=+$/, '');
+  if (variant === 1 && encoded.length > 8) encoded = encoded.slice(0, encoded.length - 1 - int(r, 3));
+  if (variant === 2 && encoded.length > 8) {
     const at = int(r, encoded.length);
     encoded = encoded.slice(0, at) + pick(r, ['!', '*', ' ', 'é', '-', '==', '%']) + encoded.slice(at);
   }
@@ -84,7 +79,7 @@ function quotedPrintable(r: Rng, bytes: Uint8Array, eol: string): string {
     if (b === 0x0d && bytes[i + 1] === 0x0a) continue;
     if ((b >= 33 && b <= 126 && b !== 61) || (b === 32 && bytes[i + 1] !== 0x0a)) token = String.fromCharCode(b);
     else token = `=${b.toString(16).toUpperCase().padStart(2, '0')}`;
-    if (chance(r, 0.002)) token = pick(r, ['=ZZ', '=4', '=\t', '= 41', '=a9']); // invalid or lower-case escapes
+    if (chance(r, 0.002)) token = pick(r, ['=ZZ', '=4', '=\t', '= 41', '=a9']);
     if (line.length + token.length > 75) { out += `${line}=${eol}`; line = ''; }
     line += token;
   }
@@ -120,7 +115,6 @@ function filename(r: Rng): string | null {
 }
 
 type Built = { headers: string[]; body: Uint8Array };
-// `boundaries` numbers the message's multipart boundaries, so a seed builds the same message alone or in a run.
 type Ctx = { r: Rng; eol: string; depth: number; large: number; boundaries: { next: number } };
 
 const CHARSETS = ['utf-8', 'UTF-8', 'iso-8859-1', 'windows-1252', 'utf-16le', 'x-unknown', 'iso-8859-8-i', ''];
@@ -148,31 +142,31 @@ function leaf(ctx: Ctx): Built {
   const kind = int(r, 14);
   const disposition = (value: string) => `Content-Disposition: ${value}${filename(r) ?? ''}`;
   switch (kind) {
-    case 0: case 1: { // text/plain, sometimes format=flowed
+    case 0: case 1: {
       const part = encodePart(ctx, `text/plain${cs}${chance(r, 0.2) ? '; format=flowed; delsp=yes' : ''}`, content(r, false));
       if (chance(r, 0.15)) part.headers.push(disposition('attachment'));
       return part;
     }
     case 2: return encodePart(ctx, `text/html${cs}`, utf8(`<p>${pick(r, WORDS)}</p><img src="${pick(r, ['cid:x', 'https://example.test/i.png', 'data:x,y'])}">`));
-    case 3: case 4: case 5: { // binary attachment
+    case 3: case 4: case 5: {
       const part = encodePart(ctx, `${pick(r, ['application/octet-stream', 'application/pdf', 'x-foo/bar', 'APPLICATION/ZIP'])}${chance(r, 0.4) ? `; name="${pick(r, WORDS)}.bin"` : ''}`, content(r, large));
       if (chance(r, 0.7)) part.headers.push(disposition(pick(r, ['attachment', 'inline', 'ATTACHMENT', 'weird'])));
       return part;
     }
-    case 6: { // inline image
+    case 6: {
       const part = encodePart(ctx, 'image/png', content(r, large));
       part.headers.push(`Content-ID: <img${int(r, 1000)}@example.test>`);
       if (chance(r, 0.5)) part.headers.push('Content-Disposition: inline');
       if (chance(r, 0.3)) part.headers.push('Content-Description: a picture');
       return part;
     }
-    case 7: { // calendar
+    case 7: {
       const body = `BEGIN:VCALENDAR\r\nMETHOD:REQUEST\r\nSUMMARY:${pick(r, WORDS)}\r\n${large ? 'X:'.padEnd(300_000, 'y') : ''}\r\nEND:VCALENDAR\r\n\r\n`;
       const part = encodePart(ctx, `${pick(r, ['text/calendar', 'application/ics'])}; method=request${cs}`, utf8(body));
       if (chance(r, 0.5)) part.headers.push(disposition('attachment'));
       return part;
     }
-    case 8: case 9: { // message/rfc822
+    case 8: case 9: {
       const inner = message({ ...ctx, depth: ctx.depth + 1, large: large ? 1 : 0 });
       const part = encodePart(ctx, 'message/rfc822', inner);
       const choice = int(r, 3);
@@ -181,8 +175,8 @@ function leaf(ctx: Ctx): Built {
       return part;
     }
     case 10: return encodePart(ctx, 'message/delivery-status', utf8('Reporting-MTA: dns; example.test\r\n\r\nAction: failed\r\n'));
-    case 11: return encodePart(ctx, '', content(r, large)); // no Content-Type header
-    case 12: { // duplicate content headers
+    case 11: return encodePart(ctx, '', content(r, large));
+    case 12: {
       const part = encodePart(ctx, 'application/octet-stream', content(r, large));
       part.headers.push(`Content-Type: ${pick(r, ['text/plain', 'image/gif'])}`, 'Content-Transfer-Encoding: 7bit', 'Content-Disposition: attachment; filename=dup.bin');
       return part;
@@ -194,7 +188,6 @@ function leaf(ctx: Ctx): Built {
 function multipart(ctx: Ctx): Built {
   const { r, eol } = ctx;
   const subtype = pick(r, ['mixed', 'mixed', 'alternative', 'related', 'digest', 'report', 'signed']);
-  // Sometimes a boundary that is a prefix of a sibling's or a child's boundary.
   const boundary = chance(r, 0.2) ? `b${ctx.boundaries.next++ % 3}` : `=_${int(r, 1e9).toString(36)}_${ctx.boundaries.next++}`;
   const quoted = chance(r, 0.5) ? `"${boundary}"` : boundary;
   const headers = [`Content-Type: multipart/${subtype}; boundary=${quoted}`];
@@ -208,7 +201,7 @@ function multipart(ctx: Ctx): Built {
     const noBlank = chance(r, 0.03) && child.body.byteLength === 0;
     parts.push(utf8(child.headers.join(eol) + (noBlank ? eol : eol + eol)), child.body, latin1(eol));
   }
-  if (!chance(r, 0.1)) parts.push(latin1(`--${boundary}--${chance(r, 0.05) ? ' ' : ''}${eol}`)); // sometimes no terminator
+  if (!chance(r, 0.1)) parts.push(latin1(`--${boundary}--${chance(r, 0.05) ? ' ' : ''}${eol}`));
   if (chance(r, 0.1)) parts.push(latin1(`epilogue${eol}`));
   return { headers, body: concat(parts) };
 }
@@ -237,7 +230,6 @@ export function corpusMessage(seed: number): Uint8Array<ArrayBuffer> {
   const r = rng(seed);
   const eol = pick(r, ['\r\n', '\r\n', '\n', '\r\r\n']);
   const bytes = message({ r, eol, depth: 0, large: chance(r, 0.1) ? 2 : 0, boundaries: { next: 0 } });
-  // Occasionally a bare CR inside a line.
   if (chance(r, 0.1) && bytes.byteLength > 10) bytes[int(r, bytes.byteLength)] = 0x0d;
   return bytes;
 }

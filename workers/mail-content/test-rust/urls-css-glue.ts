@@ -1,12 +1,9 @@
-// Test-only wrappers that call the Rust exports of urls.rs and css.rs, so the differential tests can
-// compare them with the TypeScript. The sanitiser calls these functions inside Rust and needs none.
 import { callText, putUnits, takeResult, unpackFields, withRust, type Exports } from '../src/rust-content.ts';
 import type { CssPart } from '../src/css.ts';
 import type { HtmlEscape } from '../src/urls.ts';
 
 const ESCAPE_MODES: readonly HtmlEscape[] = ['text', 'attribute', 'encodedAttribute', 'rewriterText'];
 
-/** Runs `fn` against the module; a trap or a missing module is a test failure, never a silent fallback. */
 function run<T>(fn: (rust: Exports) => T): T {
   const value = withRust(fn);
   if (value === undefined) throw new Error('the Rust module trapped or is not installed');

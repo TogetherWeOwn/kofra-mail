@@ -38,8 +38,6 @@ test('mailbox reads keep CPU and latency bounded as MIME inputs grow', async t =
     },
     {
       name: 'calendar line breaks',
-      // The read normalizes the attachment to measure it and again to return
-      // it. Both passes must fit the budget on shared CI runners.
       sizes: [16_384, 65_536],
       message: (n: number) => 'Content-Type: text/calendar; charset=utf-8\r\n\r\nBEGIN:VCALENDAR\r\n' +
         '\r\n'.repeat(n) + 'END:VCALENDAR\r\n' + '\r\n'.repeat(n),
@@ -91,7 +89,7 @@ test('mailbox reads enforce structure and unfolded address limits', async () => 
       error instanceof MailParseRefused && error.reason === 'headers');
   }
 
-  const atLimit = MAX_MIME_PARTS - 1; // The root counts as a node.
+  const atLimit = MAX_MIME_PARTS - 1;
   await read(encode(multipart(atLimit)));
   await assert.rejects(() => read(encode(multipart(atLimit + 1))), (error: unknown) =>
     error instanceof MailParseRefused && error.reason === 'structure');
@@ -99,7 +97,6 @@ test('mailbox reads enforce structure and unfolded address limits', async () => 
 
 test('empty inline forwards at EOF count their nested root against the MIME node limit', async () => {
   const closingPart = '--b\r\nContent-Type: message/rfc822\r\n\r\n';
-  // Count the outer root, the part's wrapper, and the forward's own root.
   await read(encode(multipart(MAX_MIME_PARTS - 3, closingPart)));
   await assert.rejects(() => read(encode(multipart(MAX_MIME_PARTS - 2, closingPart))), (error: unknown) =>
     error instanceof MailParseRefused && error.reason === 'structure');

@@ -20,20 +20,13 @@ export function isObjectKey(key: string): boolean {
 }
 
 const MAX_DELETE_ERROR_BYTES = 4 * 1024;
-// The bridge emits Code first in its S3 Error envelope. Do not accept a match
-// buried in a message, HTML, or a comment inside some other error.
-// A well-formed S3 error document: optional XML declaration, then <Error> whose
-// first child is <Code>NoSuchKey</Code> and whose other children are known
-// leaf elements with plain text, each closed. Anything else is unconfirmed.
-// Leaf text may hold only characters and the five predefined XML entities; a
-// declaration must be exactly version 1.0 with an optional UTF-8 encoding; no
-// DTD, comment, processing instruction or CDATA is accepted.
 // XML 1.0 Char: tab, LF, CR, U+0020-U+D7FF, U+E000-U+FFFD, U+10000-U+10FFFF,
 // here also excluding `<`, `>` and `&` (which may only start an entity).
 const XML_CHAR = String.raw`[\t\n\r\u0020-\u0025\u0027-\u003B\u003D\u003F-\uD7FF\uE000-\uFFFD\u{10000}-\u{10FFFF}]`;
 const XML_TEXT = String.raw`(?:${XML_CHAR}|&(?:amp|lt|gt|quot|apos);)*`;
 const XML_WS = String.raw`[ \t\r\n]*`;
 const XML_DECL = String.raw`<\?xml version=(["'])1\.0\1(?: encoding=(["'])UTF-8\2)?${XML_WS}\?>`;
+// The bridge emits Code first in its S3 Error envelope.
 const NO_SUCH_KEY = new RegExp(String.raw`^(?:${XML_DECL})?${XML_WS}<Error>${XML_WS}<Code>NoSuchKey</Code>` +
   String.raw`(?:${XML_WS}<(Message|Key|BucketName|Resource|RequestId|HostId)>${XML_TEXT}</\3>)*${XML_WS}</Error>${XML_WS}$`, 'u');
 
@@ -44,12 +37,9 @@ async function confirmsMissing(body: Response['body']): Promise<boolean> {
   let reader: ReadableStreamBYOBReader | undefined;
   try {
     reader = body.getReader({ mode: 'byob' });
-    // Invalid UTF-8 is unconfirmed, never repaired.
     const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: false });
     let remaining = MAX_DELETE_ERROR_BYTES;
     let text = '';
-    // Only a complete, bounded S3 error document counts; a truncated or
-    // oversized body is unconfirmed.
     for (;;) {
       const { done, value } = await reader.read(new Uint8Array(remaining + 1));
       if (value) {
@@ -84,11 +74,9 @@ export function kofra(config: KofraConfig, workspaceId: string) {
       if (digest !== keyDigest) throw new Error('Mail object digest mismatch');
       headers = { 'content-type': 'application/octet-stream', 'x-amz-content-sha256': digest };
     }
-    // The client signs a fixed origin, bucket and validated path; never follow redirects.
     let response: Response;
     try {
       response = await s3.fetch(`${url.origin}/${bucket}/${key}`, { method, body, headers, redirect: 'manual', aws: { allHeaders: true },
-        // A hung request must not hold a mailbox lane; an aborted one is retried.
         signal: AbortSignal.timeout(method === 'DELETE' ? 20_000 : timeoutMs) });
     } catch {
       throw new Error(`Kofra object ${method} failed`);
@@ -109,7 +97,6 @@ export function kofra(config: KofraConfig, workspaceId: string) {
     const stream = new FixedLengthStream(size);
     const reader = bytes.getReader();
     const writer = stream.writable.getWriter();
-    // Both ends are observed, so a failure on either side is never an unhandled rejection.
     reader.closed.catch(() => {});
     writer.closed.catch(() => {});
     const copied = (async () => {
@@ -129,7 +116,6 @@ export function kofra(config: KofraConfig, workspaceId: string) {
       done = true;
       await response.body?.cancel();
     } finally {
-      // A failed request stops the copy, including a write waiting for the body to be read.
       if (!done) {
         await writer.abort().catch(() => {});
         await reader.cancel().catch(() => {});
@@ -151,7 +137,6 @@ export function kofra(config: KofraConfig, workspaceId: string) {
     putUpload(key: string, bytes: ReadableStream<Uint8Array>, size: number, digest: string, timeoutMs: number): Promise<void> {
       return streamPut(key, bytes, size, digest, timeoutMs, MAX_RAW_BYTES);
     },
-    // An attachment decoded from a stored message, which can be larger than the message.
     putStream(key: string, bytes: ReadableStream<Uint8Array>, size: number, digest: string): Promise<void> {
       return streamPut(key, bytes, size, digest, 60_000, MAX_PARSED_PART_BYTES);
     },
@@ -166,7 +151,6 @@ export function kofra(config: KofraConfig, workspaceId: string) {
       const size = response.headers.get('content-length');
       if (!response.body || !size || !/^\d+$/.test(size) || Number(size) === 0 || Number(size) > MAX_RAW_BYTES) {
         void response.body?.cancel().catch(() => {});
-        // A missing length is a transport problem; a declared empty or oversized object is not.
         if (size && /^\d+$/.test(size)) throw new ObjectInvalidError('Invalid Kofra object size');
         throw new Error('Invalid Kofra object size');
       }

@@ -17,8 +17,6 @@ function canonical(value) {
   if (Array.isArray(value)) return value.map(canonical);
   if (value === null || typeof value !== 'object') return value;
   return Object.fromEntries(Object.keys(value).sort().filter(key => key !== 'database_id').map(key => {
-    // The generated config contains no Worker secret vars. Do not fingerprint
-    // credential-shaped fields even if an invalid generated input contains one.
     if (/(?:^|_)(?:secret|token|password|kek|credentials|access_key_id)(?:_|$)/i.test(key)) {
       refuse('Credential field in deployment target input');
     }

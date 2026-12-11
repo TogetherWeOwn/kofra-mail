@@ -3,7 +3,6 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 type AccountEnv = { USERS: string[]; CONTROL?: string };
 const epochs = new Map<string, number>();
 
-/** The account Worker does not exist yet. This fake's named binding is read-only. */
 export class CredentialEpoch extends WorkerEntrypoint<AccountEnv> {
   credentialEpoch(sub: string) {
     return this.env.USERS.includes(sub) ? epochs.get(sub) ?? 1 : null;

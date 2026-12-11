@@ -1,8 +1,3 @@
-// Link storage locations (docs/m3-outbound-plan.md, M3-15a): where file-link
-// objects live. A location is immutable once created; only its credentials
-// rotate. Nothing in this module logs or reads a secret.
-
-/** The fields of one S3-compatible location. */
 export interface LinkLocationFields {
   /** `https://<host>`, normalised: no port, path, query, fragment or user information. */
   endpoint: string;
@@ -23,7 +18,6 @@ const MAX_ENDPOINT_BYTES = 512;
 const label = /^(?!-)[a-z\d-]{1,63}(?<!-)$/;
 const utf8 = new TextEncoder();
 
-/** Lowercase, drop one trailing dot and require LDH labels; undefined if not a DNS name. */
 function dnsName(value: string, minLabels: number): string | undefined {
   let name = value.toLowerCase();
   if (name.endsWith('.')) name = name.slice(0, -1);

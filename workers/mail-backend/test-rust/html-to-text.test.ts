@@ -5,10 +5,6 @@ import { decodeHTMLEntities } from '../src/postal-mime-entities.ts';
 import { rng } from '../test/fixtures/mail-corpus.ts';
 import { callText, loadRust } from './rust-module.ts';
 
-// The Rust htmlToText and decodeHTMLEntities (slice 1a) must give what PostalMime 2.7.6 gives,
-// which the TypeScript linear port already matches (test/html-to-text.test.ts). Each case runs
-// through PostalMime's own function, the TypeScript port and the Rust module, and all three must agree.
-
 const rust = await loadRust();
 const rustHtmlToText = (html: string) => callText(rust, 'rmp_html_to_text', html);
 const rustDecode = (text: string) => callText(rust, 'rmp_decode_html_entities', text);

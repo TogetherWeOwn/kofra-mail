@@ -10,7 +10,6 @@ const MiB = 1024 * 1024;
 const now = () => 0;
 const flush = () => new Promise(resolve => setImmediate(resolve));
 
-/** A PNG body whose stream stays open until `finish` (or `fail`) is called. */
 function held(extra = 0) {
   let controller!: ReadableStreamDefaultController<Uint8Array>;
   const stream = new ReadableStream<Uint8Array>({
@@ -35,7 +34,6 @@ test('concurrent reads past the budget fail as too large, and every reservation 
   const pa = fetchRemoteImage('https://a.sender.example/x', tight, upstream({ 'https://a.sender.example/x': image('image/png', a.stream) }).fetchImpl, now);
   const pb = fetchRemoteImage('https://b.sender.example/x', tight, upstream({ 'https://b.sender.example/x': image('image/png', b.stream) }).fetchImpl, now);
   await flush();
-  // No declared length: each holds the full remoteImageBytes (5 MiB).
   assert.equal(remoteImageInFlight(), 10 * MiB);
 
   const c = endless();
@@ -45,15 +43,12 @@ test('concurrent reads past the budget fail as too large, and every reservation 
   assert.equal(c.state.pulled, 0, 'a refused reservation must not read the body');
   assert.equal(remoteImageInFlight(), 10 * MiB);
 
-  // A declared length reserves only that much, so a small image still fits.
   const small = await fetchRemoteImage('https://d.sender.example/x', tight, upstream({
     'https://d.sender.example/x': image('image/png', images['image/png'], { 'content-length': String(images['image/png'].length) }),
   }).fetchImpl, now);
   assert.ok(small.ok);
   assert.equal(remoteImageInFlight(), 10 * MiB);
 
-  // A body that outgrows its declared length must extend its reservation; here the budget cannot.
-  // A finite 1 MiB image declared as 100 bytes: within remoteImageBytes, but not within the remaining budget.
   const grown = new Uint8Array(1 * MiB);
   grown.set(images['image/png']);
   const liar = await fetchRemoteImage('https://e.sender.example/x', tight, upstream({
@@ -121,7 +116,6 @@ test('every path releases its reservation: success, refusals, size, timeouts and
   assert.deepEqual(await fetchRemoteImage('http://localhost/', config, upstream({}).fetchImpl, now), { ok: false, reason: 'url' });
   assert.equal(remoteImageInFlight(), 0);
 
-  // The deadline firing while a body read is pending releases the reservation too.
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const stalled = new ReadableStream<Uint8Array>({
     start(c) { c.enqueue(images['image/png'].slice()); },

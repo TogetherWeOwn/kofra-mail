@@ -1,6 +1,5 @@
 import { loadRust } from './rust-module.ts';
 
-// Typed callers for the slice 3 exports (crates/riaklo-mail-parse/src/abi_contract.rs).
 type Raw = Awaited<ReturnType<typeof loadRust>>;
 type Call = (...args: number[]) => number;
 
@@ -35,7 +34,6 @@ function wrap(rust: Raw) {
   const predicate = (name: string) => (value: string): boolean => withStrings([value], ([ptr]) => fn(name)(ptr, value.length)) === 1;
   return {
     rust,
-    // 'unsupported' means the Rust asks for the TypeScript.
     authVerdict(results: string | null, from: string, singleFrom: boolean): string {
       return withStrings([results ?? '', from], ([rp, fp]) => {
         const code = fn('rmp_auth_verdict')(rp, (results ?? '').length, fp, from.length, (singleFrom ? 1 : 0) | (results === null ? 2 : 0));

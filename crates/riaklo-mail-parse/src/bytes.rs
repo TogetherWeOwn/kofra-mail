@@ -1,9 +1,3 @@
-//! The size rules of `bytes.ts`.
-//!
-//! `sha256` (`crypto.subtle`) and the stream loop (`ReadableStream`) are platform
-//! primitives and stay in TypeScript; this module holds only what is pure: the
-//! constants, the size check and the byte accounting of `readExact`.
-
 use std::cmp::Ordering;
 
 pub const MAX_RAW_BYTES: u64 = 25 * 1024 * 1024;
@@ -13,7 +7,6 @@ pub const MAX_PARSED_PART_BYTES: u64 = 3 * MAX_RAW_BYTES + 1;
 
 const MAX_SAFE_INTEGER: f64 = 9_007_199_254_740_991.0;
 
-/// `Number.isSafeInteger(size) && size > 0 && !(size > limit)`, the `readExact` check.
 pub fn valid_object_size(size: f64, limit: f64) -> bool {
     // `size > limit` is false for a NaN limit, so the JS check lets any size through.
     size.is_finite()
@@ -31,7 +24,6 @@ pub enum ExactError {
 }
 
 impl ExactError {
-    /// The `Error` message `readExact` throws.
     pub fn message(self) -> &'static str {
         match self {
             Self::InvalidSize => "Invalid object size",
@@ -40,7 +32,6 @@ impl ExactError {
         }
     }
 
-    /// The code the ABI returns: 1 invalid size, 2 exceeded, 3 short.
     pub fn code(self) -> u32 {
         match self {
             Self::InvalidSize => 1,
@@ -50,7 +41,6 @@ impl ExactError {
     }
 }
 
-/// The byte accounting of one `readExact` call. Counts are doubles, as in JS.
 #[derive(Debug)]
 pub struct ExactReader {
     size: f64,
@@ -66,7 +56,6 @@ impl ExactReader {
         }
     }
 
-    /// One chunk of `len` bytes arrived.
     pub fn push(&mut self, len: f64) -> Result<(), ExactError> {
         if len > self.size - self.offset {
             return Err(ExactError::Exceeded);
@@ -75,7 +64,6 @@ impl ExactReader {
         Ok(())
     }
 
-    /// The stream ended.
     pub fn finish(self) -> Result<(), ExactError> {
         if self.offset == self.size {
             Ok(())

@@ -43,7 +43,6 @@ export default {
     if (path === '/__unread-image') {
       const response = await serveContent(new Request(new URL(await req.text(), req.url)), env, io);
       const before = remoteImageInFlight();
-      // Keep the invocation alive but leave the returned transfer unread.
       await new Promise(resolve => setTimeout(resolve, 60_100));
       const after = remoteImageInFlight();
       void response.body?.cancel().catch(() => {});

@@ -14,8 +14,6 @@ export function quotaFixture<Env extends QuotaFixtureEnv>(clock: (env: Env) => n
     private alarmAt: number | null = null;
     protected override async armAlert(at: number) {
       this.alarmAt = at;
-      // Keep the actual storage alarm in the wake-up test, with short wall-clock
-      // intervals so the separate simulated quota clock can stay deterministic.
       if (this.fixtureEnv.AUTO_ALERT_ALARM) await super.armAlert(Date.now() + 250);
     }
     alarmDue() { return this.alarmAt; }

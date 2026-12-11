@@ -1,5 +1,4 @@
 {
-  // Local emulation only. Account RPC is supplied by the test fixture.
   "name": "mail-content-local",
   "main": "src/entry.ts",
   "compatibility_date": "2026-07-30",
@@ -11,7 +10,6 @@
     { "binding": "MAIL_LOOKUP", "service": "mail-backend-local", "entrypoint": "ContentLookup" },
     { "binding": "ACCOUNT_EPOCH", "service": "account-local", "entrypoint": "CredentialEpoch" }
   ],
-  // File links (M3-13): the IP-keyed flood bucket that runs before any lookup on /f/.
   "ratelimits": [
     { "name": "LINK_FLOOD", "namespace_id": "2001", "simple": { "limit": 120, "period": 60 } }
   ],

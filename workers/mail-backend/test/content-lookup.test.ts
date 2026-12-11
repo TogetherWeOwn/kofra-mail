@@ -8,7 +8,6 @@ import { linkKek } from '../../../packages/link-storage/src/kek.ts';
 import { S3Credentials } from '../../../packages/link-storage/src/credentials.ts';
 import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 
-// Synthetic link storage keys (M3-15a): mail-content may receive only the read one.
 const LINK_KEK = JSON.stringify({ current: '1', keys: { 1: Buffer.alloc(32, 5).toString('base64') } });
 const LINK_READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
 const LINK_WRITE = { accessKeyId: 'FAKEWRITEKEY002', secretAccessKey: 'fake-write-secret-value-0002' };
@@ -62,7 +61,6 @@ test('mail-content can receive only the read-only key of a workspace link locati
   for (const args of [['other', LINK_LOCATION], ['w', 'bcdefghijklmnopqrstuvwxyza'], ['w', 'not-a-location'], ['W', LINK_LOCATION], [{}, LINK_LOCATION]]) {
     assert.deepEqual(await call('linkReadCredential', ...args), { value: null }, JSON.stringify(args));
   }
-  // With the columns swapped, the read path refuses the write key instead of returning it.
   const db = await mf.getD1Database('DIRECTORY', 'lookup');
   await db.prepare('UPDATE link_storage_locations SET read_sealed = write_sealed, write_sealed = read_sealed').run();
   assert.deepEqual(await call('linkReadCredential', 'w', LINK_LOCATION), { value: null });
@@ -92,7 +90,6 @@ test('a view refusal records one alert obligation per message and reason, for it
   for (let i = 0; i < 3; i++) assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'html_to_text'), { value: true });
   assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'qp_unsplittable'), { value: true });
   assert.deepEqual(await call('reportViewRefusal', 'w', 'opaque-owner', 'account:member', 'm', 'headers'), { value: true });
-  // Pending alerts come in creation order, then key order: compare by key.
   const byKey = (rows: Array<{ key: string }>) => [...rows].sort((a, b) => a.key < b.key ? -1 : 1);
   assert.deepEqual(byKey(await call('alerts') as Array<{ key: string }>), [
     { key: 'view_refused:headers:m', event: { code: 'view_refused', key: 'headers:m' } },

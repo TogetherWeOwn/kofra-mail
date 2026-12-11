@@ -3,7 +3,6 @@ import { rustIsLinkFileName, rustIsLinkHost, rustIsLinkUploadId } from './rust-c
 export type LinkLocationRef = { kind: 'deployment' | 'workspace'; id: string };
 export type StoredFileLink = { location: LinkLocationRef; key: string; fingerprint: string; uploadId?: string };
 
-/** A link host: a lowercase DNS name of at least two labels, no port. */
 export function isLinkHost(value: unknown): value is string {
   const rust = rustIsLinkHost(value);
   if (rust !== undefined) return rust;
@@ -13,7 +12,6 @@ export function isLinkHost(value: unknown): value is string {
 }
 
 const encoder = new TextEncoder();
-/** A name as uploads take it (contract section 8.4): 1 to 255 UTF-8 bytes, no control characters, `/` or `\`. */
 export const isLinkFileName = (value: unknown): value is string =>
   rustIsLinkFileName(value) ?? (typeof value === 'string' && value.length > 0 && encoder.encode(value).byteLength <= 255 && !/[\p{Cc}/\\]/u.test(value));
 

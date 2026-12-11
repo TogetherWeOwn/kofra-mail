@@ -9,7 +9,6 @@
   let images = $state(false);
   let pending = $state(false);
   let unavailable = $state(false);
-  // A metadata refresh can replace the whole message object without changing eligibility.
   const formatted = $derived(message.hasHtml);
   const allowedOrigin = $derived(formatted || message.textTruncated ? origin : undefined);
   const frameSrc = $derived(contentFrameUrl(src, allowedOrigin));
@@ -31,7 +30,6 @@
   async function load(showImages: boolean) {
     cancel();
     const current = revision;
-    // Remove the previous frame before changing its image permission.
     src = undefined;
     images = false;
     pending = true;

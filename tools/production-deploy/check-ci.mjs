@@ -17,8 +17,6 @@ export async function qualifiedCi(sha, workflows, checks, readAttemptJobs) {
   const latestRun = runs.sort((a, b) => b.run_number - a.run_number || b.run_attempt - a.run_attempt)[0];
   if (latestRun?.status !== 'completed' || latestRun.conclusion !== 'success') return false;
 
-  // Do not drop checks from unknown suites before choosing the latest one:
-  // a concurrent check read can see a newer run than the workflow read did.
   const candidates = complete(checks, 'check_runs').filter(check => check?.name === 'Check' && check.head_sha === sha &&
     check.app?.slug === 'github-actions');
   if (candidates.some(check => !positive(check.id))) return false;
@@ -27,7 +25,6 @@ export async function qualifiedCi(sha, workflows, checks, readAttemptJobs) {
       latestCheck.conclusion !== 'success' || typeof latestCheck.url !== 'string' ||
       !latestCheck.url.endsWith(`/check-runs/${latestCheck.id}`)) return false;
 
-  // Do not count an older check from the same suite after a rerun.
   const jobs = complete(await readAttemptJobs(latestRun.id, latestRun.run_attempt), 'jobs').filter(job => job?.name === 'Check');
   const [job] = jobs;
   return jobs.length === 1 && job.run_id === latestRun.id && job.run_attempt === latestRun.run_attempt &&

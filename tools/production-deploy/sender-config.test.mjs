@@ -29,7 +29,6 @@ async function checkSenderWorkflow(t, observability) {
   }
   const yaml = parse(await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8'));
   const generate = yaml.jobs['sender-allowlist'].steps.find(step => step.name === 'Generate sender config after backend convergence');
-  // Only the exact whitelisted Node command is executed; never evaluate arbitrary YAML as shell.
   assert.match(generate?.run, /^node tools\/production-config\/cli\.mjs send$/);
   const synthetic = {
     secrets: { CLOUDFLARE_D1_DATABASE_ID: credentials.CLOUDFLARE_D1_DATABASE_ID },
@@ -45,7 +44,6 @@ async function checkSenderWorkflow(t, observability) {
   const supplied = sender?.env?.MAIL_SEND_CONFIG;
   const mode = observability === 'on' ? 'generated-observability' : 'generated';
   const args = [directory, fixture.origin, 'deploy', scratch, mode];
-  // No override means the real CLI falls back to the non-deployable template.
   await assert.rejects(run(process.execPath, args, { env: credentials }), { code: 2, stdout: '', stderr: '' });
   assert.equal(fixture.control.preflights, 0);
   const execution = await run(process.execPath, args, { cwd: scratch, env: { ...credentials, ...(supplied && { MAIL_SEND_CONFIG: supplied }) } });

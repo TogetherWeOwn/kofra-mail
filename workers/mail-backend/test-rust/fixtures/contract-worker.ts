@@ -4,7 +4,6 @@ import { isLinkFileName, isLinkHost, isLinkUploadId } from '../../src/link-value
 import { isObjectDigest, parseObjectKey } from '../../src/object-key.ts';
 import { enableRustContract, installRustContract, rustContractStats } from '../../src/rust-contract.ts';
 
-// The Worker entry's wiring (src/entry.ts, mailbox-do.ts) around the helpers, for the workerd test.
 installRustContract(rustModule);
 
 const DIGEST = '0123456789abcdef'.repeat(4);
@@ -27,7 +26,6 @@ const AUTH: Array<[string | null, string, boolean]> = [
   ['mx.example; dmarc=internal', 'alice@example.test', true],
   ['dmarc=pass header.from=Σ', 'x@σ', true],
   ['dmarc=pass header.from=aΣ', 'x@aς', true],
-  // Past the module's input cap, so the TypeScript answers it with the flag on.
   [`${' '.repeat(70_000)}dmarc=pass header.from=example.test`, 'alice@example.test', true],
 ];
 
@@ -48,7 +46,6 @@ export default {
     if (env.CONTRACT_MODULE === 'none') installRustContract(undefined);
     const url = new URL(request.url);
     if (url.pathname === '/lowercase') {
-      // Every code point, alone and next to a final sigma, through authVerdict with the flag on and off, in this runtime.
       const mismatches: string[] = [];
       const declined = new Set<number>();
       let cases = 0;
@@ -65,7 +62,6 @@ export default {
         cases++;
         if (rust !== ts && mismatches.length < 20) mismatches.push(`${JSON.stringify(hf)} ${JSON.stringify(domain)}: rust ${rust}, ts ${ts}`);
       };
-      // The lower-case forms of Unicode 17 (the Node that runs the test) for every code point that has one.
       for (const [cp, lower] of await request.json() as Array<[number, string]>) { current = cp; check(String.fromCodePoint(cp), lower); }
       for (let cp = 0; cp <= 0x10ffff; cp++) {
         const s = String.fromCodePoint(cp);
