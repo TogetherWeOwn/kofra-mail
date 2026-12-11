@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { DatabaseSync } from 'node:sqlite';
 import { test, type TestContext } from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 import { TextEncoder } from 'node:util';
@@ -9,6 +10,7 @@ import type { JournalEvent, JournalRow } from '../src/mail-journal.ts';
 import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
+import { MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 
@@ -1086,4 +1088,24 @@ test('a failed cleanup scan after a snapshot switch wakes within a minute and re
     obsoleteRemoved: await journal.head(obsolete) === null }, {
     rearmedWithinMinute: true, obsoleteRemoved: true,
   });
+});
+
+const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at']];
+
+function columnsAfterUpgrade(written: (db: DatabaseSync) => void) {
+  const db = new DatabaseSync(':memory:');
+  db.exec(MAILBOX_SCHEMA);
+  written(db);
+  const sql = { exec: (query: string) => {
+    const rows = /^\s*SELECT/i.test(query) ? db.prepare(query).all() : (db.exec(query), []);
+    return { toArray: () => rows };
+  } };
+  upgradeMailboxSchema(sql as unknown as SqlStorage);
+  return [...new Set(ADDED.map(([table]) => table))].map(table => db.prepare(`SELECT name FROM pragma_table_info('${table}') ORDER BY cid`).all().map(({ name }) => name));
+}
+
+test('a mailbox written before the added columns gains them in the column order a new mailbox has', () => {
+  const fresh = columnsAfterUpgrade(() => {});
+  const old = columnsAfterUpgrade(db => { for (const [table, column] of ADDED) db.exec(`ALTER TABLE ${table} DROP COLUMN ${column}`); });
+  assert.deepEqual(old, fresh);
 });

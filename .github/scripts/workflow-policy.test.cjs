@@ -3,6 +3,7 @@ const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { decide } = require("./ci-changes.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
@@ -106,4 +107,10 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success"), rust_content: { result: "cancelled" } }), false);
   assert.equal(passes({ ...all("success"), rust_content: { result: "skipped" } }), false);
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
+});
+
+test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
+  assert.deepEqual(decide([".github/workflows/deploy-production.yml"], false).affected, ["everything"]);
+  assert.deepEqual(decide(null, false).affected, ["everything"]);
+  assert.deepEqual(decide(["docs/guide.md"], false).affected, []);
 });
