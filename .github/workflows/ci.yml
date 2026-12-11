@@ -172,7 +172,9 @@ jobs:
         run: tools/rust-mime/build-wasm.sh
       - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm "$WASM_BUDGET_BYTES"
       - name: Check the committed wasm is the one this source builds
-        run: git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm
+        run: |
+          git diff --exit-code --stat -- workers/mail-backend/src/rust/riaklo_mail_parse.wasm ||
+            { echo "::error file=workers/mail-backend/src/rust/riaklo_mail_parse.wasm::The committed wasm is not what this source builds. Run tools/rust-mime/build-wasm.sh and commit workers/mail-backend/src/rust/riaklo_mail_parse.wasm."; exit 1; }
       - name: Run the wasm module against the TypeScript parsers
         run: npm run test:rust
         working-directory: workers/mail-backend
@@ -196,7 +198,9 @@ jobs:
         run: tools/rust-mime/build-content-wasm.sh
       - run: tools/rust-mime/check-wasm-size.sh target/wasm32-unknown-unknown/release/riaklo_mail_content.wasm "$WASM_BUDGET_BYTES"
       - name: Check the committed wasm is the one this source builds
-        run: git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm
+        run: |
+          git diff --exit-code --stat -- workers/mail-content/src/rust/riaklo_mail_content.wasm ||
+            { echo "::error file=workers/mail-content/src/rust/riaklo_mail_content.wasm::The committed wasm is not what this source builds. Run tools/rust-mime/build-content-wasm.sh and commit workers/mail-content/src/rust/riaklo_mail_content.wasm."; exit 1; }
       - name: Run the wasm module against the TypeScript content helpers
         run: npm run test:rust -w @riaklo/mail-content
 

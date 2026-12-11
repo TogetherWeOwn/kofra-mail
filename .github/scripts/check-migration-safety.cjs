@@ -162,7 +162,16 @@ function run(base, dirs) {
   })
     .split("\n")
     .filter((file) => file.endsWith(".sql"));
-  let failed = false;
+  const applied = execFileSync("git", ["diff", "--name-status", "--diff-filter=MRD", `${base}...HEAD`, "--", ...dirs], {
+    encoding: "utf8",
+  })
+    .split("\n")
+    .map((line) => line.split("\t")[1])
+    .filter((file) => file?.endsWith(".sql"));
+  let failed = applied.length > 0;
+  for (const file of applied) {
+    console.log(`::error file=${file}::${file} is on main, so it already ran in production. Revert this edit, rename or delete, and add a new migration instead.`);
+  }
   for (const file of changed) {
     for (const finding of inspect(fs.readFileSync(file, "utf8"))) {
       let reason = "";
