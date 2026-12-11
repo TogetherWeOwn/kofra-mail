@@ -1,5 +1,3 @@
-//! Port of `contracts/mail-api/src/routes.ts`.
-
 use serde::Serialize;
 
 /// All routes are under this prefix on the mail app host.
@@ -128,7 +126,6 @@ impl RouteSpec {
 use BodyKind::{Absent, Bytes};
 use Method::{Delete, Get, Patch, Post, Put};
 
-/// `ROUTES`, in the TypeScript insertion order.
 pub const ROUTES: &[RouteSpec] = &[
     route("getSession", Get, "/session", 200).state(),
     route("listViews", Get, "/views", 200).state(),
@@ -252,7 +249,6 @@ pub const ROUTES: &[RouteSpec] = &[
     .reauth(),
 ];
 
-/// The route of an operation.
 pub fn route_of(operation: &str) -> Option<&'static RouteSpec> {
     ROUTES.iter().find(|spec| spec.operation == operation)
 }

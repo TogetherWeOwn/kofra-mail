@@ -1,12 +1,9 @@
-//! Port of `contracts/mail-api/src/errors.ts`.
-
 use serde::{Deserialize, Serialize};
 
 use crate::wire::opt;
 
 macro_rules! error_codes {
     ($($variant:ident => $name:literal, $status:literal;)*) => {
-        /// Every error code of the catalogue, in the TypeScript declaration order.
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
         pub enum MailErrorCode {
             $(#[serde(rename = $name)] $variant,)*
@@ -19,13 +16,11 @@ macro_rules! error_codes {
                 match self { $(MailErrorCode::$variant => $name,)* }
             }
 
-            /// The HTTP status fixed for the code.
             pub const fn status(self) -> u16 {
                 match self { $(MailErrorCode::$variant => $status,)* }
             }
         }
 
-        /// `ERROR_STATUS`: code and status in catalogue order.
         pub const ERROR_STATUS: &[(MailErrorCode, u16)] = &[$((MailErrorCode::$variant, $status),)*];
     };
 }
@@ -82,7 +77,6 @@ pub enum StorageCheckReason {
     Network,
 }
 
-/// `STORAGE_CHECK_REASONS`, in declaration order.
 pub const STORAGE_CHECK_REASONS: [StorageCheckReason; 8] = [
     StorageCheckReason::Endpoint,
     StorageCheckReason::Redirect,
@@ -166,7 +160,6 @@ pub struct Problem {
     pub reason: Option<StorageCheckReason>,
 }
 
-/// `Omit<Partial<Problem>, 'code' | 'status' | 'type'>`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProblemExtra {

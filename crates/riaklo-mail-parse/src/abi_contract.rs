@@ -31,10 +31,8 @@ pub unsafe extern "C" fn rmp_auth_verdict(
     from_units: usize,
     flags: u32,
 ) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     let results =
         (flags & FLAG_NO_RESULTS == 0).then(|| unsafe { input(results_ptr, results_units) });
-    // SAFETY: as above.
     let from = unsafe { input(from_ptr, from_units) };
     match auth_verdict(results, from, flags & FLAG_SINGLE_FROM != 0) {
         Verdict::Unsupported => 0,
@@ -54,7 +52,6 @@ pub unsafe extern "C" fn rmp_auth_verdict(
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_parse_object_key(ptr: *const u16, units: usize) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     match parse_object_key(unsafe { input(ptr, units) }) {
         None => 0,
         Some(ObjectKind::Raw) => 1,
@@ -68,7 +65,6 @@ pub unsafe extern "C" fn rmp_parse_object_key(ptr: *const u16, units: usize) -> 
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_is_object_digest(ptr: *const u16, units: usize) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     u32::from(is_object_digest(unsafe { input(ptr, units) }))
 }
 
@@ -83,7 +79,6 @@ pub unsafe extern "C" fn rmp_mailbox_name(
     mb_ptr: *const u16,
     mb_units: usize,
 ) {
-    // SAFETY: the caller upholds the contract above.
     let (ws, mb) = unsafe { (input(ws_ptr, ws_units), input(mb_ptr, mb_units)) };
     publish(crate::mailbox_name::mailbox_name(ws, mb));
 }
@@ -94,7 +89,6 @@ pub unsafe extern "C" fn rmp_mailbox_name(
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_is_link_host(ptr: *const u16, units: usize) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     u32::from(crate::link_values::is_link_host(unsafe {
         input(ptr, units)
     }))
@@ -106,7 +100,6 @@ pub unsafe extern "C" fn rmp_is_link_host(ptr: *const u16, units: usize) -> u32 
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_is_link_file_name(ptr: *const u16, units: usize) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     u32::from(crate::link_values::is_link_file_name(unsafe {
         input(ptr, units)
     }))
@@ -118,7 +111,6 @@ pub unsafe extern "C" fn rmp_is_link_file_name(ptr: *const u16, units: usize) ->
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_is_link_upload_id(ptr: *const u16, units: usize) -> u32 {
-    // SAFETY: the caller upholds the contract above.
     u32::from(crate::link_values::is_link_upload_id(unsafe {
         input(ptr, units)
     }))

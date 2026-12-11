@@ -17,7 +17,6 @@ thread_local! {
     static RESULT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stores a result for the caller to read.
 pub fn publish(result: Vec<u16>) {
     RESULT.with(|slot| *slot.borrow_mut() = result);
 }
@@ -43,7 +42,6 @@ pub extern "C" fn rmc_alloc(units: usize) -> *mut u16 {
 /// `ptr` must come from `rmc_alloc(units)` and not have been freed.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_free(ptr: *mut u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
     drop(unsafe { Vec::from_raw_parts(ptr, 0, units.max(1)) });
 }
 
@@ -65,8 +63,6 @@ pub extern "C" fn rmc_release() {
     publish(Vec::new());
 }
 
-/// Reads `units` code units at `ptr` as a slice.
-///
 /// # Safety
 /// `ptr` must point at `units` initialised code units that stay valid for `'a`.
 /// A null `ptr` with `units == 0` is accepted and reads as the empty slice.
@@ -74,11 +70,9 @@ pub unsafe fn input<'a>(ptr: *const u16, units: usize) -> &'a [u16] {
     if units == 0 {
         return &[];
     }
-    // SAFETY: the caller upholds the contract above.
     unsafe { std::slice::from_raw_parts(ptr, units) }
 }
 
-/// Appends one length-prefixed field.
 pub fn push_field(out: &mut Vec<u16>, field: &[u16]) {
     let len = u32::try_from(field.len()).expect("field longer than u32::MAX units");
     out.push((len & 0xffff) as u16);
@@ -86,7 +80,6 @@ pub fn push_field(out: &mut Vec<u16>, field: &[u16]) {
     out.extend_from_slice(field);
 }
 
-/// Frames fields into one buffer.
 pub fn pack(fields: &[&[u16]]) -> Vec<u16> {
     let mut out = Vec::with_capacity(fields.iter().map(|f| f.len() + 2).sum());
     for field in fields {
@@ -95,8 +88,6 @@ pub fn pack(fields: &[&[u16]]) -> Vec<u16> {
     out
 }
 
-/// Splits a buffer made by [`pack`] (or the TypeScript `packFields`) into its fields, or `None`
-/// if it is truncated or has trailing units.
 pub fn unpack(mut buffer: &[u16]) -> Option<Vec<&[u16]>> {
     let mut fields = Vec::new();
     while !buffer.is_empty() {

@@ -1,10 +1,3 @@
-//! The Riaklo Mail API wire contract (see `contracts/mail-api`) as Rust types.
-//!
-//! TypeScript is the source of truth. `contracts/mail-api/src/rust-fixtures.ts` declares typed
-//! fixtures with `satisfies`, and its test writes them to `contracts/mail-api/fixtures`. The tests of
-//! this crate replay those files: every wire document must survive a round trip unchanged, every
-//! rejected document must fail to parse, and every function vector must give the same result.
-//!
 //! Wire rules the types follow:
 //! - JSON is camelCase. An optional field is omitted when absent and never `null`; a `null` for it is
 //!   refused on read. A field typed `T | null` is always present.

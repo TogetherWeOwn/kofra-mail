@@ -11,14 +11,12 @@ use std::cell::RefCell;
 
 thread_local! {
     static RESULT: RefCell<Vec<u16>> = const { RefCell::new(Vec::new()) };
-    /// The answer of `rmp_mime_plan`, as bytes.
     static PLAN: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// The answer of `rmp_mime_base64`, as bytes. Separate from the plan so a caller can keep the
     /// plan while it encodes the attachments.
     static CHUNK: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Stores a result for the caller to read.
 pub fn publish(result: Vec<u16>) {
     RESULT.with(|slot| *slot.borrow_mut() = result);
 }
@@ -44,7 +42,6 @@ pub extern "C" fn rmp_alloc(units: usize) -> *mut u16 {
 /// `ptr` must come from `rmp_alloc(units)` and not have been freed.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_free(ptr: *mut u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
     drop(unsafe { Vec::from_raw_parts(ptr, 0, units.max(1)) });
 }
 
@@ -83,7 +80,6 @@ pub extern "C" fn rmp_alloc8(len: usize) -> *mut u8 {
 /// `ptr` must come from `rmp_alloc8(len)` and not have been freed.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_free8(ptr: *mut u8, len: usize) {
-    // SAFETY: the caller upholds the contract above.
     drop(unsafe { Vec::from_raw_parts(ptr, 0, len.max(1)) });
 }
 
@@ -111,8 +107,6 @@ pub extern "C" fn rmp_chunk_len() -> usize {
     CHUNK.with(|slot| slot.borrow().len())
 }
 
-/// Reads `len` bytes at `ptr` as a slice.
-///
 /// # Safety
 /// `ptr` must point at `len` initialised bytes that stay valid for `'a`. A null `ptr` with
 /// `len == 0` reads as the empty slice.
@@ -120,7 +114,6 @@ pub unsafe fn input8<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 {
         return &[];
     }
-    // SAFETY: the caller upholds the contract above.
     unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
@@ -131,7 +124,6 @@ pub unsafe fn input8<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
 /// `ptr` must point at `len` initialised bytes, as from `rmp_alloc8`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_mime_plan(ptr: *const u8, len: usize) {
-    // SAFETY: the caller upholds the contract above.
     let request = unsafe { input8(ptr, len) };
     PLAN.with(|slot| crate::send_mime::run(request, &mut slot.borrow_mut()));
 }
@@ -144,7 +136,6 @@ pub unsafe extern "C" fn rmp_mime_plan(ptr: *const u8, len: usize) {
 /// `ptr` must point at `len` initialised bytes, as from `rmp_alloc8`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_mime_base64(ptr: *const u8, len: usize) {
-    // SAFETY: the caller upholds the contract above.
     let source = unsafe { input8(ptr, len) };
     CHUNK.with(|slot| {
         let mut out = slot.borrow_mut();
@@ -153,8 +144,6 @@ pub unsafe extern "C" fn rmp_mime_base64(ptr: *const u8, len: usize) {
     });
 }
 
-/// Reads `units` code units at `ptr` as a slice.
-///
 /// # Safety
 /// `ptr` must point at `units` initialised code units that stay valid for `'a`.
 /// A null `ptr` with `units == 0` is accepted and reads as the empty slice.
@@ -162,7 +151,6 @@ pub unsafe fn input<'a>(ptr: *const u16, units: usize) -> &'a [u16] {
     if units == 0 {
         return &[];
     }
-    // SAFETY: the caller upholds the contract above.
     unsafe { std::slice::from_raw_parts(ptr, units) }
 }
 
@@ -172,7 +160,6 @@ pub unsafe fn input<'a>(ptr: *const u16, units: usize) -> &'a [u16] {
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_html_to_text(ptr: *const u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
     publish(crate::html_to_text::html_to_text(unsafe {
         input(ptr, units)
     }));
@@ -184,7 +171,6 @@ pub unsafe extern "C" fn rmp_html_to_text(ptr: *const u16, units: usize) {
 /// `ptr` must point at `units` initialised code units, as from `rmp_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmp_decode_html_entities(ptr: *const u16, units: usize) {
-    // SAFETY: the caller upholds the contract above.
     publish(crate::entities::decode_html_entities(unsafe {
         input(ptr, units)
     }));

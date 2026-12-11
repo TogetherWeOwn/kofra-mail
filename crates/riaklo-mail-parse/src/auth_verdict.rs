@@ -1,19 +1,12 @@
-//! `auth-verdict.ts`: the DMARC verdict of one Authentication-Results field, over UTF-16
-//! units so that whitespace, case folding and lone surrogates behave as in JavaScript.
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Verdict {
     None,
     Unaligned,
     Pass,
-    /// Another DMARC result, lower-case ASCII letters, 1 to 16 of them.
     Other(Vec<u16>),
-    /// The comparison needs a Unicode lower-casing, which depends on the runtime's ICU data
-    /// (Final_Sigma and case-ignorable sets differ between versions); run the TypeScript.
     Unsupported,
 }
 
-/// JavaScript `\s` and `String.prototype.trim`'s set.
 pub fn is_js_space(u: u16) -> bool {
     matches!(
         u,
@@ -29,7 +22,6 @@ fn lower_ascii(u: u16) -> u16 {
     }
 }
 
-/// A non-Unicode case-insensitive regex only folds ASCII letters.
 fn matches_ci(units: &[u16], at: usize, literal: &[u8]) -> bool {
     units.len() >= at + literal.len()
         && units[at..]
@@ -38,7 +30,6 @@ fn matches_ci(units: &[u16], at: usize, literal: &[u8]) -> bool {
             .all(|(&u, &b)| lower_ascii(u) == u16::from(b))
 }
 
-/// `/(?:^|;)\s*dmarc=([a-z]+)([^;]*)/i`: the letters and what follows them up to the next `;`.
 fn dmarc_match(s: &[u16]) -> Option<(&[u16], &[u16])> {
     let attempt = |start: usize| {
         let mut at = start;
@@ -60,7 +51,6 @@ fn dmarc_match(s: &[u16]) -> Option<(&[u16], &[u16])> {
         let stop = end + s[end..].iter().take_while(|&&u| u != b';' as u16).count();
         Some((&s[letters..end], &s[end..stop]))
     };
-    // Candidates by increasing position: the start, then after each `;`.
     attempt(0).or_else(|| {
         (0..s.len())
             .filter(|&i| s[i] == b';' as u16)
@@ -68,7 +58,6 @@ fn dmarc_match(s: &[u16]) -> Option<(&[u16], &[u16])> {
     })
 }
 
-/// `/(?:^|\s)header\.from=([^\s;()]+)/i` on the remainder.
 fn header_from(s: &[u16]) -> Option<&[u16]> {
     let attempt = |start: usize| {
         if !matches_ci(s, start, b"header.from=") {
@@ -107,23 +96,19 @@ impl AsciiUnits for [u16] {
     }
 }
 
-/// ASCII `toLowerCase()`, the only lower-casing that no ICU version can change.
 fn lower_ascii_units(units: &[u16]) -> Vec<u16> {
     units.iter().map(|&u| lower_ascii(u)).collect()
 }
 
-/// `authVerdict(results, from, singleFrom)`; `results` is `None` for a null header.
 pub fn auth_verdict(results: Option<&[u16]>, from: &[u16], single_from: bool) -> Verdict {
     let Some((letters, rest)) = results.and_then(dmarc_match) else {
         return Verdict::None;
     };
-    // AUTH_VERDICT is /^[a-z]{1,16}$/ and a header can never claim the internal verdict.
     let result: Vec<u16> = letters.iter().map(|&u| lower_ascii(u)).collect();
     if result.len() > 16 || result.iter().copied().eq("internal".encode_utf16()) {
         return Verdict::None;
     }
     let is = |word: &str| result.iter().copied().eq(word.encode_utf16());
-    // Results that spell a fixed verdict map to it, so each verdict has one form.
     if is("none") {
         return Verdict::None;
     }
@@ -183,7 +168,6 @@ mod tests {
         }
     }
 
-    // The cases of test/auth-verdict.test.ts.
     #[test]
     fn spec_cases() {
         let cases: [(&str, Option<&str>, &str, &str); 8] = [
@@ -303,14 +287,12 @@ mod tests {
             Verdict::Pass
         );
         assert_eq!(run(Some(""), "x", true), Verdict::None);
-        // The Kelvin sign and long s do not fold to ASCII in a non-Unicode regex.
         assert_eq!(run(Some("\u{212a}dmarc=pass"), "", true), Verdict::None);
         assert_eq!(run(Some("dmarc=pa\u{17f}\u{17f}"), "", true), word("pa"));
     }
 
     #[test]
     fn lowercasing() {
-        // Equal units pass in any runtime; ASCII is folded here.
         assert_eq!(
             run(Some("dmarc=pass header.from=\u{3a3}"), "x@\u{3a3}", true),
             Verdict::Pass
@@ -327,8 +309,6 @@ mod tests {
             run(Some("dmarc=pass header.from=a.test"), "x@b.test", true),
             Verdict::Unaligned
         );
-        // Any other non-ASCII comparison is left to the TypeScript, including the cases where
-        // Unicode versions disagree (case-ignorable U+1ACF around a sigma) and a fold to ASCII.
         for (header, domain) in [
             ("\u{3a3}", "\u{3c3}"),
             ("a\u{3a3}", "a\u{3c2}"),
@@ -347,7 +327,6 @@ mod tests {
                 "{header:?} {domain:?}"
             );
         }
-        // A lone surrogate is not ASCII; equal units still pass.
         let mut from = u("x@a");
         from.push(0xd800);
         let mut header = u("dmarc=pass header.from=a");

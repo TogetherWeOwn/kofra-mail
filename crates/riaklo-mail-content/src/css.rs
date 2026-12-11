@@ -1,13 +1,7 @@
-//! Port of `workers/mail-content/src/css.ts`. Behaviour matches the TypeScript for every input,
-//! including lone surrogates (inputs are UTF-16 code units). The regular expressions of the
-//! TypeScript are written out as explicit scans, each noted next to the code; the differential tests
-//! in `workers/mail-content/test-rust/css.test.ts` prove the two agree.
-
 use crate::abi;
 use crate::urls::js::{self, is_alpha, is_hex, is_word, is_ws, units};
 use crate::urls::{css_url, is_data_image, is_remote_image_url};
 
-/// `CssPart` in css.ts: literal CSS text, or a remote image URL the caller turns into a reference slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CssPart {
     Text(Vec<u16>),
@@ -22,13 +16,11 @@ const SEMICOLON: u16 = 0x3b;
 const OPEN_BRACE: u16 = 0x7b;
 const CLOSE_BRACE: u16 = 0x7d;
 
-/// `Statement` in css.ts.
 struct Statement {
     value: Vec<u16>,
     end: Option<u16>,
 }
 
-/// `input.indexOf('*/', from)`.
 fn index_of_comment_end(input: &[u16], from: usize) -> Option<usize> {
     let rest = input.get(from..)?;
     rest.windows(2)
@@ -36,7 +28,6 @@ fn index_of_comment_end(input: &[u16], from: usize) -> Option<usize> {
         .map(|at| from + at)
 }
 
-/// `statements`: recognises structural delimiters only outside strings, comments and functions.
 fn statements(input: &[u16]) -> Option<Vec<Statement>> {
     let mut result = Vec::new();
     let mut value: Vec<u16> = Vec::new();
@@ -45,7 +36,6 @@ fn statements(input: &[u16]) -> Option<Vec<Statement>> {
     let mut i = 0;
     while let Some(&c) = input.get(i) {
         if c == 0x5c {
-            // `value += c + input[++i]`
             let next = *input.get(i + 1)?;
             value.push(c);
             value.push(next);
@@ -95,8 +85,6 @@ fn statements(input: &[u16]) -> Option<Vec<Statement>> {
     Some(result)
 }
 
-// These functions operate on literal CSS values; deliberately exclude URL alternatives and any
-// mechanism for substituting a property value later (sorted, for binary search).
 const FUNCTIONS: [&str; 57] = [
     "blur",
     "brightness",
@@ -169,8 +157,6 @@ fn is_allowed_function(name: &[u16]) -> bool {
         .is_ok()
 }
 
-/// `[^"\n\r\f]` / `[^'\n\r\f]` string body end: the index of the closing `quote` if the body from `from`
-/// holds no quote, newline, carriage return or form feed before it.
 fn string_end(value: &[u16], from: usize, quote: u16) -> Option<usize> {
     let mut j = from;
     loop {
@@ -185,7 +171,6 @@ fn string_end(value: &[u16], from: usize, quote: u16) -> Option<usize> {
     }
 }
 
-/// The end of the run of units that satisfy `keep`, starting at `from`.
 fn run_end(value: &[u16], from: usize, keep: impl Fn(u16) -> bool) -> usize {
     let mut j = from;
     while value.get(j).is_some_and(|&u| keep(u)) {
@@ -198,20 +183,16 @@ fn skip_ws(value: &[u16], from: usize) -> usize {
     run_end(value, from, is_ws)
 }
 
-/// `[\w-]`.
 fn is_word_or_dash(unit: u16) -> bool {
     is_word(unit) || unit == 0x2d
 }
 
 enum Token {
-    /// `[-_a-z][\w-]*\(`: a function name (without the parenthesis).
     Open(usize, usize),
-    /// Any other token, ending at the index.
     Other,
     Close,
 }
 
-/// The token regex of `declarationValue` (sticky, `i`) at `at`: its end, or `None` where it does not match.
 fn token_at(value: &[u16], at: usize) -> Option<(usize, Token)> {
     let first = *value.get(at)?;
     if first == 0x2d || first == 0x5f || is_alpha(first) {
@@ -246,8 +227,6 @@ fn token_at(value: &[u16], at: usize) -> Option<(usize, Token)> {
     None
 }
 
-/// `urlArgument` (sticky): `/\s*(?:"([^"\n\r\f]*)"|'([^'\n\r\f]*)'|([^\s"'()]+?))\s*\)/y` at `at`.
-/// Gives the argument as a range, and the index after the closing parenthesis.
 fn url_argument(value: &[u16], at: usize) -> Option<(usize, usize, usize)> {
     let start = skip_ws(value, at);
     let first = *value.get(start)?;
@@ -271,7 +250,6 @@ fn url_argument(value: &[u16], at: usize) -> Option<(usize, usize, usize)> {
     (value.get(close) == Some(&0x29)).then_some((from, to, close + 1))
 }
 
-/// `declarationValue(property, value)`.
 fn declaration_value(property: &[u16], value: &[u16]) -> Option<Vec<CssPart>> {
     // Do not emit literal markup delimiters into a raw-text <style> element.
     if value
@@ -329,7 +307,6 @@ fn declaration_value(property: &[u16], value: &[u16]) -> Option<Vec<CssPart>> {
     Some(parts)
 }
 
-/// `decodePositionKeyword`, as far as the caller can tell (see `lower_for_ascii_match`).
 fn decode_position_keyword(value: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(value.len());
     let mut i = 0;
@@ -351,7 +328,6 @@ fn decode_position_keyword(value: &[u16]) -> Vec<u16> {
                     .unwrap_or(&[])
                     .iter()
                     .fold(0u32, |acc, &d| acc * 16 + js::hex_value(d));
-                // `(?:\r\n|[ \t\r\n\f])?`
                 let mut end = digits_end;
                 if value.get(end) == Some(&0x0d) && value.get(end + 1) == Some(&0x0a) {
                     end += 2;
@@ -369,7 +345,6 @@ fn decode_position_keyword(value: &[u16]) -> Vec<u16> {
                 out.push(next);
                 i += 2;
             }
-            // A backslash at the end, or before a line break, is not an escape.
             _ => {
                 out.push(c);
                 i += 1;
@@ -379,7 +354,6 @@ fn decode_position_keyword(value: &[u16]) -> Vec<u16> {
     js::lower_for_ascii_match(&out)
 }
 
-/// `/^-?[a-z][a-z\d-]*$/`.
 fn is_property_name(property: &[u16]) -> bool {
     let rest = match property.first() {
         Some(0x2d) => property.get(1..).unwrap_or(&[]),
@@ -396,7 +370,6 @@ fn is_property_name(property: &[u16]) -> bool {
     }
 }
 
-/// `/\s*!\s*important$/i.exec(value)?.index`.
 fn important_index(value: &[u16]) -> Option<usize> {
     let word_start = value.len().checked_sub("important".len())?;
     let word = value.get(word_start..)?;
@@ -421,7 +394,6 @@ fn important_index(value: &[u16]) -> Option<usize> {
     Some(start)
 }
 
-/// `/^(?:absolute|relative|static|initial|inherit|unset|revert|revert-layer)$/`.
 fn is_position_keyword(value: &[u16]) -> bool {
     [
         "absolute",
@@ -437,7 +409,6 @@ fn is_position_keyword(value: &[u16]) -> bool {
     .any(|keyword| js::eq_ascii(value, keyword))
 }
 
-/// `declarations`.
 fn declarations(items: &[Statement]) -> Vec<CssPart> {
     let mut result = Vec::new();
     for item in items {
@@ -485,7 +456,6 @@ fn declarations(items: &[Statement]) -> Vec<CssPart> {
     result
 }
 
-/// `/^@media\s*([\w\s.:()/,%-]+)$/i`: the capture, as a range.
 fn media_query(value: &[u16]) -> Option<&[u16]> {
     if !js::starts_with_fold(value, "@media") {
         return None;
@@ -493,7 +463,6 @@ fn media_query(value: &[u16]) -> Option<&[u16]> {
     let ws_end = skip_ws(value, 6);
     let mut group_start = ws_end;
     if group_start == value.len() {
-        // The greedy `\s*` gives one whitespace unit back so the group has something to match.
         if ws_end == 6 {
             return None;
         }
@@ -506,7 +475,6 @@ fn media_query(value: &[u16]) -> Option<&[u16]> {
     ok.then_some(group)
 }
 
-/// `/^[\w\s.#:*,()\[\]=+~|>-]+$/`.
 fn is_selector(value: &[u16]) -> bool {
     !value.is_empty()
         && value.iter().all(|&u| {
@@ -532,7 +500,6 @@ fn is_selector(value: &[u16]) -> bool {
         })
 }
 
-/// `rules`. The nesting level is below five, so the recursion is bounded.
 fn rules(items: &[Statement], level: usize) -> Vec<CssPart> {
     let mut result = Vec::new();
     let mut i = 0;
@@ -562,7 +529,6 @@ fn rules(items: &[Statement], level: usize) -> Vec<CssPart> {
         i = close + 1;
         let value = &item.value;
         if let (Some(query), true) = (media_query(value), level < 4) {
-            // The closing brace may itself carry the last text in the block.
             let nested = rules(block.get(..block.len() - 1).unwrap_or(&[]), level + 1);
             if !nested.is_empty() {
                 let mut head = units("@media ");
@@ -591,7 +557,6 @@ fn rules(items: &[Statement], level: usize) -> Vec<CssPart> {
     result
 }
 
-/// `sanitiseCss(input, inline)`.
 pub fn sanitise_css(input: &[u16], inline: bool) -> Vec<CssPart> {
     let Some(items) = statements(input) else {
         return Vec::new();
@@ -616,7 +581,6 @@ pub fn sanitise_css(input: &[u16], inline: bool) -> Vec<CssPart> {
 /// `ptr` must point at `units` initialised code units from `rmc_alloc`.
 #[no_mangle]
 pub unsafe extern "C" fn rmc_css_sanitise(ptr: *const u16, units: usize, inline: u32) {
-    // SAFETY: the caller upholds the contract above.
     let input = unsafe { abi::input(ptr, units) };
     let fields: Vec<Vec<u16>> = sanitise_css(input, inline != 0)
         .into_iter()

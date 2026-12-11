@@ -1,8 +1,3 @@
-//! Generates the HTML entity table from the TypeScript table the Worker uses
-//! today (`postal-mime-entities.ts`, PostalMime 2.7.6's map), so the two cannot
-//! drift while both exist. The table moves into this crate when the TypeScript
-//! is deleted.
-
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
@@ -20,7 +15,6 @@ fn main() {
             continue;
         };
         let (name, rest) = rest.split_once("': '").expect("entity line shape");
-        // The name is written into generated Rust source below, so it must not need escaping.
         assert!(
             name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b';'),
             "entity names are alphanumeric, with an optional ;"

@@ -1,9 +1,4 @@
 //! PostalMime 2.7.6's `htmlToText`, in linear time, on UTF-16 code units.
-//!
-//! A step-for-step port of `workers/mail-backend/src/html-to-text.ts`, whose
-//! steps each give the result of one of PostalMime's backtracking regular
-//! expressions (named in the comments) by scanning forward only. The
-//! differential tests run both against PostalMime's own fuzz corpus.
 
 use crate::entities::decode_html_entities;
 
@@ -14,7 +9,6 @@ fn is_terminator(c: u16) -> bool {
     matches!(c, 0x0a | 0x0d | 0x2028 | 0x2029)
 }
 
-/// JavaScript's `\s`, by UTF-16 code unit.
 fn is_space(c: u16) -> bool {
     c == 0x20
         || (0x09..=0x0d).contains(&c)
@@ -36,7 +30,6 @@ fn is_word(c: u16) -> bool {
         || c == 0x5f
 }
 
-/// The code unit at `at`, or -1 past the end (as `NaN` never equals a unit).
 fn at(s: &[u16], i: isize) -> i32 {
     usize::try_from(i)
         .ok()
@@ -44,7 +37,6 @@ fn at(s: &[u16], i: isize) -> i32 {
         .map_or(-1, |&c| i32::from(c))
 }
 
-/// `s.indexOf(c, from)`.
 fn index_of(s: &[u16], c: u16, from: isize) -> isize {
     let from = from.max(0) as usize;
     if from >= s.len() {
@@ -56,7 +48,6 @@ fn index_of(s: &[u16], c: u16, from: isize) -> isize {
         .map_or(-1, |p| (p + from) as isize)
 }
 
-/// `s.indexOf(needle, from)` for a non-empty ASCII needle.
 fn index_of_seq(s: &[u16], needle: &[u8], from: isize) -> isize {
     let from = from.max(0) as usize;
     if needle.len() > s.len() || from > s.len() - needle.len() {
@@ -72,7 +63,6 @@ fn index_of_seq(s: &[u16], needle: &[u8], from: isize) -> isize {
         .map_or(-1, |i| i as isize)
 }
 
-/// `s.lastIndexOf(c, from)`, where a negative `from` counts as 0.
 fn last_index_of(s: &[u16], c: u16, from: isize) -> isize {
     if s.is_empty() {
         return -1;
@@ -84,8 +74,6 @@ fn last_index_of(s: &[u16], c: u16, from: isize) -> isize {
         .map_or(-1, |i| i as isize)
 }
 
-/// Whether `word` (lower-case ASCII) is at `at`, ASCII case-insensitively
-/// when `fold`, as the `i` flag folds without the `u` flag.
 fn starts_with(s: &[u16], pos: usize, word: &[u8], fold: bool) -> bool {
     if pos + word.len() > s.len() {
         return false;
@@ -103,12 +91,10 @@ fn boundary_at(s: &[u16], pos: usize) -> bool {
     pos >= s.len() || !is_word(s[pos])
 }
 
-/// `word` at `pos`, followed by `\b` (every word ends in a word character).
 fn tag(s: &[u16], pos: usize, word: &[u8], fold: bool) -> bool {
     starts_with(s, pos, word, fold) && boundary_at(s, pos + word.len())
 }
 
-/// Memoises a search whose `from` never decreases: it resumes where the last stopped.
 struct Forward {
     searched: isize,
     found: isize,
@@ -155,7 +141,6 @@ fn tags(s: Vec<u16>, test: Test, replacement: &[u16], after: Option<After>) -> V
     let mut x = index_of(&s, LT, 0);
     while x >= 0 {
         let xu = x as usize;
-        // No `>` after this `<`, so none after any later one.
         if next_gt.get(x + 1, |f| index_of(&s, GT, f)) < 0 {
             break;
         }
@@ -210,7 +195,6 @@ fn comments(s: Vec<u16>) -> Vec<u16> {
 fn scripts(s: Vec<u16>) -> Vec<u16> {
     let mut next_gt = Forward::new();
     let mut terminator = Forward::new();
-    // The first `</script` with `\b` at or after `from`.
     let mut closing = Forward::new();
     let mut out = Vec::new();
     let mut last = 0usize;
@@ -374,7 +358,6 @@ fn links(s: Vec<u16>) -> Vec<u16> {
             }
         }
         let Some((end, v, r)) = found else {
-            // Every candidate before this `>` tries the same `href`s.
             x = index_of(&s, LT, gt + 1);
             continue;
         };
@@ -405,7 +388,6 @@ fn any_tag(words: &[&[u8]], s: &[u16], x: usize) -> bool {
     words.iter().any(|w| tag(s, pos, w, true))
 }
 
-/// Runs of `\n` to `max` newlines, as `/\n\n+/g` → `\n\n`.
 fn squeeze_newlines(s: &[u16]) -> Vec<u16> {
     let mut out = Vec::with_capacity(s.len());
     let mut run = 0;

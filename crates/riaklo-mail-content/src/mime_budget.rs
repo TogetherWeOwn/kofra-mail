@@ -1,19 +1,3 @@
-//! Slice 4 module `mime_budget`: the accounting core of `workers/mail-content/src/mime-budget.ts`.
-//!
-//! The TypeScript module is a per-isolate admission queue: a FIFO of waiters, a counter of
-//! held bytes, a peak counter and deadlines. Promises, timers, abort listeners and the claim
-//! closures cannot live in wasm, so this module is only the deterministic state machine. Time
-//! is an input (`now`, `until`, both as JavaScript `Date.now()` milliseconds in an `f64`, so a
-//! `NaN` or infinite deadline compares exactly as it does in JavaScript), and every call that
-//! can change the queue ends in [`Budget::drain`], the port of `drain()`: FIFO with
-//! head-of-line blocking, the deadline recheck against the clock at drain time, grants in
-//! queue order, peak tracking. A call reports what `drain` decided as events (granted ids,
-//! failed ids); the TypeScript shell (`src/rust-mime-budget.ts`) keeps every Promise, timer,
-//! signal and closure.
-//!
-//! One budget lives in the module (one per isolate), as the TypeScript has one per isolate.
-//! The limit (`WORKING_SET_BYTES`) is passed in by the shell, not duplicated here.
-//!
 //! Events are published as three code units each: kind ([`GRANTED`] or [`FAILED`]), then the
 //! id's low and high 16 bits. Ids are positive `i32`s handed out by `reserve`.
 
@@ -34,10 +18,8 @@ pub const INVALID_SIZE: i32 = -1;
 pub const BUSY: i32 = -2;
 
 const MAX_ID: i32 = i32::MAX;
-/// `Number.MAX_SAFE_INTEGER`.
 const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
 
-/// What `drain` decided for one waiter.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Granted(i32),
@@ -51,23 +33,18 @@ struct Waiter {
     until: f64,
 }
 
-/// The admission queue. All sizes are integers of at most `Number.MAX_SAFE_INTEGER`, so `u64`
-/// arithmetic here equals the JavaScript double arithmetic exactly.
 #[derive(Debug, Default)]
 pub struct Budget {
     limit: u64,
     held: u64,
     peak: u64,
     waiting: VecDeque<Waiter>,
-    /// Granted and not yet released: id to bytes.
     granted: BTreeMap<i32, u64>,
     last_id: i32,
-    /// Set once ids have wrapped; from then on an id must be checked against the live ones.
     wrapped: bool,
 }
 
 impl Budget {
-    /// Sets the byte limit. Refuses anything that is not a safe integer of at least 1.
     pub fn init(&mut self, limit: f64) -> bool {
         if !(limit.is_finite() && limit == limit.trunc() && (1.0..=MAX_SAFE).contains(&limit)) {
             return false;
@@ -76,8 +53,6 @@ impl Budget {
         true
     }
 
-    /// Drops every waiter, grant and counter; keeps the limit and the id sequence, so an id
-    /// the shell still holds from before the reset can never name a new reservation.
     pub fn reset(&mut self) {
         *self = Budget {
             limit: self.limit,
@@ -99,9 +74,6 @@ impl Budget {
         self.peak
     }
 
-    /// The size check at the top of `reserveMime`: `Number.isSafeInteger(bytes) && bytes >= 1
-    /// && bytes <= WORKING_SET_BYTES`. The limit is a safe integer, so the last test implies
-    /// the first.
     pub fn size(&self, bytes: f64) -> Option<u64> {
         if bytes.is_finite() && bytes == bytes.trunc() && bytes >= 1.0 && bytes <= self.limit as f64
         {
@@ -128,10 +100,6 @@ impl Budget {
         }
     }
 
-    /// Queues a waiter and drains. `immediate` is `waitMs === 0` (its deadline is `Infinity`
-    /// and it is refused with [`BUSY`] unless it can be granted at once); otherwise `until`
-    /// is `Date.now() + waitMs` as the shell computed it. Returns the waiter's id or a
-    /// negative code, and the events of the drain (the waiter's own grant included).
     pub fn reserve(
         &mut self,
         bytes: f64,
@@ -142,7 +110,6 @@ impl Budget {
         let Some(bytes) = self.size(bytes) else {
             return (INVALID_SIZE, Vec::new());
         };
-        // A caller that already used its wait budget may still take immediately free bytes.
         if immediate && (!self.waiting.is_empty() || self.held.saturating_add(bytes) > self.limit) {
             return (BUSY, Vec::new());
         }
@@ -152,25 +119,18 @@ impl Budget {
         (id, self.drain(now))
     }
 
-    /// The grant's release closure: idempotent, then drains. `None` if `id` is not a live
-    /// grant (already released, or never granted).
     pub fn release(&mut self, id: i32, now: f64) -> Option<Vec<Event>> {
         let bytes = self.granted.remove(&id)?;
         self.held = self.held.saturating_sub(bytes);
         Some(self.drain(now))
     }
 
-    /// `withdraw`: removes a still-waiting waiter (the shell then fails it with its own
-    /// reason) and drains. `None` if it is not waiting.
     pub fn withdraw(&mut self, id: i32, now: f64) -> Option<Vec<Event>> {
         let index = self.waiting.iter().position(|waiter| waiter.id == id)?;
         self.waiting.remove(index);
         Some(self.drain(now))
     }
 
-    /// `drain()`: strictly the head of the queue decides. A head whose deadline has passed at
-    /// `now` fails; a head that does not fit blocks everyone behind it; otherwise it is
-    /// granted. `now >= until` is false for `NaN`, as in JavaScript.
     pub fn drain(&mut self, now: f64) -> Vec<Event> {
         let mut events = Vec::new();
         while let Some(head) = self.waiting.front() {
@@ -370,7 +330,6 @@ mod tests {
         let (a, _) = budget.reserve(100.0, false, 5000.0, 0.0);
         let (b, _) = budget.reserve(1.0, false, 2000.0, 0.0);
         let (c, _) = budget.reserve(1.0, false, 9000.0, 0.0);
-        // At 1999 b is still waiting, at 2000 it fails even though no timer fired.
         assert_eq!(
             budget.release(a, 2000.0),
             Some(vec![Event::Failed(b), Event::Granted(c)])

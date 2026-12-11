@@ -1,6 +1,3 @@
-//! Replays the golden files `contracts/mail-api/src/rust-fixtures.test.ts` writes from the
-//! TypeScript contract. Run with `--nocapture` to see the case counts.
-
 use std::collections::BTreeSet;
 
 use riaklo_mail_contract::*;
@@ -25,7 +22,6 @@ fn vectors() -> Value {
 
 macro_rules! wire_types {
     ($($name:literal => $ty:ty),* $(,)?) => {
-        /// The TypeScript type name of every fixture, and the Rust type that reads it.
         const TYPE_NAMES: &[&str] = &[$($name),*];
 
         fn round_trip(type_name: &str, doc: &Value) -> Result<Value, String> {
@@ -151,7 +147,6 @@ fn every_rejected_document_fails_to_parse() {
     println!("golden: {} rejected documents refused", rejected.len());
 }
 
-/// Request types refuse an unknown field anywhere in the document; response types ignore it.
 const REQUEST_TYPES: &[&str] = &[
     "AddressInput",
     "AliasInput",
@@ -378,7 +373,6 @@ fn every_function_vector_gives_the_same_result() {
     });
     run("isLinkExpiry", &|i| {
         let max = i["maxDays"].as_u64().unwrap();
-        // A value that is not a link expiry at all (a string, null, a fraction) is not valid either.
         Value::Bool(
             serde_json::from_value::<LinkExpiry>(i["value"].clone())
                 .map(|e| is_link_expiry(&e, max))
@@ -451,7 +445,6 @@ fn the_character_sets_match_the_javascript_regexes_over_every_code_point() {
 
 #[test]
 fn the_trimming_is_linear_in_the_name_length() {
-    // The TypeScript test builds this case with 1 << 20 characters; its input is not stored.
     let started = std::time::Instant::now();
     assert_eq!(indexed_attachment_name(&"x".repeat(1 << 20)).len(), 255);
     assert!(started.elapsed().as_millis() < 1000);

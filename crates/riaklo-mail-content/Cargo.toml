@@ -11,7 +11,6 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The HTML engine behind the Workers HTMLRewriter, so the sanitiser tokenises exactly as the TypeScript does.
 lol_html = { version = "=2.9.0", default-features = false }
-# WHATWG URL parsing for the web-URL checks (the TypeScript uses URL.parse).
 url = { version = "=2.5.9", default-features = false }
 
 [lints.rust]
