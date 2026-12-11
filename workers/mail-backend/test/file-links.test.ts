@@ -10,10 +10,6 @@ import {
   DEPLOYMENT_LOCATION, LINK_HOST, startMailHttpFixture, WORKSPACE_LOCATION, WORKSPACE_LOCATION_ID, type FileLinkOptions,
 } from './fixtures/mail-http.ts';
 
-// Revocable file links (docs/m3-outbound-plan.md, M3-13 acceptance), against the
-// real Mailbox objects, the real content Worker on the link host, the D1 routing
-// table, and local fake S3 endpoints for the deployment's and a workspace's
-// link locations. No real provider or credential is involved.
 type Fixture = Awaited<ReturnType<typeof startMailHttpFixture>>;
 type Links = NonNullable<Fixture['links']>;
 const second = 1000, minute = 60 * second, hour = 60 * minute, day = 24 * hour;
@@ -36,7 +32,6 @@ async function withLinks(run: (h: Fixture, mail: MailService, from: string, link
 
 type LinkInput = { linkUploadId: string; name: string; size: number; expiry: LinkExpiry; link: StoredFileLink };
 let uploads = 0;
-// A completed link upload's object in a location's fake bucket, in the form a draft attaches it.
 async function linkFile(links: Links, bytes: Uint8Array<ArrayBuffer>, options: { name?: string; expiry?: LinkExpiry; kind?: 'deployment' | 'workspace' } = {}): Promise<LinkInput> {
   const kind = options.kind ?? 'deployment';
   const fields = kind === 'deployment' ? DEPLOYMENT_LOCATION : WORKSPACE_LOCATION;
@@ -47,12 +42,10 @@ async function linkFile(links: Links, bytes: Uint8Array<ArrayBuffer>, options: {
 }
 const bytesOf = (size: number, seed = 1) => Uint8Array.from({ length: size }, (_, i) => (i * 31 + seed) & 0xff);
 
-// A draft with these links, sent; still in its undo window.
 async function submit(h: Fixture, mail: MailService, from: string, files: LinkInput[], to: string[] = [OUTSIDE], token = crypto.randomUUID()) {
   const draft = await h.links!.control<{ id: string; revision: string }>('seedDraft', [{ from, to, links: files }]);
   return (await mail.sendDraft(draft.id, { idempotencyKey: `send-${token}`, ifMatch: draft.revision })).id;
 }
-// The links frozen in a send's record.
 async function frozen(h: Fixture, id: string): Promise<SendLink[]> {
   const row = await h.sends.row(id);
   assert.ok(row);
@@ -153,7 +146,7 @@ test('multipart rejects another mailbox, wrong part size and a size lie, then ac
   await assert.rejects(mail.putLinkPart(upload.id, 1, { bytes }), { code: 'unavailable' });
   await mail.putLinkPart(upload.id, 1, { bytes });
   const [parts] = links.stores.workspace.uploads.values();
-  parts.set(1, bytesOf(89)); // A provider reports fewer bytes than the declared size.
+  parts.set(1, bytesOf(89));
   await assert.rejects(mail.completeLinkUpload(upload.id), { code: 'invalid_request' });
   await mail.putLinkPart(upload.id, 1, { bytes });
   assert.equal((await mail.completeLinkUpload(upload.id)).size, 90);
@@ -161,7 +154,6 @@ test('multipart rejects another mailbox, wrong part size and a size lie, then ac
 
 test('the part number is validated independently of its content length', () => withLinks(async (_h, mail, _from, links) => {
   const upload = await mail.createLinkUpload({ name: 'number.bin', size: 90 }, { idempotencyKey: 'link-upload-number' });
-  // A normal non-final part would be exactly this length. Only the number is invalid.
   const bytes = new Blob([Buffer.alloc(upload.partSize)]);
   await assert.rejects(mail.putLinkPart(upload.id, upload.parts + 1, { bytes }), { code: 'invalid_request' });
   assert.equal(links.stores.workspace.calls.filter(call => call.op === 'UploadPart').length, 0);
@@ -222,8 +214,6 @@ test('a registered link must still have a usable registry row after a rewind', (
   const [link] = await frozen(h, send.id);
   await h.advance(UNDO);
   assert.equal((await links.fetch(path(link))).status, 200);
-  // The mailbox consults the non-rewindable registry before opening a link even when
-  // the mailbox's journal does not yet show the revocation that retired the object.
   await h.directoryChange("UPDATE link_objects SET state = 'retiring' WHERE id = ?", upload.id);
   assert.equal((await links.fetch(path(link))).status, 404);
 }, uploadOptions));
@@ -490,7 +480,6 @@ test('a sent file link routes by its token hash, serves its page and its bytes, 
   const [link] = await frozen(h, id);
   assert.match(link.token, /^[A-Za-z0-9_-]{21}[AQgw]$/, '128 random bits');
   assert.equal(link.host, LINK_HOST);
-  // Before the release is published the link is not live and has no routing row.
   assert.equal((await links.fetch(path(link))).status, 404);
   await h.advance(UNDO);
   const rows = await h.directoryRows('SELECT * FROM file_links');
@@ -503,7 +492,6 @@ test('a sent file link routes by its token hash, serves its page and its bytes, 
   const file = await links.fetch(path(link, '/download'));
   assert.equal(file.status, 200);
   assert.equal(sha(await file.arrayBuffer()), sha(bytes));
-  // The external recipient gets the link in the message.
   await h.consumer('drain', WS, MB);
   const [call] = await h.consumer<EmailCall[]>('emailCalls');
   assert.ok(call.text.includes(`https://${LINK_HOST}/f/${link.token}`));
@@ -526,12 +514,10 @@ test('every request after a revocation, a deletion or expiresAt answers 404, and
     assert.equal((await links.fetch(path(link, '/download'))).status, 404);
     assert.equal((await links.fetch(path(link, '/report'), { method: 'POST' })).status, 404);
   }
-  // A revoke repeated, or of a deleted or unknown link, changes nothing.
   assert.equal((await mail.revokeLink(revoked.id)).state, 'revoked');
   await assert.rejects(mail.revokeLink(deleted.id), { code: 'not_found' });
   await assert.rejects(mail.revokeLink('aaaaaaaaaaaaaaaaaaaaaaaaaa'), { code: 'not_found' });
   await mail.deleteLink('aaaaaaaaaaaaaaaaaaaaaaaaaa');
-  // expiresAt is dateAt + 1 day.
   const sendRow = (await h.sends.row(id))!;
   assert.equal(expiring.expiresAt, sendRow.undo_until + day);
   assert.equal((await links.fetch(path(expiring, '/download'))).status, 200);
@@ -563,7 +549,6 @@ test('a token reveals nothing: unknown, malformed, revoked and expired links ans
     assert.deepEqual(await shape(target), reference, target);
   }
   assert.ok(!reference.body.includes(revoked.token) && !reference.body.includes(expired.token));
-  // A routing row can never open another link: the mailbox checks the hash against the frozen token.
   const live = (await frozen(h, await submit(h, mail, from, [await linkFile(links, bytesOf(10), { expiry: 'never' })])))[0];
   await h.advance(UNDO);
   assert.equal((await links.fetch(path(live))).status, 200);
@@ -583,7 +568,6 @@ test('revokeLink answers only after the publish barrier; the revocation already 
   await h.publishFailure(false);
   assert.equal((await mail.revokeLink(link.id)).state, 'revoked', 'the retry answers once a publish covers it');
   assert.equal((await links.fetch(path(link))).status, 404);
-  // A deletion too: its retry answers 204 only once the deletion is published.
   await h.publishFailure(true);
   await assert.rejects(mail.deleteLink(link.id), { code: 'unavailable' });
   await assert.rejects(mail.deleteLink(link.id), { code: 'unavailable' }, 'a retry still waits for the publish');
@@ -623,7 +607,6 @@ test('ranged requests count their bytes, counters answer 429, and the total budg
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(size))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
-  // Budget: 2 times the size per hour, 3 times in total.
   const ranged = await links.fetch(path(link, '/download'), { headers: { range: 'bytes=0-99' } });
   assert.equal(ranged.status, 206);
   assert.equal((await ranged.arrayBuffer()).byteLength, 100);
@@ -715,7 +698,6 @@ test('a provider answer of another length or range is never served, and nothing 
   assert.equal((await links.fetch(path(link, '/download'))).status, 502, 'a shorter object');
   assert.equal((await links.fetch(path(link, '/download'), { headers: { range: 'bytes=990-' } })).status, 502, 'another range');
   links.put('deployment', file.link.key, bytesOf(1000));
-  // The budget (1 time the size) was not spent by the refused answers.
   assert.equal((await links.fetch(path(link, '/download'))).status, 200);
 }, { fileLinks: { hourlyFactor: 1, totalFactor: 1 } }));
 
@@ -738,7 +720,6 @@ test('a location with a routed link cannot be deleted, and release step 4b write
   assert.equal(await links.control('inUse', [location]), false);
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(64), { kind: 'workspace' })]);
   const [link] = await frozen(h, id);
-  // While a delete checks usage, no new routing row may reference the location.
   await h.directoryChange("UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'x', delete_claimed_at = ? WHERE location_id = ?",
     await h.sends.now(), WORKSPACE_LOCATION_ID);
   await h.advance(UNDO);
@@ -754,7 +735,6 @@ test('a location with a routed link cannot be deleted, and release step 4b write
   assert.equal(await links.control('inUse', [location]), true);
   await assert.rejects(h.as('admin').deleteLinkLocation(WORKSPACE_LOCATION_ID), { code: 'location_in_use' });
   assert.deepEqual((await h.as('admin').listLinkLocations()).items.map(item => [item.id, item.state]), [[WORKSPACE_LOCATION_ID, 'active']]);
-  // A revoked link's object stays until its lifecycle (M3-15b) deletes it, so the location stays in use.
   await mail.revokeLink(link.id);
   await assert.rejects(h.as('admin').deleteLinkLocation(WORKSPACE_LOCATION_ID), { code: 'location_in_use' });
 }));
@@ -830,7 +810,6 @@ test('a send claimed after its links passed the floor ends link_expired with no 
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
-  // Nothing claims it until less than an hour of the link's life is left.
   await h.advance(link.expiresAt! - hour + minute - await h.sends.now());
   await h.consumer('drain', WS, MB);
   assert.equal(await emailCalls(h), 0);
@@ -895,7 +874,6 @@ test('the handoff floor is read at the decision, after the remote waits before i
   await h.box('member', 'pauseAt', 'handoff:decide');
   await h.advance(UNDO);
   await h.box('member', 'pausedAt', 'handoff:decide');
-  // The run started a day above the floor; by its decision the link is below it.
   await h.advance(link.expiresAt! - 30 * minute - await h.sends.now(), 'clock-only');
   await h.box('member', 'resumeAt', 'handoff:decide');
   await h.sends.driveIdle();
@@ -972,7 +950,6 @@ test('drafts take a file link only with a valid expiry; a carried link keeps its
   const sent = await mail.sendDraft(seeded.id, { idempotencyKey: 'send', ifMatch: replaced.revision });
   assert.equal((await frozen(h, sent.id))[0].expiresAt, null);
   assert.deepEqual((await mail.listLinks({})).items.map(link => link.state), ['pending']);
-  // Undone: the draft comes back with its link, and the link never goes live.
   const restored = await mail.undoSend(sent.id, { idempotencyKey: 'undo' });
   assert.equal(restored.attachments[0].kind, 'file_link');
   assert.deepEqual((await mail.listLinks({})).items, []);
@@ -1016,7 +993,6 @@ test('a frozen key outside the location prefix, or with a dot segment, is never 
   const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10)), await linkFile(links, bytesOf(10))]);
   const [outside, dotted] = await frozen(h, id);
   await h.advance(UNDO);
-  // An object of the right size exists at each target, so only the key check stands between it and a download.
   links.put('deployment', 'elsewhere/secret', bytesOf(10));
   links.put('deployment', 'secret', bytesOf(10));
   await links.control('setKey', [id, 0, 'elsewhere/secret']);
@@ -1048,7 +1024,6 @@ test('a report after the sent alert was pruned raises no second alert', () => wi
   await h.backendCron();
   const reported = async () => (await links.alerts()).filter(alert => alert.source === 'mail:link_reported');
   assert.equal((await reported()).length, 1);
-  // The sent alert is pruned after the retention window.
   await h.advance(36 * day);
   await h.backendCron();
   assert.deepEqual(await h.directoryRows("SELECT key FROM mail_alerts WHERE key LIKE 'link_reported:%'"), [], 'the sent alert was pruned');

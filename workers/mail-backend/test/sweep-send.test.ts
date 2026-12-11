@@ -5,8 +5,6 @@ import { build } from 'esbuild';
 import { Miniflare, Response } from 'miniflare';
 import type { GenerationRow, HolderRow, ProvisionalLedger } from './fixtures/sweep-provisional.ts';
 
-// The sweeper side of the send path (docs/m3-outbound-plan.md, section 2.4,
-// release step 3): registerSend, releaseSend and the second delete.
 const RETENTION = 35 * 24 * 60 * 60_000;
 const DAY = 24 * 60 * 60_000;
 const digest = (digit: string) => digit.repeat(64);
@@ -38,7 +36,6 @@ const register = async (ledger: ProvisionalLedger, sendId: string, value: string
   JSON.parse(await ledger.registerSend('mailbox-a', sendId, value, held, now)) as { state: string; key?: string };
 const states = (rows: HolderRow[]) => rows.map(({ holder, state }) => `${holder}=${state}`).sort();
 
-// A digest whose only generation is unheld and past its grace at `due`.
 async function unheld(ledger: ProvisionalLedger, value: string) {
   const old = await ledger.register('raw', value, 'delivery:1', 100);
   await ledger.release(old, 'delivery:1', 100);
@@ -60,7 +57,6 @@ for (const point of ['before the sweep', 'after retirement, delete unconfirmed',
     assert.deepEqual(states(await ledger.holders(key)), [`${holders.index}=held`, `${holders.raw}=held`]);
     assert.equal((await generation(ledger, key))?.retry_at, null);
     assert.equal((await generation(ledger, key))?.holder_count, 2);
-    // The registered generation survives every later sweep while held.
     await ledger.sweep(due + 2 * DAY + RETENTION);
     assert.equal((await generation(ledger, key))?.holder_count, 2);
   });
@@ -78,7 +74,6 @@ test('a repeated registerSend returns the same record and adds no holder; anothe
   assert.equal((await generation(ledger, first.key!))?.holder_count, 2);
   assert.deepEqual(JSON.parse(await ledger.registration('mailbox-a', SEND)),
     { digest: digest('2'), key: first.key, raw_holder: holders.raw, index_holder: holders.index, released: null });
-  // The same send id in another mailbox is another registration.
   const other = JSON.parse(await ledger.registerSend('mailbox-b', SEND, digest('3'), { raw: 'send:b:x', index: 'message:b:x' }, 400));
   assert.equal(other.state, 'registered');
 });
@@ -97,7 +92,6 @@ test('releaseSend tombstones the send holders, and a later registerSend adds not
   await ledger.releaseSend('mailbox-a', SEND, 'raw', 230);
   assert.equal((await generation(ledger, key))?.holder_count, 1, 'releaseSend is idempotent');
 
-  // `all`, used when no index row was committed, releases both.
   const second = '01JSEND0000000000000000001';
   const both = { raw: `send:scope:${second}`, index: `message:scope:${second}` };
   const { key: other } = await register(ledger, second, digest('5'), 300, both) as { key: string };
@@ -122,7 +116,6 @@ test('releaseSend before any registration leaves a tombstone, so an in-flight re
   assert.deepEqual(await ledger.candidates(200 + RETENTION), [], 'no generation was minted');
 });
 
-// Handoff and internal delivery holders (section 2.4, release step 6; M3-8).
 test('a tombstoning release stops counting, a repeated hold or register never resurrects it, and it goes with its retired generation', async () => {
   const ledger = fresh();
   const key = await ledger.register('raw', digest('7'), 'send:scope:raw', 100);
@@ -133,7 +126,6 @@ test('a tombstoning release stops counting, a repeated hold or register never re
     await ledger.hold(key, holder, 130);
     assert.equal(await ledger.register('raw', digest('7'), holder, 140), key);
   }
-  // Retiring a holder that was never taken still leaves its tombstone, so a late hold adds nothing.
   await ledger.retire(key, 'delivery:01JLATE0000000000000000000', 150);
   await ledger.hold(key, 'delivery:01JLATE0000000000000000000', 160);
   assert.deepEqual(states(await ledger.holders(key)), ['delivery:01JCHILD000000000000000000=tombstone', 'delivery:01JLATE0000000000000000000=tombstone',
@@ -154,9 +146,7 @@ test('the second delete removes an object recreated between the two deletes, and
   assert.equal(await ledger.hasObject(old), false);
   assert.equal(await ledger.deletedAt(old), due);
   assert.equal((await generation(ledger, old))?.retry_at, due + DAY, 'the row stays retired for the second delete');
-  // A late PUT, started before the holders were released, lands now.
   await ledger.putObject(old);
-  // During the 24 hours, every new hold for this digest lands on a new key.
   const registered = await register(ledger, SEND, digest('7'), due + 60_000);
   assert.equal(registered.state, 'registered');
   assert.notEqual(registered.key, old);

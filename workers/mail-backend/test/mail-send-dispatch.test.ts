@@ -8,17 +8,12 @@ import type {
 import type { QuotaAnswer, SendFence } from '../src/mailbox-send-quota.ts';
 import { startMailHttpFixture, type SendStateView } from './fixtures/mail-http.ts';
 
-// The mailbox side of the send consumer (docs/m3-outbound-plan.md, section
-// 2.4, consumer steps 1 to 7, the finish rule and the deadline; M3-5a),
-// against the real Mailbox object in local workerd. A scripted caller drives
-// the RPCs in place of the consumer, with a recording fake quota object.
 type Fixture = Awaited<ReturnType<typeof startMailHttpFixture>>;
 const second = 1000, minute = 60 * second, hour = 60 * minute;
 const UNDO = 10 * second;
 const LEASE = 5 * minute;
 const SKEW = 30 * second;
 const WS = 'w1', MB = 'mailbox-a';
-// A quota day that ends far from now, for calls that do not test the reset.
 const DAY_END = 8.64e15;
 const key = (idempotencyKey: string) => ({ idempotencyKey });
 const draftInput = (from: string, patch: Partial<DraftInput> = {}): DraftInput => ({
@@ -39,7 +34,6 @@ async function withSend(run: (h: Fixture, mail: MailService, from: string) => Pr
   } finally { await fixture.close(); }
 }
 
-// A send released and enqueued: its release commit is published.
 async function queued(h: Fixture, mail: MailService, from: string, token: string, patch: Partial<DraftInput> = {}): Promise<string> {
   const draft = await mail.createDraft(draftInput(from, patch), key(`draft-${token}`));
   const sent = await mail.sendDraft(draft.id, { ...key(`send-${token}`), ifMatch: draft.revision });
@@ -50,7 +44,6 @@ async function queued(h: Fixture, mail: MailService, from: string, token: string
 
 const scope = (sendId: string) => ({ workspaceId: WS, mailboxId: MB, sendId });
 
-// The scripted caller: one consumer attempt, stopping after the named step.
 type Attempt = { claim: Extract<ClaimAnswer, { status: 'claimed' }>; mark?: MarkAnswer; auth?: AuthorizeAnswer; record?: ReportAnswer };
 async function attempt(h: Fixture, id: string, options: { stop?: 'claim' | 'mark' | 'authorize'; result?: ProviderResult; mark?: number[] } = {}): Promise<Attempt> {
   const claim = await h.sendRpc<ClaimAnswer>('claimSend', id);
@@ -72,7 +65,6 @@ async function attempt(h: Fixture, id: string, options: { stop?: 'claim' | 'mark
   return { claim, mark, auth, record };
 }
 
-// The stored consumer state without the journal positions, which background publishes may move.
 const core = ({ flushed: _flushed, ...state }: SendStateView) => state;
 const ledgerOf = (state: SendStateView) => state.ledger.map(({ state: s, reason }) => reason ? `${s}:${reason}` : s);
 const balanceOf = async (h: Fixture, fence: SendFence) =>
@@ -109,7 +101,6 @@ test('a stale fence: abandonClaim, delaySend, Mark and failure, retry or ambiguo
   }
   assert.deepEqual(core(await h.sendState(id)), before, 'the stale fence changed no recipient, lease, fence, release entry or timer');
   assert.equal(await releaseCalls(h), releasesBefore, 'and released no reservation');
-  // A confirmed provider fact from the authorized stale fence is kept.
   assert.deepEqual(await h.sendRpc<ReportAnswer>('recordResult', id, a.claim.fence, { kind: 'accepted', messageId: 'provider-a' }), { status: 'recorded' });
   const after = await h.sendState(id);
   assert.deepEqual(ledgerOf(after), ['sent']);
@@ -134,7 +125,6 @@ test('a terminal or cancelled send is stale for every fence and never gets a dri
   const id = await queued(h, mail, from, 'terminal');
   const a = await attempt(h, id, { stop: 'authorize' });
   await h.advance(LEASE + SKEW);
-  // Fence B holds a live, marked lease when fence A's confirmed result finishes the send.
   const b = await attempt(h, id, { stop: 'mark' });
   assert.deepEqual(await h.sendRpc<ReportAnswer>('recordResult', id, a.claim.fence, { kind: 'accepted', messageId: 'a' }), { status: 'recorded' });
   const ended = await h.sendState(id);
@@ -246,7 +236,6 @@ test('the 72-hour deadline counts only provider wait: delayed time and outage re
   let counted = 0;
   const elapsedStart = await h.sends.now();
   for (let round = 0; ; round++) {
-    // Every eighth round: a quota wait of a day and an outage of our own, neither counted.
     if (round % 8 === 7) {
       await h.quota('setDay', `day-${round}`, await h.sends.now() + 6 * hour);
       const b = await attempt(h, id, { stop: 'mark' });
@@ -281,7 +270,6 @@ test('the 72-hour deadline counts only provider wait: delayed time and outage re
 
 test('grace transition: an owner change ends unprotected recipients now and holds a protected one for a lease period', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'grace', TWO);
-  // Recipient 0 is attempting under an authorized fence that a restore leaves from an older epoch.
   await attempt(h, id, { stop: 'authorize', mark: [0] });
   await h.restore();
   await changeOwner(h);
@@ -338,7 +326,6 @@ test('late confirmation: an owner change during a long restore fails the recipie
 
 test('late confirmation: delivery_error after the ambiguous cap, and an acceptance after a later rejection', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'late-cap');
-  // Fence A's consumer stalls after its authorized call; three later attempts report ambiguous errors.
   const first = await attempt(h, id, { stop: 'authorize' });
   await h.advance(LEASE + SKEW);
   for (let round = 0; round < 3; round++) {
@@ -384,7 +371,6 @@ test('a stored sent result recorded during the post-restore hold replaces invali
   assert.deepEqual(await h.sendRpc<ClaimAnswer>('claimSend', id), { status: 'refused' });
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['attempting']);
   await storeResult(h, id, a.claim.fence, 'accepted', { messageId: 'provider-slow' });
-  // The drive row's own lookup records it, without a notice.
   const hold = Number((await h.sendState(id)).dispatch?.grace_until);
   await h.advance(hold - await h.sends.now());
   const done = await finished(h, id);
@@ -404,7 +390,6 @@ test('a publish failure during finish, then recovery: holders are released only 
   assert.equal(pending.row?.finish_pending, 1);
   assert.equal(pending.drive.length, 1, 'the drive row stays');
   assert.equal((await h.sends.registration(id))?.released, null, 'no holder is released before the publish');
-  // A repeat of the same result is acknowledged once published, and changes nothing.
   await h.publishFailure(false);
   assert.deepEqual(await h.sendRpc<ReportAnswer>('recordResult', id, a.claim.fence, { kind: 'accepted', messageId: 'p' }), { status: 'recorded' });
   await h.advance(Math.max(0, pending.drive[0] - await h.sends.now()));
@@ -492,11 +477,9 @@ test('a try-later or outage result leaves no charge in real quota, also when the
   const a = await attempt(h, id, { result: { kind: 'try_later' } });
   assert.equal(await balanceOf(h, a.claim.fence), 0);
   await h.advance(minute);
-  // The immediate release fails: the fence stays on the release list, and the next consumer's quota call drains it.
   await h.quota('failNext', 'release');
   const b = await attempt(h, id, { result: { kind: 'outage', code: 'E_SENDER_DOMAIN_NOT_READY' } });
   assert.equal(await balanceOf(h, b.claim.fence), 1, 'the failed release left the charge');
-  // Fence A left the list in B's Mark, after B's reservation released it.
   assert.deepEqual((await h.sendState(id)).release.map(({ attempt: n }) => n), [b.claim.fence.attempt]);
   await h.advance(2 * minute);
   const c = await attempt(h, id, { stop: 'mark' });
@@ -504,7 +487,6 @@ test('a try-later or outage result leaves no charge in real quota, also when the
   assert.equal(await balanceOf(h, b.claim.fence), 0, 'the next reservation drained it');
   assert.deepEqual((await h.sendState(id)).release, [], 'and Mark took it off the list');
 
-  // Drained by finish when no consumer comes.
   const other = await queued(h, mail, from, 'refused-finish');
   await h.quota('failNext', 'release');
   const d = await attempt(h, other, { result: { kind: 'try_later' } });
@@ -531,12 +513,10 @@ test('recordStoredResults: point lookup, record per fence, delete after the publ
   assert.equal((await storedRows(h, id))[0].notify_after, start + 3 * minute, 'the backoff doubles');
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent'], 'recorded, not yet published');
   await h.publishFailure(false);
-  // The row is next due at its backoff.
   await h.advance(2 * minute);
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id), { status: 'recorded', recorded: 1 });
   assert.deepEqual(await storedRows(h, id), []);
 
-  // A row for a send this ready mailbox does not have is dropped.
   await storeResult(h, '01JZZZZZZZZZZZZZZZZZZZZZZZ', { epoch: 0, attempt: 1 }, 'try_later');
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', '01JZZZZZZZZZZZZZZZZZZZZZZZ'), { status: 'recorded', recorded: 1 });
 }));
@@ -559,7 +539,6 @@ test('a restoring mailbox answers without recording: the claim waits and a store
   await h.advance(15 * minute);
   await h.advance(15 * minute);
   assert.equal((await h.sends.lifecycle())?.state, 'ready');
-  // The restore epilogue moved the drive row to now; its lookup recorded the result.
   await h.advance(minute);
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent']);
   assert.deepEqual(await storedRows(h, id), []);
@@ -575,7 +554,6 @@ test('Mark: a failed publish answers stale and returns the recipients to pending
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['pending']);
   assert.deepEqual(await h.sendRpc<AuthorizeAnswer>('authorizeDispatch', id, claim.fence, [0], DAY_END), { status: 'stale' });
   await h.publishFailure(false);
-  // The next claim, after the lease, lists the never-authorized fence for release.
   await h.advance(LEASE + SKEW);
   const next = await attempt(h, id, { stop: 'claim' });
   assert.deepEqual(next.claim.release, [claim.fence]);
@@ -597,7 +575,6 @@ test('authorizeDispatch: once per fence, never in the last seconds of the lease,
 
   const c = await attempt(h, id, { stop: 'mark' });
   const now = await h.sends.now();
-  // The charge's quota day ends just inside the window: 10 s plus twice clockSkew.
   const window = await h.sendRpc<AuthorizeAnswer>('authorizeDispatch', id, c.claim.fence, [0], now + 10 * second + 2 * SKEW - 1);
   assert.deepEqual(window, { status: 'quota_window', retryAfter: now + 10 * second + 3 * SKEW - 1 });
   assert.equal((await h.sendState(id)).fences.at(-1)?.authorized, 0, 'no authorization was recorded');
@@ -641,7 +618,6 @@ for (const source of ['deltas', 'a snapshot'] as const) {
     await h.advance(LEASE + SKEW);
     await h.quota('failNext', 'release');
     await attempt(h, id, { result: { kind: 'try_later' } });
-    // Every change is published before the restore.
     await h.advance(minute);
     if (source === 'a snapshot') assert.ok(await h.forceSnapshot());
     const before = core(await h.sendState(id));
@@ -667,7 +643,6 @@ test('late confirmation per fact: an acceptance stored for fence A after A repor
   assert.equal(late.fences.find(fence => fence.attempt === a.claim.fence.attempt)?.outcome, 'accepted');
   assert.deepEqual(await storedRows(h, id), [], 'deleted only after the publish that covers the applied fact');
   assert.ok(late.flushed.flushed >= late.flushed.modseq);
-  // An identical fact again changes nothing.
   assert.deepEqual(await h.sendRpc<ReportAnswer>('recordResult', id, a.claim.fence, { kind: 'accepted', messageId: 'provider-a' }), { status: 'recorded' });
   assert.deepEqual(core(await h.sendState(id)), core(late));
 }));
@@ -686,7 +661,6 @@ test('authorizeDispatch runs its sender statement in the work lane, right before
   assert.deepEqual(ledgerOf(state), ['failed:invalid_sender']);
 }));
 
-// Builds a release list of 65 never-authorized fences whose immediate releases all failed.
 async function overflow(h: Fixture, id: string): Promise<SendFence[]> {
   await h.quota('failNext', 'release', 65);
   const abandoned: SendFence[] = [];
@@ -694,7 +668,6 @@ async function overflow(h: Fixture, id: string): Promise<SendFence[]> {
     const claim = await h.sendRpc<ClaimAnswer>('claimSend', id);
     if (claim.status !== 'claimed') throw new Error(`round ${round}: ${claim.status}`);
     abandoned.push(claim.fence);
-    // A live charge under each fence, never released by the reservations here.
     assert.equal((await h.quota<QuotaAnswer>('reserve', scope(id), claim.fence, [0], [], 0)).status, 'ok');
     assert.deepEqual(await h.sendRpc<AbandonAnswer>('abandonClaim', id, claim.fence, 0), { status: 'ok' });
     await h.advance(minute);
@@ -704,7 +677,6 @@ async function overflow(h: Fixture, id: string): Promise<SendFence[]> {
   return abandoned;
 }
 
-// Every listed fence was released before, or in the same call ahead of, the first reservation under `fence`.
 async function releasedBeforeReserve(h: Fixture, fences: SendFence[], fence: SendFence) {
   const calls = await h.quota<{ method: string; fences: SendFence[] }[]>('calls');
   const first = calls.findIndex(call => call.method === 'reserve' && call.fences[0].attempt === fence.attempt);
@@ -716,7 +688,6 @@ async function releasedBeforeReserve(h: Fixture, fences: SendFence[], fence: Sen
 test('a release list longer than one page is released by the mailbox before any reservation under a new fence, and the send goes out', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'overflow');
   const abandoned = await overflow(h, id);
-  // The claim releases the oldest page itself and takes those fences off the list only after the quota call succeeded.
   const claim = await h.sendRpc<ClaimAnswer>('claimSend', id);
   if (claim.status !== 'claimed') return assert.fail(claim.status);
   for (const fence of abandoned.slice(0, 64)) assert.equal(await balanceOf(h, fence), 0, 'the page was released before any new charge');
@@ -813,7 +784,6 @@ test('send state: sent and suppressed recipients make a partial send; suppressed
 
 test('a quota wait ends at the reset of the gate that refused the reservation; the provider\'s daily limit waits for the quota day', () => withSend(async (h, mail, from) => {
   const monthEnd = Date.parse('2026-12-01T15:00:00Z');
-  // One monthly slot is left: a two-recipient send is refused, but a one-recipient send still reserves.
   const used = await queued(h, mail, from, 'monthly-used');
   await attempt(h, used, { result: { kind: 'accepted', messageId: 'monthly-used' } });
   const two = await queued(h, mail, from, 'monthly-two', TWO);
@@ -827,15 +797,12 @@ test('a quota wait ends at the reset of the gate that refused the reservation; t
   await attempt(h, one, { stop: 'claim' });
   const enqueued = (await h.sends.queue()).filter(({ sendId }) => sendId === two).length;
   await h.advance(24 * hour);
-  // The quota day rolls over: the send still waits for the monthly reset.
   assert.deepEqual(await h.sendRpc<ClaimAnswer>('claimSend', two), { status: 'not_now', reason: 'delayed' }, 'not woken at a daily reset');
   assert.equal((await h.sends.queue()).filter(({ sendId }) => sendId === two).length, enqueued, 'and not enqueued again');
   await h.advance(monthEnd + SKEW - await h.sends.now());
   const b = await attempt(h, two, { stop: 'authorize' });
-  // The provider's own daily limit waits for the quota day's end.
   const providerDaily = await h.sendRpc<DelayAnswer>('delaySend', two, b.claim.fence, 'provider_daily');
   assert.deepEqual(providerDaily, { status: 'delayed', until: await h.quota<number>('resetAt') + SKEW });
-  // A gate reset in the past or more than 32 days ahead is refused.
   const at = await h.sends.now();
   await assert.rejects(h.sendRpc('delaySend', two, b.claim.fence, 'gate', at - 1));
   await assert.rejects(h.sendRpc('delaySend', two, b.claim.fence, 'gate', at + 33 * 24 * hour));
@@ -953,7 +920,6 @@ test('a restore that ends after a grace hold began extends the hold from its end
   await h.advance(LEASE + SKEW);
   assert.deepEqual(await h.sendRpc<ClaimAnswer>('claimSend', id), { status: 'refused' });
   const first = Number((await h.sendState(id)).dispatch?.grace_until);
-  // Published, then a second restore that ends after the first hold would have.
   await h.advance(minute);
   await h.restoreAfter(first - await h.sends.now() + minute);
   const restoredAt = Number((await h.sends.lifecycle())?.restoredAt);
@@ -988,7 +954,6 @@ test('authorizeDispatch holds the work lane from its directory statement to the 
   let abandoned = false;
   await h.armArrival('abandonClaim');
   const abandon = h.sendRpc<AbandonAnswer>('abandonClaim', id, a.claim.fence, 0).then(value => { abandoned = true; return value; });
-  // The call has reached the mailbox; it can only be waiting for the lane.
   await h.arrived('abandonClaim');
   await new Promise(resolve => setTimeout(resolve, 200));
   const during = await h.sendState(id);
@@ -997,7 +962,6 @@ test('authorizeDispatch holds the work lane from its directory statement to the 
   assert.equal(during.fences[0].outcome, null);
   await h.resumeSenderCheck();
   assert.deepEqual(await answer, { status: 'ok', remainingMs: 10 * second });
-  // After the grant, abandonClaim is the missed-deadline path.
   assert.deepEqual(await abandon, { status: 'ok' });
 }));
 
@@ -1032,7 +996,6 @@ test('the drive row does not enqueue while a second page of stored results remai
 test('a stored acceptance that cannot be applied is kept, flagged and alerted, and no longer holds up dispatch', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'unapplied');
   const a = await attempt(h, id, { stop: 'mark' });
-  // An unknown fence, and a known fence of this epoch with no authorization.
   await storeResult(h, id, { epoch: 0, attempt: 99 }, 'accepted', { messageId: 'unknown' });
   await storeResult(h, id, a.claim.fence, 'accepted', { messageId: 'unauthorized' });
   await storeResult(h, id, { epoch: 0, attempt: 98 }, 'try_later');
@@ -1057,7 +1020,6 @@ test('six hours with an unapplied acceptance for an unknown fence: dispatch goes
     const queue = (await h.sends.queue()).length;
     if (queue === enqueued) continue;
     enqueued = queue;
-    // The drive row enqueued: the scripted consumer claims and abandons.
     const claim = await h.sendRpc<ClaimAnswer>('claimSend', id);
     assert.equal(claim.status, 'claimed');
     if (claim.status === 'claimed') await h.sendRpc<AbandonAnswer>('abandonClaim', id, claim.fence, 0);
@@ -1075,12 +1037,10 @@ test('a result notice records its own row whatever its notify_after, also after 
   await attempt(h, id, { result: { kind: 'rejected', reason: 'rejected' } });
   await h.advance(minute);
   assert.deepEqual(ledgerOf(await finished(h, id)), ['failed:rejected']);
-  // The consumer stored the result and moved notify_after ahead before sending its notice.
   const now = await h.sends.now();
   await h.directoryChange(`INSERT INTO send_results (workspace_id, mailbox_id, send_id, fence_epoch, fence_attempt, kind, message_id,
     created_at, notify_after) VALUES (?, ?, ?, ?, ?, 'accepted', 'late', ?, ?)`, WS, MB, id, a.claim.fence.epoch, a.claim.fence.attempt, now, now + minute);
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id), { status: 'retry', recorded: 0, next: now + minute }, 'a poll waits for it');
-  // A notice whose publish fails keeps the row; a restore loses the unpublished record; the next notice records it again.
   await h.publishFailure(true);
   assert.equal((await h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence)).recorded, 0);
   assert.equal((await storedRows(h, id)).length, 1, 'kept until a publish covers the fact');
@@ -1090,7 +1050,6 @@ test('a result notice records its own row whatever its notify_after, also after 
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence), { status: 'recorded', recorded: 1 });
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent']);
   assert.deepEqual(await storedRows(h, id), []);
-  // The restore may resume an unpublished cleanup; it ends with no drive row.
   await h.advance(minute);
   assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
 }));
@@ -1117,7 +1076,6 @@ test('a grace hold ends at its boundary although an acceptance is stored for lat
   await h.advance(LEASE + SKEW);
   assert.deepEqual(await h.sendRpc<ClaimAnswer>('claimSend', id), { status: 'refused' });
   const holdUntil = Number((await h.sendState(id)).dispatch?.grace_until);
-  // The consumer stored the acceptance and moved its notify_after past the end of the hold.
   const noticeAt = holdUntil + 10 * minute;
   await h.directoryChange(`INSERT INTO send_results (workspace_id, mailbox_id, send_id, fence_epoch, fence_attempt, kind, message_id,
     created_at, notify_after) VALUES (?, ?, ?, ?, ?, 'accepted', 'late', 0, ?)`, WS, MB, id, a.claim.fence.epoch, a.claim.fence.attempt, noticeAt);
@@ -1125,7 +1083,6 @@ test('a grace hold ends at its boundary although an acceptance is stored for lat
   await h.advance(minute);
   assert.deepEqual(ledgerOf(await finished(h, id)), ['failed:invalid_sender'], 'the hold ends at its boundary');
   await h.advance(noticeAt - await h.sends.now());
-  // The notice (or the reconciler) applies it as a late confirmation after cleanup.
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence), { status: 'recorded', recorded: 1 });
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent']);
   assert.deepEqual((await h.sendState(id)).drive, []);
@@ -1211,7 +1168,6 @@ test('after a restore a flagged row is rechecked at once only once: two polls at
   await storeResult(h, id, a.claim.fence, 'accepted', { messageId: 'stored' });
   await h.sendRpc<StoredAnswer>('recordStoredResults', id);
   const [flagged] = await h.directoryRows('SELECT notify_failures FROM send_results WHERE send_id = ?', id);
-  // Every attempt after the restore fails, so each one shows in notify_failures.
   await h.failRecordOnce(a.claim.fence.attempt, 5);
   await h.restore();
   await h.sendRpc<StoredAnswer>('recordStoredResults', id);
@@ -1263,20 +1219,17 @@ test('a stored result due before the send\'s next wait brings the drive row back
   const due = await h.sends.now() + 2 * minute;
   await h.directoryChange(`INSERT INTO send_results (workspace_id, mailbox_id, send_id, fence_epoch, fence_attempt, kind, created_at, notify_after)
     VALUES (?, ?, ?, 0, 99, 'try_later', 0, ?)`, WS, MB, id, due);
-  // The restore epilogue runs the drive row now; the send itself waits an hour.
   await h.restore();
   await h.advance(0);
   assert.deepEqual((await h.sendState(id)).drive, [due]);
 }));
 
-// A flagged acceptance for a marked fence, then a restore: the row is due for its one recheck.
 async function flaggedAfterRestore(h: Fixture, id: string) {
   const a = await attempt(h, id, { stop: 'mark' });
   await storeResult(h, id, a.claim.fence, 'accepted', { messageId: 'stored' });
   await h.sendRpc<StoredAnswer>('recordStoredResults', id);
   await h.failRecordOnce(a.claim.fence.attempt, 5);
   await h.restore();
-  // Due for its recheck by both the epoch and notify_after.
   await h.directoryChange('UPDATE send_results SET notify_after = 0, rechecked_epoch = NULL WHERE send_id = ?', id);
   const [row] = await h.directoryRows('SELECT notify_failures FROM send_results WHERE send_id = ?', id);
   return { a, failures: Number(row.notify_failures) };
@@ -1339,7 +1292,6 @@ test('a keyed notice that loses a flagged row\'s recheck answers retry at the ho
 test('a poll that stops after taking a recheck leaves the row to the next poll once the lease runs out', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'lease-expiry');
   const { a } = await flaggedAfterRestore(h, id);
-  // Records succeed from here on (no fence has attempt 0).
   await h.failRecordOnce(0);
   await h.crashAfterRecheckTake();
   const crashed = await h.sendRpcAs(MB, 'recordStoredResults', id, a.claim.fence);
@@ -1382,7 +1334,6 @@ test('a flagged acceptance a restore made eligible raises send_result_stuck when
     const [row] = await h.directoryRows('SELECT notify_after, notify_failures FROM send_results WHERE send_id = ?', id);
     if (Number(row.notify_failures) >= 8) break;
     if (Number(row.notify_failures) === 7) {
-      // One short of the threshold: the row is backed off for an hour, and no alert yet.
       await h.advance(minute);
       assert.ok(!(await h.sends.activeAlerts()).includes('send_result_stuck'), 'not before eight failures');
     }
@@ -1405,7 +1356,6 @@ test('a real quota refusal still releases the listed fences; they stay listed un
   await h.sendRpc<AbandonAnswer>('abandonClaim', id, a.fence, 0);
   assert.equal(await balanceOf(h, a.fence), 2, 'a live, listed charge');
   await h.advance(2 * minute);
-  // The old charges are still live but belong to yesterday; one of today's two slots is taken.
   const filler = { ...scope('01ARZ3NDEKTSV4RRFFQ69G5FAV'), mailboxId: 'mailbox-b' };
   const fillerFence = { epoch: 1, attempt: 1 };
   assert.equal((await h.quota<QuotaAnswer>('reserve', filler, fillerFence, [0], [], await h.sends.now() + minute)).status, 'ok');
@@ -1422,7 +1372,6 @@ test('a real quota refusal still releases the listed fences; they stay listed un
 
 test('a keyed notice records a restored acceptance although the reconciler moved its notify_after ahead', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'reconciler-ahead');
-  // Fence A marks the recipient and its acceptance is stored and flagged; fence B is rejected and the send finishes.
   const a = await attempt(h, id, { stop: 'mark' });
   await storeResult(h, id, a.claim.fence, 'accepted', { messageId: 'stored' });
   await h.sendRpc<StoredAnswer>('recordStoredResults', id);
@@ -1430,20 +1379,16 @@ test('a keyed notice records a restored acceptance although the reconciler moved
   await attempt(h, id, { result: { kind: 'rejected', reason: 'rejected' } });
   await h.advance(minute);
   assert.deepEqual(ledgerOf(await finished(h, id)), ['failed:rejected']);
-  // A restore makes A's fence older-epoch, so its acceptance can apply.
   await h.restore();
-  // The first keyed notice applies it locally, but its publish fails.
   await h.publishFailure(true);
   assert.equal((await h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence)).recorded, 0);
   await h.publishFailure(false);
-  // The reconciler moves notify_after ahead before it sends the retry notice.
   await h.directoryChange('UPDATE send_results SET notify_after = ? WHERE send_id = ?', await h.sends.now() + hour, id);
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence), { status: 'recorded', recorded: 1 });
   assert.deepEqual(ledgerOf(await h.sendState(id)), ['sent']);
   assert.deepEqual(await storedRows(h, id), []);
 }));
 
-// A finished send whose flagged acceptance for fence A a restore made eligible; every record attempt fails.
 async function finishedWithEligibleFlag(h: Fixture, mail: MailService, from: string, token: string) {
   const id = await queued(h, mail, from, token);
   const a = await attempt(h, id, { stop: 'mark' });
@@ -1464,14 +1409,12 @@ test('an attempt whose lease expired writes no retry state over its successor\'s
   await h.pauseAt(point);
   const first = h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence);
   await h.pausedAt(point);
-  // The first attempt's lease runs out while it waits; a second attempt takes a new lease.
   await h.advance(LEASE + minute);
   await h.pauseAt(point);
   const second = h.sendRpc<StoredAnswer>('recordStoredResults', id, a.claim.fence);
   await h.pausedAt(point);
   const [taken] = await h.directoryRows('SELECT recheck_lease_until AS lease, notify_after, notify_failures FROM send_results WHERE send_id = ?', id);
   assert.equal(taken.lease, await h.sends.now() + LEASE, 'the second attempt holds a fresh lease');
-  // The first attempt now fails transiently: it must not touch the second attempt's lease or retry state.
   await h.resumeAt(point);
   assert.equal((await first).recorded, 0);
   const [after] = await h.directoryRows('SELECT recheck_lease_until AS lease, notify_after, notify_failures FROM send_results WHERE send_id = ?', id);
@@ -1483,13 +1426,10 @@ test('an attempt whose lease expired writes no retry state over its successor\'s
 test('rows held by crashed attempts do not fill the poll page ahead of a runnable row', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'leased-page');
   const { a } = await flaggedAfterRestore(h, id);
-  // Records succeed from here on (no fence has attempt 0).
   await h.failRecordOnce(0);
   const epoch = Number((await h.sends.lifecycle())?.epoch);
   const now = await h.sends.now();
-  // The runnable row: rechecked in this epoch, due now, no holder.
   await h.directoryChange('UPDATE send_results SET notify_after = ?, rechecked_epoch = ?, recheck_lease_until = NULL WHERE send_id = ?', now, epoch, id);
-  // A full page of rows due earlier, each held by an attempt that crashed with five minutes of lease left.
   for (let attempt = 100; attempt < 116; attempt++) {
     await h.directoryChange(`INSERT INTO send_results (workspace_id, mailbox_id, send_id, fence_epoch, fence_attempt, kind, message_id,
       created_at, notify_after, notify_failures, unapplied, unapplied_epoch, rechecked_epoch, recheck_lease_until)
@@ -1510,7 +1450,6 @@ test('the settled lookahead reports the earliest effective time over all flagged
   const insert = (attempt: number, notifyAfter: number, lease: number | null) => h.directoryChange(`INSERT INTO send_results (workspace_id,
     mailbox_id, send_id, fence_epoch, fence_attempt, kind, message_id, created_at, notify_after, notify_failures, unapplied, unapplied_epoch,
     rechecked_epoch, recheck_lease_until) VALUES (?, ?, ?, 0, ?, 'accepted', 'x', 0, ?, 1, 1, 0, ?, ?)`, WS, MB, id, attempt, notifyAfter, epoch, lease);
-  // Due now but held for five minutes, and due in one minute with no holder.
   await insert(98, now, now + 5 * minute);
   await insert(99, now + minute, null);
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id), { status: 'retry', recorded: 0, next: now + minute });

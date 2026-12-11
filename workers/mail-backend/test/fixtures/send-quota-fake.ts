@@ -1,10 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import { fenceBefore, type QuotaAnswer, type QuotaPort, type QuotaScope, type SendFence } from '../../src/mailbox-send-quota.ts';
 
-// A recording stand-in for the account quota object (M3-6) behind the
-// QuotaPort: balances per fence and quota day, the newest fence per recipient,
-// released fences, injected failures and an exhausted gate. Durable, so a
-// mailbox restart or a failed call cannot lose what was recorded.
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS quota_reservations (ws TEXT NOT NULL, mb TEXT NOT NULL, send_id TEXT NOT NULL, recipient INTEGER NOT NULL,
   day TEXT NOT NULL, epoch INTEGER NOT NULL, attempt INTEGER NOT NULL, confirmed INTEGER NOT NULL DEFAULT 0,
@@ -33,12 +29,10 @@ export class FakeSendQuota extends DurableObject<{ INITIAL_TIME: number }> imple
     this.sql.exec("INSERT OR IGNORE INTO quota_days VALUES ('day-0', ?)", env.INITIAL_TIME + 24 * 60 * 60_000);
   }
 
-  // `exhausted` closes the daily gate; `month_limit` charges in all are allowed until `month_end`.
   private config() {
     return this.sql.exec<{ day: string; exhausted: number; month_limit: number | null; month_end: number | null }>(
       'SELECT day, exhausted, month_limit, month_end FROM quota_config').one();
   }
-  // The reset of the gate that refuses `wanted` more charges, or null when both admit them.
   private refusal(wanted: number): number | null {
     const { day, exhausted, month_limit: limit, month_end: monthEnd } = this.config();
     if (exhausted) return this.endOf(day);
@@ -73,7 +67,6 @@ export class FakeSendQuota extends DurableObject<{ INITIAL_TIME: number }> imple
   }
 
   async reserve(scope: QuotaScope, fence: SendFence, recipients: number[], release: SendFence[], _expiresAt: number): Promise<QuotaAnswer> {
-    // Only calls that went through are logged.
     this.fail('reserve');
     this.log('reserve', scope, [fence, ...release]);
     return this.ctx.storage.transactionSync((): QuotaAnswer => {
@@ -100,10 +93,8 @@ export class FakeSendQuota extends DurableObject<{ INITIAL_TIME: number }> imple
       const { day } = this.config();
       const held = this.sql.exec<{ day: string }>('SELECT day FROM quota_reservations WHERE ws = ? AND mb = ? AND send_id = ? AND epoch = ? AND attempt = ?',
         scope.workspaceId, scope.mailboxId, scope.sendId, fence.epoch, fence.attempt).toArray();
-      // A charge that must move to a new day, or be reserved again, needs an open gate.
       const closed = this.refusal(held.length ? 0 : recipients.length);
       if (closed !== null && (!held.length || held.some(row => row.day !== day))) return { status: 'exhausted', resetAt: closed };
-      // A charge from an ended day moves to the current one; an expired one is reserved again.
       this.sql.exec('DELETE FROM quota_reservations WHERE ws = ? AND mb = ? AND send_id = ? AND epoch = ? AND attempt = ?',
         scope.workspaceId, scope.mailboxId, scope.sendId, fence.epoch, fence.attempt);
       for (const recipient of recipients) {
@@ -131,7 +122,6 @@ export class FakeSendQuota extends DurableObject<{ INITIAL_TIME: number }> imple
     return this.endOf(this.config().day);
   }
 
-  // Test controls.
   setDay(day: string, endsAt: number) {
     this.sql.exec('INSERT OR REPLACE INTO quota_days VALUES (?, ?)', day, endsAt);
     this.sql.exec('UPDATE quota_config SET day = ?', day);
@@ -139,7 +129,6 @@ export class FakeSendQuota extends DurableObject<{ INITIAL_TIME: number }> imple
   setExhausted(exhausted: boolean) { this.sql.exec('UPDATE quota_config SET exhausted = ?', exhausted ? 1 : 0); }
   setMonthly(limit: number | null, end: number | null) { this.sql.exec('UPDATE quota_config SET month_limit = ?, month_end = ?', limit, end); }
   failNext(method: string, times = 1) { this.sql.exec('INSERT OR REPLACE INTO quota_failures VALUES (?, ?)', method, times); }
-  // Charges per fence and quota day.
   balances() {
     return this.sql.exec<{ ws: string; mb: string; sendId: string; epoch: number; attempt: number; day: string; charges: number }>(`SELECT ws, mb,
       send_id AS sendId, epoch, attempt, day, count(*) AS charges FROM quota_reservations GROUP BY ws, mb, send_id, epoch, attempt, day

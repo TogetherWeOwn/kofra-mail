@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 
-// Node has no DigestStream; the Workers runtime provides it. Tests that run
-// the parser's store path in Node install this SHA-256-only stand-in.
+// Node has no DigestStream; the Workers runtime provides it.
 class NodeDigestStream extends WritableStream<ArrayBufferView> {
   readonly digest: Promise<ArrayBuffer>;
   constructor(algorithm: string) {

@@ -117,7 +117,6 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       assert.equal((await mf.dispatchFetch(`http://fixture.local/read?attachment=${privacy.id}`)).status, 404);
       assert.deepEqual((await control({ now: expiredAt, expires: true }) as string[]).sort(), [support.id, replyId].sort());
       await control({ backup: true });
-      // The sweep is asynchronous after the backup commits the purge event.
       await completed(swept.promise, 'Case object sweep');
       assert.equal(await state.get(privacy.key), null);
       assert.ok(await state.get(support.key));
@@ -257,7 +256,6 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
       const beginning = Date.now();
       await mailbox.setFlags(row.workspaceId, mailboxId, row.id, 1, []);
       const flagDeadline = await mailbox.alarmTime();
-      // Allow 15 seconds for the alarm to publish before the one-hour deadline.
       const flagsDelay = (60 * 60 - 15) * 1000;
       assert.ok(flagDeadline && flagDeadline >= beginning + flagsDelay && flagDeadline <= Date.now() + flagsDelay);
       const settingsStart = Date.now();
@@ -265,7 +263,6 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
       const settingsDeadline = await mailbox.alarmTime();
       const settingsDelay = (60 - 15) * 1000;
       assert.ok(settingsDeadline && settingsDeadline >= settingsStart + settingsDelay && settingsDeadline <= Date.now() + settingsDelay);
-      // Make a reset observable even on a fast clock: the second RPC must be later.
       await setTimeout(10);
       assert.ok(Date.now() + settingsDelay > settingsDeadline);
       await mailbox.setSetting(row.workspaceId, mailboxId, 'send-as', 'identity', '{"enabled":true}');

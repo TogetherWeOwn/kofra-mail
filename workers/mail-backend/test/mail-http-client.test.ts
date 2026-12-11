@@ -15,7 +15,6 @@ test('an oversized fixture request fails if the server waits for the body withou
   server.on('checkContinue', (request, response) => {
     request.on('end', () => response.writeHead(422).end());
     request.resume();
-    // Start the short deadline only after the stub receives the request headers.
     timeout(25).addEventListener('abort', () => abort.abort(), { once: true });
   });
   server.listen(0, '127.0.0.1');

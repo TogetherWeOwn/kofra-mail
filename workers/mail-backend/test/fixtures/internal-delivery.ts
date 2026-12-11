@@ -4,9 +4,6 @@ import type { DraftInput } from '../../../../contracts/mail-api/src/wire.ts';
 import type { EmailCall } from './send-consumer.ts';
 import { startMailHttpFixture } from './mail-http.ts';
 
-// Internal delivery (docs/m3-outbound-plan.md, section 2.4, release step 6;
-// M3-8), run in local workerd against the real Mailbox objects, the real
-// Sweeper, the real D1 outbox and the delivery pipeline's real deliver().
 export type Fixture = Awaited<ReturnType<typeof startMailHttpFixture>>;
 export type Principal = 'member' | 'other' | 'admin' | 'longSender' | 'longRecipient';
 export const WS = 'w1', MB = 'mailbox-a';
@@ -30,7 +27,6 @@ export const handoff = async (h: Fixture, sendId: string, mb = MB) => (await han
 export const children = (h: Fixture) => h.directoryRows(`SELECT id, json_extract(resolved_mailbox_ids, '$[0]') AS mailbox, state, source, kind,
   raw_key, envelope_to, file_message_id, file_folder_rev FROM deliveries WHERE source = 'internal' ORDER BY id`) as Promise<ChildRow[]>;
 export const messages = (h: Fixture, principal: Principal) => h.box<MessageRow[]>(principal, 'messageRows');
-// Folders as the mailbox stores them in its flags (mailbox-api-messages.ts).
 export const folderOf = (flags: number) => ['inbox', 'archive', 'spam', 'trash'][(flags >> 16) & 3];
 export const SENT_FLAG = 1 << 20;
 export const ledgerOf = (state: { ledger: { kind: string; state: string; reason: string | null }[] }) =>
@@ -51,25 +47,21 @@ export async function withInternal(run: (h: Fixture, mail: MailService, from: st
   } finally { await fixture.close(); }
 }
 
-// A draft sent and left pending in its undo window.
 export async function submit(mail: MailService, from: string, token: string, to: string[], patch: Partial<DraftInput> = {}): Promise<string> {
   const draft = await mail.createDraft(draftInput(from, to, patch), key(`draft-${token}`));
   return (await mail.sendDraft(draft.id, { ...key(`send-${token}`), ifMatch: draft.revision })).id;
 }
 
-// A send released: its undo window passed and the drive handler ran.
 export async function released(h: Fixture, mail: MailService, from: string, token: string, to: string[], patch: Partial<DraftInput> = {}) {
   const id = await submit(mail, from, token, to, patch);
   await h.advance(UNDO);
   return id;
 }
 
-// Every EMAIL call any part of the fixture made: the send path never calls it for an internal recipient.
 export async function emailCalls(h: Fixture): Promise<number> {
   return (await h.consumer<EmailCall[]>('emailCalls')).length + await h.sends.emailCalls();
 }
 
-// Every holder of a generation that still counts (held or provisional).
 export async function liveHolders(h: Fixture, rawKey: string): Promise<string[]> {
   const rows = await h.holderDetails(rawKey);
   return rows.filter(row => row.state === 'held' || row.state === 'provisional').map(row => row.holder);

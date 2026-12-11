@@ -4,9 +4,6 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import type { SendRecord } from '../src/mail-journal.ts';
 
-// The send record checks that guard the journal, replay and snapshots
-// (docs/m3-outbound-plan.md, section 2.3): a stored time must stay inside the
-// range a Date can hold, or every later read of the send fails.
 type Store = typeof import('../src/mailbox-send-store.ts');
 let store: Store;
 before(async () => {

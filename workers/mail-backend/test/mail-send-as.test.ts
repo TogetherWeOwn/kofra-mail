@@ -4,11 +4,6 @@ import { isMailApiError, type MailService } from '../../../contracts/mail-api/sr
 import type { DraftInput } from '../../../contracts/mail-api/src/wire.ts';
 import { startMailHttpFixture } from './fixtures/mail-http.ts';
 
-// Send-as (docs/m3-outbound-plan.md, section 3, M3-7): `from` must be an
-// identity of the mailbox with `sendAs: 'active'`, checked by the mailbox
-// itself on sendDraft and again at release through the one directory
-// statement of section 1, and no user-supplied Sender, From, Return-Path or
-// Reply-To header reaches a send.
 type Fixture = Awaited<ReturnType<typeof startMailHttpFixture>>;
 const UNDO = 10_000;
 const key = (idempotencyKey: string) => ({ idempotencyKey });
@@ -35,7 +30,6 @@ async function alias(h: Fixture, mailboxId: string, active: boolean): Promise<st
   return address;
 }
 
-// A send that never reached the mailbox's state: no send row, and the draft is still a draft.
 async function assertNoSend(h: Fixture, mail: MailService, draftId: string) {
   assert.deepEqual(await h.sends.ids(), []);
   assert.deepEqual((await mail.listSends({})).items, []);
@@ -49,15 +43,11 @@ test('an identity that is not active (pending) is refused on sendDraft with inva
   const from = await alias(h, mailboxId, false);
   const identity = (await mail.listIdentities()).items.find(({ email }) => email === from);
   assert.equal(identity?.sendAs, 'pending');
-  // A draft may name a pending identity; only sending needs it active.
   const draft = await mail.createDraft(draftInput(from), key('draft'));
   await rejects(mail.sendDraft(draft.id, { ...key('send'), ifMatch: draft.revision }), 'invalid_sender');
   await assertNoSend(h, mail, draft.id);
 }));
 
-// The API layer reads the session's mailbox and identities before it calls
-// the mailbox. A change that commits in between is seen only by the
-// mailbox's own check, which must be the one directory statement.
 const revocations = {
   'set back to pending': ["UPDATE addresses SET send_as_policy = 'pending' WHERE address_norm = ?", ALIAS],
   'turned off': ["UPDATE addresses SET send_as_policy = 'off' WHERE address_norm = ?", ALIAS],
@@ -75,8 +65,6 @@ for (const [change, [statement, ...binds]] of Object.entries(revocations)) {
     }));
 }
 
-// The contract's answer to a user without the mailbox is `forbidden`, as the
-// API layer gives when it sees the change first (conformance case 22).
 test('a mailbox given to another member after the API layer resolved it is refused on sendDraft with forbidden',
   () => withSend(async (h, mail, primary, mailboxId) => {
     const draft = await mail.createDraft(draftInput(primary), key('draft'));
@@ -98,8 +86,6 @@ test('an active identity of the owner is still accepted on sendDraft, primary an
   assert.equal((await h.sends.queue()).length, 2);
 }));
 
-// Release repeats the check (M3-3 built it; the removal case is in
-// mail-send.test.ts). A send-as revocation that keeps the alias fails too.
 for (const change of ['set back to pending', 'moved to another mailbox'] as const) {
   test(`an alias ${change} during the undo window fails the send at release with invalid_sender`, () => withSend(async (h, mail, _primary, mailboxId) => {
     const from = await alias(h, mailboxId, true);
@@ -116,8 +102,6 @@ for (const change of ['set back to pending', 'moved to another mailbox'] as cons
     assert.deepEqual((await mail.listThreads({ view: 'sent' })).items, []);
   }));
 }
-
-// ---------------------------------------------------------------- user-supplied headers
 
 const HEADER_FIELDS = ['sender', 'replyTo', 'returnPath', 'headers', 'Sender', 'From', 'Return-Path', 'Reply-To'] as const;
 const headerValue = (field: string) => field === 'headers'
@@ -144,7 +128,6 @@ test('`from` is an identity address, never a header value: a display name, a lis
     assert.deepEqual((await mail.listDrafts({})).items, []);
   }));
 
-// A raw sendDraft, to put header fields where a client could try them.
 async function rawSend(h: Fixture, mail: MailService, draftId: string, ifMatch: string, idempotencyKey: string,
   extra: { query?: string; body?: string; headers?: Record<string, string> } = {}) {
   const { csrfToken } = await mail.getSession();

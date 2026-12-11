@@ -5,9 +5,6 @@ import {
   released, submit, UNDO, withInternal, WS, type Fixture,
 } from './fixtures/internal-delivery.ts';
 
-// The pipeline's expansion of internal handoffs and the reconciler's part
-// (M3-8 acceptance), with the real mailbox objects, sweeper and outbox.
-
 const nextDrive = async (h: Fixture, id: string) => {
   const [due] = (await h.sendState(id)).drive;
   assert.ok(due, 'the send still has its drive row');
@@ -23,7 +20,6 @@ for (const order of ['plan first', 'reassign first'] as const) {
       await h.box('member', 'pauseAt', 'expand:plan');
       const id = await submit(mail, from, 'race', ['crew@example.com']);
       await h.advance(UNDO);
-      // The drive handler's expander waits before its plan statement; a second expander runs meanwhile.
       await h.box('member', 'pausedAt', 'expand:plan');
       if (order === 'reassign first') await moveAlias(h, 'crew@example.com', 'mailbox-c');
       assert.equal(await h.expand(handoffKeyOf(id)), 'expanded');
@@ -62,7 +58,6 @@ test('a crash after the holds and before the write repeats with the same ids and
 test('an alias revoked after the expander started but before its plan commits is not in the plan', () => withInternal(async (h, mail, from) => {
   await addAlias(h, 'leaving@example.com', 'mailbox-b');
   await h.sends.shortHandlerBudget();
-  // Held at the D1 boundary, just before the plan statement runs.
   await h.box('member', 'pauseStatement', 'UPDATE internal_handoffs SET plan');
   const id = await submit(mail, from, 'revoked', ['leaving@example.com']);
   await h.advance(UNDO);
@@ -71,7 +66,6 @@ test('an alias revoked after the expander started but before its plan commits is
   await h.box('member', 'resumeStatement');
   await h.sends.driveIdle();
   assert.deepEqual(JSON.parse((await handoff(h, id))!.plan!), [[0, null]]);
-  // The short handler budget runs the drive on real time added to the fixture clock.
   await h.advance(second, 'clock-only');
   await h.runDeliveries();
   assert.deepEqual(await messages(h, 'other'), []);
@@ -87,7 +81,6 @@ test('a crash after the expansion batch and before the holder release is finishe
     assert.ok(flagged.acknowledged_at, 'the sender finished and acknowledged');
     assert.equal(flagged.prune_after, null);
     assert.ok((await liveHolders(h, flagged.raw_key)).includes(`handoff:${flagged.key}`));
-    // The release keeps failing, far past the tombstone time: the row is kept.
     await h.sweeper(WS, 'failTombstones', true);
     await h.advance(TOMBSTONE_MS + day, 'clock-only');
     assert.equal((await h.handoffCron()).errors, 1);
@@ -109,7 +102,6 @@ test('a stale handoff insert that lands after a newer driver recorded and publis
     await h.advance(UNDO);
     await h.box('member', 'pausedAt', 'handoff:decide');
     await h.directoryChange("UPDATE addresses SET send_as_policy = 'pending' WHERE address_norm = ?", MEMBER);
-    // A later firing overtakes the stalled driver.
     await h.advance(6 * minute);
     await h.advance(minute);
     const rejected = await h.sendState(id);
@@ -133,7 +125,6 @@ test('a rejected handoff: internal rows end invalid_sender; after the publish th
     const id = await released(h, mail, from, 'rejected', [OTHER]);
     await h.directoryChange("UPDATE addresses SET send_as_policy = 'pending' WHERE address_norm = ?", MEMBER);
     await outboxDown(h, false);
-    // The failure is committed but not yet published: the holder stays.
     await h.publishFailure(true);
     await nextDrive(h, id);
     const unpublished = (await handoff(h, id))!;
@@ -141,7 +132,6 @@ test('a rejected handoff: internal rows end invalid_sender; after the publish th
     assert.deepEqual(ledgerOf(await h.sendState(id)), ['internal:failed:invalid_sender']);
     assert.ok((await liveHolders(h, unpublished.raw_key)).includes(`handoff:${unpublished.key}`));
     assert.equal(unpublished.acknowledged_at, null);
-    // Published, but the sweeper fails: no acknowledgement before the tombstone.
     await h.publishFailure(false);
     await h.sweeper(WS, 'failTombstones', true);
     await nextDrive(h, id);
@@ -156,7 +146,6 @@ test('a rejected handoff: internal rows end invalid_sender; after the publish th
     assert.equal(states.get(`handoff:${done.key}`), 'tombstone');
     assert.equal((await h.sendState(id)).row?.finish_pending, 0);
     assert.deepEqual(await children(h), [], 'a rejected row is never expanded');
-    // With the sender's copy deleted, nothing holds the generation and it can be swept.
     await h.directoryChange("UPDATE addresses SET send_as_policy = 'active' WHERE address_norm = ?", MEMBER);
     await mail.updateThreads({ ids: [(await mail.listThreads({ view: 'sent' })).items[0].id], set: { folder: 'trash' } });
     await h.advance(31 * day, 'clock-only');
@@ -172,7 +161,6 @@ test('flagged handoffs whose sweeper calls keep timing out do not delay another 
     const id = await released(h, mail, from, 'other-workspace', [OTHER]);
     const mine = (await handoff(h, id))!;
     assert.equal(mine.holder_release_pending, 1);
-    // A full page of another workspace's flagged handoffs, due earlier, whose sweeper never answers.
     const now = await h.sends.now();
     for (let i = 0; i < 12; i++) {
       const sendId = `01M8H0000000000000000000${String(i).padStart(2, '0')}`;
@@ -205,7 +193,6 @@ test('a handoff repeated after processing but before the acknowledgement mark wr
     assert.equal(processed.holder_release_pending, 0);
     assert.equal(processed.acknowledged_at, null, 'the finish has not run: its publish fails');
     const before = { handoffs: await h.directoryRows('SELECT * FROM internal_handoffs'), children: await children(h) };
-    // The ledger commit is lost to a restore and the handoff repeats.
     await h.publishFailure(false);
     await h.restore();
     for (let i = 0; i < 8 && (await h.sends.lifecycle())?.state !== 'ready'; i++) await h.advance(0);
@@ -251,7 +238,6 @@ test('a stalled handoff holder release never holds up the sender\'s ledger or it
 
 for (const stage of ['expansion', 'release'] as const) {
   test(`a handoff ${stage} that keeps failing raises one handoff_stuck alert after 12 attempts`, () => withInternal(async (h, mail, from) => {
-    // The drive's own attempt dies; from then on every reconciler attempt fails at the sweeper.
     await h.box('member', 'crashAtHandoff', stage === 'expansion' ? 'expand:plan' : 'expand:written');
     const id = await released(h, mail, from, `stuck-${stage}`, [OTHER]);
     await h.sweeper(WS, stage === 'expansion' ? 'failHolds' : 'failTombstones', true);
@@ -283,7 +269,6 @@ test('a failed stuck-alert insert never holds up the rows the reconciler took, a
     const id = await released(h, mail, from, 'alert-outage', [OTHER]);
     const mine = (await handoff(h, id))!;
     await h.directoryChange('UPDATE internal_handoffs SET release_attempts = 11 WHERE key = ?', mine.key);
-    // Another workspace's flagged handoff whose sweeper never answers, also about to reach the threshold.
     const stuck = 'internal:w2:mailbox-z:01M8H000000000000000000099';
     const now = await h.sends.now();
     await h.directoryChange(`INSERT INTO internal_handoffs (key, workspace_id, mailbox_id, send_id, raw_key, sender, addresses, message_id, folder_rev,
@@ -306,7 +291,6 @@ test('a failed second take still acts on the rows the first page took', () => wi
   await h.box('member', 'crashAtHandoff', 'expand:written');
   const id = await released(h, mail, from, 'second-take', [OTHER]);
   const mine = (await handoff(h, id))!;
-  // A full first page: this handoff, due first, and 11 of another workspace's whose sweeper never answers.
   const now = await h.sends.now();
   await h.directoryChange('UPDATE internal_handoffs SET release_retry_at = ? WHERE key = ?', now - 2 * hour, mine.key);
   for (let i = 0; i < 11; i++) {

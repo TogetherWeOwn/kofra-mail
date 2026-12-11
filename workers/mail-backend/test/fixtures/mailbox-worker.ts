@@ -14,7 +14,6 @@ interface Env { RAW: R2Bucket; STATE: R2Bucket; SWEEP: DurableObjectNamespace<Fi
 const FIXTURE_INCARNATION = '00000000-0000-4000-8000-000000000000';
 type Delivery = [id: string, rawKey: string, createdAt: number, doneAt: number];
 
-// Exercise the real alarm and storage scheduler, without an external holder service.
 export class AlarmMailbox extends Mailbox {
   constructor(ctx: DurableObjectState, env: MailboxEnv) {
     super(ctx, { ...env, SWEEPER: { getByName: () => ({
@@ -30,7 +29,6 @@ export class AlarmMailbox extends Mailbox {
     return this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => seedLegacyDraft(index, legacyFixtureObjects(this.env, ws), id, bytes));
   }
   async scheduledAt() { return this.ctx.storage.getAlarm(); }
-  // Step the real handler at explicit checkpoints instead of racing wall-clock alarms.
   override async alarm() {}
   async publishNow() { await super.alarm(); }
   async wipe() { await this.ctx.storage.deleteAll(); }
@@ -63,8 +61,6 @@ export class FixtureSweeper extends DurableObject {
   async candidates(now: number) { return new SweepLedger(this.ctx.storage).candidates(now); }
 }
 
-// The streamed attachment PUT, bounded as the Kofra adapter bounds it and
-// checked as the object store checks it.
 export function fixturePutStream(bucket: R2Bucket) {
   return async (key: string, content: ReadableStream<Uint8Array>, size: number, digest: string) => {
     if (!Number.isSafeInteger(size) || size < 0 || size > MAX_PARSED_PART_BYTES) throw new Error('Invalid attachment PUT');
@@ -213,7 +209,7 @@ export class FixtureMailbox extends DurableObject<Env> {
 
   async restoreBackup(scope: string, deliveries: Delivery[]) {
     await this.beginRestore(scope);
-    while (await this.advanceRestore(deliveries) === 'restoring') { /* one cursor step */ }
+    while (await this.advanceRestore(deliveries) === 'restoring') {}
     await this.rebuildSearch();
   }
 

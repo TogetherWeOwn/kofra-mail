@@ -33,7 +33,6 @@ import { revokeFileLink } from '../../src/admin.ts';
 import { fileLinkUsage, type StoredFileLink } from '../../src/file-links.ts';
 import type { LinkExpiry } from '../../../../contracts/mail-api/src/wire.ts';
 
-// Only this test bundle exposes fixture provisioning or accepts a chosen principal.
 export interface FixturePrincipal {
   userId: string; name: string; ws: string; role: 'member' | 'admin'; stale?: boolean;
   mailboxId?: string; address: string; status?: Member['status'];
@@ -51,14 +50,9 @@ interface FixtureEnv extends Omit<BackendEnv, 'MAILBOX'> {
   MAIL_DRAFT_UPLOADS_ENABLED?: string;
   REAL_CONTENT_ORIGIN?: string;
   MAIL_CONTENT?: MailApiEnvironment['MAIL_CONTENT'];
-  // Only the fixture's alarm calls run the mailbox timers, so a real alarm
-  // never releases a send on the wall clock in the middle of a test.
   MANUAL_ALARMS?: string;
-  // A stand-in for the send_email binding; the send path before M3-5 never calls it.
   EMAIL?: { send(message: unknown): Promise<unknown> };
-  // The recording stand-in for the account quota object (M3-6).
   SEND_QUOTA: DurableObjectNamespace<FakeSendQuota>;
-  // The send consumer's dispatch core (M3-5b), run against this mailbox and quota fake.
   SEND_CONSUMER: DurableObjectNamespace;
 }
 
@@ -87,13 +81,11 @@ export class HttpMailbox extends Mailbox {
   private stalledPut = Promise.withResolvers<void>();
   private failEpilogue = false;
   private readonly emittedAlerts: string[] = [];
-  // Holds the next queue send of a drive run until resumed.
   enqueueGate?: { reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   pauseNextEnqueue() { this.enqueueGate = { reached: Promise.withResolvers<void>(), resume: Promise.withResolvers<void>() }; this.pausedEnqueue = this.enqueueGate; }
   private pausedEnqueue?: { reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   async enqueuePaused() { await this.pausedEnqueue!.reached.promise; }
   resumeEnqueue() { this.pausedEnqueue?.resume.resolve(); this.pausedEnqueue = undefined; }
-  // Holds the next authorizeDispatch inside the lane, before or after its directory statement.
   private senderGate?: { phase: string; reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   pauseSenderCheck(phase: string) { this.senderGate = { phase, reached: Promise.withResolvers<void>(), resume: Promise.withResolvers<void>() }; }
   async senderCheckPaused() { await this.senderGate!.reached.promise; }
@@ -102,7 +94,6 @@ export class HttpMailbox extends Mailbox {
     const gate = this.senderGate;
     if (gate?.phase === phase) { gate.reached.resolve(); await gate.resume.promise; }
   }
-  // Fails the mailbox once between a claim's release-only quota call and the removal of those fences.
   private crashRelease = false;
   crashAfterClaimRelease() { this.crashRelease = true; }
   protected override async sendReleaseCheckpoint() {
@@ -110,7 +101,6 @@ export class HttpMailbox extends Mailbox {
     this.crashRelease = false;
     throw new Error('Fixture crash after the release call');
   }
-  // Fails the mailbox once right after a stored result's row is deleted.
   private crashDelete = false;
   crashAfterResultDelete() { this.crashDelete = true; }
   protected override async sendResultDeleteCheckpoint() {
@@ -118,7 +108,6 @@ export class HttpMailbox extends Mailbox {
     this.crashDelete = false;
     throw new Error('Fixture crash after the result delete');
   }
-  // Fails recordResult `times` times for one fence attempt.
   private failRecordAttempt?: number;
   private failRecordTimes = 0;
   private crashCommittedRecord = false;
@@ -145,8 +134,6 @@ export class HttpMailbox extends Mailbox {
     await this.restoreFromBackup(ws, mb);
   }
   failRecordOnce(attempt: number, times = 1) { this.failRecordAttempt = attempt; this.failRecordTimes = times; }
-  // Holds the next record of one fence attempt, or the next poll right after its select, until resumed.
-  // Each pauseAt arms one gate for one pass through the seam, in order; resumeAt releases the oldest waiting pass.
   private gates = new Map<string, { taken: boolean; resumed: boolean; reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> }[]>();
   pauseAt(point: string) {
     const list = this.gates.get(point) ?? [];
@@ -166,7 +153,6 @@ export class HttpMailbox extends Mailbox {
     await gate.resume.promise;
   }
   protected override async sendStoredSelectCheckpoint() { await this.gate('select'); }
-  // Fails the mailbox once right after a poll took a flagged row's recheck, before any backoff is written.
   private crashTake = false;
   crashAfterRecheckTake() { this.crashTake = true; }
   protected override async sendRecheckTakeCheckpoint() {
@@ -180,7 +166,6 @@ export class HttpMailbox extends Mailbox {
     this.failRecordTimes--;
     throw new Error('Fixture record failure');
   }
-  // The internal handoff (M3-8): a pause or a crash at a step, and an outbox (D1) outage for its statements.
   private handoffCrash?: { step: string; times: number };
   crashAtHandoff(step: string, times = 1) { this.handoffCrash = times > 0 ? { step, times } : undefined; }
   private outboxDown = false;
@@ -196,7 +181,6 @@ export class HttpMailbox extends Mailbox {
   protected override handoffDatabase(): D1Database {
     return downable(super.handoffDatabase(), () => this.outboxDown, query => this.statementGate(query));
   }
-  // Holds the next handoff statement whose SQL contains `fragment` at the D1 boundary, just before it runs.
   private statementHold?: { fragment: string; reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   private armedStatement?: { reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   pauseStatement(fragment: string) {
@@ -212,7 +196,6 @@ export class HttpMailbox extends Mailbox {
     hold.reached.resolve();
     await hold.resume.promise;
   }
-  // The mailbox's messages as stored, for copy counts, folders and verdicts.
   messageRows() {
     return this.ctx.storage.sql.exec(`SELECT id, raw_key, flags, folder_rev, auth, indexed, subject FROM messages ORDER BY id`).toArray();
   }
@@ -221,11 +204,9 @@ export class HttpMailbox extends Mailbox {
     const row = this.ctx.storage.sql.exec<{ raw_key: string }>('SELECT raw_key FROM messages WHERE id = ?', id).one();
     return new TextDecoder().decode(await this.fixtureIndex(ws).readObject(row.raw_key));
   }
-  // A repeated filing of a file_sent child, as a redelivery or a replay would make it.
   fileSentAgain(ws: string, id: string, messageId: string, folderRev: number) {
     return this.workLane(async () => this.fixtureIndex(ws).fileSent(id, messageId, folderRev));
   }
-  // The consumer's side of one send, as stored (M3-5a).
   sendState(id: string) {
     const sql = this.ctx.storage.sql;
     return {
@@ -239,7 +220,6 @@ export class HttpMailbox extends Mailbox {
       flushed: sql.exec<{ flushed: number; modseq: number }>('SELECT flushed, modseq FROM state WHERE id = 1').one(),
     };
   }
-  // Resolves when the next call of a method reaches this object, before it waits for anything.
   private arrivals = new Map<string, PromiseWithResolvers<void>>();
   armArrival(method: string) { this.arrivals.set(method, Promise.withResolvers<void>()); }
   async arrived(method: string) { await this.arrivals.get(method)!.promise; }
@@ -249,7 +229,6 @@ export class HttpMailbox extends Mailbox {
     if (!allowed.includes(method)) throw new Error('Unknown fixture send RPC');
     return (this as unknown as Record<string, (...values: unknown[]) => Promise<unknown>>)[method](ws, mb, ...args);
   }
-  // A restore that takes `ms`: the mailbox becomes ready that much later on the fixture clock.
   async restoreAfter(ws: string, mb: string, at: number) {
     await this.ctx.storage.deleteAll();
     await this.restoreFromBackup(ws, mb);
@@ -276,10 +255,10 @@ export class HttpMailbox extends Mailbox {
     } });
     let flag: string | undefined;
     try { flag = ctx.storage.sql.exec<{ flag: string }>('SELECT flag FROM fixture_upload_switch').toArray()[0]?.flag; }
-    catch { /* no fixture override before the first toggle */ }
+    catch {}
     let sendFlag: string | undefined;
     try { sendFlag = ctx.storage.sql.exec<{ flag: string }>('SELECT flag FROM fixture_send_switch').toArray()[0]?.flag; }
-    catch { /* no fixture override before the first toggle */ }
+    catch {}
     const record = (table: string, body: unknown) => {
       ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS ${table} (n INTEGER PRIMARY KEY, body TEXT NOT NULL)`);
       ctx.storage.sql.exec(`INSERT INTO ${table} (body) VALUES (?)`, JSON.stringify(body));
@@ -292,7 +271,6 @@ export class HttpMailbox extends Mailbox {
         record('fixture_send_queue', body);
       } },
       ...{ EMAIL: { send: async (message: unknown) => { record('fixture_email', { kind: typeof message }); return {}; } } },
-      // The delivery queue: child deliveries of a handoff are recorded; the fixture's pipeline runs them.
       DELIVER: { send: async (id: string) => { record('fixture_deliver_queue', id); } } as unknown as Queue<string>,
       ALERTS: { fetch: async (input, init) => {
         const { source } = await new Request(input, init).json<{ source: string }>();
@@ -303,15 +281,13 @@ export class HttpMailbox extends Mailbox {
     mailbox = this;
     let bumped = false;
     try { bumped = ctx.storage.sql.exec('SELECT 1 FROM fixture_builder').toArray().length > 0; }
-    catch { /* never bumped */ }
+    catch {}
     this.sendMime = fixtureBuilders(bumped ? 'bumped' : 'base');
   }
   stallPublish() { this.stallPuts = Promise.withResolvers<void>(); this.stalledPut = Promise.withResolvers<void>(); }
   async publishStalled() { await this.stalledPut.promise; }
   resumePublish() { const stall = this.stallPuts; this.stallPuts = undefined; stall?.resolve(); }
   shortenBarrier(ms: number) { this.barrierBudgetMs = ms; }
-  // Holds the publish lane as the backup lane does across snapshot work: on
-  // cover-now it publishes every committed delta, then keeps holding.
   private held?: { cover: PromiseWithResolvers<void>; covered: PromiseWithResolvers<void>; release: PromiseWithResolvers<void> };
   holdPublishLane(ws: string) {
     const held = this.held = { cover: Promise.withResolvers<void>(), covered: Promise.withResolvers<void>(), release: Promise.withResolvers<void>() };
@@ -372,7 +348,6 @@ export class HttpMailbox extends Mailbox {
       const separator = line.indexOf(':');
       if (separator < 1) continue;
       current = line.slice(0, separator).toLowerCase();
-      // Every top-level field the sent-copy builder writes is a singleton.
       if (Object.hasOwn(headers, current)) throw new Error('Duplicate stored sent header');
       headers[current] = line.slice(separator + 1).trim();
     }
@@ -392,7 +367,6 @@ export class HttpMailbox extends Mailbox {
       index.changeMany([{ type: 'api_settings', definition: JSON.stringify(settings) }]);
     });
   }
-  // Holds the next publishThrough(seq) call before it starts, until resumed.
   private publishGate?: { seq: number; armed: boolean; reached: PromiseWithResolvers<void>; resume: PromiseWithResolvers<void> };
   pausePublishThrough(seq: number) {
     this.publishGate = { seq, armed: true, reached: Promise.withResolvers<void>(), resume: Promise.withResolvers<void>() };
@@ -413,7 +387,6 @@ export class HttpMailbox extends Mailbox {
     };
     return ports;
   }
-  // Every send_drive run still running in this isolate, including one the alarm returned from.
   private readonly driveRuns = new Set<Promise<unknown>>();
   async driveIdle() { while (this.driveRuns.size) await Promise.allSettled([...this.driveRuns]); }
   sendDriver(id: string) {
@@ -421,11 +394,8 @@ export class HttpMailbox extends Mailbox {
   }
   activeAlerts() { return this.ctx.storage.sql.exec<{ code: string }>('SELECT code FROM mailbox_alerts ORDER BY code').toArray().map(row => row.code); }
   sendBreaches() { return this.ctx.storage.sql.exec<{ id: string }>('SELECT send_id AS id FROM mailbox_send_breaches').toArray().map(row => row.id); }
-  // Stands in for a parser change since the part was attached: the frozen digest no longer matches.
-  // Makes the barrier's work-lane wake-up throw inside the lane, as a failed alarm update would.
   private wakeupFailure = false;
   failLaneWakeup(failing: boolean) { this.wakeupFailure = failing; }
-  // Holds the next barrier wake-up inside the work lane, until the test opens it.
   private wakeupGate?: { entered: PromiseWithResolvers<void>; open: PromiseWithResolvers<void> };
   gateLaneWakeup() { this.wakeupGate = { entered: Promise.withResolvers<void>(), open: Promise.withResolvers<void>() }; }
   async laneWakeupEntered() { await this.wakeupGate?.entered.promise; }
@@ -436,35 +406,27 @@ export class HttpMailbox extends Mailbox {
     if (gate) { gate.entered.resolve(); await gate.open.promise; }
     return super.wakeCoveredWork();
   }
-  // A recipient row in the state the M3-5 consumer writes while it calls the provider.
   setRecipientState(sendId: string, idx: number, state: string) {
     this.ctx.storage.sql.exec('UPDATE mailbox_send_recipients SET state = ? WHERE send_id = ? AND idx = ?', state, sendId, idx);
   }
-  // Moves a send row's undo deadline, as a corrupt snapshot row would carry it.
   setSendUndoUntil(sendId: string, undoUntil: number) {
     this.ctx.storage.sql.exec('UPDATE mailbox_sends SET undo_until = ? WHERE id = ?', undoUntil, sendId);
   }
-  // Points a send's frozen draft revision at another stored object.
   setSendDraftKey(sendId: string, rawKey: string) {
     this.ctx.storage.sql.exec(`UPDATE mailbox_sends SET record = json_set(record, '$.draft.rawKey', ?) WHERE id = ?`, rawKey, sendId);
   }
   changePartDigest(sendId: string) {
     this.ctx.storage.sql.exec(`UPDATE mailbox_sends SET record = json_set(record, '$.parts[0].digest', ?) WHERE id = ?`, '0'.repeat(64), sendId);
   }
-  // Stands in for a part indexed before names were cleaned, or with an odd type.
   changeAttachmentMeta(messageId: string, part: number, name: string, type: string) {
     this.ctx.storage.sql.exec('UPDATE attachments SET name = ?, mime_type = ? WHERE message_id = ? AND part = ?', name, type, messageId, part);
   }
-  // Stands in for an index row whose size no longer matches what the parser decodes.
   changeAttachmentSize(messageId: string, part: number, delta: number) {
     this.ctx.storage.sql.exec('UPDATE attachments SET size = size + ? WHERE message_id = ? AND part = ?', delta, messageId, part);
   }
-  // A message indexed before its display recorded which part is the synthetic "(N more attachments)" row.
   dropSyntheticMark(messageId: string) {
     this.ctx.storage.sql.exec("UPDATE mailbox_api_display SET data = json_remove(data, '$.syntheticPart') WHERE id = ?", messageId);
   }
-  // A draft revision forwarding a small part whose stored fingerprint is what the parser decodes,
-  // while its laid-out size differs by `delta`: the state a draft saved before the size check could hold.
   async seedForwardDraft(ws: string, mb: string, input: { from: string; messageId: string; part: number; delta: number; to?: string[] }) {
     const sql = this.ctx.storage.sql;
     const message = sql.exec<{ raw: string }>('SELECT raw_key AS raw FROM messages WHERE id = ?', input.messageId).one();
@@ -484,7 +446,6 @@ export class HttpMailbox extends Mailbox {
       return { id: ref.id, revision: ref.revision };
     });
   }
-  // A draft revision as the M2 API wrote it, under a prefix-less drafts/<sha256> key.
   async seedLegacyApiDraft(ws: string, mb: string, draft: unknown) {
     const bytes = new Uint8Array(encoder.encode(JSON.stringify(draft)));
     const rawKey = `drafts/${await sha256(bytes)}`;
@@ -497,7 +458,6 @@ export class HttpMailbox extends Mailbox {
     });
     return { id, revision, rawKey, holder };
   }
-  // A draft with file links (M3-13), in the form the link upload path (M3-15b) attaches them.
   async seedFileLinkDraft(ws: string, mb: string, input: { from: string; to: string[]; subject?: string; body?: string;
     links: { linkUploadId: string; name: string; size: number; expiry: LinkExpiry; link: StoredFileLink }[] }) {
     return this.mutate(ws, mb, SETTINGS_FLUSH_MS, async index => {
@@ -509,19 +469,16 @@ export class HttpMailbox extends Mailbox {
       return { id: ref.id, revision: ref.revision };
     });
   }
-  // Points a frozen link at another object key, as a corrupt record could.
   setLinkKey(sendId: string, idx: number, key: string) {
     if (!Number.isSafeInteger(idx) || idx < 0) throw new Error('Invalid fixture link index');
     this.ctx.storage.sql.exec(`UPDATE mailbox_sends SET record = json_set(record, '$.links[${idx}].key', ?) WHERE id = ?`, key, sendId);
   }
-  // Calls to the mailbox's link capability, for the flood bucket ordering test.
   linkTargetCalls = 0;
   override async fileLinkTarget(...args: Parameters<Mailbox['fileLinkTarget']>) {
     this.linkTargetCalls++;
     return super.fileLinkTarget(...args);
   }
   linkCalls() { return this.linkTargetCalls; }
-  // An outage of the routing table at release step 4b.
   private linkRoutesDown = false;
   setLinkRoutesDown(down: boolean) { this.linkRoutesDown = down; }
   protected override linkRouteDatabase(): D1Database {
@@ -538,8 +495,6 @@ export class HttpMailbox extends Mailbox {
     this.crashStep = undefined;
     throw new Error(`Fixture crash after ${step}`);
   }
-  // In manual mode every platform alarm is refused, even during an explicit
-  // advance: one admitted then could resume after testAlarm restored Date.now.
   override async alarm() {
     if ((this.env as FixtureEnv).MANUAL_ALARMS === 'on') return;
     return super.alarm();
@@ -665,8 +620,6 @@ export class HttpMailbox extends Mailbox {
   async purgeTrash(ws: string) {
     return this.workLane(async () => {
       const index = this.fixtureIndex(ws);
-      // M2 expiry hides rows by timestamp; the existing physical purge selects
-      // the legacy Trash label. Mark only the expired fixture rows for purge.
       index.setLabel('trash', 'Trash');
       const expired = this.ctx.storage.sql.exec<{ id: string; flags: number }>(`SELECT m.id, m.flags FROM messages m
         JOIN mailbox_api_expiry e ON e.id = m.id WHERE e.expires_at <= ?`, this.mailApiNow()).toArray();
@@ -727,10 +680,8 @@ export class Sweeper extends MailSweeper {
     if (this.slowConfirm) await this.stalled();
     this.confirmationBatches.push(entries.length);
     const answers = await super.confirm(entries);
-    // The sweeper's answer for a source whose object a test declares lost.
     return answers.map((answer, i) => entries[i].holder === this.lostHolder ? 'lost' as const : answer);
   }
-  // Tombstoning releases that never answer, for a workspace whose sweeper keeps timing out.
   private stallTombstone = false;
   stallTombstones(stalled: boolean) { this.stallTombstone = stalled; }
   private failTombstone = false;
@@ -743,14 +694,12 @@ export class Sweeper extends MailSweeper {
     this.tombstoned.push({ key, holder });
   }
   tombstones() { return this.tombstoned; }
-  // Holds that always fail, for a workspace sweeper that is down for good.
   private failHold = false;
   failHolds(failing: boolean) { this.failHold = failing; }
   override async hold(key: string, holder: string) {
     if (this.failHold) throw new Error('Fixture sweeper outage');
     return super.hold(key, holder);
   }
-  // registerSend commits, then its reply is lost.
   private loseRegisterReply = false;
   loseNextRegisterReply() { this.loseRegisterReply = true; }
   override async registerSend(...args: Parameters<MailSweeper['registerSend']>) {
@@ -790,7 +739,6 @@ export class Sweeper extends MailSweeper {
       .toArray().map(row => row.holder);
   }
 }
-// The content Worker's lookup, counting the link lookups it serves (M3-13: the flood bucket runs before any).
 let linkLookups = 0;
 export class ContentLookup extends RealContentLookup {
   override async fileLink(tokenHash: unknown) { linkLookups++; return super.fileLink(tokenHash); }
@@ -799,10 +747,8 @@ export class ContentLookup extends RealContentLookup {
 export { LinkUsage } from '../../src/entry.ts';
 export { FakeSendQuota };
 export const RealSendQuota = quotaFixture((env: FixtureEnv) => now(env));
-// The consumer reads the mailbox's clock through the same fixture time.
 export const SendConsumer = sendConsumerFixture((env: FixtureEnv) => now(env));
 
-// Request rate limits with per-key counters that a test can cap, per binding.
 const rateCaps = new Map<string, number>();
 const rateCounts = new Map<string, number>();
 const limiter = (binding: string) => ({ async limit({ key }: { key: string }) {
@@ -813,9 +759,6 @@ const limiter = (binding: string) => ({ async limit({ key }: { key: string }) {
   return { success: counted <= cap };
 } });
 
-// A directory change that commits after the API layer read the session's
-// mailbox and identities and before the mailbox runs sendDraft: the window in
-// which only the mailbox's own sender check can see it.
 let beforeMailboxSend: { statement: string; binds: unknown[] } | undefined;
 type MailboxPort = NonNullable<MailApiEnvironment['MAILBOX']>;
 type MailApiCall = ReturnType<MailboxPort['getByName']>['mailApi'];
@@ -867,8 +810,6 @@ async function content(url: URL, env: FixtureEnv): Promise<Response> {
       return new Response(result.body.stream, { headers });
     }
     if (!('text' in result.body) && !('html' in result.body)) return missing();
-    // The fixture never evaluates or sends user HTML. It renders safe text and one
-    // static local image for the browser's sandbox/opt-in-image acceptance checks.
     const body = result.body.html === undefined
       ? (result.body.text ?? '') : result.body.html.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim();
     const image = claims.ri && result.body.html?.includes('demo-floor-plan') ? '<img alt="Demo floor plan" src="/fixture-image.svg">' : '';
@@ -878,7 +819,6 @@ async function content(url: URL, env: FixtureEnv): Promise<Response> {
   } catch { return missing(); }
 }
 
-// A D1 database whose statements fail while `down()` holds: an outbox outage.
 function downable(db: D1Database, down: () => boolean, before: (query: string) => Promise<void> = async () => {}): D1Database {
   const real = new WeakMap<object, D1PreparedStatement>();
   const outage = () => { throw new Error('Fixture outbox outage'); };
@@ -918,8 +858,6 @@ function downable(db: D1Database, down: () => boolean, before: (query: string) =
   } });
 }
 
-// The delivery pipeline's queue consumer for every pending delivery, on the
-// fixture clock: the real deliver() with the Worker's own holder release.
 async function runDeliveries(env: FixtureEnv): Promise<string[]> {
   const outbox = new Outbox(env.DIRECTORY);
   const { results } = await env.DIRECTORY.prepare("SELECT id FROM deliveries WHERE state = 'pending' ORDER BY id").all<{ id: string }>();
@@ -934,7 +872,6 @@ async function runDeliveries(env: FixtureEnv): Promise<string[]> {
   return results.map(({ id }) => id);
 }
 
-// The handoff ports of the backend Worker, as the reconciler and the queue use them.
 const pipelinePorts = (env: FixtureEnv) => handoffPorts(env as unknown as BackendEnv);
 
 async function incoming(req: Request, env: FixtureEnv, to: string, from: string): Promise<Response> {
@@ -972,7 +909,6 @@ async function seedHttpDirectory(env: FixtureEnv, migrations: string[][]): Promi
   for (const statements of migrations) await db.batch(statements.map(statement => db.prepare(statement)));
   await db.batch([['w1', 'example.com'], ['w2', 'example.net']].map(([ws, domain]) =>
     db.prepare("INSERT INTO domains VALUES (?, ?, ?, 'primary', NULL, 'active', 'active')").bind(ws, ws, domain)));
-  // Any other workspace's domain comes from its accounts' addresses.
   const others = new Map(Object.values(env.ACCOUNTS).filter(a => a.mailboxId && a.ws !== 'w1' && a.ws !== 'w2')
     .map(a => [a.ws, a.address.slice(a.address.lastIndexOf('@') + 1)]));
   for (const [ws, domain] of others) await db.prepare("INSERT INTO domains VALUES (?, ?, ?, 'primary', NULL, 'active', 'active')").bind(ws, ws, domain).run();
@@ -982,7 +918,6 @@ async function seedHttpDirectory(env: FixtureEnv, migrations: string[][]): Promi
       db.prepare('INSERT INTO mailbox_profiles VALUES (?, ?, ?)').bind(principal.ws, principal.mailboxId, principal.name),
       db.prepare("INSERT INTO addresses VALUES (?, ?, 'mailbox', ?, 'primary', 'pending')").bind(principal.address, principal.ws, principal.mailboxId),
     ]);
-    // Seeded mailboxes represent provisioned fixtures, unlike those created through the API.
     await activatePrimary(db, principal.address);
   }
   if (env.DEFAULT_ACCOUNT === 'demo') {
@@ -1042,10 +977,8 @@ export default {
         await query.run();
         return new Response(null, { status: 204 });
       }
-      // M3-8: the pipeline, the reconciler's handoff part, a second expander, and stored state.
       if (url.pathname === '/__fixture/run-deliveries') return Response.json(await runDeliveries(env));
       if (url.pathname === '/__fixture/handoff-cron') {
-        // `callMs`, or `callMs,failTake`: the failTake-th take of release rows fails.
         const [callMs, failTake] = (await req.text()).split(',').map(value => Number(value) || undefined);
         const ports = pipelinePorts(env);
         let takes = 0;
@@ -1055,7 +988,6 @@ export default {
         return Response.json(await reconcileHandoffs(ports, now(env), callMs));
       }
       if (url.pathname === '/__fixture/expand') return Response.json(await expandHandoff(pipelinePorts(env), await req.text(), now(env)));
-      // File links (M3-13): seeding a draft, the operator's revoke, the usage port and the lookup count.
       if (url.pathname === '/__fixture/links') {
         const { method, args, principal = 'member' } = await req.json<{ method: string; args: unknown[]; principal?: string }>();
         const { ws, mailboxId } = env.ACCOUNTS[principal];

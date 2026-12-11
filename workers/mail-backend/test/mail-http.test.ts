@@ -13,7 +13,6 @@ test('an existing alias whose local part contains =? can still be deleted', asyn
     const admin = fixture.as('admin');
     const [mailbox] = (await admin.listMailboxes({})).items;
     assert.ok(mailbox);
-    // Stored before the directory refused encoded-word local parts.
     const legacy = `a=?b@${mailbox.primaryAddress.split('@')[1]}`;
     await fixture.directoryChange("INSERT INTO addresses VALUES (?, ?, 'mailbox', ?, 'alias', 'active')", legacy, 'w1', mailbox.id);
     await admin.deleteAlias(legacy);

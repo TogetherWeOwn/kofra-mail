@@ -118,7 +118,6 @@ export default {
     });
     const control = await notify('/before-queue');
     if (control.status === 202) {
-      // Seed the row before workerd starts the fault-injected queue invocation.
       await env.DIRECTORY.prepare('UPDATE deliveries SET attempts = 7 WHERE id = ?').bind(id).run();
       const directory = env.DIRECTORY;
       const prepare = (sql: string) => {

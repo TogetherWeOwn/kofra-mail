@@ -1,5 +1,3 @@
-// A test-only HTTP entrypoint to inspect individual ack/retry decisions. The
-// separate native queue path exercises Miniflare's retry/DLQ implementation.
 import type { SendFence } from '../../src/mailbox-send-quota.ts';
 import type { EmailBinding } from '../../src/send-consumer.ts';
 import { consumeBatch, type Env } from '../../../mail-send/src/entry.ts';

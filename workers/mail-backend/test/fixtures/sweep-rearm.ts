@@ -49,13 +49,10 @@ export class SweepRearm extends Sweeper {
     });
   }
 
-  // Fast-forward the test ledger and an existing alarm together, preserving
-  // their relative due time. Never create a wake-up that release forgot to arm.
   async bringDueForward(key: string) {
     return this.bringAlarmForward(key);
   }
 
-  // Brings a retired generation's second delete, and the alarm, forward.
   async bringSecondDeleteForward(key: string) {
     const due = Date.now() + 50;
     this.ctx.storage.sql.exec('UPDATE generations SET retry_at = ? WHERE key = ? AND retry_at IS NOT NULL', due, key);

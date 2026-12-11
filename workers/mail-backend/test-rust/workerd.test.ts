@@ -6,9 +6,6 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { sha256 } from '../src/bytes.ts';
 
-// The Worker with the real wasm module import, in workerd: the flag off never calls Rust, the flag on
-// does, and the parse result is the same.
-
 const WASM = fileURLToPath(new NodeURL('../src/rust/riaklo_mail_parse.wasm', import.meta.url));
 const enc = new TextEncoder();
 const body = '<html><body><p>Hello <b>there</b> &amp; <a href="https://e.test/a">link</a> &#x1F600;</p><ul><li> one</li></ul></body></html>';

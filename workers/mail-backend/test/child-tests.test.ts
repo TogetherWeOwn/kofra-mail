@@ -2,8 +2,6 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { failedTests, passedCases, runChild } from './fixtures/child-tests.ts';
 
-// The runner that mail-send-conformance.test.ts uses for its child test run.
-
 test('a TAP pass qualified by # SKIP or # TODO does not count as a passed case', () => {
   const output = ['TAP version 13', '# Subtest: suite', '    # Subtest: 13. runs', '    ok 1 - 13. runs', '    ok 2 - 14. skipped # SKIP',
     '    ok 3 - 22. todo # TODO not ready', '    ok 4 - 23a. skipped with a reason # SKIP needs M3-4', '    ok 5 - 23. a name with \\# SKIP in it',
@@ -13,7 +11,6 @@ test('a TAP pass qualified by # SKIP or # TODO does not count as a passed case',
 });
 
 test('a child run past its deadline is killed with its whole process group', async () => {
-  // The child starts a grandchild that ignores its parent's death, then hangs.
   const script = `const { spawn } = require('node:child_process');
     const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
     console.log('grandchild ' + grandchild.pid);
@@ -41,7 +38,6 @@ test('a runner stopped by SIGTERM or SIGINT kills its child group before it exit
   for (const signal of ['SIGTERM', 'SIGINT'] as const) {
     const dir = await mkdtemp(join(tmpdir(), 'child-tests-'));
     const pidFile = join(dir, 'pid');
-    // The runner's child starts a grandchild, records its pid and hangs.
     const child = `const { spawn } = require('node:child_process'); const { writeFileSync } = require('node:fs');
       const grandchild = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
       writeFileSync(${JSON.stringify(pidFile)}, String(grandchild.pid)); setInterval(() => {}, 1000);`;
@@ -63,7 +59,6 @@ test('a runner stopped by SIGTERM or SIGINT kills its child group before it exit
       }
       assert.ok(pid > 0, `the grandchild started (runner exit ${runner.exitCode ?? runner.signalCode ?? 'none'})`);
       runner.kill(signal);
-      // Bounded, so an unexpected hang fails the test and the cleanup below still runs.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const stopped = await Promise.race([exited, new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`the runner did not exit within 10 s of ${signal}`)), 10_000);

@@ -3,11 +3,6 @@ import { describe, test } from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 import { runChild } from '../fixtures/child-tests.ts';
 
-// Each case runs in its own process with --expose-gc; the child fails above
-// 64 MiB. `replayed` is how many attachments each case must decode again,
-// digest and stream on the index path, so a case cannot pass by no longer
-// exercising the store. `view` is what the viewing path must do: render the
-// body and read each part as a download does (`viewed`), refusing nothing.
 type View = { viewed: number; refused: string[] };
 const views = (viewed: number): View => ({ viewed, refused: [] });
 const cases: Record<string, { description: string; replayed?: number; view?: View }> = {
@@ -17,18 +12,15 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   '8bit-long-lines': { description: 'a 25 MiB message with an 8-bit attachment in 1 MB lines', replayed: 1, view: views(1) },
   'qp-long-lines': { description: 'a 25 MiB message with a quoted-printable attachment in 1 MB lines', replayed: 1 },
   'qp-body': { description: 'a message with a 1 MiB non-ASCII quoted-printable body', replayed: 0 },
-  // M3-14b: shapes PostalMime held whole.
   'plain-text-body': { description: 'a 25 MiB plain-text body', replayed: 0, view: views(0) },
   'inline-forward': { description: 'a 25 MiB inline message/rfc822 holding a large attachment', replayed: 1, view: views(1) },
   'header-heavy': { description: 'a 25 MiB message with 1,700 recipients and 20 inline Exchange forwards', replayed: 1, view: views(1) },
   calendar: { description: 'a 25 MiB ASCII calendar attachment', replayed: 1, view: views(1) },
   'qp-escape-dense-lines': { description: 'a 25 MiB quoted-printable attachment in escape-dense 1 MB lines', replayed: 1, view: views(1) },
   'qp-single-line': { description: 'a quoted-printable attachment on one 23 MB line', replayed: 1, view: views(1) },
-  // The text conversions: textToHtml of a large text part, htmlToText of a large HTML part.
   'text-beside-html': { description: 'a 25 MiB message with 5 MiB of plain text beside an HTML part', replayed: 1, view: views(1) },
   'html-beside-plain': { description: 'a 25 MiB message with HTML beside a plain part, at the size decoded whole for htmlToText', replayed: 1, view: views(1) },
   'html-beside-plain-non-ascii': { description: 'the same with a non-ASCII character in every line (a two-byte string)', replayed: 1, view: views(1) },
-  // Review round 4: what the conversions expand, at the largest size decoded whole.
   'html-hr-dense': { description: 'a 25 MiB message with <hr>-dense HTML beside a plain part', replayed: 1, view: views(1) },
   'html-hr-dense-non-ascii': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
   'html-hr-dense-3mib': { description: 'a 3 MiB message with <hr>-dense HTML beside a plain part', replayed: 1, view: views(1) },
@@ -37,7 +29,6 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   'html-lt-dense-non-ascii': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
   'html-lt-dense-3mib': { description: 'a 3 MiB message with <>-dense HTML beside a plain part', replayed: 1, view: views(1) },
   'html-lt-dense-non-ascii-3mib': { description: 'the same, a two-byte string', replayed: 1, view: views(1) },
-  // Review round 5: the '<hr' charge in two-byte strings, through inline tags and in UTF-16LE (base64 HTML), and many small plain parts.
   'html-b64-hr': { description: 'a 25 MiB message with <hr>-dense base64 HTML ending in a two-byte character', replayed: 1 },
   'html-b64-hr-6mib': { description: 'the same in a 6 MiB message', replayed: 1, view: views(1) },
   'html-b64-bold-hr': { description: 'a 25 MiB message with <<b>hr>-dense base64 HTML', replayed: 1 },
@@ -58,13 +49,10 @@ const cases: Record<string, { description: string; replayed?: number; view?: Vie
   'newline-dense-text-whole-two-byte': { description: 'the same, a two-byte string', replayed: 0 },
   'blank-lines-text-whole': { description: 'plain text of blank lines beside an HTML part, decoded whole', replayed: 0 },
   'blank-lines-text-whole-two-byte': { description: 'the same, a two-byte string', replayed: 0 },
-  // Review cases: escape-heavy text for textToHtml, an encoded forward at its bound, concurrent viewers.
   'escape-heavy-text': { description: 'a 4 MiB message with 4 MiB of escape-heavy plain text beside an HTML part', replayed: 0, view: views(0) },
   'encoded-forward': { description: 'a base64 inline message/rfc822 at the largest decoded size parsed', replayed: 1, view: views(1) },
-  // HTML read in pieces: a 25 MiB comment, and an image with a 24 MiB data URL.
   'html-comment': { description: 'a 25 MiB HTML body that is one long comment', replayed: 0, view: views(0) },
   'html-data-url': { description: 'a 25 MiB HTML body with one image data URL', replayed: 0, view: views(0) },
-  // Review cases: what the HTML readers on the index path still held whole.
   'html-doctype': { description: 'a 25 MiB HTML body that is one long DOCTYPE', replayed: 0 },
   'html-cdata': { description: 'a 25 MiB HTML body that is one CDATA section', replayed: 0 },
   'html-svg-cdata': { description: 'a 25 MiB HTML body that is one CDATA section in SVG, read as text', replayed: 0 },

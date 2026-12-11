@@ -317,7 +317,7 @@ test('mail API backup restores draft revisions, expired messages, and committed 
   assert.equal((await call('getDraft', params)).error?.code, 'mailbox_restoring');
   for (let slice = 0; slice < 10 && (await lifecycle()).state !== 'ready'; slice++) await box.run();
   assert.equal((await lifecycle()).state, 'ready');
-  await box.run(); // Restore reindexes derived MIME metadata in the ready alarm.
+  await box.run();
   assert.deepEqual((await call('getDraft', params)).body, replacement.body);
   assert.equal(((await call('getSettings', {})).body as { signature: string }).signature, 'Original');
   const replay = await call('createDraft', {}, draftInput, { idempotencyKey: 'persist-draft' });
@@ -462,7 +462,6 @@ test('S-L1: explicit bootstrap unblocks a restoring mailbox stuck at takeover wi
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   await journal.delete(manifestKey);
   await box.run();
-  // A confirmed-missing manifest holds the mailbox in `missing`, never a silent bootstrap.
   assert.equal((await lifecycle()).state, 'missing');
   assert.equal(await journal.head(manifestKey), null);
   assert.equal(await box.restoreFromBackup(...scope), 'missing');
@@ -526,8 +525,6 @@ test('explicit bootstrap requested during a missing alarm gets an immediate wake
     assert.equal((await lifecycle()).state, 'missing');
     await box.expectIgnoredAlarm();
     assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-    // Consume armSoon's first callback while the original alarm is still blocked.
-    // Only the original run's final re-arm can now wake the real handler below.
     await box.waitForIgnoredAlarm();
     assert.equal(await box.alarmAt(), null);
     await box.allowNextScheduledRun();
@@ -549,7 +546,6 @@ for (const missing of [true, false]) {
     await retainDelivery(db);
     await box.wipe();
     assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-    // Skip the takeover read and the read that verifies the new incarnation.
     await box.pauseNextIo(missing ? 'manifest GET' : 'failed manifest GET', 2);
     await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
       assert.equal(key, manifestKey);
@@ -581,7 +577,6 @@ test('a manifest confirmed absent at the read that verifies takeover moves the m
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-  // Skip the takeover read; pause the read that verifies the takeover write.
   await box.pauseNextIo('manifest GET', 1);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -617,7 +612,6 @@ for (const skip of [0, 1]) {
       assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
     });
 
-    // A restart after a confirmed-missing manifest ends its slice with backoff.
     for (let i = 0; i < 3 && (await lifecycle()).state !== 'ready'; i++) await box.run();
     assert.equal((await lifecycle()).state, 'ready');
     assert.deepEqual(JSON.parse(JSON.stringify(await box.deliveredIds())), [id]);
@@ -634,8 +628,6 @@ test('an approved bootstrap survives a manifest lost again at the read that veri
   await box.run();
   assert.equal((await lifecycle()).state, 'missing');
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-  // Skip takeover's first read (absent, so it creates a baseline); pause the read
-  // that verifies the baseline and remove the manifest again.
   await box.pauseNextIo('manifest GET', 1);
   await whilePaused(box.run().catch(() => {}), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -655,7 +647,6 @@ test('a bootstrap approved during the snapshot phase is honoured once the manife
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
-  // Skip the takeover read and its verifying read; pause the snapshot phase's read.
   await box.pauseNextIo('manifest GET', 2);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -676,8 +667,6 @@ test('a manifest that keeps vanishing under an approved bootstrap backs off and 
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
   for (let round = 1; round <= 3; round++) {
-    // Skip takeover's reads (one more once takeover must recreate the baseline);
-    // delete the manifest at the snapshot phase's read.
     await box.pauseNextIo('manifest GET', round === 1 ? 2 : 3);
     await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
       assert.equal(key, manifestKey);
@@ -703,7 +692,6 @@ test('an approved bootstrap clears a committed delta after deltas-phase manifest
   await retainDelivery(db);
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope, true), 'restoring');
-  // Skip takeover's two reads, the snapshot read, and the first delta read.
   await box.pauseNextIo('manifest GET', 4);
   await whilePaused(box.run(), box.waitForIo(), () => box.resumeIo(), async key => {
     assert.equal(key, manifestKey);
@@ -774,7 +762,6 @@ test('S-L2: the first edit in an alarm after over two idle hours does not trigge
   await box.prepare({ idleForMs: 2 * 60 * 60_000 + 60_000 });
   await box.seedUnindexed(id, rawKey);
 
-  // Reindex runs after publication checked the manifest and found nothing due.
   await whilePaused(box.run(), getStarted.promise, () => releaseGet.resolve(), async () => {
     assert.deepEqual(await pending(), { modseq: 0, flushed: 0 });
     await box.setLabel(...scope, 'fresh', 'Fresh');
@@ -855,7 +842,7 @@ for (const trailingEdit of [false, true]) {
     await box.setLabel(...scope, 'b', 'B');
     if (trailingEdit) await box.setLabel(...scope, 'c', 'C');
     await runScheduled(box);
-    await runScheduled(box); // A retry must not emit a second conflict alert.
+    await runScheduled(box);
 
     const live = await manifest();
     const backedUp: string[] = [];
@@ -883,7 +870,6 @@ async function seedCrowdedHistory(box: RegressionMailbox, journal: Awaited<Retur
   manifestKey: string, baseline: MailboxManifest, count: number) {
   const history = await box.seedPublishedEdits(count);
   const prefix = `${manifestKey.slice(0, -'manifest.json'.length)}deltas/${baseline.incarnation}/`;
-  // The old deltas are synthetic references; publication need not fetch them.
   const delta_keys = Array.from({ length: count }, (_, i) => {
     const seq = String(i + 1).padStart(16, '0');
     return `${prefix}${seq}-${seq}.json`;
@@ -933,7 +919,6 @@ test('a crowded manifest switches to a snapshot before the regular snapshot dead
   const life = await lifecycle();
   assert.deepEqual({ snapshot: compacted.snapshot_key !== null, deltas: compacted.delta_keys.length,
     rev: compacted.rev, lastSeq: compacted.last_seq, ...await pending(), failures: life.state === 'ready' ? life.failures : null }, {
-    // rev 3 commits the due delta before snapshot I/O; rev 4 is the compacting switch.
     snapshot: true, deltas: 0, rev: 4, lastSeq: count + 1, modseq: count + 1, flushed: count + 1, failures: 0,
   });
   assert.ok(compacted.snapshot_key);
@@ -942,7 +927,6 @@ test('a crowded manifest switches to a snapshot before the regular snapshot dead
   const snapshot = JSON.parse(await head.text()) as { seq: number };
   assert.equal(snapshot.seq, count + 1);
 
-  // The synthetic deltas do not exist in R2: only the published snapshot can recover these labels.
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   for (let i = 0; i < 3 && (await lifecycle()).state === 'restoring'; i++) await box.run();
@@ -968,8 +952,6 @@ test('adopting a manifest restarts an unswitched upload whose page was removed',
   assert.equal(published.value.snapshot_key, null);
   assert.equal(published.value.last_seq, 2);
 
-  // Model a rewind to the staged upload after a later same-incarnation manifest
-  // was written and its cleanup removed the old page. Its journal tip is identical.
   await journal.put(manifestKey, JSON.stringify({ ...published.value, rev: published.value.rev + 1 }));
   const adopted = await manifest();
   assert.notEqual(adopted.etag, staged.etag);

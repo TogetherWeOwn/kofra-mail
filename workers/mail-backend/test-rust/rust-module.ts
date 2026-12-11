@@ -1,8 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath, URL as NodeURL } from 'node:url';
 
-// The release wasm of crates/riaklo-mail-parse, built by the Rust CI job (or
-// `cargo build --release --target wasm32-unknown-unknown -p riaklo-mail-parse`).
 const WASM = fileURLToPath(new NodeURL('../../../target/wasm32-unknown-unknown/release/riaklo_mail_parse.wasm', import.meta.url));
 
 type Exports = {
@@ -26,8 +24,6 @@ export async function loadRust(): Promise<Exports> {
   return new WebAssembly.Instance(await loadModule(), {}).exports as unknown as Exports;
 }
 
-// Calls an export of the shape (ptr, units) -> void that publishes a result, with a JS string
-// as UTF-16 code units, and returns the result as a string of the same units.
 export function callText(rust: Exports, name: string, input: string): string {
   const units = input.length;
   const ptr = rust.rmp_alloc(units);

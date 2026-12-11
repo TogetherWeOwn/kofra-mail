@@ -3,7 +3,6 @@ import { MailboxIndex, PermanentMailError } from '../../src/mailbox-index.ts';
 import { boundedMime, partDigest, partStream } from '../../src/parse-mail.ts';
 import { FixtureMailbox, fixturePutStream } from './mailbox-worker.ts';
 
-// Unhandled rejections seen by this isolate, for the streamed-PUT failure test.
 const unhandled: string[] = [];
 globalThis.addEventListener('unhandledrejection', event => {
   unhandled.push(String(event.reason));
@@ -32,12 +31,9 @@ export class IndexPlumbing extends FixtureMailbox {
     return 'indexed';
   }
 
-  // How the last indexThroughKofra stored each object: the method, and for a
-  // streamed PUT the number of chunks and the largest one.
   private calls: Array<{ method: string; key: string; chunks?: number; largest?: number }> = [];
   async storeCalls() { return JSON.stringify(this.calls); }
 
-  // The production object store for attachments: the Kofra S3 adapter.
   async indexThroughKofra(id: string, key: string) {
     const store = kofra(this.env as unknown as KofraConfig, 'workspace');
     const calls: typeof this.calls = this.calls = [];
@@ -67,11 +63,6 @@ export class IndexPlumbing extends FixtureMailbox {
     return 'indexed';
   }
 
-  // Streams a stored message's first measured part through the Kofra adapter
-  // so that the body fails: 'overlong' claims a size the replay overruns, so it
-  // fails before any byte; 'digest' claims another digest, so every block but
-  // the last is sent first. Reports what the caller saw and any unhandled
-  // rejection that followed.
   async overlongThroughKofra(rawKey: string, mode: 'overlong' | 'digest' = 'overlong') {
     const object = await this.env.RAW.get(rawKey);
     if (!object) throw new Error('Missing fixture raw object');
@@ -88,9 +79,6 @@ export class IndexPlumbing extends FixtureMailbox {
     return JSON.stringify({ error, unhandled });
   }
 
-  // The digest pass of a stored message's first measured part with a measured
-  // size one byte short of the replay, in the Workers runtime's DigestStream:
-  // reports the rejection and any unhandled rejection that followed.
   async shortDigest(rawKey: string) {
     const object = await this.env.RAW.get(rawKey);
     if (!object) throw new Error('Missing fixture raw object');

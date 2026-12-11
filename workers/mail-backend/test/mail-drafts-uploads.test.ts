@@ -261,7 +261,7 @@ test('case 15: an expired upload is unavailable unless a draft still refers to i
   const draft = await mail.createDraft(withUpload(retained.id), key('draft'));
   assert.ok(!(await h.timers()).some(row => row.kind === 'upload_expiry' && row.ref === retained.id));
   await h.advance(ttl);
-  await h.advance(60_000); // The deletion must be published before releasing the object.
+  await h.advance(60_000);
   assert.ok(!(await h.holders(uploaded.key)).some(holder => uploadHolderFor(holder, loose.id)));
   assert.ok((await h.holders(uploaded.key)).some(holder => uploadHolderFor(holder, retained.id)));
   await assert.rejects(mail.createDraft(withUpload(loose.id), key('expired')), (e) => isMailApiError(e, 'not_found'));
@@ -453,7 +453,6 @@ test('snapshot restores upload references before drafts and retains pending hold
   assert.deepEqual(await h.pendingReleases(), pending);
   assert.deepEqual((await h.timers()).filter(row => row.kind === 'upload_expiry').map(row => row.ref), [loose.id]);
   await h.releaseFailure(false);
-  // A platform alarm can retry just after restore, before we advance the fixture clock.
   const retryAt = await h.releaseRetryAt();
   await h.advance(Math.max(60_000, (retryAt ?? 0) - h.startedAt));
   assert.deepEqual(await h.pendingReleases(), []);
@@ -701,12 +700,9 @@ test('a lost generation does not block restore and is journalled as unusable onl
   assert.ok(holder.expires_at);
   await h.sweepAt(holder.expires_at);
   await h.sweepAt(holder.expires_at + RETENTION_MS);
-  // The second delete, a day after the first, drops the retired row.
   await h.sweepAt(holder.expires_at + RETENTION_MS + 24 * 60 * 60_000);
   assert.deepEqual(await h.holderDetails(objectKey), []);
   await h.confirmFailure(false);
-  // The restore marks the source unusable locally, which raises the alert once
-  // ready; keep it undelivered so the deletion below meets a pending alert.
   await h.alertFailure(true);
   await h.restore();
   assert.equal((await h.confirmations()).length, 1);

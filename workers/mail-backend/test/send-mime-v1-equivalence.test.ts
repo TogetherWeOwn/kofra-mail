@@ -8,10 +8,6 @@ import { defaultMimeBuilders, type SendMimeMessage } from '../src/mailbox-send-m
 import { rustSendMimeEnabled } from '../src/rust-send-mime.ts';
 import { buildSentCopy, SEND_MIME_VERSION, SendMimeInvariantError, type SendMimeInput } from '../src/send-mime.ts';
 
-// Frozen v1 reference from a0fd496. Only the stored-copy path for valid inputs
-// is copied here; the production input validation has its own tests. In
-// particular, the legacy string writer and its plan must not track changes to
-// the production serializer, or this test could miss a changed sent digest.
 const CRLF = '\r\n';
 const encoder = new TextEncoder();
 const simpleBase64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes));
@@ -143,7 +139,6 @@ function storedAttachmentType(type: string): string {
 
 function legacyBuildSentCopy(input: SendMimeInput): Uint8Array {
   const { to, cc, attachments, subject, from, dateAt, messageId, boundary } = input;
-  // The corpus supplies fully frozen wire values, as in replay.
   assert.ok(messageId && isSafeMessageId(messageId));
   assert.ok(boundary?.includes('=_') && !hasHeaderControl(boundary));
   const chain = input.threading?.references?.split(' ').filter(Boolean) ?? [];
@@ -192,7 +187,6 @@ function random(): number {
 }
 
 function sampleBytes(length: number) {
-  // Use a nonzero byteOffset to catch writers that ignore the input view.
   const bytes = new Uint8Array(length + 7).subarray(3, length + 3);
   for (let i = 0; i < length; i++) bytes[i] = random() & 255;
   return bytes;
@@ -243,7 +237,6 @@ test('both v1 sent-copy paths match the legacy bytes for 64 seeded messages', as
     assert.equal(Buffer.compare(await builder.build(message, async n => parts[n]), expected), 0, `mailbox: ${label}`);
     corpus.update(`${actual.bytes.byteLength}:`).update(actual.bytes);
   }
-  // Pinned against the v1 builder at a0fd496, independent of shared helpers.
   assert.equal(corpus.digest('hex'), '6ed0d98036ebcbd1d653a5622223741abaafd1f4fe7a922ec314372c7d4c5d03');
 });
 
@@ -251,24 +244,19 @@ test('the mailbox builder writes a part before reading the next part', async () 
   const { message, input, parts } = messageFor(7, [58, 114]);
   const expected = legacyBuildSentCopy(input);
   const actual = await builder.build(message, async n => {
-    if (n === 1) parts[0].fill(0); // The source can reuse a backing store on its next read.
+    if (n === 1) parts[0].fill(0);
     return parts[n];
   });
   assert.equal(Buffer.compare(actual, expected), 0);
 });
 
 for (const kind of ['short', 'truncated'] as const) {
-  // The Rust writer never calls TextEncoder.encodeInto, so this mock cannot reach it. Its own
-  // guards (a part of the wrong size, a part that writes the wrong length) are exercised by
-  // test-rust/send-mime.test.ts, where the errors are compared with the TypeScript's.
   test(`both v1 writers reject a ${kind} MIME write instead of returning bytes`, { skip: rustSendMimeEnabled() && 'the Rust writer does not use TextEncoder.encodeInto' }, async t => {
     const { message, input, parts } = messageFor(2, [0]);
     const finalDelimiter = `--${message.boundary}--${CRLF}`;
     const encodeInto = TextEncoder.prototype.encodeInto;
     t.mock.method(TextEncoder.prototype, 'encodeInto', function (this: TextEncoder, source: string, destination: Uint8Array) {
       if (source !== finalDelimiter) return encodeInto.call(this, source, destination);
-      // Simulate dropping the final write, or a last piece whose UTF-8 bytes
-      // don't fit the plan even though encodeInto fills its remaining space.
       return kind === 'short' ? { read: source.length, written: 0 }
         : encodeInto.call(this, `é${source.slice(1)}`, destination);
     });

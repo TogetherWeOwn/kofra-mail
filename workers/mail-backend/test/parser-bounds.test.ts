@@ -12,11 +12,8 @@ const id = '01KBN8ZJ7G0000000000000000';
 let runtime: Miniflare;
 let boxes: { getByName(name: string): Pick<IndexPlumbing, 'indexRaw' | 'indexThroughKofra' | 'overlongThroughKofra' | 'parts' | 'shortDigest' | 'storeCalls'> };
 let raw: Awaited<ReturnType<Miniflare['getR2Bucket']>>;
-// The object store behind the Kofra adapter; a PUT is kept only if its body matches its signed digest.
 const stored = new Map<string, Uint8Array>();
-// Set to fail the next attachment PUT after reading part of its body.
 let failNextPut = false;
-// Body bytes the store received for the last PUT, also when the body failed.
 let lastPutBytes = 0;
 before(async () => {
   const bundle = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/index-plumbing.ts', import.meta.url))],
@@ -119,8 +116,6 @@ test('mailbox stores large attachments through the streamed Kofra PUT with the k
   }
 });
 
-// A message whose one quoted-printable attachment is filled with `unit`
-// repeated, in 76-byte lines, up to `rawBytes` of body.
 function expanding(charset: string, unit: number[], rawBytes: number): Uint8Array<ArrayBuffer> {
   const head = new TextEncoder().encode('Message-ID: <expand@example.test>\r\nContent-Type: multipart/mixed; boundary=grow\r\n\r\n--grow\r\n' +
     `Content-Type: application/octet-stream; charset=${charset}\r\nContent-Disposition: attachment; filename=grow.bin\r\n` +
@@ -149,7 +144,6 @@ async function assertStoredLikeBefore(name: string, wire: Uint8Array<ArrayBuffer
   assert.equal(row.size, expected.byteLength);
   assert.equal(row.object_key, `att/${await sha256(expected)}/${id}`);
   assert.deepEqual(stored.get(`/mail-workspace/${row.object_key}`), expected);
-  // Streamed in blocks of at most 64 KiB, never handed over whole.
   const calls = JSON.parse(await box.storeCalls()) as Array<{ method: string; key: string; chunks: number; largest: number }>;
   assert.deepEqual(calls.map(({ method, key }) => [method, key]), [['putStream', row.object_key]]);
   assert.ok(calls[0].largest <= 64 * 1024 && calls[0].chunks >= Math.ceil(expected.byteLength / (64 * 1024)), JSON.stringify(calls));
@@ -193,10 +187,7 @@ for (const mode of ['overlong', 'digest'] as const) test(`a ${mode === 'overlong
   assert.notEqual(result.error, 'stored');
   assert.deepEqual(result.unhandled, []);
   assert.equal(stored.size, before);
-  // The caller sees the body's own failure, not a store answer such as BadDigest ('failed (400)').
   assert.equal(result.error, mode === 'overlong' ? 'Attachment size changed on decode' : 'Attachment digest changed on decode');
-  // The digest case fails after the store has received all but the last
-  // block, which is held back until the digest check.
   if (mode === 'digest') assert.ok(lastPutBytes >= binary.byteLength - 64 * 1024 && lastPutBytes < binary.byteLength, `received ${lastPutBytes}`);
   else assert.equal(lastPutBytes, 0);
 });

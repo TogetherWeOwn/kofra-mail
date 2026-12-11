@@ -2,7 +2,6 @@ import rustMime from '../../src/rust/riaklo_mail_parse.wasm';
 import { defaultMimeBuilders, type SendMimeMessage } from '../../src/mailbox-send-mime.ts';
 import { enableRustSendMime, installRustMime, rustStats } from '../../src/rust-mime.ts';
 
-// The Worker entry's wiring (src/entry.ts) around the mailbox send builders, for the workerd test.
 installRustMime(rustMime);
 
 const hex = (bytes: ArrayBuffer) => [...new Uint8Array(bytes)].map(b => b.toString(16).padStart(2, '0')).join('');

@@ -8,8 +8,6 @@ import type { Env } from '../../src/worker.ts';
 export type HolderRow = { key: string; holder: string; state: string; expires_at: number | null };
 export type GenerationRow = { key: string; holder_count: number; last_ref_at: number; retry_at: number | null };
 
-// The generation_holders schema as the ledger created it before holder states.
-// Frozen here so the migration test runs against a ledger written by that code.
 const LEGACY_LEDGER = `
 CREATE TABLE generations (
   key TEXT PRIMARY KEY NOT NULL,
@@ -33,7 +31,6 @@ CREATE TABLE generation_clock (id INTEGER PRIMARY KEY CHECK (id = 1), stamp INTE
 INSERT OR IGNORE INTO generation_clock VALUES (1, 0);
 `;
 
-// Ledger operations with an explicit clock.
 export class ProvisionalLedger extends DurableObject {
   private ledger() { return new SweepLedger(this.ctx.storage); }
   async register(kind: ObjectKind, digest: string, holder: string, now: number) { return this.ledger().register(kind, digest, holder, now); }
@@ -52,7 +49,6 @@ export class ProvisionalLedger extends DurableObject {
     return JSON.stringify(this.ctx.storage.sql.exec('SELECT digest, key, raw_holder, index_holder, released FROM send_registrations WHERE mailbox = ? AND send_id = ?',
       mailbox, sendId).toArray()[0] ?? null);
   }
-  // A stand-in object store, so a test can recreate an object between the two deletes.
   private readonly stored = new Set<string>();
   async putObject(key: string) { this.stored.add(key); }
   async hasObject(key: string) { return this.stored.has(key); }
@@ -61,7 +57,6 @@ export class ProvisionalLedger extends DurableObject {
     await this.ledger().sweep(now, async key => { removed.push(key); this.stored.delete(key); });
     return removed.sort();
   }
-  // A sweep whose DELETE is confirmed `delay` after the sweep started.
   async sweepConfirmedLate(now: number, delay: number) {
     await this.ledger().sweep(now, async () => {}, () => now + delay);
   }
@@ -81,7 +76,6 @@ export class ProvisionalLedger extends DurableObject {
   }
   async nextSweepAt() { return this.ledger().nextSweepAt(); }
 
-  // Returns the keys whose DELETE was attempted; a failed DELETE keeps the retired row.
   async sweep(now: number, deletes: 'succeed' | 'fail' = 'succeed') {
     const attempted: string[] = [];
     await this.ledger().sweep(now, async key => {
@@ -106,13 +100,11 @@ export class ProvisionalLedger extends DurableObject {
       .toArray()[0] ?? null);
   }
 
-  // M3-3 adds the API that writes tombstones; until then only this fixture does.
   async seedTombstone(key: string, holder: string) {
     this.ledger();
     this.ctx.storage.sql.exec(`INSERT INTO generation_holders(key, holder, state) VALUES (?, ?, 'tombstone')`, key, holder);
   }
 
-  // Writes a ledger exactly as the previous schema did, before any SweepLedger opens it.
   async seedLegacy(key: string, holders: string[], now: number) {
     const sql = this.ctx.storage.sql;
     sql.exec(LEGACY_LEDGER);
@@ -136,7 +128,6 @@ export class ProvisionalLedger extends DurableObject {
 
 type FixtureEnv = Env & { ALARM_COMPLETE: Fetcher };
 
-// The Durable Object with its real alarm and switches the test can flip.
 export class ProvisionalSweeper extends Sweeper {
   private readonly switches: FixtureEnv;
   constructor(ctx: DurableObjectState, env: FixtureEnv) {
@@ -149,8 +140,6 @@ export class ProvisionalSweeper extends Sweeper {
   async alarmAt() { return this.ctx.storage.getAlarm(); }
   async setAlarmAt(at: number) { await this.ctx.storage.setAlarm(at); }
   async nextSweep() { return new SweepLedger(this.ctx.storage).nextSweepAt(); }
-  // A generation past its retention grace, written without arming the alarm
-  // (as a ledger from before off-mode arming could be).
   async seedOverdue(digest: string) {
     const ledger = new SweepLedger(this.ctx.storage);
     const at = Date.now() - RETENTION_MS - 60_000;
@@ -171,8 +160,6 @@ export class ProvisionalSweeper extends Sweeper {
     await this.switches.ALARM_COMPLETE.fetch('https://alarm.invalid/done');
   }
 
-  // Moves every provisional expiry and the armed alarm to just ahead of now,
-  // keeping their order. Fails if holdProvisional left no alarm.
   async bringExpiryForward() {
     const armed = await this.ctx.storage.getAlarm();
     if (armed === null) throw new Error('No sweep alarm to advance');

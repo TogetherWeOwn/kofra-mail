@@ -121,7 +121,6 @@ for (const failure of ['register', 'put', 'insert', 'send'] as const) {
   test(`throws on ${failure} failure without skipping the handoff order`, async () => {
     const { message, ports, calls } = fixture();
     if (failure === 'send') {
-      // Use another isolated id; the row must survive queue failure.
       const second = '01KBN8ZJ7G0000000000000001';
       ports.newId = () => second;
       ports.register = async () => { calls.push('register'); return rawKey; };

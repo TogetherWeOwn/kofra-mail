@@ -4,9 +4,6 @@ import { before, test } from 'node:test';
 import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 
-// Small forwarded parts are decoded from their source raw messages when a
-// draft attaches them (docs/m3-outbound-plan.md, M3-2 forwarded parts). Each
-// source can be large, so sources are read and parsed one at a time.
 type Drafts = typeof import('../src/mailbox-api-drafts.ts');
 let drafts: Drafts;
 before(async () => {
@@ -18,7 +15,6 @@ before(async () => {
 
 const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 const files = (tag: string) => [`${tag} first file`, `${tag} second file`];
-// A stored raw message with two small attachments, under its content-addressed key.
 function source(tag: string, generation: string) {
   const parts = files(tag).map((text, i) => ['--b', 'Content-Type: text/plain', `Content-Disposition: attachment; filename="f${i}.txt"`,
     'Content-Transfer-Encoding: base64', '', Buffer.from(text).toString('base64')].join('\r\n'));

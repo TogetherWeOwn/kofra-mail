@@ -9,11 +9,7 @@ import {
   moveAlias, OTHER, outboxDown, OUTSIDE, released, SENT_FLAG, submit, UNDO, withInternal, WS, type Fixture,
 } from './fixtures/internal-delivery.ts';
 
-// Internal delivery (docs/m3-outbound-plan.md, M3-8 acceptance), against the
-// real mailbox objects, sweeper, outbox and the delivery pipeline's deliver().
-
 const sentCopyThread = async (h: Fixture) => (await h.as('member').listThreads({ view: 'sent' })).items[0].id;
-// The drive row's next run, after the handoff's backoff.
 const nextDrive = async (h: Fixture, id: string) => {
   const [due] = (await h.sendState(id)).drive;
   assert.ok(due, 'the send still has its drive row');
@@ -41,7 +37,6 @@ test('an internal recipient receives the message with no EMAIL call, and its sen
     assert.equal(await emailCalls(h), 0);
     assert.deepEqual(await h.sends.queue(), [], 'no dispatch message for an internal-only send');
     assert.equal((await mail.getSend(id)).state, 'sent');
-    // Every holder of the handoff and its child ended released; the copies keep their own.
     const holders = await h.holderDetails(row!.raw_key);
     assert.deepEqual(holders.filter(entry => entry.state === 'tombstone').map(entry => entry.holder.split(':')[0]).sort(), ['delivery', 'handoff', 'send']);
     assert.deepEqual((await liveHolders(h, row!.raw_key)).map(holder => holder.split(':')[0]), ['message', 'message']);
@@ -191,7 +186,6 @@ test('an alias moved to the sender after release files the sent copy, from Archi
     assert.deepEqual(extra, []);
     assert.deepEqual([copy.id, folderOf(copy.flags), copy.folder_rev], [id, 'inbox', 1]);
     assert.deepEqual(await messages(h, 'other'), []);
-    // A delivery repeated through the outbox after the filing leaves the copy where the user put it.
     await mail.updateThreads({ ids: [await sentCopyThread(h)], set: { folder: 'archive' } });
     await h.directoryChange("UPDATE deliveries SET state = 'pending', done_at = NULL, next_attempt_at = 0 WHERE id = ?", child.id);
     assert.deepEqual(await h.runDeliveries(), [child.id], 'redelivered through the real outbox');
@@ -210,7 +204,6 @@ test('a sent copy moved to Trash and back to Archive after release stays in Arch
     const thread = await sentCopyThread(h);
     await mail.updateThreads({ ids: [thread], set: { folder: 'trash' } });
     await mail.updateThreads({ ids: [thread], set: { folder: 'archive' } });
-    // Both moves published before the delivery.
     await h.advance(hour);
     assert.equal((await h.sendState(id)).flushed.flushed, (await h.sendState(id)).flushed.modseq);
     await outboxDown(h, false);
@@ -227,7 +220,6 @@ test('two unroutable addresses give the sender two distinct notices, each exactl
     await outboxDown(h, true);
     const id = await released(h, mail, from, 'ndn', [MEMBER, 'x1@example.com', 'x2@example.com']);
     for (const alias of ['x1@example.com', 'x2@example.com']) await deleteAlias(h, alias);
-    // The first expansion dies after its holds, notices registered and stored; the reconciler repeats it.
     await h.box('member', 'crashAtHandoff', 'expand:held');
     await outboxDown(h, false);
     await nextDrive(h, id);
@@ -258,7 +250,6 @@ test('a domain moved to another workspace, or an alias deleted, while the handof
     await outboxDown(h, true);
     const id = await released(h, mail, from, 'moved-domain', ['pat@example.org', 'gone@example.com']);
     assert.deepEqual(ledgerOf(await h.sendState(id)), ['internal:pending', 'internal:pending'], 'both routed internally at release');
-    // The domain and its address move to another workspace's mailbox.
     await h.directoryChange("UPDATE domains SET workspace_id = 'w2' WHERE id = 'org1'");
     await h.directoryChange("UPDATE addresses SET workspace_id = 'w2', target_id = 'mailbox-z' WHERE address_norm = 'pat@example.org'");
     await deleteAlias(h, 'gone@example.com');
@@ -294,7 +285,6 @@ test('outbox down, then an alias reassigned from A to B or deleted: delivered to
 test('two mailboxes with the same sendId each get their own handoff row; neither is marked sent from the other\'s', () =>
   withInternal(async (h, mail, from) => {
     await outboxDown(h, true, 'other');
-    // Distinct bodies: the forced id also forces one Message-ID, and the recipient deduplicates by Message-ID and body.
     const mine = await submit(mail, from, 'same-a', [ADMIN], { body: 'From the member' });
     const theirs = await submit(h.as('other'), OTHER, 'same-b', [ADMIN], { body: 'From the other mailbox' });
     assert.equal(mine, theirs, 'the fixture forces one send id');
@@ -313,7 +303,6 @@ test('two mailboxes with the same sendId each get their own handoff row; neither
 
 test('a handoff row under this send\'s key that does not match this send is never taken as its decision', () => withInternal(async (h, mail, from) => {
   const id = await submit(mail, from, 'foreign-row', [OTHER]);
-  // A row for this key whose raw object is not this send's (as from another incarnation of the key).
   await h.directoryChange(`INSERT INTO internal_handoffs (key, workspace_id, mailbox_id, send_id, raw_key, sender, addresses, message_id, folder_rev,
       decision, created_at, expand_retry_at) VALUES (?, 'w1', 'mailbox-a', ?, ?, ?, '[[0,"other","example.com","other@example.com"]]', ?, 0, 'accepted', 0, 0)`,
   handoffKeyOf(id), id, `raw/${'b'.repeat(64)}/01M8H00000000000000000GEN0`, MEMBER, id);

@@ -176,7 +176,6 @@ const backupDoneAt = (mailbox: string) => db.prepare('SELECT backup_done_at FROM
   .bind(workspace, mailbox).first<number>('backup_done_at');
 const agedDoneAt = () => Date.now() - 36 * 24 * 60 * 60 * 1000;
 
-// Advance only the due timestamp rather than sleep through real queue backoff.
 async function makeDue(id: string) {
   await db.prepare('UPDATE deliveries SET next_attempt_at = 0 WHERE id = ?').bind(id).run();
 }
@@ -338,7 +337,7 @@ test('a completion held across wipe and final replay read is fenced and re-drive
     assert.deepEqual(await target.search('paused'), [incoming]);
     await target.wipe();
     await target.restoreFromBackup(workspace, mailbox);
-    await untilReady(mailbox); // Includes the final empty replay page, with completion still paused.
+    await untilReady(mailbox);
     assert.deepEqual((await target.dump()).messages.map(row => row.id), [old]);
   } finally {
     gate.release();
@@ -391,7 +390,7 @@ test('delivery at seven attempts is deferred unchanged during actual replay and 
   await ingestDone(mailbox, 'Snapshot');
   await target.forceSnapshot();
   await flush(mailbox);
-  const replay = await ingestDone(mailbox, 'Retained'); // No alarm: replay must fetch this raw from Kofra.
+  const replay = await ingestDone(mailbox, 'Retained');
   const incoming = await ingest(mailbox, 'While restoring');
   await db.prepare('UPDATE deliveries SET attempts = 7 WHERE id = ?').bind(incoming).run();
   await target.wipe();
@@ -548,13 +547,11 @@ test('cron never prunes deliveries; a mailbox prunes only its own covered rows w
   await db.batch([
     ...uncoveredIds.map((id, i) => insert(id, uncovered, old - 20 + i)),
     ...coveredIds.map((id, i) => insert(id, covered, old + i)),
-    // The former cron would consider the first covered row eligible.
     db.prepare('UPDATE mailboxes SET backup_done_at = ? WHERE workspace_id = ? AND id = ?').bind(old, workspace, covered),
   ]);
   try {
     assert.equal((await request('/scheduled')).status, 204);
     assert.deepEqual(await retained(), [...coveredIds, ...uncoveredIds], 'the cron must not prune deliveries');
-    // The covered mailbox prunes up to its confirmed cursor; the other mailbox is untouched.
     assert.equal(await new Outbox(db).pruneCovered(workspace, covered, Date.now() - 35 * 24 * 60 * 60 * 1000, old), 1);
     assert.deepEqual(await retained(), ['covered-second', ...uncoveredIds]);
     const { results } = await db.prepare(`EXPLAIN QUERY PLAN ${PRUNE_COVERED}`).bind(workspace, covered, old, 100)
@@ -565,7 +562,7 @@ test('cron never prunes deliveries; a mailbox prunes only its own covered rows w
     const accesses = plan.filter(detail => /^(SEARCH |SCAN |USE TEMP )/.test(detail));
     assert.equal(accesses.length, 2, plan.join('\n'));
     assert.ok(accesses.some(detail => /^SEARCH deliveries USING (?:COVERING )?INDEX sqlite_autoindex_deliveries_1 \(id=\?\)$/.test(detail)),
-      plan.join('\n')); // Delete by primary key; the only eligible-row read is the mailbox index seek.
+      plan.join('\n'));
   } finally {
     await db.batch([
       db.prepare('DELETE FROM deliveries WHERE envelope_to IN (?, ?)').bind(`${uncovered}@example.test`, `${covered}@example.test`),
@@ -578,7 +575,7 @@ test('entering the restore window freezes pruning even if the manifest disappear
   const mailbox = 'restore-window';
   const target = box(mailbox);
   const ids = [await ingestDone(mailbox, 'Restore first retained delivery'), await ingestDone(mailbox, 'Restore second retained delivery')];
-  await flush(mailbox); // Establish a positive watermark while both deliveries are recent.
+  await flush(mailbox);
   const old = agedDoneAt();
   await ageCompleted(ids, old);
   assert.ok(Number(await backupDoneAt(mailbox)) >= old + 1);
@@ -591,7 +588,6 @@ test('entering the restore window freezes pruning even if the manifest disappear
   await state.delete(key);
 
   const window = [watermarkAtEntry === 0];
-  // The confirmed-missing manifest at takeover holds the mailbox in `missing`.
   for (const step of ['fence', 'takeover', 'missing']) {
     assert.equal((await request('/scheduled')).status, 204);
     window.push(await backupDoneAt(mailbox) === 0);
@@ -618,12 +614,10 @@ test('backups lost before a covering publication keep the retained rows for boot
   const first = await ingestDone(mailbox, 'Retained first');
   const second = await ingestDone(mailbox, 'Retained second');
   const old = Date.now() - 36 * 24 * 60 * 60 * 1000;
-  // Age the rows without breaking the strictly increasing per-mailbox completion cursor.
   await db.prepare(`UPDATE deliveries SET created_at = ?1, done_at = CASE id WHEN ?2 THEN ?1 - 1 ELSE ?1 END
     WHERE id IN (?2, ?3)`).bind(old, first, second).run();
   const watermark = () => db.prepare('SELECT backup_done_at FROM mailboxes WHERE workspace_id = ? AND id = ?')
     .bind(workspace, mailbox).first<number>('backup_done_at');
-  // No publication has covered them yet: the retained rows are the only replay record.
   const key = manifestKey(mailbox);
   assert.ok(await state.head(key));
 
@@ -718,7 +712,6 @@ test('G-H2: loss of a published draft-only mailbox enters missing until explicit
   assert.deepEqual((await target.dump()).drafts.map(row => row.id), []);
 });
 
-// A syntactically delimited message that exceeds the MIME parser's nesting bound.
 function unparseableMime() {
   const depth = 258;
   const part = (i: number) => `Content-Type: multipart/mixed; boundary="level-${i}"\r\n\r\n`;
@@ -736,7 +729,6 @@ test('G-M4: twelve refused terminal alerts do not starve the thirteenth in bound
     assert.equal((await delivery(id)).state, 'failed');
     ids.push(id);
   }
-  // The terminal scan orders by ID; reject the first full page by key, not by request count.
   ids.sort();
   const refused = ids.slice(0, 12);
   const accepted = ids[12];
@@ -760,7 +752,6 @@ test('G-M4: twelve refused terminal alerts do not starve the thirteenth in bound
     ], 'the thirteenth alert was not delivered exactly once while the first twelve stayed refused');
   } finally {
     refused.forEach(id => refusedAlertKeys.delete(id));
-    // Drain this test's obligations before subsequent tests run their own crons.
     await cron();
   }
 });
@@ -803,7 +794,6 @@ const obligation = (kind: 'failed' | 'stuck', id: string) => db.prepare('SELECT 
 
 test('MailAdmin re-drive starts a new alert generation; a repeat failure alerts again', limits, async () => {
   const id = await ingest('redrive-failed', 'Unparseable after re-drive', unparseableMime());
-  // The first occurrence keeps the plain key; later re-drives append `:<generation>`.
   const sent = () => alerts.filter(alert => alert.key === id || alert.key.startsWith(`${id}:`)).map(alert => alert.source);
   await exhaustDelivery(id);
   assert.equal((await request('/scheduled')).status, 204);
@@ -811,7 +801,6 @@ test('MailAdmin re-drive starts a new alert generation; a repeat failure alerts 
   const original = await obligation('failed', id);
   assert.ok(original?.sent_at);
 
-  // A refused transition leaves the delivery and its alert obligation unchanged.
   for (const [aborted, clause] of [
     ['delivery transition', "BEFORE UPDATE OF state ON deliveries WHEN OLD.state = 'failed' AND NEW.state = 'pending'"],
   ]) {
@@ -886,7 +875,6 @@ test('a re-drive right after the eighth rejection, before any cron, still alerts
   const id = await ingest('redrive-failed', 'Re-driven before the cron', unparseableMime());
   const sent = () => alerts.filter(alert => alert.key === id || alert.key.startsWith(`${id}:`)).map(alert => alert.key);
   await exhaustDelivery(id);
-  // No cron has run since the delivery became failed.
   assert.equal(await redrive(id), true);
   await exhaustDelivery(id);
   assert.equal((await request('/scheduled')).status, 204);
@@ -922,7 +910,6 @@ test('an unsent stuck alert survives re-drive and two later stuck generations ge
     }
   };
   const terminateAndRedrive = async () => {
-    // Reach the terminal state required by MailAdmin via permanent raw-integrity failures.
     objects.set(path, Uint8Array.from(new TextEncoder().encode('Corrupted bytes')).buffer);
     try {
       await exhaustDelivery(id);
@@ -1020,11 +1007,9 @@ test('transient indexing failures have capped backoff; eight permanent rejects a
   assert.deepEqual([pending.state, pending.attempts], ['pending', 0]);
   assert.equal(await redrive(bad), false);
   assert.equal(await redrive(transient), false);
-  // Raw is content-addressed: corrected MIME is a later delivery, not a replacement of the failed raw.
   const corrected = await ingestDone('permanent', 'Corrected delivery');
   assert.deepEqual(await box('permanent').search('corrected'), [corrected]);
 
-  // Repairing a corrupt storage read permits the same delivery to index after re-drive.
   const repairable = await ingest('permanent', 'Repaired object');
   const repairPath = objectPath((await delivery(repairable)).raw_key);
   const original = objects.get(repairPath);
@@ -1089,7 +1074,6 @@ test('a ready mailbox can publish again after its manifest disappears', limits, 
 
   await target.wipe();
   await target.restoreFromBackup(workspace, mailbox);
-  // Check the rebuilt backup before retained outbox deliveries can fill gaps.
   await advance(mailbox, life => life?.state === 'restoring' && life.phase === 'deliveries');
   assert.deepEqual((await target.dump()).messages.map(row => row.id), [first, second].sort());
   await untilReady(mailbox);
@@ -1129,7 +1113,6 @@ test('a retained completion for a collected duplicate is recorded as a receipt o
   const row = await delivery(duplicate);
   assert.equal(row.state, 'done');
   assert.deepEqual((await target.dump()).messages.map(message => message.id), [original]);
-  // Model a collected generation while its completed row remains in the replay range.
   assert.ok(objects.delete(objectPath(row.raw_key)));
   await target.wipe();
   await target.restoreFromBackup(workspace, mailbox);
@@ -1162,7 +1145,6 @@ test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts 
   const notices = () => alerts.filter(alert => alert.key === key && alert.source === 'mail:restore_skipped');
   const expected = [{ source: 'mail:restore_skipped', key, title: 'Mailbox restore skipped deliveries with missing mail' }];
   assert.deepEqual(notices(), expected, 'restore did not report its missing raw once');
-  // Check beyond the cooldown as well: an uncleared skip would become active again.
   await target.expireRestoreSkippedCooldown();
   await target.runAlarm();
   await target.runAlarm();
@@ -1180,7 +1162,6 @@ test('M3-14b: replay passes a delivery the parser now refuses, and the ready mai
   const readable = await ingestDone(mailbox, 'Replayable');
   await target.wipe();
   await target.restoreFromBackup(workspace, mailbox);
-  // With no working set, that part can no longer be decoded whole: the parse refuses the message.
   assert.equal((await request('/parser-working-set?bytes=0')).status, 200);
   try {
     await untilReady(mailbox);

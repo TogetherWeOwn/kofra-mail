@@ -12,9 +12,6 @@ const bundled = await build({ entryPoints: [fileURLToPath(new NodeURL('../src/se
 const { classifySend, dispatchSend, storeSendResult, UNCODED } = await import(`data:text/javascript;base64,${Buffer.from(bundled.outputFiles[0].text).toString('base64')}`) as
   typeof import('../src/send-consumer.ts');
 
-// Unit tests of the dispatch core with stub ports (the acceptance tests run
-// against the real Mailbox object in send-consumer.test.ts).
-
 const coded = (code: unknown) => Object.assign(new Error('provider error'), { code });
 
 test('the error table: every documented code has its class, and anything else is ambiguous', () => {
@@ -32,11 +29,9 @@ test('the error table: every documented code has its class, and anything else is
   };
   for (const [code, reason] of Object.entries(reasons)) assert.deepEqual(rejected(code), { kind: 'rejected', reason }, code);
   assert.deepEqual(rejected('E_INTERNAL_SERVER_ERROR'), { kind: 'ambiguous' }, 'a known ambiguous code raises no unknown-code alert');
-  // Not in the table: ambiguous, with the code for the mailbox's unknown-code alert.
   for (const code of ['E_DELIVERY_FAILED', 'E_RECIPIENT_NOT_ALLOWED', 'E_SOMETHING_NEW', 'toString', 'constructor']) {
     assert.deepEqual(rejected(code), { kind: 'ambiguous', code }, code);
   }
-  // No usable code: ambiguous and alerted as uncoded.
   for (const error of [new TypeError('bad argument'), new Error('reset'), coded(42), coded('bad code with spaces'), coded('x'.repeat(65)), null, undefined, 'text']) {
     assert.deepEqual(classifySend({ ok: false, error }), { kind: 'ambiguous', code: UNCODED }, String(error));
   }
@@ -64,7 +59,6 @@ test('the fake binding maps only dropped addresses from the claimed recipients t
   }
 });
 
-// A stub mailbox and quota that always let the consumer reach send().
 function stubPorts(overrides: Partial<ConsumerPorts> = {}, mailbox: Partial<ConsumerMailbox> = {}) {
   const events: string[] = [];
   const fence = { epoch: 0, attempt: 1 };
@@ -109,7 +103,6 @@ test('a synchronous throw from the call is folded into the settled promise, and 
   assert.deepEqual(events, ['authorize', 'send', 'record:try_later']);
   assert.deepEqual(counts, ['send_provider_failed']);
 
-  // The clock passes the deadline while the authorization answer is in flight: no call.
   const late = stubPorts({}, { authorizeDispatch: async () => { late.advance(10_000); return { status: 'ok', remainingMs: 10_000 }; } });
   assert.equal((await dispatchSend(message, late.ports)).step, 'abandoned');
   assert.deepEqual(late.events, ['abandon']);

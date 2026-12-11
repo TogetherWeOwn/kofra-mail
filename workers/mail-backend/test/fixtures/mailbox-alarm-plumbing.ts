@@ -51,7 +51,6 @@ export class AlarmPlumbing extends Mailbox {
     return this.ctx.id.toString();
   }
 
-  // Drive the real handler explicitly so background alarms cannot race test checkpoints.
   override async alarm() {}
   async run(failSnapshot = false) {
     this.trace.snapshot = failSnapshot;

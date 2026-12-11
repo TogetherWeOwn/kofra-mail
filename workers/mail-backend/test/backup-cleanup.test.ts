@@ -74,11 +74,8 @@ test('cleanup keeps only live snapshot generations and safe deltas; restore stil
   const future = `${prefix}deltas/${current.incarnation}/${range(current.last_seq + 1)}`;
   const obsolete = `${prefix}deltas/${current.incarnation}/${range(1)}`;
   for (const key of [foreign, future, obsolete]) await bucket.put(key, 'unused');
-  // Without a snapshot switch nothing is superseded, so no listing runs.
   await source.run();
   assert.deepEqual(await keys(`${prefix}deltas/`), [foreign, current.delta_keys[0], future, obsolete].sort());
-  // The next switch supersedes the published delta and sweeps the orphans,
-  // keeping only this incarnation's not-yet-referenced range.
   await source.setSnapshotDeadline(0);
   await source.run();
   assert.deepEqual(await keys(`${prefix}deltas/`), [future]);
@@ -91,7 +88,7 @@ test('cleanup keeps only live snapshot generations and safe deltas; restore stil
 
 test('cleanup lists only after a snapshot switch or while a listing is unfinished', async t => {
   const { source, bucket, doId } = await setup(t);
-  await source.run(); // Publish the initial snapshot and finish its cleanup.
+  await source.run();
   const orphan = `journal/${doId}/snapshots/00000000-0000-4000-8000-000000000000/`;
   for (let i = 1; i <= 105; i++) await bucket.put(`${orphan}${i}.json`, 'unused');
   for (let i = 0; i < 2; i++) {
@@ -116,9 +113,8 @@ test('losing the manifest and an uploaded page mid-snapshot republishes a comple
   const { source, restored, bucket, doId } = await setup(t);
   const prefix = `journal/${doId}/`;
   const manifestKey = `${prefix}manifest.json`;
-  const labelCount = 8193; // 128 full pages of 64 rows, plus a page for the final row.
+  const labelCount = 8193;
   await source.seedLabels(labelCount);
-  // Flush all deltas first so journal backlog cannot explain a prompt alarm.
   await source.setSnapshotDeadline(Date.now() + 60_000);
   await source.run();
   await source.run();

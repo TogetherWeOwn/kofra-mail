@@ -99,7 +99,7 @@ test('dedupes wire-header variants but preserves distinct bodies and Message-IDs
   const first = await upload();
   const second = await upload(mime('Received: by server.example.test\r\n'));
   const distinct = await upload(mime('', 'first', 'Evidence for next week'));
-  const otherMessageId = await upload(mime('', 'second')); // only the Message-ID differs from first
+  const otherMessageId = await upload(mime('', 'second'));
   assert.notEqual(first, second);
   await box.ingest(ids[0], first);
   await box.ingest(ids[1], second);
@@ -141,7 +141,7 @@ test('can delete the mailbox DO contents and rebuild labels, flags, drafts and F
   assert.equal((await state(box)).messages.length, 0);
   await box.replay(first);
   await box.replay(second);
-  await box.replay(second); // replay is idempotent
+  await box.replay(second);
   assert.deepEqual(await state(box), before);
   assert.deepEqual(await box.search('tomorrow'), [ids[0]]);
 });
@@ -161,7 +161,6 @@ test('publishes the manifest last and replays deliveries that finish during publ
   const publish = source.publishBackup('concurrent', 101, true);
   await source.waitForManifest();
   try {
-    // Only the empty baseline is published until the snapshot manifest is written.
     const baseline = await journal.get('journal/concurrent/manifest.json');
     assert.equal((await baseline?.json() as { snapshot_key: string | null }).snapshot_key, null);
     for (const box of [source, control]) {
@@ -175,7 +174,7 @@ test('publishes the manifest last and replays deliveries that finish during publ
   const manifest = await journal.get('journal/concurrent/manifest.json');
   assert.ok(manifest);
   const published = await manifest.json() as { last_seq: number; delivery_cursor: number };
-  assert.equal(published.last_seq, 5); // the run also drains the changes made during the pause
+  assert.equal(published.last_seq, 5);
   assert.equal(published.delivery_cursor, 101);
   await restored.restoreBackup('concurrent', [[ids[1], second, 101, 102], [ids[2], duplicate, 101, 103]]);
   assert.deepEqual(await state(restored), await state(control));
@@ -238,7 +237,6 @@ test('a stale manifest ETag loses the takeover race without overwriting either i
   const prior = await readManifest(scope);
   await source.label('old', 'Old');
   const publish = source.publishError(0, true);
-  // If publication returns or fails without pausing, fail instead of waiting for an unreachable gate.
   await Promise.race([source.waitForManifest(), publish.then(() => assert.fail('publisher did not pause before manifest PUT'))]);
   const staleKey = `journal/${scope}/deltas/${prior.value.incarnation}/0000000000000001-0000000000000001.json`;
   let staleDelta: Awaited<ReturnType<typeof readArtifact>>;
@@ -253,7 +251,6 @@ test('a stale manifest ETag loses the takeover race without overwriting either i
   }
   assert.match(await publish, /manifest changed during publication/);
   assert.deepEqual(await readArtifact(takeover.key), { etag: takeover.etag, bytes: takeover.bytes });
-  // Snapshot the restored empty state first, so the next event remains a referenced delta.
   await target.publishOnce(0);
   await target.label('new', 'New');
   await target.publishOnce(0);
@@ -277,7 +274,7 @@ test('resumes snapshot and delta restore at the saved cursor after a page GET fa
   await source.ingest(ids[0], first);
   await source.flags(ids[0], 3, ['triage']);
   await source.draft('d1', 'original draft');
-  await source.seedBayes(65); // Force a second snapshot page; the first contains the message.
+  await source.seedBayes(65);
   await source.publishBackup(scope, 100);
   await source.ingest(ids[1], second, 101);
   await source.publishOnce(100);
@@ -308,7 +305,7 @@ test('resumes snapshot and delta restore at the saved cursor after a page GET fa
   assert.deepEqual(await state(target), partial);
   assert.equal(await target.rawGetCount(), 0);
 
-  await stepTo('snapshot', 2, 71); // label, message, thread, draft, 65 Bayes rows, receipt, fingerprint
+  await stepTo('snapshot', 2, 71);
   await stepTo('deltas', 2, 71);
   await stepTo('deltas', 2, 71, 1);
   assert.deepEqual((await state(target)).messages.map(message => message.id), [ids[0], ids[1]]);
@@ -369,7 +366,6 @@ test('one scheduled alarm publishes a draft behind 65 unflushed events by the se
   const draft = new TextEncoder().encode('draft due at the next alarm');
   await box.saveDraft(workspace, mailbox, 'due', draft);
   const scheduled = await box.scheduledAt();
-  // Run the pending alarm directly rather than sleeping on a real 45-second timer.
   await box.publishNow();
   const { value } = await readManifest(scope);
   assert.equal(value.last_seq, 67);
@@ -388,8 +384,6 @@ test('publishes a settings delta made between bounded runs of an in-flight snaps
   await source.label('before', 'Before');
   await source.publishBackup(scope, 100);
   const previous = (await readManifest(scope)).value;
-  // 257 snapshot pages mean the old snapshot stays live over two 128-page runs.
-  // Pre-publish 65 events to leave room in the second run's delta budget for the setting.
   await source.seedBayes(65);
   await source.publishOnce(100);
   await source.seedBayes(16_319, 65);
@@ -463,7 +457,6 @@ test('two mailboxes share raw MIME and an attachment; one empties Trash and the 
   const a = api.getByName('shared-a');
   const b = api.getByName('shared-b');
   await a.ingest(ids[0], key);
-  // Even an equal delivery identifier must not alias the per-mailbox holders.
   await b.ingest(ids[0], key);
   const surviving = await b.readIndexed(ids[0]);
   assert.deepEqual(surviving, [wire.byteLength, attachmentBytes]);
@@ -533,7 +526,6 @@ test('a late ambiguous DELETE cannot touch a same-digest re-registration', async
   assert.notEqual(replacement, oldKey);
   assert.ok(replacement.startsWith(`raw/${digest}/`));
   await raw.put(replacement, bytes);
-  // The previous DELETE took effect after the caller had already seen a failure.
   await raw.delete(oldKey);
   assert.equal(await raw.head(oldKey), null);
   assert.equal(await sha256(new Uint8Array(await (await raw.get(replacement))!.arrayBuffer())), digest);

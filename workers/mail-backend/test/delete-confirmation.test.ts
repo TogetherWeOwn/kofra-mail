@@ -4,7 +4,6 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import { RETENTION_MS } from '../src/reconcile.ts';
-// The sweeper's second delete of a retired generation, a day after the first.
 const SECOND_DELETE_MS = 24 * 60 * 60_000;
 import type { DeleteConfirmation } from './fixtures/delete-confirmation.ts';
 
@@ -12,7 +11,6 @@ const generation = `raw/${'a'.repeat(64)}/01KBN8ZJ7G0000000000000000`;
 const xml = (code: string, message = 'Fixture') => `<?xml version="1.0" encoding="UTF-8"?>\n<Error><Code>${code}</Code><Message>${message}</Message></Error>`;
 const truncated = '<Error><Code>NoSuchKey</Code>';
 const atLimit = xml('NoSuchKey', 'x'.repeat(4096 - Buffer.byteLength(xml('NoSuchKey', ''))));
-// The first 4 KiB are a valid document; only reading past the cap detects excess.
 const oversized = `${atLimit} `;
 let runtime: Miniflare;
 let boxes: { getByName(name: string): DeleteConfirmation };
@@ -108,7 +106,6 @@ for (const [name, body] of [['NoSuchBucket', xml('NoSuchBucket')], ['empty 404',
     response = () => new Response(null, { status: 204 });
     await box.sweepAt(due + 60_000);
     assert.deepEqual(deleted, [path, path]);
-    // The row is dropped only after the second delete, a day after the first confirmed one.
     assert.equal(await box.next(), due + 60_000 + SECOND_DELETE_MS);
     await box.sweepAt(due + 60_000 + SECOND_DELETE_MS);
     assert.deepEqual(deleted, [path, path, path]);

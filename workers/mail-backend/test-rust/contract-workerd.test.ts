@@ -5,10 +5,6 @@ import { before, test } from 'node:test';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 
-// The Worker with the real wasm module import, in workerd: only MAIL_RUST_CONTRACT=on reaches the Rust
-// module, and every run answers the same fixed battery identically. A missing, stale or trapping module
-// falls back to the TypeScript.
-
 const WASM = fileURLToPath(new NodeURL('../src/rust/riaklo_mail_parse.wasm', import.meta.url));
 
 type Answer = { result: unknown; calls: number; failure: string | null };
@@ -66,7 +62,6 @@ test('with the flag on and no compiled module the TypeScript answers, identicall
   assert.deepEqual(none.result, baseline.result);
 });
 
-// A wasm module written by hand: the exports of the parse ABI up to slice 1, and optionally the slice 3 ones.
 const leb = (n: number) => { const out: number[] = []; do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b); } while (n); return out; };
 const section = (id: number, body: number[]) => [id, ...leb(body.length), ...body];
 const text = (s: string) => [...leb(s.length), ...Buffer.from(s)];
@@ -103,8 +98,6 @@ test('a module that traps is retired and the TypeScript answers, identically', a
   assert.deepEqual(trapping.result, baseline.result);
 });
 
-// The Rust module answers only for identical or ASCII-only sides, so no ICU version difference can reach a verdict.
-
 test('every code point, alone and in sigma and case-ignorable contexts, gives the same verdict in workerd with the flag on and off', { timeout: 600_000 }, async () => {
   const table: Array<[number, string]> = [];
   for (let cp = 0; cp <= 0x10ffff; cp++) {
@@ -117,6 +110,5 @@ test('every code point, alone and in sigma and case-ignorable contexts, gives th
   assert.equal(answer.failure, null);
   assert.ok(answer.calls > 1_000_000);
   assert.deepEqual(answer.mismatches, []);
-  // Whatever Rust declined is a comparison of different non-ASCII text, which the TypeScript answered.
   assert.ok(answer.declined.length > 100_000);
 });

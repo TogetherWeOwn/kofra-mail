@@ -249,8 +249,6 @@ test('dropping every result notice after restore still records the stored fact t
   await h.directoryChange('UPDATE send_results SET notify_after = ? WHERE send_id = ?', now, id);
   h.noticeStatuses.push(503);
   await h.backendCron();
-  // The cron UPDATE committed even though the queue send failed. A second tick
-  // cannot take the same row early; the mailbox drive can still take it at due.
   assert.deepEqual(await storedRows(h, id), [{ notify_after: now + 5 * MINUTE, notify_failures: 0 }]);
   await h.backendCron();
   assert.deepEqual(h.notices, []);
@@ -400,7 +398,6 @@ test('24 hours since release raises send_stalled after a late first claim; finis
   const release = await h.sends.now();
   await h.advance(2 * HOUR);
   const claimed = await claim(h, id);
-  // Abandon on an unavailable quota object; this is a stall, not an expired lease.
   await h.sendRpc('abandonClaim', id, claimed.fence, await h.sends.now() + MINUTE);
   await advanceTo(h, release + 24 * HOUR - MINUTE);
   await h.backendCron();
@@ -445,7 +442,6 @@ for (const marked of [false, true]) test(`restoring a ${marked ? 'sending' : 'qu
 test('mixed sends do not alert after all external recipients are terminal', () => run(async h => {
   const id = await queued(h, 'stall-mixed', 'member', [TO, 'other@example.com']);
   assert.deepEqual(await h.batch(SEND, dispatch(id)), ['ack']);
-  // The internal handoff (M3-8) completed at release.
   assert.deepEqual((await h.sendState(id)).ledger.map(({ kind, state }) => [kind, state]), [['external', 'sent'], ['internal', 'sent']]);
   await h.advance(25 * HOUR);
   await h.backendCron();
@@ -499,7 +495,6 @@ test('an immediate abandon cannot erase an already reached fifth pre-Mark expiry
   const id = await queued(h, 'stall-reached-streak');
   let claimed = await claim(h, id);
   for (let round = 0; round < 5; round++) {
-    // No alarm observes the fifth expiry before the new claim does.
     await h.advance(claimed.leaseUntil + 30_000 - await h.sends.now(), false, false);
     claimed = await claim(h, id);
   }

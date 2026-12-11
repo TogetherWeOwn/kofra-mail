@@ -28,10 +28,8 @@ test('a view-refused alert names only the reason and the message id (M3-14b)', a
 });
 
 // A pinned copy of the codes the operator alerts receiver accepts as
-// `mail:<code>`: MAIL_TITLES in velmora's workers/alerts/src/index.js, at
-// velmora main 4a399794c2122a323dc53171801405a9f348d5ad. A code it does not
-// list is refused with a 400, so the alert is never sent. Update this copy
-// with the receiver.
+// `mail:<code>`. A code it does not list is refused with a 400, so the alert
+// is never sent. Update this copy with the receiver.
 const RECEIVER_CODES = new Set([
   'delivery_dlq', 'delivery_failed', 'delivery_stuck', 'restore_skipped', 'restore_refused', 'view_refused', 'backup_stale', 'restore_blocked',
   'backup_conflict', 'holder_confirm_stale', 'holder_source_lost', 'send_invariant', 'handoff_stuck', 'link_reported', 'link_confirm_stale',
@@ -39,8 +37,6 @@ const RECEIVER_CODES = new Set([
   'send_result_stuck', 'send_quota_release', 'send_quota_failed', 'send_quota_gate_hit', 'send_stale_release_failed', 'send_request_invalid',
   'send_stalled', 'send_suppressed',
 ]);
-// Codes this repository sends that the receiver does not accept yet. Each must
-// be registered there; this list may only shrink.
 const NOT_YET_RECEIVED = new Set<string>();
 
 test('every mail alert code is accepted by the alerts receiver', () => {

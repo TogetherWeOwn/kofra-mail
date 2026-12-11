@@ -11,12 +11,6 @@ import {
 import { rng } from '../test/fixtures/mail-corpus.ts';
 import { loadModule, loadRust } from './rust-module.ts';
 
-// The Rust outbound MIME (slice 2) against the TypeScript it ports. Every case runs through both
-// with the flag toggled in this process, and the two must agree on the bytes, the sizes, the
-// structured request and the exact error (class, message and problem). The TypeScript path is the
-// specification; the existing tests in test/ run unchanged against the Rust path through
-// send-mime-preload.ts (`npm run test:rust`).
-
 const loaded = await loadModule();
 installRustMime(loaded);
 
@@ -34,8 +28,6 @@ async function settleAsync(fn: () => Promise<unknown>): Promise<Settled> {
 
 const tally = { cases: 0, accepted: 0, rejected: 0, rustCalls: 0 };
 
-// Runs `fn` with the flag off, then on, and requires the same outcome. `viaRust` is false only for
-// inputs the Rust path hands back to the TypeScript (it must still agree, and says so).
 function same(label: string, fn: () => unknown, expectRust = true) {
   enableRustSendMime('off');
   const off = settle(fn);
@@ -61,8 +53,6 @@ async function sameAsync(label: string, fn: () => Promise<unknown>) {
   assert.deepEqual(on, off, label);
 }
 
-// ---- generators --------------------------------------------------------------------------------
-
 let r = rng(0x5eed);
 const int = (n: number) => Math.floor(r() * n);
 const pick = <T,>(xs: readonly T[]): T => xs[int(xs.length)];
@@ -70,7 +60,6 @@ const chance = (p: number) => r() < p;
 
 const lower = 'abcdefghijklmnopqrstuvwxyz0123456789';
 const atext = [...lower, ...'!#$%&\'*+/=?^_`{|}~-', 'A', 'Z'];
-// Mostly header-safe text, now and then a control, a quote, a lone surrogate or an astral character.
 const safeBits = ['a', 'b', 'Z', ' ', ' ', '-', '.', ',', ';', '"', '\\', '<', '>', '(', ')', '=', '?', '@', '_', 'é', 'ü', '界', '日', '本', '🌍', '😀', 'あ', ' ', ' ', '‏', '‮', '/', '%', "'", '*', '=?', '?=', '=?UTF-8?B?', '\ufeff', '\u2028', '\u180e', '\u200b', '\ufffd'];
 const badBits = ['\r', '\n', '\0', '\x01', '\x08', '\x1f', '\x7f', '\x85', '\x9f', '\ud800', '\udc00', '\ud83d', '\ude00', '\t'];
 function text(max: number, bad = 0.02): string {
@@ -158,7 +147,6 @@ function wire(sendId: string | undefined) {
   return roll < 0.5 ? { messageId: `<${sendId}@example.org>` } : roll < 0.6 ? { boundary: `=_km_${sendId}` } : {};
 }
 
-// A direct builder input with generated fields, and the byte sources of its attachments.
 function direct(): { input: SendMimeInput; label: string } {
   const sendIds = [asciiWord(30), `send_${asciiWord(10)}`, 'a'.repeat(64), 'a'.repeat(65), '', 'a b', 'a.b', 'é'];
   const sendId = chance(0.5) ? (chance(0.9) ? pick(sendIds.slice(0, 3)) : pick(sendIds)) : undefined;
@@ -178,8 +166,6 @@ function direct(): { input: SendMimeInput; label: string } {
   } as SendMimeInput;
   return { input, label: JSON.stringify({ ...input, attachments: attachments.map(a => [a.name, a.type, a.bytes.length]), text: input.text.length }, (_k, v) => v === undefined ? '«undefined»' : typeof v === 'number' && !Number.isFinite(v) ? String(v) : v).slice(0, 1500) };
 }
-
-// ---- tests -------------------------------------------------------------------------------------
 
 test('the Rust module reports its ABI version and ignores the flag when it is off', () => {
   enableRustSendMime(undefined);
@@ -277,9 +263,6 @@ test('attachments around the 114 KiB encoding chunk give the TypeScript\'s bytes
 });
 
 test('the frozen v1 corpus digest is the same through the Rust path', async () => {
-  // The same 64 seeded messages as test/send-mime-v1-equivalence.test.ts, hashed through Rust. The
-  // digest is pinned there against the v1 builder at a0fd496; this checks the Rust bytes against
-  // the TypeScript bytes for the same stream.
   enableRustSendMime('on');
   const make = () => {
     r = rng(0x7c31a548);
@@ -300,8 +283,6 @@ test('the frozen v1 corpus digest is the same through the Rust path', async () =
   assert.equal(make(), expected);
   assert.equal(rustStats.mimeCalls - before, 64);
 });
-
-// ---- the mailbox adapter -----------------------------------------------------------------------
 
 function mailbox(): { message: SendMimeMessage; parts: Uint8Array<ArrayBuffer>[]; label: string } {
   const attachments = Array.from({ length: chance(0.5) ? 0 : 1 + int(chance(0.05) ? 34 : 3) }, () => ({ name: fileName(), type: pick(types), bytes: bytes(size()) }));
@@ -330,7 +311,6 @@ test('the mailbox builders (cleaning, size, build and request) agree with the Ty
     await sameAsync(`build ${text}`, () => builder.build(message, async i => parts[i]));
     await sameAsync(`request ${text}`, () => builder.request(message, async i => parts[i]));
   }
-  // A part whose length changed since the size was recorded.
   const { message, parts } = mailbox();
   const withParts = { ...message, attachments: [{ name: 'f', type: 'a/b', size: 3 }], replyTo: [] as [], to: [{ email: 'a@b.cd' }], from: { email: 'f@b.cd' }, cc: [], bcc: [], messageId: '<a@b.cd>', boundary: '=_km_a', date: 0 };
   for (const builder of builders) {
@@ -377,15 +357,12 @@ test('a request above the Rust size cap, in bytes or in code units, is built by 
     same('over the cap in bytes', () => buildSentCopy(wide), false);
     buildSentCopy(wide);
     assert.equal(rustStats.mimeCalls, before, 'the module did not see the wide one either');
-    // Just under it, both ways, the module answers.
     const under = { ...input, text: 'x'.repeat(RUST_MAX_SEND_BYTES - 4096) };
     same('just under the cap', () => buildSentCopy(under));
   } finally {
     Object.assign(LIMITS, { outboundMessageBytes: saved });
   }
 });
-
-// ---- regressions found by the adversarial review of this slice -----------------------------------
 
 const small = (extra: Partial<SendMimeMessage> = {}): SendMimeMessage => ({
   messageId: '<a@b.cd>', boundary: '=_km_a', date: 0, from: { email: 'f@b.cd' }, replyTo: [], to: [{ email: 'a@b.cd' }], cc: [], bcc: [], subject: 's', text: 't', attachments: [], ...extra,
@@ -496,7 +473,6 @@ test('the module refuses a malformed request with BAD_INPUT, never a trap or a l
   assert.ok([0, 1, 2].includes(status(good)), 'the whole request is answered');
   for (let n = 0; n < good.length; n += 1) assert.equal(status(good.subarray(0, n)), 255, `prefix ${n}`);
   assert.equal(status(new Uint8Array([...good, 0])), 255, 'a trailing byte');
-  // The attachment count is the u32 before the attachments: claim many, and send none.
   const none = request(0);
   const before = rust.memory.buffer.byteLength;
   for (const count of [2 ** 32 - 1, 2 ** 31, 2 ** 20, 5000, 1]) {
@@ -504,7 +480,6 @@ test('the module refuses a malformed request with BAD_INPUT, never a trap or a l
     new DataView(claim.buffer).setUint32(claim.length - 4, count, true);
     assert.equal(status(claim), 255, `count ${count}`);
   }
-  // The same for the recipient lists, whose counts sit after the sender.
   assert.ok(rust.memory.buffer.byteLength <= before + (1 << 20), 'memory did not balloon');
 });
 
@@ -558,8 +533,6 @@ test('every BMP code point, and every 13th astral one, in each text field gives 
   assert.ok(tally.cases - before > 6 * 70_000);
 });
 
-// A read of a part can fail, return the wrong size, return something that is not a Uint8Array, or even change the
-// message; the order of the reads and the error that wins are the TypeScript's.
 test('part reads, size errors, write mismatches and a message changed during a read give the TypeScript\'s order and errors', async () => {
   const two = [{ name: 'a', type: 'a/b', size: 3 }, { name: 'b', type: 'a/b', size: 3 }];
   type Parts = (log: number[], message: SendMimeMessage) => (index: number) => Promise<Uint8Array<ArrayBuffer>>;
@@ -592,13 +565,11 @@ test('part reads, size errors, write mismatches and a message changed during a r
           };
           const off = await run('off');
           assert.deepEqual(await run('on'), off, `v${version} ${operation}: ${messageLabel}; ${readerLabel}`);
-          // The TypeScript checks Reply-To before it reads any part (what main does, flag off).
           if (operation === 'request' && messageLabel === 'two Reply-To addresses') assert.deepEqual(off.log, [], `${readerLabel}: no reads before the Reply-To check`);
         }
       }
     }
   }
-  // The Rust path is the one that answered the ordinary cases (the odd ones may be handed to the TypeScript).
   enableRustSendMime('on');
   const before = rustStats.mimeCalls;
   await defaultMimeBuilders().get(SEND_MIME_VERSION)!.request(small({ attachments: two }), async () => new Uint8Array(3));

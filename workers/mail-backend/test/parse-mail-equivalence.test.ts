@@ -7,12 +7,6 @@ import { installDigestStream } from './fixtures/digest-stream.ts';
 import { corpusMessage } from './fixtures/mail-corpus.ts';
 import { parseMail as referenceParseMail } from './fixtures/parse-mail-reference.ts';
 
-// The bounded parse must return what the unbounded parse returned for every
-// input: the same PostalMime result apart from where attachment bytes live,
-// the same bytes for every attachment, and the same parseMail output, from
-// which the index rows, the stored attachment keys and bytes, the text and
-// the snippets are derived.
-
 installDigestStream();
 const OPTIONS = { attachmentEncoding: 'arraybuffer', maxNestingDepth: 32, maxRfc822NestingDepth: 3 } as const;
 const enc = new TextEncoder();
@@ -26,7 +20,6 @@ async function drain(stream: ReadableStream<Uint8Array>): Promise<Uint8Array<Arr
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-// The bytes a store would PUT for a measured part, checked against the old bytes.
 async function assertPart(source: PartSource, expected: Uint8Array<ArrayBuffer>, label: string) {
   const digest = await sha256(expected);
   assert.equal(source.size, expected.byteLength, `${label}: size`);
@@ -72,7 +65,6 @@ async function assertEquivalent(raw: Uint8Array<ArrayBuffer>, label: string, tal
   }
   if (!stock || !bounded) { tally.rejected++; return; }
   const withoutContent = (parsed: NonNullable<typeof stock>) => ({ ...parsed, attachments: parsed.attachments.map(({ content: _content, ...rest }) => rest) });
-  // The text and HTML as read (a large part stands in them as a token).
   const read = (chunks: Iterable<string>) => { let out = ''; for (const chunk of chunks) out += chunk; return out; };
   const expanded = { ...bounded.parsed,
     ...bounded.parsed.text === undefined ? {} : { text: read(bounded.text.chunks()) },
@@ -90,7 +82,6 @@ async function assertEquivalent(raw: Uint8Array<ArrayBuffer>, label: string, tal
   }
 }
 
-// The same message at a non-zero offset of a larger buffer, which PostalMime copies.
 function offsetView(raw: Uint8Array<ArrayBuffer>): Uint8Array<ArrayBuffer> {
   const padded = new Uint8Array(raw.byteLength + 16).fill(0x0a);
   padded.set(raw, 7);
@@ -183,7 +174,6 @@ const EDGE_CASES: Record<string, () => Uint8Array<ArrayBuffer>> = {
     'Content-Type: application/octet-stream\r\nContent-Transfer-Encoding: base64\r\n\r\nQ',
   ])),
   'unwrapped base64 lines cut where a UTF-8 character or garbage falls': () => {
-    // Over 64 KiB per line, with 8-bit bytes and garbage around each 64 KiB cut.
     const line = (seed: number) => {
       let text = b64(fill(200_000 + seed, seed), 1_000_000);
       for (const at of [65_535, 65_536, 131_071, 196_607, 262_143]) text = text.slice(0, at) + (seed % 2 ? 'é' : '!\u00ff') + text.slice(at);
@@ -193,7 +183,6 @@ const EDGE_CASES: Record<string, () => Uint8Array<ArrayBuffer>> = {
       `Content-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=one-line.bin\r\nContent-Transfer-Encoding: base64\r\n\r\n${line(1)}\r\n${line(2)}=`,
       `Content-Type: image/jpeg\r\nContent-Transfer-Encoding: base64\r\n\r\n${line(3).slice(0, -2)}`,
     ]));
-    // A raw 8-bit byte that is not valid UTF-8, right at a cut.
     const at = prefix.indexOf(0x21, 300);
     prefix[at] = 0xc3;
     return prefix;
@@ -242,7 +231,6 @@ test('a parse that breaks the contiguous-part assumption refuses the message', a
   const proto = PostalMime.prototype as unknown as { processLine(line: Uint8Array, isFinal: boolean): Promise<void>; currentNode: { state: string; feed(line: Uint8Array): void } };
   const original = proto.processLine;
   let skewed = false;
-  // Feed one measured body line twice, once, then restore the parser.
   proto.processLine = async function (this: typeof proto, line, isFinal) {
     await original.call(this, line, isFinal);
     if (!skewed && this.currentNode.state === 'body' && line.byteLength === 76) { skewed = true; this.currentNode.feed(line); }
@@ -265,7 +253,6 @@ test('a stored part whose bytes no longer match the registered digest errors bef
   await assert.rejects(async () => { for (let next = await reader.read(); !next.done; next = await reader.read()) delivered += next.value.byteLength; },
     /Attachment digest changed on decode/);
   assert.ok(delivered < source.size, `delivered ${delivered} of ${source.size}`);
-  // A different size errors too.
   await assert.rejects(partDigest({ ...source, size: source.size + 1 }), /Attachment size changed on decode/);
 });
 
@@ -289,9 +276,7 @@ test('a stored part stream that fails or is cancelled leaves no unhandled digest
   const onUnhandled = (reason: unknown) => { unhandled.push(reason); };
   process.on('unhandledRejection', onUnhandled);
   try {
-    // A decode failure midway, as an overlong replay.
     await assert.rejects(drain(partStream({ ...source, size: 65_536 }, '0'.repeat(64))), /Attachment size changed on decode/);
-    // A consumer that stops midway, as a failed upload does.
     const reader = partStream(source, await partDigest(source)).getReader();
     await reader.read();
     await reader.cancel(new Error('upload failed'));
@@ -325,7 +310,6 @@ test('a digest replay that fails midway aborts its digest stream and leaves no u
   process.on('unhandledRejection', onUnhandled);
   Object.assign(crypto, { DigestStream: Recording });
   try {
-    // One byte short of the replay: full blocks are written before it fails.
     await assert.rejects(partDigest({ ...source, size: source.size - 1 }), /Attachment size changed on decode/);
     for (let i = 0; i < 5; i++) await new Promise(resolve => setImmediate(resolve));
   } finally {

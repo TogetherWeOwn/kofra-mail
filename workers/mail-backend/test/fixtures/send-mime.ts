@@ -1,9 +1,6 @@
 import { defaultMimeBuilders, mimeBuilders, type SendMimeBuilder, type SendMimeBuilders } from '../../src/mailbox-send-mime.ts';
 
-// Record raw port inputs and part reads through the real builder. The fixture-only version
-// adds a header so the restore test can tell it apart from the frozen one.
 export const builds: { version: number; parts: number[]; types: string[]; inReplyTo?: string }[] = [];
-// The builder version of each send() request built through the port.
 export const requests: number[] = [];
 
 function recording(builder: SendMimeBuilder): SendMimeBuilder {
