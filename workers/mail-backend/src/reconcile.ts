@@ -23,16 +23,13 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
   let alertErrors = 0;
   for (const row of await outbox.due(now)) {
     if (row.retries >= STUCK_RETRIES) await ports.mailAlerts?.recordStuck(row.id, row.redrives, now);
-    // The consumer decides terminal outcomes after calling the mailbox.
     if (await outbox.reserve(row.id, row.lease, now)) {
       try { await ports.send(row.id); } catch { enqueueErrors++; }
-      // Failed or ambiguous sends retain their reservation and become due again at the next deadline.
     }
   }
   const { mailAlerts } = ports;
   for (const { id, redrives } of await outbox.alertDue()) {
     if (mailAlerts) {
-      // Move the obligation into the persisted, rotating alert queue.
       await mailAlerts.recordFailed(id, redrives, now);
     } else {
       try { await ports.alert({ code: 'delivery_failed', deliveryId: id }); }
@@ -54,7 +51,7 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
           if (event.code === SUPPRESSION_DIGEST) event.count = await mailAlerts.suppressionCount(event);
           await ports.sendAlert(event);
         }
-        catch { alertErrors++; continue; } // The reservation rotates the failed attempt.
+        catch { alertErrors++; continue; }
       } else {
         try { await ports.alert(event); }
         catch { alertErrors++; await mailAlerts.deferred(key, ports.now()); continue; }
@@ -63,6 +60,5 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
     }
     await mailAlerts.prune(now - RETENTION_MS);
   }
-  // Completed deliveries are pruned by their mailbox after a confirmed backup.
   return { enqueueErrors, alertErrors };
 }

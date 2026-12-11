@@ -1,8 +1,3 @@
-// The send state machine (docs/m3-outbound-plan.md, section 2), from
-// `pending` to the published release and its enqueue (M3-3): sendDraft,
-// undoSend, getSend and listSends, and the one `send_drive` timer per send
-// that releases, enqueues and finishes it. The consumer (M3-5) and the
-// internal handoff (M3-8) build on the state this writes.
 import { hasHeaderControl } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Draft, Send } from '../../../contracts/mail-api/src/wire.ts';
@@ -42,39 +37,28 @@ import { ulid } from 'ulid';
 import { isLinkHost, linkedBodyHtml, linkExpiresAt, linkTextLines, newLinkId, newLinkToken, routeLinks, type SendLink } from './file-links.ts';
 
 export type SendScope = { workspaceId: string; mailboxId: string; holderScope: string };
-// `epoch` and `restoredAt`: the recovery fence of the send path (section 2.5).
 type Ready = { incarnation: string; index: MailboxIndex; scope: SendScope; epoch: number; restoredAt: number };
 type DirectoryDatabase = { withSession(constraint: 'first-primary'): Pick<D1DatabaseSession, 'prepare'> };
 
-// What the send path needs from its mailbox object. Every storage step runs
-// in the work lane through `local`; remote calls happen between steps.
 export type SendPorts = {
   sql: SqlStorage;
   ready(): Ready | undefined;
   local: TimerRun['local'];
-  // The publish barrier (section 2.1): true once a publish covers `seq`.
   publishThrough(seq: number): Promise<boolean>;
-  // Moves the journal lane's deadline to the settings recovery point, so a
-  // commit whose barrier failed is still published by the lane.
   journalDue(timers: TimerTable): void;
   sweeper(workspaceId: string): Pick<SweeperReferences, 'registerSend' | 'releaseSend'>;
   directory: DirectoryDatabase;
   queue?: { send(message: SendDispatch): Promise<unknown> };
   mime: SendMimeBuilders;
   put(workspaceId: string, key: string, bytes: Uint8Array<ArrayBuffer>): Promise<void>;
-  // The consumer's side after release (M3-5a): stored results and the drive decisions.
   dispatcher: Pick<SendDispatcher, 'drive' | 'storedSettled' | 'handedOff'>;
-  // The internal handoff and the pipeline's expansion (M3-8); without it internal recipients wait.
   handoff?: HandoffPorts;
-  // The file links' routing table (M3-13, release step 4b); without it a send with links waits.
   linkRoutes?: D1Database;
   headLink?(scope: { workspaceId: string; mailboxId: string }, link: SendLink): Promise<boolean>;
   linkFloorMs?: number;
-  // The current time, for decisions made after remote waits (the handoff's link floor).
   clock?(): number;
   quota(): QuotaPort | undefined;
   alert?(code: SendEventCode): Promise<void>;
-  // Called after each completed release step; tests inject crashes here.
   checkpoint?(step: SendStep): Promise<void>;
 };
 export type SendStep = 'released' | 'stored' | 'queued' | 'enqueued';
@@ -98,7 +82,6 @@ export function validEmail(email: string): boolean {
 const files = (draft: DraftObject) => (draft.attachments ?? []).flatMap(attachment =>
   attachment.wire.kind === 'link' || !('key' in attachment) ? [] : [{ wire: attachment.wire, key: attachment.key }]);
 
-// The MIME inputs, all from the frozen record and the immutable draft revision.
 export function mimeMessage(record: SendRecord, draft: DraftObject, external = false): SendMimeMessage {
   const field = (name: SendRecipient['field']) => record.recipients.filter(r => r.field === name).map(({ email, name: display }) =>
     ({ email, ...(display ? { name: display } : {}) }));
@@ -108,7 +91,6 @@ export function mimeMessage(record: SendRecord, draft: DraftObject, external = f
     messageId: record.messageId, boundary: record.boundary, date: record.dateAt,
     from: { email: record.from.email, ...(record.from.name ? { name: record.from.name } : {}) }, replyTo: record.replyTo,
     to: field('to'), cc: field('cc'), bcc: field('bcc'), subject: draft.fields.subject,
-    // File links (M3-13) from the frozen record only, so a rerun builds identical bytes.
     text: [draft.fields.body, ...links, ...linkTextLines(record.links)].join('\r\n'),
     ...(record.builderVersion === LINK_SEND_MIME_VERSION && record.links?.length &&
       { html: linkedBodyHtml([draft.fields.body, ...links].join('\r\n'), record.links) }),
@@ -118,7 +100,6 @@ export function mimeMessage(record: SendRecord, draft: DraftObject, external = f
   };
 }
 
-// Contract section 8.3's sendDraft checks, shared with release step 2's limits.
 function checkSendable(draft: DraftObject): SendRecipient[] {
   const { fields } = draft;
   const all = [...fields.to.map(a => ({ ...a, field: 'to' as const })), ...fields.cc.map(a => ({ ...a, field: 'cc' as const })),
@@ -163,11 +144,8 @@ const resultOf = (operation: 'sendDraft' | 'undoSend', key: string, fingerprint:
   ({ key, fingerprint, expiresAt: now + RESULT_TTL_MS, result: JSON.stringify({ operation, status, body, createdAt: now }) });
 
 export type SendOptions = { idempotencyKey?: string; ifMatch?: string; canSendAs: string[]; userId?: string; cursorScope?: string };
-// A committed (or replayed) API write, answered only after `seq` is published.
-// `sendId`: the send the answer reports, whose consumer changes must be published before it is shown.
 export type SendCommit = { seq: number; sendId?: string; answer: () => Promise<{ body: unknown; status: number; replayed?: boolean }> };
 
-// The API half: each call runs inside the mailbox work lane.
 export class SendApi {
   constructor(private readonly index: MailboxIndex, private readonly sql: SqlStorage, private readonly scope: SendScope,
     private readonly incarnation: string, private readonly timers: TimerTable, private readonly mime: SendMimeBuilders,
@@ -183,8 +161,6 @@ export class SendApi {
     return stored.body ?? {};
   }
 
-  // `published`: an API read sees a send only once its sendDraft commit is
-  // published; a replay waits for that publish before it answers.
   private getSendBody(id: string, published = true): Send {
     const row = need(sendRow(this.sql, id));
     const through = flushed(this.sql);
@@ -196,12 +172,10 @@ export class SendApi {
     const key = apiKey(options.idempotencyKey);
     const now = this.clock();
     const fingerprint = await fingerprintOf('sendDraft', { draftId: params.draftId ?? '' }, null);
-    // A committed key replays before the draft's existence or revision is checked.
     const replay = this.replayed('sendDraft', key, fingerprint, now);
     if (replay) {
       const id = replay.send;
       if (!validSendId(id)) throw new Error('Invalid stored send result');
-      // Wait for the publish of the original commit only, not of later unrelated changes.
       const original = sendRow(this.sql, id)?.createdSeq ?? revision(this.sql);
       return { seq: original, sendId: id, answer: async () => ({ body: this.getSendBody(id), status: 202, replayed: true }) };
     }
@@ -212,9 +186,6 @@ export class SendApi {
     const draft = await readDraftObject(this.index, ref);
     const recipients = checkSendable(draft);
     if (!options.userId) throw new Error('Send submitter missing');
-    // The mailbox's own check, the one directory statement of section 1: never
-    // the caller's earlier, separate reads of the session's mailbox and identities.
-    // A user who lost the mailbox meanwhile gets the API layer's answer for that.
     const from = draft.fields.from;
     const sender = await senderState(this.directory, { ...this.scope, ownerUserId: options.userId, from });
     if (sender === 'not_owner') return fail('forbidden');
@@ -225,13 +196,10 @@ export class SendApi {
       'SELECT display_name FROM mailbox_profiles WHERE workspace_id = ? AND mailbox_id = ?')
       .bind(this.scope.workspaceId, this.scope.mailboxId).first<{ display_name: string }>();
     const name = profile?.display_name && !hasHeaderControl(profile.display_name) ? profile.display_name : '';
-    // A draft saved before parts were fingerprinted gets its fingerprints now.
     const parts = (await fingerprintParts(this.index, draft.attachments ?? [])).flatMap(attachment =>
       attachment.wire.kind === 'message' && 'part' in attachment && attachment.part
         ? [{ messageId: attachment.wire.messageId, part: attachment.wire.part, ...attachment.part }] : []);
     const undoSeconds = settingsUndoSeconds(this.sql), replyTo = replyToFromSettings(this.sql), attachmentKeys = draftObjectKeys(draft);
-    // File links (M3-13): each gets its id and 128-bit token once; the host and the
-    // expiry are frozen with them, so the printed date and the replayed bytes agree.
     const fileLinks = (draft.attachments ?? []).flatMap(attachment => attachment.wire.kind === 'file_link' && 'link' in attachment
       ? [{ wire: attachment.wire, link: attachment.link }] : []);
     if (fileLinks.length > LIMITS.fileLinksPerMessage) return invalid('/attachments', 'too_many');
@@ -264,18 +232,14 @@ export class SendApi {
       }
     };
     if (tooLarge(frozen(this.clock(), ref))) return fail('message_too_large', { limit: LIMITS.outboundMessageBytes });
-    // A legacy prefix-less `drafts/` revision is first stored as a raw/ generation,
-    // as replaceDraft writes one (section 2.7), and committed with the send.
     const staged = parseObjectKey(ref.rawKey)?.kind === 'raw' ? undefined
       : await this.index.prepareApiDraft(ref.id, encodeDraftObject(draft), this.clock(), attachmentKeys);
-    // The undo window starts at the commit, after any storage above.
     const committedAt = this.clock();
     const record = frozen(committedAt, staged ?? ref);
     const result = resultOf('sendDraft', key, fingerprint, 202, { send: record.id }, committedAt);
     let seq = 0;
     try {
       if (tooLarge(record)) return fail('message_too_large', { limit: LIMITS.outboundMessageBytes });
-      // The pending send, the draft's removal and the idempotency result are one event.
       this.index.changeMany([...(staged ? [{ type: 'draft' as const, ...staged, attachmentKeys, uploadIds }] : []),
         { type: 'send_create', send: record, result }], () => {
         seq = revision(this.sql);
@@ -298,14 +262,12 @@ export class SendApi {
     if (replay) {
       const ref = replay.draft;
       if (!ref || !isId(ref.id)) throw new Error('Invalid stored undo result');
-      // The undo's own event set the send's terminal seq.
       const undone = validSendId(params.sendId) ? sendRow(this.sql, params.sendId) : undefined;
       const original = undone?.state === 'cancelled' && undone.terminalSeq !== null ? undone.terminalSeq : revision(this.sql);
       return { seq: original, answer: async () => ({ body: await readDraft(this.index, ref), status: 200, replayed: true }) };
     }
     const row = need(validSendId(params.sendId) ? sendRow(this.sql, params.sendId) : undefined);
     if (row.state !== 'pending') return fail('send_not_pending');
-    // A source the sweeper confirmed lost cannot be restored as a draft; release fails the send instead.
     if (sendSourceLost(this.sql, row.record)) return fail('send_not_pending');
     const updatedAt = this.clock();
     const ref: DraftObjectRef = { id: row.draftId, rawKey: row.record.draft.rawKey, revision: crypto.randomUUID(), updatedAt };
@@ -313,7 +275,6 @@ export class SendApi {
     let seq = 0;
     this.index.changeMany([{ type: 'send_undo', id: row.id, revision: ref.revision, updatedAt, result }], () => {
       seq = revision(this.sql);
-      // The drive row finishes the cancelled send now, at the normal retry; the draft takes over its uploads.
       this.timers.set(SEND_DRIVE, row.id, updatedAt);
       this.sql.exec('UPDATE mailbox_send_drivers SET backoff = 0 WHERE send_id = ?', row.id);
       for (const id of row.record.uploadIds) this.timers.delete(UPLOAD_EXPIRY, id);
@@ -323,7 +284,6 @@ export class SendApi {
     return { seq, answer: async () => ({ body: await readDraft(this.index, ref) satisfies Draft, status: 200 }) };
   }
 
-  // The newest consumer change (M3-5) of these sends that no publish covers yet, or 0.
   unpublishedProgress(ids: string[]): number { return unpublishedProgress(this.sql, ids); }
 
   getSend(params: Record<string, string>): Send {
@@ -350,15 +310,11 @@ export class SendApi {
 }
 
 const STALE = Symbol('stale');
-// A send attachment whose bytes do not match its content-addressed key.
 class SourceMismatch extends Error { constructor() { super('Send attachment digest mismatch'); } }
 const EMPTY_DIGEST = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
 type Stale = typeof STALE;
 type Start = { token: string; incarnation: string; scope: SendScope; row: SendRow };
 
-// One directory statement marks each recipient that routes to a mailbox of
-// this workspace as internal, by the inbound routing rules. Only the
-// classification is recorded; the destination is resolved at delivery (M3-8).
 const INTERNAL_LOOKUP = `SELECT CAST(j.key AS INTEGER) AS idx FROM json_each(?1) AS j
   JOIN domains AS original ON original.name = json_extract(j.value, '$[1]')
   JOIN domains AS destination ON destination.workspace_id = original.workspace_id
@@ -367,13 +323,8 @@ const INTERNAL_LOOKUP = `SELECT CAST(j.key AS INTEGER) AS idx FROM json_each(?1)
     AND a.workspace_id = destination.workspace_id
   WHERE original.workspace_id = ?2 AND json_type(j.value) = 'array'`;
 
-// The ready mailbox's index for a read of a send's frozen sources; it throws
-// once the mailbox is no longer the one the caller started on.
 export type SendSourceIndex = () => MailboxIndex;
 
-// Null when the stored revision is invalid for good: declared empty, over the
-// cap, not matching its digest, or digest-verified bytes that do not decode
-// to a draft object release can build. A missing object or a failed read still retries.
 async function sendDraftObject(sources: SendSourceIndex, record: SendRecord): Promise<DraftObject | null> {
   let draft: DraftObject;
   try {
@@ -385,9 +336,6 @@ async function sendDraftObject(sources: SendSourceIndex, record: SendRecord): Pr
   return sendableDraftObject(draft) ? draft : null;
 }
 
-// Reads the small forwarded parts, one source at a time, and checks each against
-// the digest and size frozen in the record and the size the builder lays out;
-// null on a mismatch or a part that no longer exists.
 async function sendForwardedParts(sources: SendSourceIndex, record: SendRecord, draft: DraftObject): Promise<Map<number, Uint8Array<ArrayBuffer>> | null> {
   const wanted: { index: number; key: string; part: number; frozen: SendPart }[] = [];
   for (const [index, { wire, key }] of files(draft).entries()) {
@@ -404,15 +352,12 @@ async function sendForwardedParts(sources: SendSourceIndex, record: SendRecord, 
       verified.set(index, bytes);
     });
   } catch (error) {
-    // The parser checks each source against its raw/ key's digest before parsing.
     if (error instanceof SourceMismatch || error instanceof RawDigestMismatch) return null;
     throw error;
   }
   return matched ? verified : null;
 }
 
-// A stored object declared empty or over the cap is invalid for good, like a
-// digest mismatch; a missing object or a failed read still retries.
 async function readSource(index: MailboxIndex, key: string): Promise<Uint8Array<ArrayBuffer>> {
   try { return await index.readObject(key); }
   catch (error) {
@@ -424,15 +369,12 @@ async function readSource(index: MailboxIndex, key: string): Promise<Uint8Array<
 function sendParts(sources: SendSourceIndex, draft: DraftObject, forwarded: Map<number, Uint8Array<ArrayBuffer>>): SendMimeParts {
   const list = files(draft);
   return async index => {
-    // A small forwarded part was read and verified before the build.
     const verified = forwarded.get(index);
     if (verified) return verified;
     const ready = sources();
     const { wire, key } = list[index];
     const parsed = parseObjectKey(key);
-    // Uploads and large forwarded parts are att/ objects, verified against their content-addressed key.
     if (parsed?.kind !== 'att') throw new Error('Invalid send attachment reference');
-    // Object reads refuse a declared empty body, but an empty upload is a valid file.
     if (wire.size === 0) {
       if (parsed.digest !== EMPTY_DIGEST) throw new SourceMismatch();
       return new Uint8Array(0);
@@ -487,7 +429,6 @@ export class SendDriver {
     }
   }
 
-  // The handler re-arms before acting, takes a fresh driver token and reads the state it acts on.
   private begin(timers: TimerTable): Start | null {
     const { sql } = this.ports;
     const ready = this.ports.ready();
@@ -498,8 +439,6 @@ export class SendDriver {
       timers.delete(SEND_DRIVE, this.ref);
       return null;
     }
-    // A send held while the path was off could not be undone then: it gets a
-    // fresh undo window, as in the restore epilogue, and is not released now.
     const held = sql.exec<{ held: number }>('SELECT held FROM mailbox_send_drivers WHERE send_id = ?', row.id).toArray()[0]?.held === 1;
     if (row.state === 'pending' && held) {
       const undoUntil = Math.max(row.undoUntil, this.timer.now + row.record.undoSeconds * 1000);
@@ -523,7 +462,6 @@ export class SendDriver {
     return { token, incarnation: ready.incarnation, scope: ready.scope, row };
   }
 
-  // Every commit of a run is conditional on its driver token and the state it started from.
   private commit<T>(start: Start, states: readonly SendRowState[], step: (timers: TimerTable, row: SendRow, index: MailboxIndex) => T): Promise<T | Stale> {
     return this.ports.local((timers): T | Stale => {
       const ready = this.ports.ready();
@@ -545,7 +483,6 @@ export class SendDriver {
   private async release(start: Start): Promise<void> {
     const { ports } = this;
     let row = start.row;
-    // Step 1: pending to releasing, only once a publish covers the sendDraft event.
     if (row.state === 'pending') {
       if (!await ports.publishThrough(row.createdSeq)) return;
       const released = await this.commit(start, ['pending'], (_timers, _row, index) => {
@@ -557,42 +494,33 @@ export class SendDriver {
       row = released;
       await ports.checkpoint?.('released');
     }
-    // Step 2: re-check the sender, the limits and the sources; classify recipients.
     const { record } = row;
     const kinds = await this.classify(start.scope, record);
     let failure: SendFailure | null = null;
-    // Null once read and found invalid for good; undefined if never read.
     let draft: DraftObject | null | undefined;
     let forwarded: Map<number, Uint8Array<ArrayBuffer>> | null = new Map();
-    // A deploy that dropped the frozen builder version is our invariant breach, never the sender's failure.
     if (!ports.mime.get(record.builderVersion)) return this.breach(start);
     if (!await this.senderValid(start.scope, record)) failure = 'invalid_sender';
-    // A lost source is never read: its object may be gone.
     else if (await this.sourceLost(record)) failure = 'delivery_error';
     if (!failure) {
       if (ports.headLink) for (const link of record.links ?? []) {
         if (!await ports.headLink(start.scope, link)) return this.fail(start, kinds, 'delivery_error', true);
       }
-      // A draft revision that no longer matches its digest is unusable, like a lost source.
       if (!(draft = await this.draftOf(start, record))) failure = 'delivery_error';
       else {
         let withinLimits: boolean;
         try { withinLimits = this.withinLimits(record, draft, kinds); }
         catch (error) { return this.mimeRefusal(start, kinds, error); }
         if (!withinLimits) failure = 'message_too_large';
-        // A forwarded part that no longer decodes to the bytes attached is unusable, like a lost source.
         else if (!(forwarded = await this.forwardedParts(start, record, draft))) failure = 'delivery_error';
       }
     }
     if (failure || !draft || !forwarded) return this.fail(start, kinds, failure ?? 'delivery_error', draft === null || !forwarded);
-    // Step 3: build, register (holders before PUT), then PUT.
     const builder = ports.mime.get(record.builderVersion);
     if (!builder) return this.breach(start);
     let bytes: Uint8Array<ArrayBuffer>;
     try { bytes = await builder.build(mimeMessage(record, draft), this.parts(start, draft, forwarded)); }
     catch (error) {
-      // An att/ object that does not match its content-addressed digest is
-      // corrupt for good, like a lost source; a failed read still retries.
       if (error instanceof SourceMismatch) return this.fail(start, kinds, 'delivery_error', true);
       return this.mimeRefusal(start, kinds, error);
     }
@@ -600,16 +528,13 @@ export class SendDriver {
     const registration = await ports.sweeper(start.scope.workspaceId).registerSend(start.scope.mailboxId, record.id, digest,
       { raw: sendRawHolder(start.scope.holderScope, record.id), index: `message:${start.scope.holderScope}:${sentCopyId(record.id)}` });
     if (registration.state !== 'registered' || parseObjectKey(registration.key)?.digest !== digest) return this.breach(start);
-    // A PUT starts only right after this run's own registration, while its token is current.
     if (!await ports.local(() => this.current(start))) return;
     await ports.put(start.scope.workspaceId, registration.key, bytes);
     await ports.checkpoint?.('stored');
-    // Step 4: index the sent copy and write the ledger, then `queued`.
     const parsed = await parseMail(bytes, registration.key, true);
     const queued = await this.commit(start, ['releasing'], (_timers, _row, index) => {
       index.commitSentCopy(this.ref, registration.key, record.dateAt, parsed, SENT_COPY_FLAGS, kinds);
       this.resetBackoff();
-      // Step 3 passed: an earlier run's invariant breach, and with it its alert, is over.
       ports.sql.exec('DELETE FROM mailbox_send_breaches WHERE send_id = ?', this.ref);
       return sendRow(ports.sql, this.ref)!;
     });
@@ -622,14 +547,10 @@ export class SendDriver {
     if (error instanceof SendMimeError && error.problem.code === 'message_too_large') {
       return this.fail(start, kinds, 'message_too_large', false);
     }
-    // The frozen version accepted this input at submission. A deterministic
-    // refusal now means drift or invalid stored inputs, not a transient read.
     if (error instanceof SendMimeError || error instanceof SendMimeInvariantError) return this.breach(start);
     throw error;
   }
 
-  // A release-time failure (section 2.4, step 2); `unusable` also marks the send's
-  // source unusable, which raises the lost-source alert.
   private async fail(start: Start, kinds: SendRecipientKind[], reason: SendFailure, unusable: boolean): Promise<void> {
     const { ports } = this;
     const failed = await this.commit(start, ['releasing'], (timers, row, index) => {
@@ -646,25 +567,12 @@ export class SendDriver {
     return this.finish({ ...start, row: failed });
   }
 
-  // Step 4a and 5: publish the release, record stored provider results, then
-  // act on the consumer's state: finish, wait, or enqueue while an external
-  // recipient is open and no live lease or backoff holds the send.
   private async dispatch(start: Start): Promise<void> {
     const { row } = start;
     if (row.queuedSeq === null) return;
     if (!await this.ports.publishThrough(row.queuedSeq)) return;
-    // Step 4b (M3-13): every file link's routing row, after the 4a barrier and
-    // before the handoff and the enqueue, so no recipient gets a link that cannot route.
     if (!await this.routeLinks(start)) return;
-    // Release step 6, gated like the claim on the published release; then the
-    // external state. A stalled handoff never holds the external recipients past
-    // its bound; its own steps may still finish, each a conditional commit.
     await bounded(this.handoff(start), 3 * (this.ports.handoff?.callMs ?? HANDOFF_CALL_MS)).catch(() => console.error({ code: 'send_handoff_retry' }));
-    // The restore epilogue moves this row to now, so results stored meanwhile are recorded here.
-    // Until every stored result is recorded, nothing is enqueued: a retry could resend an accepted call.
-    // First, best effort, every stored result that can apply now: a terminal
-    // decision below then sees it. A later one still corrects a recipient through
-    // late confirmation (notices or the reconciler, also after cleanup).
     const stored = await this.ports.dispatcher.storedSettled(start.scope, this.ref);
     const decision = await this.commit(start, ['queued', 'sending', 'delayed', ...TERMINAL], (timers, current, index) => {
       if (current.finishPending) return 'finish' as const;
@@ -673,8 +581,6 @@ export class SendDriver {
       return this.ports.dispatcher.drive(index, current, timers, ready, this.timer.now);
     });
     if (decision === STALE) return;
-    // Unresolved stored results bring the drive row back when the earliest is due, also
-    // when the decision set a later wait (after a failed lookup it keeps its backoff).
     const next = stored.settled || decision === 'finish' ? null : stored.next;
     if (next !== null) await this.ports.local(timers => { if (this.current(start)) timers.lower(SEND_DRIVE, this.ref, Math.max(1, next, this.timer.now)); });
     if (decision === null) return;
@@ -683,16 +589,12 @@ export class SendDriver {
       const finished = await this.ports.local(() => sendRow(this.ports.sql, this.ref));
       return finished ? this.finish({ ...start, row: finished }) : undefined;
     }
-    // Unresolved stored results gate only reclaim and enqueue.
     if (!stored.settled) return;
     if (!this.ports.queue) throw new Error('Send queue binding missing');
     await this.ports.queue.send({ kind: 'dispatch', ws: start.scope.workspaceId, mb: start.scope.mailboxId, sendId: this.ref });
     await this.ports.checkpoint?.('enqueued');
   }
 
-  // Release step 4b (M3-13): INSERT OR IGNORE of each link's routing row, then
-  // a read-back. True once every row names this send's link; a row still missing
-  // (its workspace location is being deleted) waits for the drive row's backoff.
   private async routeLinks(start: Start): Promise<boolean> {
     const links = start.row.record.links ?? [];
     if (!links.length) return true;
@@ -720,11 +622,6 @@ export class SendDriver {
     return true;
   }
 
-  // Release step 6 (section 2.4; M3-8): hold, decide and write, then commit the
-  // internal rows. Runs in the drive handler only, once the release commit is
-  // published, in any non-terminal state; it needs no quota and no send(). A
-  // failure leaves the rows pending for the drive row and its backoff: our own
-  // outage never fails an internal recipient.
   private async handoff(start: Start): Promise<void> {
     const { ports } = this;
     const pipeline = ports.handoff;
@@ -733,19 +630,12 @@ export class SendDriver {
     const open = await ports.local(timers => {
       const rows = ledger(ports.sql, this.ref).filter(entry => entry.kind === 'internal');
       if (!rows.some(entry => entry.state === 'pending')) return null;
-      // The handler's re-arm is the handoff's next retry: while an internal row
-      // is pending, no later move of the drive row passes it (section 2.2).
-      // The stall clock counts from the release, from the send's journalled
-      // release time (undo_until for a release journalled before it was kept), so
-      // a restore, which clears this local row, rebuilds the same deadline. The backup lane, which raises the
-      // alert, learns of the row on its first write.
       const retry = timers.due(SEND_DRIVE, this.ref);
       const first = !ports.sql.exec('SELECT 1 FROM mailbox_send_handoffs WHERE send_id = ?', this.ref).toArray().length;
       if (retry !== null) ports.sql.exec(`INSERT INTO mailbox_send_handoffs (send_id, retry_at, since)
         SELECT ?1, ?2, coalesce(released_at, undo_until) FROM mailbox_sends WHERE id = ?1
         ON CONFLICT (send_id) DO UPDATE SET retry_at = excluded.retry_at`, this.ref, retry);
       if (retry !== null && first) ports.journalDue(timers);
-      // A send queued before the raw key was kept on its row falls back to its sent copy's index row.
       const rawKey = ports.sql.exec<{ rawKey: string | null }>(`SELECT coalesce(s.raw_key, (SELECT m.raw_key FROM messages m WHERE m.id = s.message_id))
         AS rawKey FROM mailbox_sends s WHERE s.id = ?`, this.ref).one().rawKey;
       return { idxs: rows.map(entry => entry.idx), rawKey };
@@ -757,37 +647,28 @@ export class SendDriver {
       const key = handoffKey(workspaceId, mailboxId, this.ref);
       // Never left to the table's CHECK, which INSERT OR IGNORE would turn into a silent no-op.
       if (key.length > HANDOFF_KEY_MAX) return this.breach(start);
-      // The internal recipients' addresses, never their mailboxes: those are resolved at expansion.
       const addresses = open.idxs.map((idx): HandoffAddress => {
         const { email } = record.recipients[idx];
         const normalized = normalizeAddress(email);
         const at = normalized.lastIndexOf('@');
         return [idx, normalized.slice(0, at), normalized.slice(at + 1), email];
       });
-      // Step 1, hold before write. The send's raw holder keeps the generation live.
       await pipeline.checkpoint?.('handoff:hold');
       await pipeline.sweeper(workspaceId).hold(open.rawKey, handoffHolder(key));
-      // Step 2, decide and write: one statement; the first row written is the decision.
       await pipeline.checkpoint?.('handoff:decide');
-      // The link floor (M3-13) is read at the decision, after the routing, the barrier and the hold.
       const decidedAt = Math.max(this.timer.now, ports.clock?.() ?? this.timer.now);
       await writeHandoff(pipeline.db, { key, workspaceId, mailboxId, sendId: this.ref, rawKey: open.rawKey, sender: record.from.email,
         ownerUserId: record.ownerUserId, addresses, messageId: sentCopyId(this.ref), linkFloorBelow: handoffLinkFloorBelow(record, decidedAt, this.ports.linkFloorMs),
         now: decidedAt });
       await pipeline.checkpoint?.('handoff:decided');
       const row = await readHandoff(pipeline.db, key);
-      // It counts as this send's handoff only if it matches this send.
       if (!row || row.workspaceId !== workspaceId || row.mailboxId !== mailboxId || row.sendId !== this.ref || row.rawKey !== open.rawKey) {
         return this.breach(start);
       }
-      // An accepted handoff goes to the pipeline at once, within a bound, so a
-      // stalled sweeper or outbox never holds up the ledger commit or the external
-      // recipients; the reconciler finishes an expansion this attempt did not.
       if (row.decision === 'accepted') {
         try { await bounded(expandHandoff(pipeline, key, this.timer.now), pipeline.callMs ?? HANDOFF_CALL_MS); }
         catch { console.error({ code: 'handoff_expand_retry' }); }
       }
-      // Step 3: `sent` (handed to our inbound pipeline), or failed with the decision's reason.
       await pipeline.checkpoint?.('handoff:commit');
       await this.commit(start, ['queued', 'sending', 'delayed'], (timers, current, index) =>
         ports.dispatcher.handedOff(index, current, timers, ports.ready()!, row.decision === 'accepted' ? null : row.reason ?? 'invalid_sender'));
@@ -796,21 +677,15 @@ export class SendDriver {
     }
   }
 
-  // The finish rule (section 2.4), from its step 2: publish, release, then clear.
   private async finish(start: Start): Promise<void> {
     const { ports } = this;
     const { row } = start;
     if (row.terminalSeq === null || !await ports.publishThrough(row.terminalSeq)) return;
-    // `raw` only if release step 4 committed in the published state; never from the index row now.
     const mode = row.queuedSeq !== null && row.queuedSeq <= row.terminalSeq ? 'raw' : 'all';
-    // A restore can reuse `terminalSeq` for other events, so a run overtaken by
-    // a restore or a later run must not release a send it no longer drives.
     if (!await ports.local(() => this.current(start) && ports.ready()?.incarnation === start.incarnation)) return;
-    // The quota part of step 3: every fence on the release list, in one idempotent call; kept charges stay.
     const fences = await ports.local(() => finishReleases(ports.sql, this.ref));
     await this.releaseFences(start, fences);
     await ports.sweeper(start.scope.workspaceId).releaseSend(start.scope.mailboxId, row.id, mode);
-    // The handoff's part of step 3 (M3-8): a rejected handoff's holder, tombstoned, then the acknowledgement mark.
     if (ports.handoff && await ports.local(() => ledger(ports.sql, this.ref).some(entry => entry.kind === 'internal'))) {
       const { workspaceId, mailboxId } = start.scope;
       await acknowledgeHandoff(ports.handoff, handoffKey(workspaceId, mailboxId, this.ref), workspaceId, mailboxId, this.timer.now);
@@ -830,7 +705,6 @@ export class SendDriver {
     });
   }
 
-  // Releases fences in batches the quota call takes at once; an absent reservation is a no-op.
   private async releaseFences(start: Start, fences: SendFence[]): Promise<void> {
     if (!fences.length) return;
     try {
@@ -845,11 +719,10 @@ export class SendDriver {
     }
   }
 
-  // A held send's never-authorized charges go while it waits for an operator; the list stays until finish or Mark.
   private async releaseHeld(start: Start): Promise<void> {
     const fences = await this.ports.local(() => finishReleases(this.ports.sql, this.ref));
     try { await this.releaseFences(start, fences); }
-    catch { /* The alert was queued above; the held send retains the release list. */ }
+    catch {}
   }
 
   private async breach(start: Start): Promise<void> {
@@ -860,7 +733,6 @@ export class SendDriver {
     console.error({ code: 'send_invariant' });
   }
 
-  // The index of the ready mailbox this run started on; any other answer throws.
   private sources(start: Start): SendSourceIndex {
     return () => {
       const ready = this.ports.ready();
@@ -904,8 +776,6 @@ export class SendDriver {
     if (!builder || record.recipients.length > LIMITS.recipientsPerMessage || files(draft).length > LIMITS.attachmentsPerMessage ||
         builder.encodedSize(mimeMessage(record, draft)) > LIMITS.outboundMessageBytes) return false;
     if (!record.providerReplyHeaders) return true;
-    // The provider headers only affect the external request. Release knows
-    // which addresses will use it and checks their size before any dispatch.
     const recipients = record.recipients.filter((_, idx) => kinds[idx] === 'external');
     return !recipients.length || builder.encodedSize(mimeMessage({ ...record, recipients }, draft, true)) <= LIMITS.outboundMessageBytes;
   }
@@ -915,24 +785,16 @@ export class SendDriver {
   }
 }
 
-// Only a sweeper `confirm` answer of `lost` marks a source unusable (section 2.7):
-// the send's draft revision, a forwarded part or an upload.
 export function sendSourceLost(sql: SqlStorage, record: SendRecord): boolean {
   return unusableSource(sql, 'send', record.id) || record.uploadIds.some(id => unusableSource(sql, 'upload', id));
 }
 
-// While the send path is off, its held handler marks a due `pending` send, so
-// the first firing with the path on gives it a fresh undo window (section 2.5).
 export function markSendHeld(sql: SqlStorage, id: string): void {
   if (!validSendId(id) || sendRow(sql, id)?.state !== 'pending') return;
   sql.exec(`INSERT INTO mailbox_send_drivers (send_id, token, held) VALUES (?, ?, 1)
     ON CONFLICT(send_id) DO UPDATE SET held = 1`, id, crypto.randomUUID());
 }
 
-// The restore epilogue (section 2.5), inside the transaction that sets the
-// mailbox ready: every restored send that is not finished gets its drive row.
-// A pending send gets a fresh undo window, so an undo lost with an unpublished
-// delta can be retried before it goes out.
 export function restoreEpilogue(sql: SqlStorage, index: () => MailboxIndex | undefined, timers: TimerTable, now: number): void {
   const rows = sql.exec<{ id: string }>(`SELECT id FROM mailbox_sends WHERE finish_pending = 1
     OR state NOT IN ('sent', 'partial', 'failed', 'cancelled') ORDER BY id`).toArray();
@@ -947,7 +809,6 @@ export function restoreEpilogue(sql: SqlStorage, index: () => MailboxIndex | und
       }
       timers.set(SEND_DRIVE, id, undoUntil);
     } else if (row.state === 'delayed' && !row.finishPending) {
-      // A delayed send waits for its reset, unless an internal handoff is still open.
       const until = delayedUntil(sql, id);
       const handoff = sql.exec(`SELECT 1 FROM mailbox_send_recipients WHERE send_id = ? AND kind = 'internal' AND state = 'pending' LIMIT 1`, id)
         .toArray().length === 1;

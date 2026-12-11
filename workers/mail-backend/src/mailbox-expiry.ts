@@ -26,7 +26,6 @@ export function uploadExpiry({ sql, ready, journalDue }: ExpiryPorts): TimerKind
         const row = life?.incarnation === read.incarnation ? uploadRow(sql, timer.ref) : undefined;
         if (!life || !row || row.objectKey !== read.row.objectKey || row.holder !== read.row.holder ||
             row.expiresAt !== read.row.expiresAt || uploadReferenced(sql, timer.ref)) return;
-        // The journal tail releases this immutable holder only after publication.
         life.index.commitEvents([{ type: 'api_upload_delete', id: row.id, objectKey: row.objectKey }]);
         timers.delete(UPLOAD_EXPIRY, timer.ref);
         journalDue(timers);

@@ -8,13 +8,11 @@ import type { ReplayDelivery } from './outbox.ts';
 export const SETTINGS_FLUSH_MS = 60_000;
 export const FLAGS_FLUSH_MS = 60 * 60_000;
 export const SNAPSHOT_INTERVAL_MS = 7 * 24 * FLAGS_FLUSH_MS;
-// Alarms fire this much before a recovery-point deadline, leaving time to publish.
 export const PUBLISH_BUDGET_MS = 15_000;
 const MAX_ARTIFACT_BYTES = 8 * 1024 * 1024;
 const MAX_SNAPSHOT_PAGES = 1_000_000;
 const MAX_DELTA_PAGES_PER_RUN = 128;
 const MAX_UPLOAD_PAGES_PER_RUN = 128;
-// A manifest naming this many deltas forces a snapshot, which drops the covered ones.
 const MAX_DELTA_KEYS = 20_000;
 const EVENT_HASH = /^[a-f0-9]{64}$/;
 const MAX_CLEANUP_DELETES = 100;
@@ -23,18 +21,12 @@ type Bucket = Pick<R2Bucket, 'get' | 'put'> & Partial<Pick<R2Bucket, 'list' | 'd
 export type CleanupCursor = { incarnation: string; snapshot: string | null; snapshots: string | null; deltas: string | null };
 export type Scope = { workspaceId: string; mailboxId: string };
 
-// Version 2. Only the incarnation named in the manifest may replace it, and only
-// conditionally on the ETag it last wrote. A baseline has no snapshot.
 export type MailboxManifest = {
   version: 2; incarnation: string; rev: number; snapshot_key: string | null;
   delta_keys: string[]; last_seq: number; delivery_cursor: number;
-  // Hash chain over every journal event through last_seq ('' for none), so a
-  // writer whose local history diverged anywhere (for example after a
-  // point-in-time rewind) is detected rather than trusted.
   last_chain?: string | null;
 };
 type SnapshotHead = { version: 2; seq: number; pages: number };
-// `recovery` marks an upload begun after the manifest was found missing.
 type Upload = { key: string; seq: number; deliveryCursor: number; after: number; pages: number; done: boolean; recovery?: true };
 
 export type InitLife = { state: 'init'; scope: Scope; incarnation: string };
@@ -43,18 +35,11 @@ export type ReadyLife = {
   nextSnapshotAt: number; lastPublishedAt: number; lastSnapshotAt: number; failures: number; upload: Upload | null;
   caseCompactedSeq?: number;
   reindexAfter: string;
-  // Completed deliveries the last restore skipped because their raw object was gone.
   restoreSkipped?: number;
-  // Restored messages the parser refused to reindex in bounded memory (M3-14b).
   restoreRefused?: number;
-  // Background reindex backoff, separate from publication failures.
   reindexFailures?: number; reindexRetryAt?: number;
-  // The manifest position a restore rebuilt from; its event is not in the local journal.
   baseSeq?: number; baseChain?: string | null;
-  // Set when publication found a manifest this state cannot have written.
   conflict?: string;
-  // The recovery epoch the last restore raised (0 before any restore under this
-  // field) and when that restore finished: fences of the send path (section 2.5).
   epoch?: number; restoredAt?: number;
 };
 export type RestoringLife = {
@@ -62,23 +47,16 @@ export type RestoringLife = {
   phase: 'reset' | 'fence' | 'takeover' | 'snapshot' | 'deltas' | 'deliveries';
   epoch: number | null; etag: string | null; rev: number; page: number; rowNo: number; delta: number; after: number;
   confirmationAfter?: HolderConfirmationCursor;
-  // Completed deliveries whose raw object was verifiably gone during replay.
   skipped: number;
-  // Completed deliveries whose stored message the parser refuses in bounded memory (M3-14b).
   refused?: number;
   baseSeq?: number; baseChain?: string | null;
-  // Times this restore restarted because its manifest was confirmed missing.
   restarts?: number;
 };
-// Backups are gone but completed deliveries show this mailbox existed. Only an
-// explicit bootstrap may start it again from the retained deliveries.
 export type MissingLife = { state: 'missing'; scope: Scope; incarnation: string; since: number; failures: number };
 export type Lifecycle = InitLife | ReadyLife | RestoringLife | MissingLife;
 
 export class BackupConflict extends Error {}
-// A read confirmed that the manifest a restore depends on no longer exists.
 class ManifestMissing extends Error {}
-// Thrown before any write when an artifact exceeds the size cap.
 export class OversizedArtifact extends Error {}
 
 export function readyLife(scope: Scope, incarnation: string, etag: string, rev: number, now: number): ReadyLife {
@@ -108,13 +86,10 @@ function encode(value: unknown): string {
 
 export type RestorePorts = {
   now(): number;
-  // Invalidates every delivery claim taken before restore began; returns the new epoch.
   fence(): Promise<number | null>;
   replayPage(after: number): Promise<ReplayDelivery[]>;
   release(key: string, holder: string): Promise<void>;
   confirm?(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]>;
-  // Recreates local state derived from the restored rows (timer rows), inside
-  // the transaction that finishes the restore.
   rebuild?(now: number): void;
 };
 
@@ -156,8 +131,6 @@ export class MailboxRecovery {
     return { manifest: m, etag: found.etag };
   }
 
-  // Only the ready alarm writer may call this, after publishing. Re-read before
-  // listing or deleting: a local checkpoint alone does not prove ownership.
   async cleanup(life: ReadyLife, prior?: CleanupCursor): Promise<CleanupCursor | null> {
     if (!this.bucket.list || !this.bucket.delete) return null;
     const current = await this.read();
@@ -192,7 +165,6 @@ export class MailboxRecovery {
     return next.snapshots || next.deltas ? next : null;
   }
 
-  // Conditional create; null means a manifest already exists.
   async create(incarnation: string): Promise<string | null> {
     const baseline: MailboxManifest = { version: 2, incarnation, rev: 1, snapshot_key: null, delta_keys: [], last_seq: 0, delivery_cursor: 0,
       last_chain: '' };
@@ -201,47 +173,28 @@ export class MailboxRecovery {
     return written?.etag ?? null;
   }
 
-  // Conditional replace; null means the manifest changed since `etag`.
   private async replace(manifest: MailboxManifest, etag: string): Promise<string | null> {
     const written = await this.bucket.put(this.manifestKey, encode(manifest), {
       onlyIf: { etagMatches: etag }, httpMetadata: { contentType: 'application/json' } });
     return written?.etag ?? null;
   }
 
-  // One bounded publication run, serialized by the caller's backup lane. Deltas are
-  // drained through the current revision before any snapshot work, and a failing
-  // snapshot never stops them. Returns the persisted lifecycle.
-  // onMissing runs once the manifest is confirmed absent, before any
-  // re-establishment I/O, so the caller can drop published coverage even if
-  // the replacement write then fails.
-  // `deltasOnly` is the send path's publish barrier (docs/m3-outbound-plan.md,
-  // section 2.1): it publishes the deltas through the current revision and does
-  // no snapshot or re-establishment work, which stays with the backup lane.
   async publish(life: ReadyLife, now: number, capture: () => Promise<{ seq: number; deliveryCursor: number }>,
     onMissing?: () => Promise<void>, { deltasOnly = false }: { deltasOnly?: boolean } = {}):
     Promise<{ life: ReadyLife; more: boolean; snapshotError: unknown; lastSeq: number; reestablishing?: true }> {
     const current = await this.read();
-    // Tells the caller the published coverage is gone until the new manifest commits.
     if (!current) {
       if (deltasOnly) throw new Error('Mailbox backup manifest missing; the backup lane re-establishes it');
       await onMissing?.();
       return { ...await this.reestablish(life, now, capture), reestablishing: true };
     }
     if (current.manifest.incarnation !== life.incarnation) throw new BackupConflict('Mailbox backup owned by another incarnation');
-    // A journal behind its own manifest (for example after a point-in-time rewind)
-    // would renumber events the manifest already covers; refuse to publish.
     if (current.manifest.last_seq > this.index.journal.revision()) throw new BackupConflict('Mailbox journal is behind its backup manifest');
     await this.verifyHistory(life, current.manifest, current.etag === life.etag);
-    // Remember the verified position so the next chain starts from here.
     if (current.manifest.last_chain) this.index.journal.setChain(current.manifest.last_seq, current.manifest.last_chain);
     let manifest = current.manifest;
     if (current.etag !== life.etag) {
-      // Only this incarnation writes manifests carrying its id, and its history
-      // was just verified: this is our own write whose reply was lost (or a state
-      // rewound to an identical history). Adopt it and apply what it committed.
       life = this.committed(life, manifest, current.etag, now);
-      // An unfinished upload from before may have had pages removed by a cleanup
-      // since; restart it under a new generation from the first staged row.
       if (life.upload && manifest.snapshot_key !== life.upload.key) {
         life = { ...life, upload: { ...life.upload, key: this.snapshotKey(crypto.randomUUID()), after: 0, pages: 0, done: false } };
         this.index.setLifecycle(life);
@@ -271,15 +224,10 @@ export class MailboxRecovery {
       if (changed) manifest = await commit(manifest);
       return { life, more: this.index.journal.revision() > manifest.last_seq, snapshotError: null, lastSeq: manifest.last_seq };
     }
-    // Commit due deltas before any snapshot I/O, so a slow or stalled snapshot
-    // upload can never hold back a draft or settings recovery point.
-    // A crowded manifest is compacted by a snapshot soon.
     const crowded = manifest.delta_keys.length >= MAX_DELTA_KEYS;
     if (crowded && !life.upload && life.nextSnapshotAt > now) life = { ...life, nextSnapshotAt: now };
     const snapshotIo = life.upload ? !life.upload.done : now >= life.nextSnapshotAt;
     if (changed && snapshotIo) {
-      // Still commit before snapshot I/O; only a manifest too large to write at
-      // all waits for the snapshot switch that compacts it.
       try {
         manifest = await commit(manifest);
         changed = false;
@@ -302,17 +250,12 @@ export class MailboxRecovery {
       changed = true;
     }
     if (changed) manifest = await commit(manifest);
-    // Nothing left to publish: the confirmed manifest is current as of now.
     else this.index.setLifecycle(life = snapshotError ? life : { ...life, lastPublishedAt: now });
     const more = this.index.journal.revision() > manifest.last_seq || life.upload !== null;
     return { life, more, snapshotError, lastSeq: manifest.last_seq };
   }
 
 
-  // Applies the effects of a manifest this incarnation wrote, atomically with
-  // the journal checkpoint and the lifecycle.
-  // The hash chain through `seq`: from the latest stored position (or the
-  // restore base) forward over local events. Null if an event is missing locally.
   private async chainAt(seq: number, life: ReadyLife): Promise<string | null> {
     if (seq === 0) return '';
     let from = 0;
@@ -332,8 +275,6 @@ export class MailboxRecovery {
     return chain;
   }
 
-  // Refuses to extend or adopt a manifest unless this state's whole history
-  // through its last_seq hashes to the manifest's chain.
   private async verifyHistory(life: ReadyLife, manifest: MailboxManifest, ownEtag: boolean): Promise<void> {
     if (manifest.last_seq === 0) return;
     const local = await this.chainAt(manifest.last_seq, life);
@@ -358,14 +299,9 @@ export class MailboxRecovery {
     return next;
   }
 
-  // The manifest vanished while this incarnation still holds the full state (for
-  // example, the backup store lost it). Publish a fresh snapshot and recreate the
-  // manifest with a create-only put, so nothing that appeared meanwhile is replaced.
   private async reestablish(life: ReadyLife, now: number, capture: () => Promise<{ seq: number; deliveryCursor: number }>):
     Promise<{ life: ReadyLife; more: boolean; snapshotError: unknown; lastSeq: number }> {
     let snapshotError: unknown = null;
-    // Pages of an upload begun before the loss may have gone with the manifest:
-    // restart it under a new generation from the first staged row.
     if (life.upload && !life.upload.recovery) {
       life = { ...life, upload: { ...life.upload, key: this.snapshotKey(crypto.randomUUID()), after: 0, pages: 0, done: false,
         recovery: true } };
@@ -403,8 +339,6 @@ export class MailboxRecovery {
       life = { ...life, upload };
       this.index.setLifecycle(life);
     }
-    // Staged rows are immutable until the next capture, so re-uploading a page
-    // after a restart writes the same bytes to the same key.
     for (let uploaded = 0; !upload.done && uploaded < MAX_UPLOAD_PAGES_PER_RUN; uploaded++) {
       const rows = this.index.snapshotPage(upload.after);
       if (!rows.length) {
@@ -431,19 +365,11 @@ export class MailboxRecovery {
     return current.manifest;
   }
 
-  // One bounded, resumable restore step. Every cursor advance commits with the
-  // rows it covers, so a retry continues where the previous step stopped.
   async restoreStep(life: RestoringLife, ports: RestorePorts): Promise<Lifecycle> {
     try {
       return await this.restoreStepOnce(life, ports);
     } catch (error) {
       if (!(error instanceof ManifestMissing)) throw error;
-      // The backups this restore relied on are gone (a confirmed absent read, not
-      // a transient error or a conflict). Without an approved bootstrap, hold the
-      // mailbox in `missing`. An approved bootstrap is never dropped: whatever the
-      // phase, the restore restarts from a reset state as a bootstrap, except when
-      // the bootstrap's own baseline vanished at takeover, which retries with
-      // backoff and keeps the approval.
       return this.index.transaction(() => {
         const stored = this.index.lifecycle<Lifecycle>();
         const approved = life.bootstrap || (stored?.state === 'restoring' && stored.bootstrap);
@@ -463,10 +389,7 @@ export class MailboxRecovery {
   }
 
   private async restoreStepOnce(life: RestoringLife, ports: RestorePorts): Promise<Lifecycle> {
-    // Every successful step is progress: consecutive failures restart from zero,
-    // so a restore that keeps advancing never raises restore_blocked.
     const save = (step: RestoringLife, apply?: () => void) => this.index.transaction(() => {
-      // An operator's bootstrap request may have been stored while this step ran.
       const stored = this.index.lifecycle<Lifecycle>();
       const bootstrap = step.bootstrap || (stored?.state === 'restoring' && stored.bootstrap);
       const next = { ...step, failures: 0, bootstrap };
@@ -475,16 +398,11 @@ export class MailboxRecovery {
       return next;
     });
     if (ports.confirm && (life.phase === 'snapshot' || life.phase === 'deltas' || life.phase === 'deliveries')) {
-      // Drain what has already been applied before later backup reads or D1
-      // replay can block. Do one batch per step so the slice can yield. A
-      // failed batch leaves both its rows and its cursor unchanged.
       let pending = this.index.pendingRestoreConfirmations(life.confirmationAfter);
       if (!pending.length && life.confirmationAfter) pending = this.index.pendingRestoreConfirmations();
       if (pending.length) {
         const answers = await ports.confirm(pending.map(({ key, holder }) => ({ key, holder })));
         this.index.finishConfirmations(pending, answers, true);
-        // If the object crashes before saving the cursor, the completed rows
-        // are already gone (or marked lost); it resumes at the first pending row.
         const last = pending[pending.length - 1];
         return save({ ...life, confirmationAfter: [last.seq, last.key, last.holder] });
       }
@@ -496,7 +414,6 @@ export class MailboxRecovery {
         return save({ ...life, phase: 'takeover', epoch: await ports.fence() });
       case 'takeover': {
         let current = await this.read();
-        // Use a bootstrap request stored while the read was in flight.
         const stored = this.index.lifecycle<Lifecycle>();
         if (stored?.state === 'restoring' && stored.bootstrap) life = { ...life, bootstrap: true };
         if (!current && life.bootstrap) {
@@ -506,7 +423,6 @@ export class MailboxRecovery {
         if (!current) throw new ManifestMissing('Mailbox backup manifest missing');
         let { etag } = current;
         if (current.manifest.incarnation !== life.incarnation) {
-          // Fence older incarnations out of the manifest before reading it.
           const written = await this.replace({ ...current.manifest, incarnation: life.incarnation, rev: current.manifest.rev + 1 }, etag);
           if (!written) throw new BackupConflict('Mailbox backup manifest changed during takeover');
           etag = written;
@@ -562,7 +478,6 @@ export class MailboxRecovery {
           releases = rows.flatMap(row => this.index.replayRow(row));
           this.index.coverConfirmations(through, ports.now());
         });
-        // A crash before these releases only retains an object longer.
         for (const release of releases) await ports.release(release.key, release.holder);
         return next;
       }
@@ -582,16 +497,11 @@ export class MailboxRecovery {
         let after = life.after;
         for (const row of rows) {
           if (!uint(row.doneAt) || row.doneAt <= after) throw new Error('Non-monotonic mailbox delivery cursor');
-          // Deduplicated by receipt and by Message-ID plus body hash.
           let { skipped, refused = 0 } = life;
           try {
-            // A file_sent child files the sent copy again through the conditional filing, never through ingest (M3-8).
             if (row.kind === 'file_sent') this.index.fileSent(row.id, row.fileMessageId!, row.fileFolderRev!);
             else await this.index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
           } catch (error) {
-            // A stored message the parser now refuses in bounded memory (M3-14b) is
-            // never shown; its receipt lets the replay go on, and the ready
-            // mailbox reports it (restore_refused). Other failures retry.
             const parseRefused = error instanceof PermanentMailError && error.cause instanceof MailParseRefused;
             if (!(error instanceof MissingMailError) && !parseRefused) throw error;
             this.index.skipMissing(row.id);

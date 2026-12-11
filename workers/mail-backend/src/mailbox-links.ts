@@ -1,9 +1,3 @@
-// File links in the mailbox (docs/m3-outbound-plan.md, M3-13). Whether a link
-// is live always comes from here: its send's release is published, the link is
-// not revoked or deleted, the send was not undone, and `now < expiresAt` (or
-// the link never expires). Revocations and deletions are journalled; the
-// per-link byte counters are local state, checked and incremented in one
-// synchronous step so concurrent downloads cannot pass the budget.
 import type { FileLink } from '../../../contracts/mail-api/src/wire.ts';
 import {
   HOUR_MS, isLinkId, LINK_HOURLY_FACTOR, LINK_TOTAL_FACTOR, linkUnexpired, linkUrl, type LinkLocationRef, type SendLink,
@@ -21,10 +15,8 @@ export function linkRow(sql: SqlStorage, linkId: string): LinkRow | undefined {
   return sql.exec<LinkRow>(`SELECT ${columns} FROM mailbox_send_links WHERE link_id = ?`, linkId).toArray()[0];
 }
 
-// A send whose release failed before it was queued, or that was undone, never makes its links live.
 const neverReleased = (send: SendRow) => send.state === 'cancelled' || (send.queuedSeq === null && send.state === 'failed');
 
-/** The frozen link and its send, for a link the sender can see (not deleted, its send listed). */
 function visible(sql: SqlStorage, linkId: string): { row: LinkRow; send: SendRow; link: SendLink } | undefined {
   const row = linkRow(sql, linkId);
   if (!row || row.deletedAt !== null) return undefined;
@@ -36,7 +28,6 @@ function visible(sql: SqlStorage, linkId: string): { row: LinkRow; send: SendRow
 
 export type LiveLink = { send: SendRow; link: SendLink };
 
-/** The link if it is live at `now`: release published, not revoked, deleted or undone, unexpired. */
 export function liveLink(sql: SqlStorage, linkId: string, now: number): LiveLink | undefined {
   const row = linkRow(sql, linkId);
   if (!row || row.revokedAt !== null || row.deletedAt !== null || row.expiredAt !== null) return undefined;
@@ -51,7 +42,6 @@ function factor(value: string | undefined, fallback: number): number {
   const parsed = value === undefined ? fallback : Number(value);
   return Number.isSafeInteger(parsed) && parsed >= 1 && parsed <= 1_000_000 ? parsed : fallback;
 }
-/** Bytes served per hour and in total, as multiples of the file size. */
 export const linkBudget = (env: { LINK_HOURLY_FACTOR?: string; LINK_TOTAL_FACTOR?: string }): LinkBudget =>
   ({ hourly: factor(env.LINK_HOURLY_FACTOR, LINK_HOURLY_FACTOR), total: factor(env.LINK_TOTAL_FACTOR, LINK_TOTAL_FACTOR) });
 
@@ -63,7 +53,6 @@ function counter(sql: SqlStorage, linkId: string, now: number): Counter {
   return { hour, hourBytes: row && row.hour === hour ? row.hourBytes : 0, totalBytes: row?.totalBytes ?? 0 };
 }
 
-/** True when nothing more can be served now: the hour's or the total budget is used up. */
 export function budgetSpent(sql: SqlStorage, link: SendLink, now: number, budget: LinkBudget): boolean {
   if (link.size === 0) return false;
   const used = counter(sql, link.id, now);
@@ -72,11 +61,6 @@ export function budgetSpent(sql: SqlStorage, link: SendLink, now: number, budget
 
 export type ChargeAnswer = 'ok' | 'gone' | 'limit';
 
-/**
- * Charges `bytes` (a response's Content-Length) to a live link, or refuses:
- * the liveness check, the budget check and the increment are one synchronous
- * step with no await, so two downloads can never both pass on the same bytes.
- */
 export function chargeLink(sql: SqlStorage, linkId: string, bytes: number, now: number, budget: LinkBudget): ChargeAnswer {
   const live = liveLink(sql, linkId, now);
   if (!live) return 'gone';
@@ -89,7 +73,6 @@ export function chargeLink(sql: SqlStorage, linkId: string, bytes: number, now: 
   return 'ok';
 }
 
-/** What mail-content needs to show and serve a live link; never the token. */
 export type LinkTarget =
   | { status: 'live'; name: string; size: number; sender: { name: string; email: string }; expiresAt: number | null;
       location: LinkLocationRef; key: string; fingerprint: string }
@@ -109,13 +92,11 @@ export function wireFileLink(sql: SqlStorage, row: LinkRow, send: SendRow, link:
     ...(link.expiresAt !== null && { expiresAt: iso(link.expiresAt) }), state };
 }
 
-/** The sender's view of one link; undefined if it is deleted or not visible. */
 export function fileLink(sql: SqlStorage, linkId: string, now: number): FileLink | undefined {
   const found = visible(sql, linkId);
   return found && wireFileLink(sql, found.row, found.send, found.link, now);
 }
 
-/** A page of the sender's links, newest first; deleted links and links of undone or unreleased-and-failed sends are left out. */
 export function linkPage(sql: SqlStorage, limit: number, now: number, position?: [number, string]): FileLink[] {
   const where = position ? 'AND (l.created_at < ? OR (l.created_at = ? AND l.link_id < ?))' : '';
   const rows = sql.exec<LinkRow>(`SELECT l.link_id AS linkId, l.send_id AS sendId, l.idx, l.created_at AS createdAt, l.revoked_at AS revokedAt,
@@ -129,15 +110,8 @@ export function linkPage(sql: SqlStorage, limit: number, now: number, position?:
   });
 }
 
-/**
- * The journal event that revokes a link (and, when `deleting`, deletes it), or
- * null when it already is (the caller still waits for its publish). Undefined
- * when the link is not the sender's to change: unknown, deleted (for a revoke),
- * or of a send that never released.
- */
 export function linkStateEvent(sql: SqlStorage, linkId: string, now: number, deleting: boolean):
   { type: 'link_state'; sendId: string; linkId: string; revokedAt: number; deletedAt?: number } | null | undefined {
-  // A deleted link is already gone for its sender; a repeated delete still waits for that deletion to be published.
   if (deleting && linkRow(sql, linkId)?.deletedAt != null) return null;
   const found = visible(sql, linkId);
   if (!found) return undefined;

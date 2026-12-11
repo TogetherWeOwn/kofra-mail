@@ -9,9 +9,7 @@ export type NewDelivery = {
   createdAt: number;
 };
 
-// `internal`: a child of an internal handoff (M3-8), written only by its expansion.
 export type DeliverySource = 'inbound' | 'internal';
-// `file_sent`: files the sender's own sent copy into Inbox instead of a second copy.
 export type DeliveryKind = 'deliver' | 'file_sent';
 export type Delivery = Omit<NewDelivery, 'mailboxId'> & {
   state: 'pending' | 'done' | 'failed';
@@ -28,21 +26,14 @@ export type Delivery = Omit<NewDelivery, 'mailboxId'> & {
 };
 
 type Row = Omit<Delivery, 'mailboxIds'> & { encodedMailboxIds: string };
-// Only processing failures of the stored message (parse, digest, size cap) spend
-// one of these. Deferred deliveries retry with capped backoff. Inbound mailbox
-// resets can exhaust the time window without spending processing attempts.
 export const MAX_ATTEMPTS = 8;
 export const RECONCILE_PAGE = 12;
 export const PRUNE_PAGE = 100;
-// Match the one-minute recovery cron; each retry doubles the interval up to the cap.
 const BASE_BACKOFF_MS = 60_000;
 const MAX_BACKOFF_MS = 30 * 60_000;
 const MAX_SHIFT = 6;
 const RESET_RETRY_WINDOW_MS = 5 * 24 * 60 * 60 * 1000;
-// About 3.5 hours of retries (1, 2, 4, 8, 16, then 30 minutes): raise a stuck-delivery
-// alert without failing the row.
 export const STUCK_RETRIES = 12;
-// A claim's processing window before the reconciler may re-drive the delivery.
 export const LEASE_MS = 5 * 60_000;
 const BACKOFF = (count: string) => `min(${MAX_BACKOFF_MS}, ${BASE_BACKOFF_MS} << min(${count}, ${MAX_SHIFT}))`;
 const EPOCH = `(SELECT recovery_epoch FROM mailboxes AS m
@@ -64,16 +55,11 @@ const FIELDS = `id, workspace_id AS workspaceId, envelope_from AS envelopeFrom,
 
 const MAILBOX_DONE = `workspace_id = ?1 AND json_extract(resolved_mailbox_ids, '$[0]') = ?2 AND state = 'done'`;
 
-// The watermark is per mailbox, so a completion after a snapshot reads the
-// watermark can never reuse it, even within the same millisecond.
 export const NEXT_DONE_AT = `max(?1, coalesce((SELECT previous.done_at + 1 FROM deliveries AS previous
   WHERE previous.workspace_id = deliveries.workspace_id
     AND json_extract(previous.resolved_mailbox_ids, '$[0]') = json_extract(deliveries.resolved_mailbox_ids, '$[0]')
     AND previous.state = 'done' ORDER BY previous.done_at DESC LIMIT 1), 1))`;
 
-// One mailbox's oldest completed rows at or below ?3, at most ?4 of them.
-// Matches the alert queue's occurrence key: the first generation keeps the plain
-// key, later re-drives append `:<generation>`.
 const FAILED_ALERT_KEY = `'delivery_failed:' || id || CASE WHEN redrives > 0 THEN ':' || redrives ELSE '' END`;
 
 export const PRUNE_COVERED = `DELETE FROM deliveries WHERE id IN (SELECT id FROM deliveries
@@ -102,11 +88,6 @@ export class Outbox {
     return decode(row);
   }
 
-  // A due delivery gets a new lease and a full processing window, and records the
-  // mailbox recovery epoch it saw. Only the same queue message can resume an
-  // active lease after an ambiguous acknowledgement; resuming neither extends the
-  // lease nor re-reads the epoch, because that message may already have indexed
-  // into the mailbox state that a restore is replacing.
   async claim(id: string, now: number, owner: string): Promise<Delivery | null> {
     const row = await this.db.prepare(`UPDATE deliveries SET
       lease = CASE WHEN next_attempt_at <= ?2 THEN lease + 1 ELSE lease END,
@@ -132,7 +113,6 @@ export class Outbox {
   }
 
   async replayPage(workspaceId: string, mailboxId: string, after: number): Promise<ReplayDelivery[]> {
-    // The replay projection carries a child's kind and its filing fields (M3-8).
     const page = await this.db.withSession('first-primary').prepare(`SELECT id, raw_key AS rawKey,
       created_at AS createdAt, done_at AS doneAt, auth_results AS authResults, source, kind, file_message_id AS fileMessageId,
       file_folder_rev AS fileFolderRev FROM deliveries WHERE ${MAILBOX_DONE} AND done_at > ?3
@@ -140,9 +120,6 @@ export class Outbox {
     return page.results;
   }
 
-  // Rejected unless the lease, the owner and the mailbox recovery epoch are all
-  // unchanged since the claim. A rejected completion leaves the row pending for
-  // the reconciler; mailbox deduplication makes the repeat harmless.
   async complete(id: string, lease: number, now: number, owner: string): Promise<boolean> {
     const result = await this.db.prepare(`UPDATE deliveries SET state = 'done', done_at = ${NEXT_DONE_AT}, claim_owner = NULL, reset_since = NULL
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claimed = 1 AND claim_owner = ?4 AND claim_epoch IS ${EPOCH}`)
@@ -150,14 +127,12 @@ export class Outbox {
     return result.meta.changes === 1;
   }
 
-  // Retry later without spending a processing attempt.
   async defer(id: string, lease: number, owner: string, now: number): Promise<void> {
     await this.db.prepare(`UPDATE deliveries SET claimed = 1, claim_owner = NULL, retries = min(retries + 1, 30),
       next_attempt_at = ?1 + ${BACKOFF('retries')}, reset_since = NULL
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner).run();
   }
 
-  // The stored message cannot be processed; the eighth such failure is terminal.
   async reject(id: string, lease: number, owner: string, now: number): Promise<void> {
     await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET
       claimed = 1, claim_owner = NULL, attempts = min(attempts + 1, ?5),
@@ -166,8 +141,6 @@ export class Outbox {
       WHERE id = ?2 AND state = 'pending' AND lease = ?3 AND claim_owner = ?4`).bind(now, id, lease, owner, MAX_ATTEMPTS));
   }
 
-  // Give consecutive reset outcomes their own retry window. A reset can also be
-  // transient infrastructure failure, so other outcomes break the streak.
   async deferReset(id: string, lease: number, owner: string, now: number): Promise<void> {
     await this.recordFailure(id, now, this.db.prepare(`UPDATE deliveries SET
       state = CASE WHEN reset_since <= ?5 THEN 'failed' ELSE 'pending' END,
@@ -177,8 +150,6 @@ export class Outbox {
         AND claim_epoch IS ${EPOCH}`).bind(now, id, lease, owner, now - RESET_RETRY_WINDOW_MS));
   }
 
-  // Commit the transition and its alert together so a re-drive that follows at
-  // once can never lose that generation's alert.
   private async recordFailure(id: string, now: number, update: D1PreparedStatement): Promise<void> {
     await this.db.batch([
       update,
@@ -196,9 +167,6 @@ export class Outbox {
     return result.results;
   }
 
-  // A reservation fences out every earlier lease. A lease that ended without a
-  // report (crash, timeout, lost queue send) counts as a retry; a deferral
-  // already did.
   async reserve(id: string, lease: number, now: number): Promise<boolean> {
     const result = await this.db.prepare(`UPDATE deliveries SET lease = lease + 1, claimed = 0, claim_owner = NULL,
       retries = CASE WHEN claimed = 1 AND claim_owner IS NULL THEN retries ELSE min(retries + 1, 30) END,
@@ -208,10 +176,7 @@ export class Outbox {
     return result.meta.changes === 1;
   }
 
-  // Fenced admin re-drive of a terminal delivery; returns whether it was failed.
   async redrive(id: string, now: number): Promise<boolean> {
-    // A new re-drive generation gives any later failed or stuck alert its own
-    // identity; earlier obligations, sent or queued, are kept as they are.
     const result = await this.db.prepare(`UPDATE deliveries SET state = 'pending', attempts = 0, retries = 0, reset_since = NULL,
       lease = lease + 1, claimed = 1, claim_owner = NULL, next_attempt_at = ?1, alerted_at = NULL, redrives = redrives + 1
       WHERE id = ?2 AND state = 'failed'`).bind(now, id).run();
@@ -219,7 +184,6 @@ export class Outbox {
   }
 
 
-  // Invalidates every delivery claimed for this mailbox before the call.
   async bumpRecoveryEpoch(workspaceId: string, mailboxId: string): Promise<number> {
     const row = await this.db.withSession('first-primary')
       .prepare('SELECT recovery_epoch AS epoch FROM mailboxes WHERE workspace_id = ? AND id = ?')
@@ -238,23 +202,16 @@ export class Outbox {
     return result.results;
   }
 
-  // Fenced by re-drive generation: a cron that read an older generation cannot
-  // stamp a later failed generation as alerted.
   async alerted(id: string, redrives: number, now: number): Promise<void> {
     await this.db.prepare(`UPDATE deliveries SET alerted_at = ?1 WHERE id = ?2 AND state = 'failed' AND alerted_at IS NULL
       AND redrives = ?3`).bind(now, id, redrives).run();
   }
 
-  // Prunes one mailbox's completed rows that are past retention and at or below
-  // `covered`, a delivery cursor its own published backup is confirmed to
-  // include. One indexed range read on deliveries_mailbox_done, bounded by LIMIT.
-  // Returns the number of rows removed.
   async pruneCovered(workspaceId: string, mailboxId: string, cutoff: number, covered: number): Promise<number> {
     const result = await this.db.prepare(PRUNE_COVERED).bind(workspaceId, mailboxId, Math.min(cutoff, covered), PRUNE_PAGE).run();
     return result.meta.changes;
   }
 
-  // Clears the informational coverage cursor while backups are lost or restoring.
   async resetBackupWatermark(workspaceId: string, mailboxId: string): Promise<void> {
     await this.db.prepare('UPDATE mailboxes SET backup_done_at = 0 WHERE workspace_id = ? AND id = ?').bind(workspaceId, mailboxId).run();
   }
@@ -266,8 +223,6 @@ export class Outbox {
     return row?.initialized === 1;
   }
 
-  // Records that the mailbox has a backup baseline and, optionally, the delivery
-  // cursor its latest published backup is confirmed to cover (informational).
   async markBackedUp(workspaceId: string, mailboxId: string, doneAt = 0): Promise<void> {
     const result = await this.db.prepare(`UPDATE mailboxes SET backup_initialized = 1, backup_done_at = max(backup_done_at, ?3)
       WHERE workspace_id = ?1 AND id = ?2`).bind(workspaceId, mailboxId, doneAt).run();

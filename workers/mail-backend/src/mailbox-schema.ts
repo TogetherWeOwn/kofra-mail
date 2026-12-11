@@ -1,8 +1,6 @@
 // FTS5's unicode61 tokenizer drops punctuation but indexes private-use tokens.
 export const ATTACHMENT_SEARCH_BOUNDARY = String.fromCodePoint(0xE000);
 
-// Local scheduling state of the mailbox object's one alarm (mailbox-timers.ts).
-// Never journalled or copied into snapshots; rebuilt after a restore.
 export const TIMERS_SCHEMA = `
 -- claim: the token of the alarm call that claimed the row; every other write clears it.
 -- requested: the earliest lower-only deadline asked for while the row was claimed
@@ -12,15 +10,6 @@ CREATE TABLE IF NOT EXISTS timers (due_at INTEGER NOT NULL, kind TEXT NOT NULL, 
 CREATE INDEX IF NOT EXISTS timers_due ON timers(due_at, kind, ref);
 `;
 
-// The send state machine (docs/m3-outbound-plan.md, section 2; M3-3).
-// mailbox_sends, its recipients (the ledger) and its upload references are
-// non-derived state: every change is a journal event and they are in
-// snapshots. `record` is the send's frozen input (section 2.3). The *_seq
-// columns hold the journal seq of the event that set them, so whether a step
-// is published is a comparison with the journal's flushed position.
-// mailbox_send_drivers and mailbox_send_breaches are local scheduling state,
-// cleared by a restore like the timer rows. `held` marks a pending send whose
-// due drive row was held while the send path was off (section 2.5).
 export const SEND_SCHEMA = `
 CREATE TABLE IF NOT EXISTS mailbox_sends (
   id TEXT PRIMARY KEY, draft_id TEXT NOT NULL, state TEXT NOT NULL, created_at INTEGER NOT NULL, undo_until INTEGER NOT NULL,
@@ -216,11 +205,6 @@ CREATE TABLE IF NOT EXISTS lifecycle (id INTEGER PRIMARY KEY CHECK(id = 1), valu
 ${TIMERS_SCHEMA}
 ${SEND_SCHEMA}`;
 
-// Columns added after the first mailboxes were written (M3-8). New and
-// existing objects gain them by ALTER TABLE at the end of their tables, so both
-// share one column order. `folder_rev` counts a message's folder changes (non-derived,
-// journalled with the folder); `raw_key` is a released send's raw object and
-// `released_at` when its release started (both journalled).
 const ADDED_COLUMNS = [
   ['messages', 'folder_rev', 'folder_rev INTEGER NOT NULL DEFAULT 0'],
   ['mailbox_sends', 'raw_key', 'raw_key TEXT'],

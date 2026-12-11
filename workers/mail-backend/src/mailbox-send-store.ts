@@ -9,13 +9,10 @@ import { isDeliveryId } from './outbox.ts';
 import { isSendMimeBoundary } from './send-mime.ts';
 import { validSendLinks } from './file-links.ts';
 
-// The one timer kind of a send (section 2.2), keyed by send id.
 export const SEND_DRIVE = 'send_drive';
-// The drive backoff starts here and doubles to at most DRIVE_BACKOFF_MAX_MS.
 export const DRIVE_BACKOFF_MS = 5 * 60_000;
 export const DRIVE_BACKOFF_MAX_MS = 60 * 60_000;
 
-// Internal states; releasing and queued report as `sending`.
 export type SendRowState = 'pending' | 'releasing' | 'queued' | 'sending' | 'delayed' | 'sent' | 'partial' | 'failed' | 'cancelled';
 export const TERMINAL: readonly SendRowState[] = ['sent', 'partial', 'failed', 'cancelled'];
 export const SEND_FAILURES: readonly SendFailure[] = ['invalid_sender', 'message_too_large', 'delivery_error', 'link_expired'];
@@ -26,7 +23,6 @@ export type SendRow = {
   messageId: string | null; reason: SendFailure | null; finishPending: boolean;
 };
 type StoredSendRow = Omit<SendRow, 'record' | 'finishPending'> & { record: string; finishPending: number };
-// `attempting` is the M3-5 consumer's state while it calls the provider; a restore accepts it.
 export type LedgerRow = { idx: number; kind: SendRecipientKind; state: 'pending' | 'attempting' | 'sent' | 'failed' | 'suppressed'; reason: string | null };
 
 const columns = `id, draft_id AS draftId, state, created_at AS createdAt, undo_until AS undoUntil, holder, record,
@@ -59,8 +55,6 @@ export function providerReplyHeaders(sql: SqlStorage, parentId: string, local: T
     const address = receiptAddress(email);
     return wanted.has(address) ? address : null;
   });
-  // A retry may have delivered to a subset. Prefer the receipt that covers
-  // the most reply addresses, breaking ties by the newest dispatch fence.
   const receipts = sql.exec<{ id: string }>(`SELECT m.provider_id AS id FROM mailbox_send_marks m
     LEFT JOIN json_each(?) r ON r.key = m.idx
     WHERE m.send_id = ? AND m.outcome = 'sent' AND m.provider_id IS NOT NULL
@@ -76,8 +70,6 @@ export function providerReplyHeaders(sql: SqlStorage, parentId: string, local: T
   }
 }
 
-// Active means reported as pending, sending or delayed; an unpublished terminal state still reports as active.
-// A send is listed only once its sendDraft commit is published.
 export function sendPage(sql: SqlStorage, active: boolean, flushed: number, limit: number, position?: [number, string]): SendRow[] {
   const filter = active ? `AND (state IN ('pending', 'releasing', 'queued', 'sending', 'delayed') OR terminal_seq > ?)` : '';
   const where = position ? 'AND (created_at < ? OR (created_at = ? AND id < ?))' : '';
@@ -90,7 +82,6 @@ export function ledger(sql: SqlStorage, id: string): LedgerRow[] {
   return sql.exec<LedgerRow>('SELECT idx, kind, state, reason FROM mailbox_send_recipients WHERE send_id = ? ORDER BY idx', id).toArray();
 }
 
-// The newest consumer change (M3-5) of these sends that no publish covers yet, or 0.
 export function unpublishedProgress(sql: SqlStorage, ids: string[]): number {
   if (!ids.length) return 0;
   return sql.exec<{ seq: number | null }>(`SELECT max(seq) AS seq FROM journal WHERE seq > (SELECT flushed FROM state WHERE id = 1)
@@ -98,13 +89,10 @@ export function unpublishedProgress(sql: SqlStorage, ids: string[]): number {
   JSON.stringify(ids)).one().seq ?? 0;
 }
 
-// A read that would report a send's unpublished consumer change: the caller
-// publishes through `seq` and reads again (docs/m3-outbound-plan.md, section 2.1).
 export class UnpublishedSend extends Error {
   constructor(readonly seq: number) { super('Send state not yet published'); }
 }
 
-// A send no claim has reached yet has this dispatch state.
 export const NEW_DISPATCH: SendDispatchRow = {
   attempt: 0, leaseEpoch: null, leaseAttempt: null, leaseUntil: null, nextAttemptAt: 0, delayedUntil: null, ambiguous: 0,
   providerWait: 0, refusals: 0, outages: 0, unfinished: 0, heldAt: null, graceUntil: null, graceReason: null,
@@ -137,8 +125,6 @@ const nullableCount = (value: unknown) => value === null || count(value);
 const FENCE_OUTCOMES: readonly unknown[] = [null, 'accepted', 'rejected', 'try_later', 'outage', 'ambiguous', 'delayed', 'abandoned'];
 const MARK_OUTCOMES: readonly unknown[] = [null, 'sent', 'suppressed', 'failed'];
 export const LEDGER_STATES: readonly string[] = ['pending', 'attempting', 'sent', 'failed', 'suppressed'];
-// Provider message ids are printable ASCII of at most PROVIDER_ID_BYTES; reasons are short
-// provider-neutral codes and error codes short tokens. The send_results CHECKs match these.
 export const PROVIDER_ID_BYTES = 998;
 const PROVIDER_ID = /^[\x20-\x7e]{1,998}$/;
 export const validProviderId = (value: unknown): value is string | null =>
@@ -146,7 +132,6 @@ export const validProviderId = (value: unknown): value is string | null =>
 export const validReason = (value: unknown): value is string => typeof value === 'string' && /^[a-z][a-z0-9_]{0,63}$/.test(value);
 export const validErrorCode = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9_.-]{1,64}$/.test(value);
 
-// Refuses malformed consumer state before it can enter the state or a replay.
 export function checkDispatch(value: unknown): asserts value is SendDispatchRow {
   const d = (value ?? {}) as Partial<SendDispatchRow>;
   const lease = [d.leaseEpoch, d.leaseAttempt, d.leaseUntil];
@@ -180,8 +165,6 @@ export function checkReleaseEntry(value: unknown): asserts value is SendFence {
   if (!value || typeof value !== 'object' || !count(f.epoch) || !count(f.attempt) || f.attempt < 1) throw new Error('Invalid send release entry');
 }
 
-// What a client may see: a state reaches a report only after the publish that
-// covers it (section 2.1), so a restore can never take back a reported state.
 export function visibleState(row: SendRow, flushed: number): SendRowState {
   if (row.releaseSeq !== null && row.releaseSeq > flushed) return 'pending';
   if (row.terminalSeq !== null && row.terminalSeq > flushed) return row.state === 'cancelled' ? 'pending' : 'releasing';
@@ -203,7 +186,6 @@ export function wireSend(row: SendRow, recipients: LedgerRow[], flushed: number,
     ...(state === 'delayed' && delayedUntil !== null ? { delayedUntil: iso(delayedUntil) } : {}),
     recipients: row.record.recipients.map(({ email }, idx): RecipientStatus => {
       const entry = rows.get(idx);
-      // The contract has no `attempting`: a provider call in flight is still pending.
       if (!entry || entry.state === 'attempting') return { email, state: 'pending' };
       return { email, state: entry.state, ...(entry.state === 'failed' && entry.reason ? { reason: entry.reason } : {}) };
     }),
@@ -244,7 +226,6 @@ function validProviderReplyHeaders(value: Required<ThreadingHeaders>): boolean {
   return value.inReplyTo === boundedHeaders.inReplyTo && value.references === boundedHeaders.references;
 }
 
-// Refuses a malformed record before it can enter the state or a replay.
 export function checkSendRecord(record: SendRecord): void {
   const r = record as Partial<SendRecord>;
   const keys = r.attachmentKeys, uploads = r.uploadIds, recipients = r.recipients, parts = r.parts;
@@ -272,6 +253,5 @@ export function checkKinds(kinds: unknown, record: SendRecord): asserts kinds is
   }
 }
 
-// The send's raw holder and its sent copy's index holder (section 2.4, step 3).
 export const sendRawHolder = (scope: string, id: string) => `send:${scope}:${id}`;
 export const sentCopyId = (id: string) => id;

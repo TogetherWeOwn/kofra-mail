@@ -57,7 +57,6 @@ export function storedCreateOperation(result: string): KeyedCreate | undefined {
   const stored = JSON.parse(result) as Committed | { operation?: KeyedCreate; status: number; body: Committed } | null;
   if (!stored || typeof stored !== 'object') return;
   if ('operation' in stored && stored.operation) return stored.operation;
-  // Existing snapshots may have either a bare result or an older envelope.
   const body = 'status' in stored ? stored.body : stored;
   if (!body || typeof body !== 'object') return;
   if ('upload' in body) return 'createUpload';

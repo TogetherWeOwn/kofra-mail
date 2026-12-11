@@ -43,7 +43,6 @@ export async function receive(message: InboundMail, ports: InboundPorts): Promis
 
 function firstCloudflareResult(bytes: Uint8Array): string | null {
   // Headers.get() can combine duplicate fields. Read only the first field in wire order.
-  // An incomplete header block is treated as unauthenticated; never trust a later field.
   const prefix = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
   const boundary = /\r?\n\r?\n/.exec(prefix);
   if (!boundary) return null;

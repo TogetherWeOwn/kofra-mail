@@ -25,19 +25,14 @@ export type ObjectReferences = {
   hold(key: string, holder: string): Promise<void>;
   release(key: string, holder: string): Promise<void>;
 };
-// The Sweeper Durable Object's RPC surface, including provisional holders
-// (docs/m3-outbound-plan.md, section 2.7).
 export type SweeperReferences = ObjectReferences & {
   release(key: string, holder: string, caseRetention?: boolean): Promise<void>;
   holdProvisional(target: HoldTarget, holder: string): Promise<string>;
   confirm(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]>;
-  // The send registration of section 2.4, release step 3 (M3-3).
   registerSend(mailbox: string, sendId: string, digest: string, holders: SendHolders): Promise<SendRegistration>;
   releaseSend(mailbox: string, sendId: string, mode: SendReleaseMode): Promise<void>;
-  // Releases a handoff's or an internal delivery's holder as a tombstone (M3-8).
   releaseTombstoned(key: string, holder: string): Promise<void>;
 };
-// The send queue's dispatch message (section 1): ids only.
 export type SendDispatch = { kind: 'dispatch'; ws: string; mb: string; sendId: string };
 export type MailboxDelivery = { deliver(id: string): Promise<'indexed' | 'deferred' | 'rejected'>;
   linkObjectDisposition?(ws: string, mb: string, upload: string): Promise<LinkDisposition> };
@@ -50,24 +45,13 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
   MAIL_CONTENT_ENABLED?: string;
   MAIL_RECOVERY_ENABLED?: string;
   MAIL_SWEEP_ENABLED?: string;
-  // Rust parsing module (docs/rust-port-plan.md, slice 1): off unless exactly 'on'. Not in the
-  // production config generator, so production has it unset (off) until a separate change adds it.
   MAIL_RUST_PARSE?: string;
-  // Rust outbound MIME (slice 2): off unless exactly 'on', and likewise unset in production until a
-  // separate change adds it. Sending itself stays gated on launch approval.
   MAIL_RUST_SEND_MIME?: string;
-  // Rust small helpers (slice 3): off unless exactly 'on'. Not in the production config generator,
-  // so production has it unset (off) until a separate change adds it.
   MAIL_RUST_CONTRACT?: string;
-  // The send path (docs/m3-outbound-plan.md, section 1): off unless 'on'.
   MAIL_SEND_ENABLED?: string;
-  // The bound on clock differences of the send path, in seconds (default 30).
   MAIL_SEND_CLOCK_SKEW_SECONDS?: string;
   MAIL_ENVIRONMENT?: string;
-  // Secret: the link storage credential KEK (packages/link-storage, kek.ts).
   LINK_CRED_KEK?: string;
-  // File links (M3-13): the host new links are made on (a DNS name; each link freezes it),
-  // and the per-link download budgets as multiples of the file size (100 per hour, 1,000 in total by default).
   LINK_HOST?: string;
   LINK_TEST_EXPIRY_SECONDS?: string;
   LINK_HOURLY_FACTOR?: string;
@@ -87,8 +71,6 @@ type MailboxNamespace = Namespace<MailboxDelivery> & { idFromName(name: string):
 
 export { mailboxName } from './mailbox-name.ts';
 
-// A delivery's holder after its mailbox indexed it: an internal child's is
-// tombstoned (section 2.4, release step 6), an inbound one's deleted.
 export function releaseDeliveryHolder(sweeper: Pick<SweeperReferences, 'release' | 'releaseTombstoned'>, key: string, id: string,
   source: DeliverySource): Promise<void> {
   const holder = deliveryHolder(id);
@@ -157,7 +139,6 @@ export async function handleQueue(batch: MessageBatch<unknown>, env: Env): Promi
   return outcome;
 }
 
-// The pipeline's handoff ports in the backend Worker.
 export function handoffPorts(env: Env): HandoffPorts {
   return {
     db: env.DIRECTORY,
@@ -175,7 +156,6 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
     failed = true;
     console.error({ code });
   };
-  // Delayed cron invocations reserve work from the time they actually run.
   const sendBatch = env.SEND?.sendBatch?.bind(env.SEND);
   const outbound = env.MAIL_SEND_ENABLED === 'on' && sendBatch
     ? (async () => {
@@ -183,7 +163,6 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
       await reconcileSendResults(env.DIRECTORY, { sendBatch }, now());
     })().catch(() => recordFailure('send_result_reconcile_failed'))
     : undefined;
-  // Internal handoffs (M3-8): unexpanded accepted handoffs, pending holder releases and old tombstones.
   const handoffs = reconcileHandoffs(handoffPorts(env), now()).catch(() => recordFailure('handoff_reconcile_failed'));
   const links = env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
     env, now(), (ws, mb, id) => env.MAILBOX.getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))

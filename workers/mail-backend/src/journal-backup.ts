@@ -12,8 +12,6 @@ export function journalPrefix(scope: string): string {
   return `journal/${scope}/`;
 }
 
-// Delta keys carry the writing incarnation, so a later incarnation can never
-// overwrite a segment that an older manifest still references.
 export function deltaRange(prefix: string, key: string): { incarnation: string; from: number; last: number } | null {
   if (!key.startsWith(prefix)) return null;
   const match = DELTA.exec(key.slice(prefix.length));

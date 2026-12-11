@@ -43,8 +43,6 @@ export function pageLimit(input: string | undefined): number {
 }
 export function iso(value: number): string { return new Date(value).toISOString(); }
 
-// Only inputs transported as JSON can reach this helper. Sorting object keys
-// gives semantically identical request bodies the same durable fingerprint.
 export function canonical(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
   if (value !== null && typeof value === 'object') {

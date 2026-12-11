@@ -7,7 +7,6 @@ import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-stor
 import { isLinkFileName, isLinkHost, isLinkUploadId, type StoredFileLink } from './link-values.ts';
 
 const DAY = 86_400_000, GIB = 2 ** 30;
-// A streamed part's network deadline ends one minute before its IO lease can be taken over.
 const LEASE = LINK_PART_TIMEOUT_MS + 60_000;
 export const LINK_UPLOAD_LIFE = 7 * DAY;
 const LIFE = LINK_UPLOAD_LIFE;
@@ -45,7 +44,7 @@ export function workspaceLinkLimits(env: LinkUploadEnv, ws: string) {
   try {
     const parsed = JSON.parse(env.LINK_WORKSPACE_LIMITS ?? '{}');
     if (parsed && typeof parsed === 'object' && Object.hasOwn(parsed, ws)) entry = parsed[ws];
-  } catch { /* no workspace override */ }
+  } catch {}
   return {
     file: limit(entry?.fileBytes, limit(env.LINK_FILE_BYTES, LIMITS.linkFileBytes, 5 * GIB), 5 * GIB),
     live: limit(entry?.liveBytes, limit(env.LINK_LIVE_BYTES, 200 * GIB)),
@@ -207,7 +206,6 @@ export async function runLinkUpload(op: Operation, ctx: UploadContext): Promise<
     }
     if (op === 'getLinkUpload') return { body: wire(row, row.state) };
     if (op === 'deleteLinkUpload') {
-      // The sweeper checks the mailbox's published ownership before deleting bytes.
       await db.prepare(`UPDATE link_objects SET abandoned = 1, sweep_at = ?, wake_rev = wake_rev + 1
         WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state IN ('uploading', 'complete')`)
         .bind(now, ...anchors(row)).run();

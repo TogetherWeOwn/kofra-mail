@@ -3,8 +3,7 @@ export interface ResolvedRecipient {
   mailboxId: string;
 }
 
-// Preserve the directory's stable ID verbatim (including hyphens). Never normalize
-// it into a different workspace's bucket. S3 bucket names cap at 63 characters.
+// S3 bucket names cap at 63 characters.
 export function workspaceMailBucket(workspaceId: string): string {
   const bucket = `mail-${workspaceId}`;
   if (!workspaceId || workspaceId.length > 58 || /[^a-z0-9-]/.test(workspaceId) || workspaceId.endsWith('-')
@@ -35,7 +34,6 @@ export class InvalidEnvelopeRecipientError extends Error {
   constructor() { super('Invalid envelope recipient'); }
 }
 
-// SQLite lower() folds only ASCII. Every directory writer must store normalizeAddress() output.
 export function normalizeAddress(address: string): string {
   const at = address.lastIndexOf('@');
   if (at <= 0 || at === address.length - 1) throw new InvalidEnvelopeRecipientError();

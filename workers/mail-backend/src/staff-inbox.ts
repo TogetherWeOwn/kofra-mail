@@ -11,7 +11,6 @@ export function staffInboxScope(env: StaffInboxEnvironment) {
   if (flag === 'on' && workspaceId && mailboxId) return { workspaceId, mailboxId };
 }
 
-// Keep placement stable when the inbox is disabled during a rollback.
 export function mailNamespace<T>(env: StaffInboxEnvironment, workspaceId: string, binding: T & { jurisdiction?(region: 'eu'): T }): T {
   if (env.MAIL_STAFF_WORKSPACE_ID !== workspaceId) return binding;
   if (!binding.jurisdiction) throw new Error('Staff mail Durable Object jurisdiction unavailable');
@@ -31,6 +30,5 @@ export function staffInboxThreadChange(input: unknown): boolean {
   if (!input || typeof input !== 'object' || !('set' in input)) return false;
   const change = input.set;
   if (!change || typeof change !== 'object') return false;
-  // The case retention rule owns deletion in the staff mailbox.
   return !('folder' in change) || change.folder === 'inbox' || change.folder === 'archive';
 }

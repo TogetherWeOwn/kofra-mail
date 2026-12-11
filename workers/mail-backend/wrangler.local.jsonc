@@ -1,5 +1,4 @@
 {
-  // Local emulation only. This file has no real resources or routes.
   "name": "mail-backend-local",
   "main": "src/entry.ts",
   "compatibility_date": "2025-06-01",
@@ -12,7 +11,6 @@
     "MAIL_SWEEP_ENABLED": "off",
     "MAIL_SEND_ENABLED": "off",
     "MAIL_ENVIRONMENT": "local",
-    // Emulation only. Set the measured reset and approved ceiling for each deployment.
     "MAIL_SEND_DAILY_QUOTA": "1000",
     "MAIL_SEND_DAILY_RESET_UTC": "15:00",
     "MAIL_SEND_MONTHLY_CEILING": "3000",

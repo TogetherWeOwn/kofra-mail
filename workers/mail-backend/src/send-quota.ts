@@ -69,7 +69,6 @@ function ceiling(value: string | undefined, min: number) {
 }
 
 function validate(scope: QuotaScope, fences: SendFence[], recipients?: number[]) {
-  // A workspace ID must fit the mail bucket suffix; allow at most 128 characters for a mailbox ID.
   if (!scope || typeof scope.workspaceId !== 'string' || !scope.workspaceId.length || scope.workspaceId.length > 58 ||
       typeof scope.mailboxId !== 'string' || !scope.mailboxId.length || scope.mailboxId.length > 128 || !validSendId(scope.sendId) ||
       !Array.isArray(fences) || fences.length > RELEASE_BATCH || !fences.every(validFence) ||
@@ -79,8 +78,6 @@ function validate(scope: QuotaScope, fences: SendFence[], recipients?: number[])
   }
 }
 
-// A single SQLite-backed object for the account. Every gate decision and its
-// charge writes share one synchronous transaction, including releases on a refusal.
 export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPort {
   private readonly sql: SqlStorage;
   private readonly alertWork = new MailboxWork();
@@ -102,8 +99,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     const date = new Date(start);
     const day = date.toISOString().slice(0, 10);
     const year = date.getUTCFullYear(), month = date.getUTCMonth();
-    // The calendar month belongs to the quota day's start: both roll at the
-    // configured reset on the first, not at UTC midnight unless configured so.
     return { day, dayEnd: start + offset + DAY_MS, month: day.slice(0, 7), monthEnd: Date.UTC(year, month + 1, 1) + offset,
       previousMonth: new Date(Date.UTC(year, month - 1, 1)).toISOString().slice(0, 7) };
   }
@@ -111,7 +106,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
   private drop(scope: QuotaScope, fence: SendFence, now: number) {
     const key = attemptKey(scope, fence);
     this.sql.exec('DELETE FROM quota_charges WHERE ws = ? AND mb = ? AND send_id = ? AND epoch = ? AND attempt = ?', ...key);
-    // Tombstone even a fence that never reserved, for much longer than an active lease.
     this.sql.exec(`INSERT INTO quota_released VALUES (?, ?, ?, ?, ?, ?)
       ON CONFLICT (ws, mb, send_id, epoch, attempt) DO UPDATE SET last_seen_at = max(last_seen_at, excluded.last_seen_at)`, ...key, now);
   }
@@ -123,7 +117,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     for (const i of recipients) {
       const newest = this.sql.exec<SendFence>(`UPDATE quota_newest SET last_seen_at = max(last_seen_at, ?)
         WHERE ws = ? AND mb = ? AND send_id = ? AND recipient = ? RETURNING epoch, attempt`, now, ...scopeKey(scope), i).toArray()[0];
-      // Confirm needs the exact newest fence, even after a retained charge's fence metadata has aged out.
       if (confirm ? !sameFence(fence, newest) : newest && fenceBefore(fence, newest)) stale = true;
     }
     return stale;
@@ -137,7 +130,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
   }
 
   private pruneAlerts(now: number) {
-    // Keep the delivery obligation while the binding is absent or failing.
     this.sql.exec(`DELETE FROM quota_gate_alerts WHERE day IN (SELECT day FROM quota_gate_alerts
       WHERE sent_at IS NOT NULL AND sent_at < ? ORDER BY sent_at LIMIT ?)`, now - ALERT_RETENTION_MS, PRUNE_PAGE);
   }
@@ -159,8 +151,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
   private async queueAlert(day: string, gate: Gate, now: number) {
     await this.alertWork.run(async () => {
       if (this.sql.exec('SELECT 1 FROM quota_gate_alerts WHERE day = ?', day).toArray().length) return;
-      // Arm before the insert so a durable alert cannot be stranded without a wake-up.
-      // The alarm uses the same work lane for its read, not for the network call.
       await this.armAlert(now + 1000);
       this.sql.exec('INSERT INTO quota_gate_alerts (day, created_at) VALUES (?, ?)', day, now);
       console.error({ code: ALERT_CODE, gate });
@@ -171,8 +161,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     const now = this.now();
     const pending = await this.alertWork.run(async () => {
       this.pruneAlerts(now);
-      // First attempts and least recently attempted alerts go first so that a
-      // rejected page cannot block newer alerts behind it.
       const rows = this.sql.exec<{ day: string; created_at: number }>(`SELECT day, created_at FROM quota_gate_alerts
         WHERE sent_at IS NULL ORDER BY last_attempt_at NULLS FIRST, created_at LIMIT ?`, PRUNE_PAGE).toArray();
       if (rows.length) await this.armAlert(now + ALERT_RETRY_MS);
@@ -181,7 +169,7 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     if (!pending.length) return;
     let environment: string;
     try { environment = sendAlertEnvironment(this.env.MAIL_ENVIRONMENT); }
-    catch { return; } // The retry stays armed; do not post or mark sent without a valid environment.
+    catch { return; }
     const deliver = mailAlert(this.env.ALERTS);
     for (const { day, created_at } of pending) {
       const attempted = this.sql.exec(`UPDATE quota_gate_alerts SET last_attempt_at = max(coalesce(last_attempt_at, 0), ?)
@@ -190,7 +178,7 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
       try {
         await deliver({ code: ALERT_CODE, key: `send_quota_gate:${environment}:${day}`, environment, time: created_at },
           AbortSignal.timeout(ALERT_ATTEMPT_TIMEOUT_MS));
-      } catch { continue; } // Missing binding, timeout or non-2xx: keep pending for the next alarm.
+      } catch { continue; }
       this.sql.exec('UPDATE quota_gate_alerts SET sent_at = ? WHERE day = ? AND sent_at IS NULL', this.now(), day);
     }
   }
@@ -215,12 +203,10 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
       if ((!confirm && expiresAt <= now) || this.stale(scope, fence, recipients, confirm, now)) return { status: 'stale' };
       const rows = recipients.map(i => this.sql.exec<Charge>(`SELECT day, month, expires_at FROM quota_charges
         WHERE ws = ? AND mb = ? AND send_id = ? AND epoch = ? AND attempt = ? AND recipient = ?`, ...key, i).toArray()[0]);
-      // Apply both retention cutoffs even when the bounded prune page did not reach this row.
       if (confirm && rows.some(row => row === undefined || row.month < previousMonth ||
         (row.expires_at !== null && row.expires_at < now - HOUR_MS))) return { status: 'stale' };
       if (!confirm) {
         for (const i of recipients) {
-          // A refused claim still fences off older calls for these recipients.
           this.sql.exec(`INSERT INTO quota_newest VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (ws, mb, send_id, recipient) DO UPDATE SET epoch = excluded.epoch, attempt = excluded.attempt,
               last_seen_at = max(last_seen_at, excluded.last_seen_at)`, ...scopeKey(scope), i, fence.epoch, fence.attempt, now);
@@ -232,7 +218,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
       else if (addDay && this.count('day', day, now) + addDay > daily) refusedGate = 'daily';
       if (refusedGate) return { status: 'exhausted', resetAt: refusedGate === 'monthly' ? monthEnd : dayEnd };
       for (const [index, i] of recipients.entries()) {
-        // Once confirmed, a repeated reserve cannot make the charge provisional.
         const expiry = rows[index]?.expires_at === null ? null : expiresAt;
         this.sql.exec(`INSERT INTO quota_charges VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
           ON CONFLICT (ws, mb, send_id, epoch, attempt, recipient) DO UPDATE SET
@@ -257,7 +242,6 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     validate(scope, fences);
     const now = this.now();
     this.ctx.storage.transactionSync(() => {
-      // A reset misconfiguration cannot block release or time-based pruning.
       this.prune(now);
       for (const fence of fences) this.drop(scope, fence, now);
     });

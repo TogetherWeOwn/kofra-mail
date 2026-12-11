@@ -2,20 +2,15 @@ import { decodeHTMLEntities } from './postal-mime-entities.ts';
 
 // PostalMime 2.7.6's htmlToText (src/text-format.js, pinned) in linear time.
 // Its regular expressions backtrack: an HTML part dense with '<', '<!--',
-// '<script' or '<a ... href=' takes time quadratic or cubic in its length (a
-// 32 KiB one, over 30 s), because each failed match is retried at the next
-// position. Each step below gives the same result as the expression it names,
-// scanning forward only; the steps that cannot backtrack are the expressions
-// themselves (its closing replace chain is PostalMime's, which is MIT-0, MIT No
-// Attribution, Copyright (c) 2021-2025 Andris Reinman). The equivalence test
-// fuzzes every step against PostalMime.
+// '<script' or '<a ... href=' takes time quadratic or cubic in its length,
+// because each failed match is retried at the next position. Each step below
+// gives the same result as the expression it names; the closing replace chain
+// is PostalMime's, which is MIT-0, MIT No Attribution, Copyright (c) 2021-2025
+// Andris Reinman.
 
-// For the memory harness: called between steps and every PROBE_EVERY pieces of output.
 export const probe: { sample?: () => void } = {};
 const PROBE_EVERY = 4096;
 
-// The output of a step, built from pieces joined in groups (one string per
-// group, not one rope node per piece, which can cost more than the text).
 class Output {
   private readonly groups: string[] = [];
   private pieces: string[] = [];
@@ -41,9 +36,6 @@ const TERMINATOR = /[\n\r\u2028\u2029]/g;
 const isSpace = (c: number) => c === 0x20 || (c >= 0x09 && c <= 0x0d) || c === 0xa0 || c === 0x1680 || (c >= 0x2000 && c <= 0x200a) ||
   c === 0x2028 || c === 0x2029 || c === 0x202f || c === 0x205f || c === 0x3000 || c === 0xfeff;
 
-// Whether `word` (lower-case ASCII) is at `at`, ASCII case-insensitively (as
-// /i folds without the u flag) or exactly, and is followed by \b (it ends with
-// a word character, so: no word character next).
 function startsWith(s: string, at: number, word: string, fold = true): boolean {
   if (at + word.length > s.length) return false;
   for (let i = 0; i < word.length; i++) {
@@ -56,8 +48,6 @@ function startsWith(s: string, at: number, word: string, fold = true): boolean {
 const boundaryAt = (s: string, at: number) => at >= s.length || !WORD.test(s[at]);
 const tag = (s: string, at: number, word: string, fold = true) => startsWith(s, at, word, fold) && boundaryAt(s, at + word.length);
 
-// First index of `find` at or after `from`, for calls whose `from` never
-// decreases: the search resumes where the last one stopped.
 function forward(s: string, find: (from: number) => number) {
   let searched = -1;
   let found = -1;
@@ -76,15 +66,13 @@ function terminators(s: string) {
   });
 }
 
-// /<prefix\b[^>]*>/g: `test(s, x)` says whether a match can start at the '<' at
-// x; the match ends at the next '>'. `after` extends a match past it.
+// /<prefix\b[^>]*>/g
 function tags(s: string, test: (s: string, x: number) => boolean, replacement: string, after?: (s: string, end: number) => number): string {
   const nextGt = indexer(s, '>');
   const out = new Output();
   let at = 0;
   for (let x = s.indexOf('<'); x >= 0; x = s.indexOf('<', x + 1)) {
     const gt = nextGt(x + 1);
-    // No '>' after this '<', so none after any later one.
     if (gt < 0) break;
     if (!test(s, x)) continue;
     const end = after ? after(s, gt + 1) : gt + 1;
@@ -121,7 +109,6 @@ function comments(s: string): string {
 function scripts(s: string): string {
   const nextGt = indexer(s, '>');
   const terminator = terminators(s);
-  // The first '</script' with \b at or after `from`.
   const closing = forward(s, from => {
     for (let q = s.indexOf('<', from); q >= 0; q = s.indexOf('<', q + 1)) if (tag(s, q, '</script')) return q;
     return -1;
@@ -211,7 +198,6 @@ function links(s: string): string {
       }
     }
     if (!match) {
-      // Every candidate before this '>' tries the same 'href's.
       x = gt;
       continue;
     }
