@@ -1,4 +1,3 @@
-// A D1-shaped adapter over node:sqlite with the real directory migrations, for tests.
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type { LinkDatabase, LinkStatement } from '../src/store.ts';
@@ -10,7 +9,6 @@ type Value = string | number | null;
 
 export interface TestDatabase extends LinkDatabase {
   raw: DatabaseSync;
-  /** Every row of a table, for assertions about what is stored. */
   dump(table: string): Record<string, unknown>[];
 }
 

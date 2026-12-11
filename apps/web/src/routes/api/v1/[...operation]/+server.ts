@@ -29,7 +29,6 @@ const handle: RequestHandler = ({ request, url, locals }) => {
   return handleMailApi(request, bindings, locals.requestId);
 };
 
-// The shipped Worker config has no local flag, session provider or demo bindings.
 export const GET = handle;
 export const POST = handle;
 export const PUT = handle;

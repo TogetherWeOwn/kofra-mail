@@ -1,7 +1,3 @@
-// Writes and checks the golden files the Rust crate replays (crates/riaklo-mail-contract/tests/golden.rs).
-// Normal mode asserts the committed files equal what the TypeScript produces now. After a change:
-//   REGENERATE_FIXTURES=1 node --test contracts/mail-api/src/rust-fixtures.test.ts
-// then commit ../fixtures and update the Rust types until `cargo test -p riaklo-mail-contract` passes.
 import assert from 'node:assert/strict';
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { test } from 'node:test';
@@ -16,7 +12,6 @@ import { contractFixture, rejectedFixtures, wireFixtures } from './rust-fixtures
 const fixturesDir = new URL('../fixtures/', import.meta.url);
 const regenerate = process.env.REGENERATE_FIXTURES === '1';
 
-/** Plain JSON value with sorted object keys and no `undefined`, so the files are deterministic. */
 function canonical(value: unknown): unknown {
   if (Array.isArray(value)) return value.map(canonical);
   if (value !== null && typeof value === 'object') {
@@ -31,15 +26,10 @@ function canonical(value: unknown): unknown {
 }
 const pretty = (value: unknown) => `${JSON.stringify(canonical(value), null, 2)}\n`;
 
-// ------------------------------------------------------------------ wire.json
-
 function wireText(): string {
   return pretty({ valid: wireFixtures, rejected: rejectedFixtures, contract: contractFixture });
 }
 
-// ------------------------------------------------------------------ vectors.json
-
-/** mulberry32: a small seeded generator, so the vectors are the same on every run. */
 function prng(seed: number) {
   let state = seed >>> 0;
   const next = () => {
@@ -88,12 +78,10 @@ function generate(): Record<string, unknown> {
   for (const key of Object.keys(vectors)) delete vectors[key];
   const r = prng(0x4b6f6672);
 
-  // hasHeaderControl: every code point below 0x100, the cases of headers.test.ts, then fuzz.
   for (let cp = 0; cp < 0x100; cp++) add('hasHeaderControl', String.fromCodePoint(cp), hasHeaderControl(String.fromCodePoint(cp)));
   for (const t of ['a\rb', 'a\nb', 'a\u0000b', 'a\u007fb', 'a\u0085b', 'plain', 'tab\tseparated', 'é and 日本', '', ' ', '\u0085', ' ']) add('hasHeaderControl', t, hasHeaderControl(t));
   for (let i = 0; i < 400; i++) { const t = text(r, 24); add('hasHeaderControl', t, hasHeaderControl(t)); }
 
-  // isSafeMessageId
   const id = (n: number, bytes = 20) => { const tail = `.${n}@example.net>`; return `<${'x'.repeat(bytes - 1 - tail.length)}${tail}`; };
   const unsafe = ['<a@example.net>\rBcc: victim@example.org', '<a@example.net>\nX: 1', '<a\u0000@example.net>', '<a b@example.net>', '<é@example.net>', 'a@example.net', '<a<b@example.net>'];
   for (const v of [...unsafe, '<a.b+c@example.net>', id(1, MESSAGE_ID_MAX), id(1, MESSAGE_ID_MAX + 1), id(1, MESSAGE_ID_MAX - 1), id(1, MESSAGE_ID_MAX + 2), '', '<>', '<', '>', '<a>', '<a>\n', ' <a>', '<a> ', '<a>>', '<<a>', '<a\u007f>', '<a\u0080>', '<a=b>', '<a?b>', '<a;b>']) add('isSafeMessageId', v, isSafeMessageId(v));
@@ -103,17 +91,14 @@ function generate(): Record<string, unknown> {
     add('isSafeMessageId', v, isSafeMessageId(v));
   }
 
-  // indexedAttachmentName: headers.test.ts cases, byte-limit edges, fuzz.
   const names = ['a\r\nb/c\\d.txt', '\u0000', 'invoice‮fdp.exe', 'a⁦b⁩‏c', 'd؜e', '', 'plain.txt', '..', '/', '\\', 'é'.repeat(300), 'é'.repeat(127), 'é'.repeat(128), '日'.repeat(85), '日'.repeat(86), '😀'.repeat(63), '😀'.repeat(64), `${'x'.repeat(254)}é`, `${'x'.repeat(253)}é`, `${'x'.repeat(252)}😀`, `${'x'.repeat(251)}😀`, 'x'.repeat(255), 'x'.repeat(256), `${'x'.repeat(300)}\u0000`, `\u0000${'y'.repeat(300)}`];
   for (const n of names) add('indexedAttachmentName', n, indexedAttachmentName(n));
   for (let i = 0; i < 600; i++) { const n = text(r, 40); add('indexedAttachmentName', n, indexedAttachmentName(n)); }
   for (let i = 0; i < 40; i++) { const n = text(r, 140, ['word', 'bmp', 'astral', 'bidi']); add('indexedAttachmentName', n, indexedAttachmentName(n)); }
 
-  // attachmentDisposition
   for (const n of ['a "b";c*(d)\'é.txt', '😀', '', 'report final.pdf', 'a;b', 'a"b', "it's", 'x*y', '(1)', 'é', '日本語.txt', 'a\\b', 'a/b', '~!._-', '%', '+ ', ...names.slice(0, 12)]) add('attachmentDisposition', n, attachmentDisposition(n));
   for (let i = 0; i < 500; i++) { const n = text(r, 30); add('attachmentDisposition', n, attachmentDisposition(n)); }
 
-  // threadingHeaders
   const limitsList = [0, 1, 20, 50, 100, 150, 300, 600, 2048];
   const ids = (count: number) => Array.from({ length: count }, (_, i) => {
     const roll = r.next();
@@ -134,12 +119,10 @@ function generate(): Record<string, unknown> {
     add('threadingHeaders', { ids: chain, headerValueBytes: max }, threadingHeaders(chain, { headerValueBytes: max }));
   }
 
-  // isLinkExpiry: values of any JSON type, with several maxima.
   const values: unknown[] = ['never', 'Never', 'NEVER', ' never', 'forever', '', '7', null, true, false, [], {}, [7], { days: 7 }, 0, 1, 2, 7, 30, 90, 365, 3649, 3650, 3651, 5000, -1, -0.5, 0.5, 1.5, 7.5, 30.000001, 1e6, 4294967295, 4294967296, 2 ** 53, 2 ** 53 - 1, 1e21, -1e21];
   for (const max of [3650, 90, 1, 10, 100000]) for (const v of values) add('isLinkExpiry', { value: v, maxDays: max }, isLinkExpiry(v, { linkExpiryMaxDays: max }));
   for (let i = 0; i < 120; i++) { const v = r.int(4200); const max = r.pick([3650, 365, 30, 4000]); add('isLinkExpiry', { value: v, maxDays: max }, isLinkExpiry(v, { linkExpiryMaxDays: max })); }
 
-  // canonicalMailText and mailTextHtml
   const mail = ['', 'a\r\nb\rc\nd\r\r\n\n', '\r', '\n', '\r\n', '\n\r', 'a<&>"\'b', '<b>"x" & y</b>\r\n', 'é\r日\n😀'];
   for (const t of mail) { add('canonicalMailText', t, canonicalMailText(t)); add('mailTextHtml', t, mailTextHtml(t)); }
   const markup = ['ascii', 'breaks', 'word', 'bmp', 'astral'] as const;
@@ -149,7 +132,6 @@ function generate(): Record<string, unknown> {
     add('mailTextHtml', t, mailTextHtml(t));
   }
 
-  // attachmentBudget
   const outbound = [5 * 1024 * 1024, 24 * 1024 * 1024, 26214400, 64 * 1024 * 1024, 20000, 16384, 1000, 0, 2 ** 40, 2 ** 50];
   const bodies: (string | number)[] = ['', 'hello', 'a\nb\rc\r\nd', 'é'.repeat(500), '<&>"'.repeat(200), 'x'.repeat(5000), 0, 1, 76, 77, 1000, 100000, 5 * 1024 * 1024, 2 ** 20, 2 ** 31, 2 ** 40, 2 ** 52, 1e15, Number.MAX_SAFE_INTEGER];
   for (const limit of outbound) for (const body of bodies) {
@@ -163,7 +145,6 @@ function generate(): Record<string, unknown> {
     add('attachmentBudget', { outboundMessageBytes: limit, body, fileLinks: links }, attachmentBudget({ outboundMessageBytes: limit }, body, links));
   }
 
-  // problem
   const prefixes = [PROBLEM_TYPE_PREFIX, 'https://docs.example.com/mail/errors/', 'x/', ''];
   for (const c of ERROR_CODES) {
     add('problem', { code: c, extra: {}, prefix: PROBLEM_TYPE_PREFIX }, problem(c, {}));
@@ -184,7 +165,6 @@ function generate(): Record<string, unknown> {
     add('problem', { code: c, extra, prefix }, problem(c, extra, prefix));
   }
 
-  // pathParams: every route, then fuzz over the characters that matter.
   for (const spec of Object.values(ROUTES)) add('pathParams', spec.path, pathParams(spec));
   for (const p of ['', '{', '}', '{}', '{a}', '{a}{b}', '{{a}', '{a}}', '{1}', '{a1}', '{aB}', '{é}', '/x/{y}/z', '{a-b}', '{a b}', '{ab', 'ab}']) add('pathParams', p, pathParams({ path: p }));
   const pathChars = [...'{}{}{}/abzAZ019-_ é'];
@@ -195,7 +175,6 @@ function generate(): Record<string, unknown> {
     add('pathParams', p, pathParams({ path: p }));
   }
 
-  // The character sets behind the Rust predicates, over every code point except surrogates.
   const rangesOf = (test: (c: string) => boolean) => {
     const found: [number, number][] = [];
     for (let cp = 0; cp <= 0x10ffff; cp++) {
@@ -207,7 +186,6 @@ function generate(): Record<string, unknown> {
     return found;
   };
   const charsets = {
-    // The name loses the character (one character in, `attachment` out): \p{Cc}, \p{Bidi_Control}, `/`, `\`.
     removedFromAttachmentName: rangesOf((c) => indexedAttachmentName(c) === 'attachment'),
     headerControl: rangesOf(hasHeaderControl),
     safeMessageIdBodyChar: rangesOf((c) => isSafeMessageId(`<${c}>`)),
@@ -215,7 +193,6 @@ function generate(): Record<string, unknown> {
   return { ...vectors, charsets };
 }
 
-/** One case per line, so the file stays small and a diff shows single cases. */
 function vectorsText(): string {
   const all = generate();
   const lines: string[] = [];
@@ -236,8 +213,6 @@ function check(name: string, produced: string) {
   assert.ok(existsSync(file), `${name} is missing: run REGENERATE_FIXTURES=1 node --test contracts/mail-api/src/rust-fixtures.test.ts`);
   assert.ok(readFileSync(file, 'utf8') === produced, `${name} differs from what the TypeScript produces now: regenerate it (REGENERATE_FIXTURES=1), commit it and update the Rust types`);
 }
-
-// ------------------------------------------------------------------ tests
 
 test('wire.json equals what the TypeScript fixtures produce', () => check('wire.json', wireText()));
 
@@ -270,7 +245,6 @@ test('the golden covers every route, error code and limit', () => {
   for (const reason of STORAGE_CHECK_REASONS) assert.ok(`Problem.storage_${reason}` in golden.valid, reason);
 });
 
-// Record types make each list exhaustive: tsc fails when a union gains a member.
 const all = <T extends string>(record: Record<T, true>) => Object.keys(record);
 const folders = all<Message['folder']>({ inbox: true, archive: true, spam: true, trash: true });
 const enumCoverage: [type: string, path: string, values: readonly unknown[]][] = [

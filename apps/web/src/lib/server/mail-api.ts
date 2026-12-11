@@ -81,7 +81,6 @@ const drive = new Set<Operation>(['saveAttachmentToDrive', 'importFromDrive']);
 const matchers = (Object.entries(ROUTES) as [Operation, RouteSpec][]).map(([op, route]) => ({
   op, route, pattern: new RegExp(`^${API_PREFIX}${route.path.replace(/\{([A-Za-z]+)\}/g, '(?<$1>[^/]+)')}$`),
 }));
-// Keep this in sync with the local Wrangler namespaces' configured period.
 const rateLimitPeriodSeconds = 60;
 const keyPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const jsonFields: Partial<Record<Operation, readonly string[]>> = {
@@ -103,7 +102,6 @@ function rateBinding(env: MailApiEnvironment, bucket: RateBucket): RateLimitBind
     const binding = env[rateBindings[bucket]];
     if (typeof binding?.limit === 'function') return binding;
   } catch {
-    // An unusable binding must not admit a request or expose its error.
   }
   return fail('unavailable');
 }
@@ -136,7 +134,6 @@ const pageQuery = (key: string, value: string): unknown => {
 };
 
 function parseQuery(url: URL, route: RouteSpec): Record<string, unknown> {
-  // Only route-approved keys are set. A plain object is required by DO RPC.
   const result: Record<string, unknown> = {};
   for (const [key, value] of url.searchParams) {
     if (!route.query.includes(key)) fail('unknown_field');
@@ -169,12 +166,9 @@ async function readJson(request: Request, op: Operation): Promise<Record<string,
     }
     text += decoder.decode();
     const input: unknown = JSON.parse(text);
-    // Only decode here: the mailbox checks the resource and revision before
-    // inspecting any replacement fields (including the top-level shape).
     if (op === 'replaceDraft') return input as Record<string, unknown>;
     if (!input || typeof input !== 'object' || Array.isArray(input)) fail('invalid_request');
     const fields = jsonFields[op];
-    // A committed key is resolved by the datastore before field validation.
     if (ROUTES[op].idempotency !== 'required' && fields && Object.keys(input).some((key) => !fields.includes(key))) fail('unknown_field');
     return input as Record<string, unknown>;
   } catch (error) {
@@ -232,7 +226,6 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
       if (!mailbox) fail('forbidden');
       if (op === 'sendDraft') await checkRate(rateBinding(env, 'sends'), 'sends', mailbox.id);
       else {
-        // Require both bindings up front. Check the flood guard before allocating a counter for a send id.
         const undo = rateBinding(env, 'undo');
         await checkRate(rateBinding(env, 'undo_flood'), 'undo_flood', principal.userId);
         undoParams = parsePath(pattern, url.pathname);
@@ -251,8 +244,6 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     if ((route.idempotency === 'required' && !idempotencyKey) || (route.ifMatch === 'required' && !ifMatch)) fail('precondition_required');
     if (idempotencyKey !== undefined && !keyPattern.test(idempotencyKey)) fail('invalid_request', { errors: [{ field: '/Idempotency-Key', code: 'invalid' }] });
     if (ifMatch !== undefined && !keyPattern.test(ifMatch)) fail('invalid_request', { errors: [{ field: '/If-Match', code: 'invalid' }] });
-    // Mailbox creates reserve their key inside the mailbox before consuming
-    // the HTTP body or validating operation-specific query fields.
     const keyedMailbox = op === 'createDraft' || op === 'createLabel' || op === 'createUpload' || op === 'createLinkUpload';
     const httpWrite = keyedMailbox ? { stream: request.body, mediaType: request.headers.get('content-type') ?? '',
       contentLength: request.headers.get('content-length'), query: [...url.searchParams] } : undefined;
@@ -274,8 +265,6 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
       if (mailbox) {
         const draftWrite = op === 'createDraft' || op === 'replaceDraft';
         const settings = op === 'getSettings' || op === 'updateSettings';
-        // Drafts can retain pending identities. sendDraft gets no list: the
-        // mailbox checks authorization itself in one directory statement.
         const identities = draftWrite || settings ? await directory.identities(mailbox.id) : [];
         const canSendAs = identities.filter((identity) => draftWrite || identity.sendAs === 'active').map((identity) => identity.email);
         const pendingPrimary = settings ? identities.find((identity) => identity.primary && identity.sendAs === 'pending')?.email : undefined;

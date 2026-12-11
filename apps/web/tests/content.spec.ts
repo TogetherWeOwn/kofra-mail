@@ -99,7 +99,6 @@ test('only loads formatted content and then opted-in images from a separate sand
       const headers = response.headers();
       const directives = headers['content-security-policy'].split(';').map((item) => item.trim());
       expect(directives).toContain('sandbox');
-      // Axe must execute in this separate test page; keep the real document and all other CSP directives.
       headers['content-security-policy'] = directives.filter((item) => item !== 'sandbox').join('; ');
       await route.fulfill({ response, headers });
     });

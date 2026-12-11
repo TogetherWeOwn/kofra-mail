@@ -136,7 +136,6 @@ test('the first send response stays pending if the send releases before the resp
     from: defaultFrom, to: [{ email: 'recipient@example.net' }], cc: [], bcc: [], subject: 'Send snapshot', body: '', attachments: [],
   }, { idempotencyKey: 'draft' });
   const sending = mail.sendDraft(draft.id, { idempotencyKey: 'send', ifMatch: draft.revision });
-  // Let replay commit the send, but move the clock before the outer proxy clones the response.
   await Promise.resolve();
   await h.advance(undoSeconds * 1000);
   const send = await sending;
@@ -225,7 +224,6 @@ test('the fake counts base64 line wrapping and expansion for the body as well as
   const mail = createFakeMailHarness().as('member');
   const { defaultFrom } = await mail.getSettings();
   const { limits } = await mail.getSession();
-  // Leave room for headers after base64 expansion, but not for line wrapping.
   const body = 'é'.repeat(limits.bodyBytes / 2);
   const rawFileBytes = (limits.outboundMessageBytes - 64 * 1024) * 3 / 4 - Buffer.byteLength(body);
   const uploaded = await mail.createUpload({ name: 'file.txt', type: 'text/plain', bytes: new Blob([new Uint8Array(rawFileBytes)]) }, { idempotencyKey: 'file' });

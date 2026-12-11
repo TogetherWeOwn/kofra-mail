@@ -17,7 +17,6 @@ export const handle: Handle = async ({ event, resolve }) => {
     const response = await resolve(event);
     status = response.status;
     const headers = new Headers(response.headers);
-    // The local API relay returns its own ID in both the header and problem body.
     if (!dev || !headers.has('x-request-id')) headers.set('x-request-id', requestId);
     headers.set('referrer-policy', 'no-referrer');
     headers.append('content-security-policy', `frame-src ${origin ?? "'none'"}; object-src 'none'`);

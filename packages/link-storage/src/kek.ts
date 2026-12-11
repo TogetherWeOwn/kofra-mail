@@ -1,14 +1,3 @@
-// Workspace override credentials at rest: AES-256-GCM under a versioned key
-// encryption key (KEK) held in the `LINK_CRED_KEK` Worker secret.
-//
-// - The secret is JSON `{ "current": "<version>", "keys": { "<version>": "<32 random bytes, base64>" } }`,
-//   each key generated with `openssl rand -base64 32` and piped to `wrangler secret put` through stdin.
-// - A sealed value is base64url of: one version byte, a 12-byte random IV, then the ciphertext and tag.
-// - The AAD binds the value to its row and column: (workspace, location, key version, role).
-//   A value copied to another workspace, location or role, or relabelled with another version, fails to open.
-// - Rotation adds a new version and switches `current`. Rows are rewrapped on their next use and by a
-//   bounded operator job; an old version is removed only when no row uses it.
-
 import { S3Credentials, type CredentialRole } from './credentials.ts';
 
 export interface LinkKek {

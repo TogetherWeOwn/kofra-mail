@@ -7,10 +7,6 @@ import { Miniflare } from 'miniflare';
 import { scenarios, type ScenarioResult } from '../test/token-scenarios.ts';
 import { WASM } from './rust-module.ts';
 
-// The same acceptance in workerd (the production runtime): the fixture Worker imports the wasm as a
-// CompiledWasm module, the C1 scenarios pass with the flag on, the flag off never reaches the module, and
-// the differential fuzzers agree inside workerd's own V8, JSON, atob and crypto.subtle.
-
 const SCALE = Number(process.env.TOKEN_FUZZ_SCALE ?? '1');
 const CHECK = Math.round(30_000 * SCALE);
 const MINT = Math.round(20_000 * SCALE);

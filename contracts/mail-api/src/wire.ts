@@ -11,8 +11,6 @@ export interface Address { name: string; email: string }
 /** In requests the display name is optional. */
 export interface AddressInput { name?: string; email: string }
 
-// ---------------------------------------------------------------- session
-
 export interface Session {
   /** The account user id (`sub` of the suite's sign-in), never an email address. */
   user: { id: Id; name: string };
@@ -46,8 +44,6 @@ export interface Features {
   /** Shared staff intake with case-based retention and inbound-only controls. */
   staffInbox?: boolean;
 }
-
-// ---------------------------------------------------------------- views, threads, messages
 
 /** Where a message lives. Each message is in exactly one folder. */
 export type Folder = 'inbox' | 'archive' | 'spam' | 'trash';
@@ -187,8 +183,6 @@ export interface ContentUrl {
   expiresAt: UTCDate;
 }
 
-// ---------------------------------------------------------------- labels, identities, settings
-
 export interface Label { id: Id; name: string }
 
 export type IdentityKind = 'primary' | 'alias' | 'alias_domain' | 'group';
@@ -209,8 +203,6 @@ export interface Settings {
   /** Reply from the address the message was sent to, when it is one of ours. */
   replyFromReceivedAddress: boolean;
 }
-
-// ---------------------------------------------------------------- drafts, uploads, sends
 
 export interface Upload {
   id: Id;
@@ -345,8 +337,6 @@ export interface DriveImportInput {
   mode: 'copy' | 'link';
 }
 export interface DriveSave { driveFileId: Id; name: string }
-
-// ---------------------------------------------------------------- admin
 
 export type ServiceState = 'off' | 'pending' | 'active';
 

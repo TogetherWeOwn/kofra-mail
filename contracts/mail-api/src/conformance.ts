@@ -43,7 +43,6 @@ function requiredMailbox(session: Session): NonNullable<Session['mailbox']> {
   return session.mailbox;
 }
 
-// Inspect the public token format only; MAC verification belongs to the content Worker.
 function decodeContentUrl(url: URL) {
   const match = /^\/v1\/(body|att)\/[^./]+\.([A-Za-z0-9_-]+)\.[A-Za-z0-9_-]+$/.exec(url.pathname);
   assert.ok(match, 'expected a v1 body or attachment token');
@@ -59,7 +58,7 @@ function decodeContentUrl(url: URL) {
 }
 
 function json<T>(result: T): T {
-  if (result === undefined) return result; // No response body (DELETE and harness control calls).
+  if (result === undefined) return result;
   assert.deepEqual(JSON.parse(JSON.stringify(result)), result);
   function visit(value: unknown, field?: string): void {
     if (value === null) assert.equal(field, 'nextCursor', 'only nextCursor may be null');
@@ -79,7 +78,6 @@ function checked(service: MailService): MailService {
         const route = ROUTES[property];
         if (route.success === 204) assert.equal(result, undefined);
         else assert.notEqual(result, undefined, `${property} must return a JSON body`);
-        // Exactly the routes marked `state` carry the mailbox state. Sends and link uploads carry their own state instead.
         if (route.state) assert.equal(typeof (result as { state?: unknown }).state, 'string', `${property} must carry state`);
         else if (property === 'createLinkUpload' || property === 'getLinkUpload' || property === 'completeLinkUpload') {
           assert.ok(['uploading', 'complete', 'abandoned'].includes((result as { state: string }).state), `${property} must carry a link upload state`);
@@ -92,7 +90,6 @@ function checked(service: MailService): MailService {
   });
 }
 
-// The current case's problem type prefix; cases run one at a time.
 let problemTypePrefix = PROBLEM_TYPE_PREFIX;
 
 async function rejects(promise: Promise<unknown>, code: MailErrorCode): Promise<Problem> {
@@ -357,7 +354,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const send = await mail.sendDraft(outgoing.id, { ...key('send'), ifMatch: outgoing.revision });
       const withUpload = (input: DraftInput): DraftInput => ({ ...input, attachments: [{ kind: 'upload', uploadId: uploaded.id }] });
       await rejects(other.getSend(send.id), 'not_found');
-      // Uploads have no get route. The key used in member's mailbox is independent.
       await rejects(other.createDraft(withUpload(otherInput), key('draft')), 'not_found');
       await rejects(other.sendDraft(draft.id, { ...key('send'), ifMatch: draft.revision }), 'not_found');
       await rejects(other.undoSend(send.id, key('undo')), 'not_found');
@@ -432,7 +428,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
         assert.deepEqual(ids(await mail.listThreads({ view: 'inbox', q })), [target.threadId], q);
       }
       assert.deepEqual(ids(await mail.listThreads({ view: 'archive', q: 'subject:invoice' })), []);
-      // An invalid size matches nothing; it is not literal text.
       await h.deliver(message('Size larger: than life'));
       assert.deepEqual(ids(await mail.listThreads({ view: 'inbox', q: 'larger:' })), []);
       assert.deepEqual(ids(await mail.listThreads({ view: 'inbox', q: 'larger:huge' })), []);
@@ -507,9 +502,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const input = draftInput(requiredMailbox(await mail.getSession()).primaryAddress);
       const draft = await mail.createDraft(input, key('draft'));
       const uploadKey = key('upload');
-      // Two same-key uploads started together: whether they overlap depends on
-      // scheduling, so either the second is refused as in progress or it is a
-      // replay of the first. Never two distinct uploads.
       const concurrentUploads = await Promise.allSettled([
         mail.createUpload(upload(), uploadKey),
         mail.createUpload(upload(), uploadKey),
@@ -526,7 +518,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.deepEqual(await mail.createUpload(upload(), uploadKey), uploaded);
       await rejects(mail.createUpload(upload(new Blob(['XYZ'])), uploadKey), 'idempotency_key_reused');
       await rejects(mail.createUpload(upload(), noKey), 'precondition_required');
-      // Uploads have no list route. The replayed id must address the original upload.
       const attached = await mail.replaceDraft(draft.id, { ...input, attachments: [{ kind: 'upload', uploadId: uploaded.id }] }, { ifMatch: draft.revision });
       assert.deepEqual(attached.attachments, [{ kind: 'upload', uploadId: uploaded.id, name: uploaded.name, type: uploaded.type, size: uploaded.size }]);
 
@@ -612,7 +603,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.notEqual(undo.revision, draft.revision);
       assert.equal((await mail.getSend(send.id)).state, 'cancelled');
       assert.deepEqual(await mail.undoSend(send.id, key('undo')), undo);
-      // The draft exists again under a new revision; the old key still replays before any If-Match check.
       const afterUndo = await mail.sendDraft(draft.id, options);
       assert.equal(afterUndo.id, send.id);
       assert.equal(afterUndo.state, 'cancelled');
@@ -718,7 +708,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const attachment = await mail.getAttachmentUrl(html.messageId, part);
       const plain = await h.deliver(message('Plain'));
       const plainBody = await mail.getBodyUrl(plain.messageId, { remoteImages: false });
-      // Bracket the mint times with deliveries so this also works over HTTP.
       const marker = await h.deliver(message('After URL minting'));
       const [after] = (await mail.getThread(marker.threadId)).messages;
       const cases = [
@@ -845,7 +834,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       }), key('draft'));
       assert.deepEqual(draft.attachments, attachments);
 
-      // A pick, and a committed import under it, belong to the chooser: after an owner change the new owner gets neither.
       const pick = await h.drivePick();
       const imported = await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import'));
       const nextOwner = h.as('newAdmin');
@@ -853,28 +841,23 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('fresh-import')), 'not_found');
       await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), 'not_found');
       await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: session.user.id });
-      // Past the pick's lifetime (5 minutes) the chooser's committed replay still succeeds; a fresh key does not.
       await h.advance(5 * 60 * second + second);
       assert.deepEqual(await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), imported);
       await rejects(mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('expired-pick')), 'not_found');
 
-      // A lost reply after Drive stored the file: the same-key retry returns that file and creates no second one.
       if (!h.driveFaults) return;
       const { messageId } = await h.deliver(message('Save me', { attachments: [file, { ...file, name: 'second.txt' }] }));
       const { messages: [delivered] } = await mail.getThread((await mail.listThreads({ view: 'inbox', q: 'subject:"save me"' })).items[0].id);
       assert.equal(delivered.id, messageId);
       const [{ part }] = delivered.attachments;
 
-      // Keys are scoped to the account user: after an owner change the same key is the new owner's own action.
       const ownerSave = await mail.saveAttachmentToDrive(messageId, part, key('owner-save'));
-      // A separate action on the same available attachment is a second file.
       const filesBefore = await h.driveFaults.savedFiles();
       const separate = await mail.saveAttachmentToDrive(messageId, part, key('separate-save'));
       assert.notEqual(separate.driveFileId, ownerSave.driveFileId);
       assert.equal(await h.driveFaults.savedFiles(), filesBefore + 1);
       const newOwner = h.as('newAdmin');
       const admin = h.as('admin');
-      // So is a Drive pick: it is the choosing user's grant and does not pass to the next owner.
       const memberPick = await h.drivePick!();
       await admin.updateMailbox(mailbox.id, { ownerUserId: (await newOwner.getSession()).user.id });
       const memberFiles = await h.driveFaults.savedFiles();
@@ -885,7 +868,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       await admin.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
       assert.deepEqual(await mail.saveAttachmentToDrive(messageId, part, key('owner-save')), ownerSave);
 
-      // A crash after Drive stored the file leaves only the marker: it answers in progress, then pins the key.
       const crashFiles = await h.driveFaults.savedFiles();
       await h.driveFaults.crashNextSaveAfterDrive();
       await rejects(mail.saveAttachmentToDrive(messageId, part, key('crash-save')), 'unavailable');
@@ -900,7 +882,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(await h.driveFaults.savedFiles(), crashFiles + 1, 'the retry reconciled; no second file');
 
       const before = await h.driveFaults.savedFiles();
-      // The source sits in Trash and expires between the lost reply and the retry.
       const { limits } = session;
       await mail.updateThreads({ ids: [delivered.threadId], set: { folder: 'trash' } });
       await h.advance(limits.spamTrashRetentionDays * day - 60 * 60 * second);
@@ -908,8 +889,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const lost = await rejects(mail.saveAttachmentToDrive(messageId, part, key('save')), 'unavailable');
       assert.ok(Number.isInteger(lost.retryAfterSeconds));
       assert.equal(await h.driveFaults.savedFiles(), before + 1, 'Drive stored the file before the reply was lost');
-      // The key stays bound to that action: another part under it is refused, not a second file.
-      // The other part exists, so only the pin stops this save. Part numbers need not be adjacent.
       const otherPart = delivered.attachments.find((attachment) => attachment.part !== part)?.part;
       assert.ok(otherPart !== undefined);
       await rejects(mail.saveAttachmentToDrive(messageId, otherPart, key('save')), 'idempotency_key_reused');
@@ -920,7 +899,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(saved.name, file.name);
       assert.deepEqual(await mail.saveAttachmentToDrive(messageId, part, key('save')), saved);
       assert.equal(await h.driveFaults.savedFiles(), before + 1);
-      // A new key is a new action, and the expired source can no longer be saved.
       await rejects(mail.saveAttachmentToDrive(messageId, part, key('save-again')), 'not_found');
       assert.equal(await h.driveFaults.savedFiles(), before + 1);
 
@@ -938,7 +916,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
         [{ cc: [{ email: 'casey@example.net\r\nBcc: victim@example.net' }] }, '/cc/0/email'],
         [{ bcc: [{ name: 'Null\u0000name', email: 'casey@example.net' }] }, '/bcc/0/name'],
         [{ from: `${mailbox.primaryAddress}\n` }, '/from'],
-        // A control character is refused even when the text is also too long.
         [{ subject: `${'x'.repeat(limits.subjectBytes)}\r` }, '/subject'],
       ];
       for (const [i, [patch, field]] of bad.entries()) {
@@ -949,7 +926,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       await rejects(mail.replaceDraft(draft.id, { ...input, subject: 'Edited\r\nX-Injected: 1' }, { ifMatch: draft.revision }), 'invalid_header');
       assert.deepEqual(await mail.getDraft(draft.id), draft);
       assert.ok(!hasHeaderControl('Tab\tseparated'));
-      // Draft text is bounded at save.
       const long = [
         { to: [{ email: `${'a'.repeat(limits.addressBytes)}@example.net` }] },
         { attachments: [{ kind: 'link' as const, url: `https://example.net/${'p'.repeat(limits.linkUrlBytes)}`, name: 'Link' }] },
@@ -959,7 +935,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const odd = await h.deliver(message('Odd name', { attachments: [{ ...file, name: oddName }] }));
       const { messages: [oddMessage] } = await mail.getThread(odd.threadId);
       assert.ok(!/[\p{Cc}/\\]/u.test(oddMessage.attachments[0].name));
-      // The mailbox name is the From display name of every identity.
       const admin = h.as('admin');
       const named = await rejects(admin.updateMailbox(mailbox.id, { displayName: 'Mailbox\r\nBcc: victim@example.net' }), 'invalid_header');
       assert.deepEqual(named.errors, [{ field: '/displayName', code: 'invalid' }]);
@@ -978,7 +953,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       }), key('odd-forward'));
       assert.equal((await mail.sendDraft(forward.id, { ...key('odd-send'), ifMatch: forward.revision })).state, 'pending');
 
-      // A thread of 12 messages, each with a legal 200-byte Message-ID: 11 of them would exceed headerValueBytes.
       const idBytes = 200;
       const longId = (n: number) => {
         const tail = `.${n}@example.net>`;
@@ -1010,11 +984,9 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(references.at(-1), chain.at(-1));
       const positions = references.map((id) => chain.indexOf(id));
       assert.ok(positions.every((p, i) => p >= 0 && (i === 0 || p > positions[i - 1])), 'References keeps chain order');
-      // The parent, the first id, then the newest ids while they fit: 10 ids of 200 bytes and 9 spaces.
       assert.equal(references.length, Math.min(11, Math.floor((limits.headerValueBytes + 1) / (idBytes + 1))));
       assert.deepEqual(threadingHeaders(chain, limits), { inReplyTo: chain.at(-1), references: headers.references });
       assert.ok(!Object.hasOwn(headers, 'bcc'), 'no stored MIME carries Bcc');
-      // Message-IDs come from third-party mail: an unsafe one is never repeated in a header.
       const hostile = await h.deliver(message('Hostile id', { messageId: '<a@example.net>\rBcc: victim@example.net' }));
       const answer = await mail.createDraft(draftInput(mailbox.primaryAddress, { subject: 'Re: Hostile id', inReplyTo: hostile.messageId }), key('hostile-reply'));
       const hostileSend = await mail.sendDraft(answer.id, { ...key('hostile-send'), ifMatch: answer.revision });
@@ -1023,7 +995,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.ok(hostileCopy);
       const hostileHeaders = await h.sentHeaders(hostileCopy);
       assert.ok(!Object.hasOwn(hostileHeaders, 'in-reply-to') && !Object.hasOwn(hostileHeaders, 'references'));
-      // A hostile id deep in a thread neither names an ancestor as the parent nor costs a safe ancestor its place.
       const thread: string[] = [];
       let previous: { messageId: string } | undefined;
       for (let n = 1; n <= 12; n++) {
@@ -1040,7 +1011,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.deepEqual(deepHeaders.references.split(' '), [thread[0], ...thread.slice(-10)]);
       assert.ok(!JSON.stringify(hostileHeaders).includes('victim@example.net'));
 
-      // Address syntax cannot smuggle recipients, and a quoted name stays one recipient.
       for (const [i, email] of ['casey@example.net, victim@example.net', 'Casey <victim@example.net>', 'casey@example.net>'].entries()) {
         const smuggled = await mail.createDraft(draftInput(mailbox.primaryAddress, { to: [{ email }] }), key(`smuggle-${i}`));
         await rejects(mail.sendDraft(smuggled.id, { ...key(`smuggle-send-${i}`), ifMatch: smuggled.revision }), 'invalid_recipients');
@@ -1052,7 +1022,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       await h.advance((await mail.getSettings()).undoSeconds * second);
       const quotedCopy = (await mail.getSend(quotedSend.id)).messageId;
       assert.ok(quotedCopy);
-      // Outside quoted strings and encoded words the To header holds exactly one address: the recipient's.
       const bare = (await h.sentHeaders(quotedCopy)).to.replace(/"(?:[^"\\]|\\.)*"/g, '').replace(/=\?[^?]+\?[BbQq]\?[^?]*\?=/g, '');
       assert.deepEqual(bare.match(/<[^>]*>/g), ['<casey@example.net>']);
       assert.ok(!bare.includes('victim@example.net') && !bare.includes(','), 'the name cannot add a recipient');
@@ -1079,7 +1048,6 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       const copies = await newOwner.listThreads({ view: 'sent', q: 'subject:"before reassignment"' });
       assert.deepEqual(copies.items, []);
 
-      // The same, with the send racing the reassignment: it is refused, or it fails at release.
       await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: session.user.id });
       const racing = await mail.createDraft(draftInput(mailbox.primaryAddress, { subject: 'Racing reassignment' }), key('racing-draft'));
       const [raced] = await Promise.allSettled([

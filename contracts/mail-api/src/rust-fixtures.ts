@@ -1,7 +1,3 @@
-// Fixtures for the Rust port of this contract (crates/riaklo-mail-contract). Every value is
-// declared with its TypeScript type through `satisfies`, so `tsc` fails when wire.ts changes shape.
-// rust-fixtures.test.ts writes them to ../fixtures/wire.json; the Rust tests replay that file.
-// Synthetic data only.
 import { ERROR_CODES, ERROR_STATUS, PROBLEM_TYPE_PREFIX, STORAGE_CHECK_REASONS } from './errors.ts';
 import type { FieldError, Problem } from './errors.ts';
 import { LIMITS } from './limits.ts';
@@ -395,7 +391,6 @@ export const rejectedFixtures: Record<string, unknown> = {
   'ViewList.bad_view': { items: [{ view: 'drafts', unreadThreads: 1 }], drafts: 0, state: 's' },
 };
 
-/** Contract constants, as the Rust tests compare them. */
 export const contractFixture = {
   limits,
   routes: Object.entries(ROUTES).map(([operation, spec]) => ({ operation, ...spec })),

@@ -1,8 +1,3 @@
-// Test-only Worker: runs the proxy guard and fetch inside workerd, so URL
-// parsing and the manual-redirect fetch are the runtime's own. The incoming
-// request deliberately carries cookies and forwarding headers; none may reach
-// the upstream. `/image` answers the way the `img` handler will: the rebuilt
-// headers and bytes, or 404 with an empty body, plus the rule 7 log line.
 import { checkRemoteImageUrl, fetchRemoteImage, logRemoteImage, remoteImageInFlight, remoteImageResponseHeaders } from '../src/proxy.ts';
 import { config, origins } from './proxy-fixtures.ts';
 

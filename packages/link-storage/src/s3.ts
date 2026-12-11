@@ -1,7 +1,3 @@
-// The few S3 calls link storage makes, signed with SigV4. Every request uses
-// `redirect: 'manual'` (a 3xx is an error, never followed), a fixed deadline
-// and only the headers built here. Response headers are never passed on.
-
 import { AwsClient } from 'aws4fetch';
 import type { S3Credentials } from './credentials.ts';
 import type { LinkLocationFields } from './location.ts';
@@ -100,7 +96,6 @@ export async function deleteS3Object(request: (method: 'DELETE' | 'HEAD', versio
   return await head([404]) ? fallback : versionDelete;
 }
 
-/** Discards a body without reading it. */
 export function discard(response: Response): void {
   void response.body?.cancel().catch(() => {});
 }

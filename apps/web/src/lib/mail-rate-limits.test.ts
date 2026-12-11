@@ -304,7 +304,6 @@ test('local workerd enforces each configured threshold through the gateway', { t
   const { compatibility_date, ratelimits } = unstable_readConfig({ config: configPath });
   const worker = await unstable_startWorker({
     name: 'mail-rate-limit-test', entrypoint: fileURLToPath(new URL('../../tests/fixtures/rate-limit-worker.ts', import.meta.url)),
-    // Include the real limiter settings, not the app's build artifacts or other bindings.
     config: { ...unstable_defaultWranglerConfig, compatibility_date, ratelimits },
     sendMetrics: false, envFiles: [],
     dev: { remote: false, persist: false, watch: false, logLevel: 'error', server: { hostname: '127.0.0.1', port: 0 } },

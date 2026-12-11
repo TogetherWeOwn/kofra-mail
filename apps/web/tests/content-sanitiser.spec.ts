@@ -112,7 +112,6 @@ async function visit(page: Page, ids: string[]) {
     await expect(frame.contentFrame().locator('meta[charset="utf-8"]')).toHaveCount(1);
     expect(await frame.evaluate((node: HTMLIFrameElement) => node.contentDocument)).toBeNull();
   }
-  // Wait for the frames' load handlers, delayed image discovery and scheduled navigation to settle.
   await page.waitForLoadState('networkidle');
   if (ids.includes('img-cid')) expect(assetRequests.has('img-cid:/asset/cid/0')).toBe(true);
   if (ids.includes('css-sheet-remote-enabled')) expect(assetRequests.has('css-sheet-remote-enabled:/asset/img/0')).toBe(true);

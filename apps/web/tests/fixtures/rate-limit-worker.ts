@@ -16,7 +16,6 @@ export default {
         return op === 'undoSend' ? { error: { code: 'not_found' } } : { body: { state: 'ready' } };
       } }) },
     };
-    // Keep the batch within one worker; return the first deviation or the request just over the limit.
     const window = () => Math.floor(Date.now() / (period * 1_000));
     const startedIn = window();
     for (let i = 0; i <= limit; i++) {

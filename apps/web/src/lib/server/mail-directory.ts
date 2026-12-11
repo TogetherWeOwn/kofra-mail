@@ -33,9 +33,7 @@ function text(value: unknown, field: string, max: number): string {
 }
 function address(value: unknown, field: string, { existing = false } = {}): string {
   const result = text(value, field, LIMITS.addressBytes).toLowerCase();
-  // Inbound strips plus tags for routing, so a tag cannot be a separate directory address.
-  // RFC 2047 encoded words are not allowed in an addr-spec; sends refuse them too. A
-  // lookup of an existing address (delete) still accepts one stored before this rule.
+  // RFC 2047 encoded words are not allowed in an addr-spec; sends refuse them too.
   if (!/^[a-z0-9.!#$%&'*\/=?^_`{|}~-]+@[a-z0-9][a-z0-9.-]*\.[a-z0-9]+$/.test(result) || (!existing && result.split('@')[0].includes('=?'))) return fail('invalid_request', { errors: [{ field, code: 'invalid' }] });
   return result;
 }
@@ -70,7 +68,6 @@ const domainSelect = `SELECT d.id, d.name, d.kind, d.routing_state, d.sending_st
 
 type Action = { body: AdminMailbox | Alias | Domain; statements: Statement[] };
 
-/** Every query is either an indexed lookup, bounded page, or confined to the local account fixture. */
 export class Directory {
   private readonly db: DirectoryDatabase;
   private readonly ws: string;
@@ -102,7 +99,6 @@ export class Directory {
       WHERE address_norm = ? AND workspace_id = ? AND target_kind = 'mailbox' AND target_id = ? AND kind = 'primary'`,
     mailbox.primary_address, this.ws, mailboxId).first<{ send_as_policy: string }>();
     const identities: Identity[] = [];
-    // As for aliases, a legacy policy is draftable but does not authorize sending.
     if (primary && primary.send_as_policy !== 'off') {
       identities.push({ email: mailbox.primary_address, name, kind: 'primary', primary: true,
         sendAs: primary.send_as_policy === 'active' ? 'active' : 'pending' });
@@ -195,7 +191,6 @@ export class Directory {
     } catch (error) {
       const raced = await lookup();
       if (raced) return raced;
-      // Re-validate after a racing request; don't expose database exception details.
       if (!(error instanceof MailApiError)) await this.action(op, input);
       throw error;
     }

@@ -1,6 +1,5 @@
 import { fetchRemoteImage, remoteImageResponseHeaders, type ContentOrigins, type RemoteImageConfig } from './proxy.ts';
 
-/** Called only with the URL from a verified img token. Version 1 does not cache upstream images. */
 export async function serveImage(url: string, origins: ContentOrigins, config: RemoteImageConfig,
     signal: AbortSignal): Promise<{ response: Response; bytes: number } | null> {
   const result = await fetchRemoteImage(url, config, fetch, Date.now, 'response');

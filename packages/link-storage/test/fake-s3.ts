@@ -1,6 +1,3 @@
-// A local, in-process fake of an S3-compatible endpoint, for tests only. It
-// verifies SigV4 signatures, enforces per-key permissions and can be made
-// public, redirecting or broken. No real provider or credential is involved.
 import { AwsV4Signer } from 'aws4fetch';
 import { createHash } from 'node:crypto';
 
@@ -20,11 +17,8 @@ export interface FakeS3Options {
   region?: string;
   pathStyle?: boolean;
   keys: Record<string, FakeKey>;
-  /** Anonymous operations the bucket allows (a public bucket). */
   anonymous?: S3Op[];
-  /** Answer this status (with a Location header) to every request. */
   redirect?: number;
-  /** Answer a 200 error document to CompleteMultipartUpload. */
   completeError?: boolean;
   /** The status of a refused unsigned request (403 by default; R2's S3 endpoint answers 400). */
   anonymousRefusal?: number;
@@ -34,7 +28,6 @@ export interface FakeS3Options {
   versionIdsOnly?: boolean;
   /** Return an alias for each upload ID in ListMultipartUploads (R2). */
   listUploadAliases?: boolean;
-  /** Extra headers on every object GET, as a hostile or careless provider might send. */
   objectHeaders?: Record<string, string>;
 }
 
@@ -48,7 +41,6 @@ export function fakeS3(options: FakeS3Options) {
   const failures = new Map<S3Op, number>();
   let loseUploadId = false;
   let loseCompleted = false;
-  // Stored versions (with versioning on): delete markers are not kept here.
   const versions: { key: string; versionId: string }[] = [];
   const markers: { key: string; versionId: string }[] = [];
   let versionCounter = 0;
@@ -165,7 +157,6 @@ export function fakeS3(options: FakeS3Options) {
       case 'DeleteObject': {
         objects.delete(where.key);
         if (!options.versioning) return record(new Response(null, { status: 204 }));
-        // Versioned: the versions stay; a delete marker hides them.
         const markerId = `m${++versionCounter}`;
         markers.push({ key: where.key, versionId: markerId });
         return record(new Response(null, { status: 204, headers: { 'x-amz-version-id': markerId, 'x-amz-delete-marker': 'true' } }));

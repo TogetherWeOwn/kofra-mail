@@ -150,7 +150,6 @@ test.describe('real outbound compose', () => {
     const activity = page.getByRole('region', { name: 'Recent send activity' });
     await expect(activity.getByText('Sending', { exact: true })).toBeVisible();
     await release(page, partial.id, 'partial');
-    // The visible Sent view picks up published progress without reloading the page.
     await expect(activity.getByText('Partly sent', { exact: true })).toBeVisible({ timeout: 12_000 });
     await expect(activity.getByText(/Delivery was blocked for blocked@example.net/)).toBeVisible();
     const delayed = await queue(page, 'Waiting for quota', 'later@example.net');

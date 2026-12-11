@@ -1,13 +1,3 @@
-// Revocable file links on the link host (docs/m3-outbound-plan.md, M3-13):
-//   GET  /f/<token>           the download page
-//   GET  /f/<token>/download  the file, streamed from the link's S3-compatible location (Range supported)
-//   POST /f/<token>/report    an abuse report
-// The IP-keyed flood bucket runs first, before any lookup. Then the token's
-// SHA-256 finds the routing row, and the sender's mailbox decides whether the
-// link is live, on every request. A download is charged its Content-Length when
-// its response starts, in one check-and-increment in the mailbox. The provider's
-// response headers are never passed on: every header is rebuilt here. No token
-// or token hash is ever logged.
 import { AwsClient } from 'aws4fetch';
 import { credentialSecret } from '../../../packages/link-storage/src/credentials.ts';
 import { deploymentLocations, linkEndpoint, locationFingerprint, refusedZones, type LinkLocationFields } from '../../../packages/link-storage/src/location.ts';
@@ -29,22 +19,16 @@ export interface FileLinkLookup {
 export interface RateLimit { limit(input: { key: string }): Promise<{ success: boolean }> }
 export type FileLinkEnv = {
   MAIL_CONTENT_ENABLED?: string;
-  // The hosts links are served on (space- or comma-separated, the current one first).
   LINK_HOSTS?: string;
-  // The IP-keyed flood bucket in front of /f/ (a Rate Limiting binding). Missing: every link request answers 503.
   LINK_FLOOD?: RateLimit;
-  // The deployment's link locations and their read-only keys (packages/link-storage).
   LINK_LOCATIONS?: string;
   LINK_READ_CREDENTIALS?: string;
-  // The deployment's own zones (a JSON array), refused for workspace locations as at save time.
-  // Without it, links in a workspace's own location are not served.
   LINK_REFUSED_ZONES?: string;
   MAIL_LOOKUP: Partial<FileLinkLookup>;
 };
 
 const TOKEN = /^[A-Za-z0-9_-]{21}[AQgw]$/;
 const encoder = new TextEncoder();
-// The provider has this long to answer with headers; the body is a native pipe with no per-chunk JavaScript.
 const HEADERS_TIMEOUT_MS = 60_000;
 
 /**
@@ -64,7 +48,6 @@ export function floodKey(ip: string | null): string {
   return `v6:${groups.slice(0, 4).map(group => group.toString(16)).join(':')}`;
 }
 
-/** The eight 16-bit groups of an IPv6 address (`::` and a trailing IPv4 part allowed), or undefined. */
 function ipv6Groups(value: string): number[] | undefined {
   let text = value.split('%')[0];
   const tail = /(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(text);
@@ -84,7 +67,6 @@ function ipv6Groups(value: string): number[] | undefined {
   return all.map(group => parseInt(group, 16));
 }
 
-/** The configured link hosts (`host` or `host:port`), lowercased; empty if unset or invalid. */
 export function linkHosts(raw: string | undefined): string[] {
   const hosts = (raw ?? '').toLowerCase().split(/[\s,]+/).filter(Boolean);
   return hosts.every(host => /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/.test(host)) ? hosts : [];
@@ -105,14 +87,9 @@ function html(status: number, body: string, extra: Record<string, string> = {}):
 }
 const gone = () => html(404, unavailablePage());
 const busy = (status = 503) => html(status, busyPage(), status === 503 ? { 'retry-after': '60' } : {});
-// The limit page still lets a recipient report the link.
 const limited = (token: string) => html(429, limitPage(token), { 'retry-after': '3600' });
 
 export type ByteRange = { start: number; end: number };
-/**
- * One byte range of a file of `size` bytes: a range, `none` (serve the whole
- * file: no header, several ranges, or a malformed one) or `unsatisfiable` (416).
- */
 export function parseRange(header: string | null, size: number): ByteRange | 'none' | 'unsatisfiable' {
   if (header === null) return 'none';
   // The range unit is case-insensitive (RFC 9110, section 14.1).
@@ -139,24 +116,20 @@ function downloadHeaders(view: FileLinkView): Headers {
     'cache-control': 'private, no-store',
     'x-robots-tag': 'noindex, nofollow',
     'accept-ranges': 'bytes',
-    // The object never changes, so the link id is a strong validator for resumed downloads.
     etag: `"${view.handle.linkId}"`,
   });
 }
 
-/** The deployment's refused zones from `LINK_REFUSED_ZONES`, as the save check reads them; undefined if absent or invalid. */
 function configuredZones(raw: string | undefined): string[] | undefined {
   let configured: unknown;
   try { configured = JSON.parse(raw ?? ''); } catch { return undefined; }
   return Array.isArray(configured) && configured.length > 0 ? refusedZones(configured) : undefined;
 }
 
-/** A key inside the location's prefix with no empty, `.` or `..` segment, so the URL can never leave the bucket or prefix. */
 export function keyWithin(key: string, prefix: string): boolean {
   return key.startsWith(prefix) && key.length > prefix.length && key.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..');
 }
 
-/** The location's fields and read-only key, after checking they are the ones the link was made with. */
 async function source(view: FileLinkView, env: FileLinkEnv): Promise<{ fields: LinkLocationFields; key: { accessKeyId: string; secretAccessKey: string } } | null> {
   let fields: LinkLocationFields | undefined | null;
   let key: { accessKeyId: string; secretAccessKey: string } | null | undefined;
@@ -166,12 +139,10 @@ async function source(view: FileLinkView, env: FileLinkEnv): Promise<{ fields: L
     key = credentialSecret(env.LINK_READ_CREDENTIALS)?.get(view.location.id)?.reveal();
     zones = refusedZones([]);
   } else {
-    // A workspace's own endpoint passes the same refused zones as at save time, or is not read at all.
     zones = configuredZones(env.LINK_REFUSED_ZONES);
     fields = zones && view.fields;
     key = fields && await env.MAIL_LOOKUP.linkReadCredential?.(view.handle.ws, view.location.id);
   }
-  // A location is immutable: a repointed one would serve other bytes, so it is never read.
   if (!fields || !key || !zones || !linkEndpoint(fields.endpoint, zones) || !keyWithin(view.key, fields.prefix) ||
       await locationFingerprint(fields) !== view.fingerprint) return null;
   return { fields, key };
@@ -206,8 +177,6 @@ async function download(request: Request, view: FileLinkView, env: FileLinkEnv, 
     clearTimeout(timer);
   }
   const length = range === 'none' ? view.size : range.end - range.start + 1;
-  // Only the exact bytes asked for are passed on; a redirect, an error or a
-  // mismatched length or range is never served, whatever the provider says.
   const expected = range === 'none' ? upstream.status === 200
     : upstream.status === 206 && upstream.headers.get('content-range') === `bytes ${range.start}-${range.end}/${view.size}`;
   if (!expected || upstream.headers.get('content-length') !== String(length)) {
@@ -215,7 +184,6 @@ async function download(request: Request, view: FileLinkView, env: FileLinkEnv, 
     console.error(JSON.stringify({ code: 'link_object_unexpected', status: upstream.status }));
     return busy(502);
   }
-  // Charged when the response starts, at its Content-Length; the mailbox re-checks the link is live.
   let charge: Awaited<ReturnType<FileLinkLookup['chargeFileLink']>>;
   try { charge = await lookup.chargeFileLink(view.handle, length); }
   catch { charge = 'unavailable'; }
@@ -249,7 +217,6 @@ async function answer(request: Request, env: FileLinkEnv, action: Action, token:
   return download(request, view, env, token);
 }
 
-/** Every request to a link host. */
 export async function serveFileLink(request: Request, env: FileLinkEnv): Promise<Response> {
   const url = new URL(request.url);
   let action: Action | 'none' = 'none';
@@ -257,7 +224,6 @@ export async function serveFileLink(request: Request, env: FileLinkEnv): Promise
   try {
     result = await route(request, env, url, a => { action = a; });
   } catch {
-    // Failures are closed and never expose a port's or the provider's error.
     result = busy();
   }
   console.log(JSON.stringify({ purpose: 'link', action, status: result.response.status, bytes: result.bytes }));
@@ -266,7 +232,6 @@ export async function serveFileLink(request: Request, env: FileLinkEnv): Promise
 
 async function route(request: Request, env: FileLinkEnv, url: URL, seen: (action: Action) => void): Promise<Answer> {
   if (env.MAIL_CONTENT_ENABLED !== 'on') return gone();
-  // The flood bucket runs first, before any lookup, keyed by the client's IP only.
   const flood = env.LINK_FLOOD;
   if (!flood || typeof flood.limit !== 'function') return busy();
   let admitted: unknown;

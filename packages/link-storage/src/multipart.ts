@@ -61,8 +61,7 @@ export class LinkMultipart {
     // The native pipe enforces length at the stream boundary as well as on the HTTP header.
     const fixed = new FixedLengthStream(bytes);
     const pumping = body.pipeTo(fixed.writable);
-    void pumping.catch(() => {}); // The provider can reject while the native pipe is already failing.
-    // fetch can reject before consuming a byte; stop the pipe in that case.
+    void pumping.catch(() => {});
     const reader = fixed.readable;
     try {
       const response = await this.call('PUT', { uploadId, partNumber: String(partNumber) }, reader, { 'content-length': String(bytes) });
@@ -115,7 +114,6 @@ export class LinkMultipart {
   }
 
   async sessions(): Promise<{ ids: string[]; truncated: boolean }> {
-    // Prefix matching alone must never abort another object's multipart session.
     const xml = await this.xml(await this.call('GET', { uploads: '', prefix: this.key, 'max-uploads': '32' }, undefined, undefined, true), 'ListMultipartUploadsResult');
     const ids = [];
     for (const [, part] of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {

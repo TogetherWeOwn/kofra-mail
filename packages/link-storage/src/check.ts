@@ -1,15 +1,3 @@
-// The save-time check (workspace override) and deploy-time check (deployment
-// config) of a link storage location (docs/m3-outbound-plan.md, M3-15a).
-//
-// In order: the endpoint rules; HeadBucket; a 1-byte probe put and get; an
-// anonymous GET and an anonymous list of the probe, both of which must be
-// refused; a probe multipart (create, part, ListParts, complete, delete); a
-// second multipart that is created and aborted; then the probe delete. The read
-// key must read the probe but be refused a write and a delete. Probes are
-// deleted by version id where the provider supports it. The
-// answer is one fixed reason code. Provider bodies, headers and statuses are
-// never returned or logged.
-
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
 import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
@@ -42,7 +30,6 @@ const idPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
  */
 export async function checkLinkLocation(fields: LinkLocationFields, credentials: { read: S3Credentials; write: S3Credentials },
   zones: readonly string[] | undefined, options: LinkCheckOptions = {}): Promise<LinkCheckResult> {
-  // The endpoint rules run again here, so nothing is ever sent to a refused host.
   const valid = locationFields(fields, zones);
   if (!valid.ok) return { ok: false, reason: 'endpoint' };
   const location = valid.fields;
@@ -67,7 +54,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     }
     return response;
   };
-  // Expects one of `ok`; a 401 or 403 is `denied`; anything else is `other`.
   const expect = (response: Response, ok: number[], denied: LinkCheckReason, other: LinkCheckReason): Response => {
     if (ok.includes(response.status)) return response;
     discard(response);
@@ -91,7 +77,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     deleteS3Object((method, version) => call(credentials.write, method, removal(key, version)), versionId);
 
   try {
-    // A read-only key must not be the write key.
     if (credentials.read.reveal().accessKeyId === credentials.write.reveal().accessKeyId) throw new CheckFailure('read_key_writable');
     const bucket = bucketUrl(location);
     discard(expect(await call(credentials.write, 'HEAD', bucket), [200], 'auth', 'bucket'));
@@ -103,10 +88,8 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     cleanup.push(() => deleteProbe(probeKey, probeVersion).then(discard));
     const got = expect(await call(credentials.read, 'GET', objectAt(probeKey)), [200], 'auth', 'bucket');
     if (await boundedText(got, 1024) !== PROBE_BYTES) throw new CheckFailure('bucket');
-    // The write key reads objects too (an upload's Complete is confirmed by HEAD): a denied HEAD is `auth`.
     discard(expect(await call(credentials.write, 'HEAD', objectAt(probeKey)), [200], 'auth', 'bucket'));
 
-    // The read key is read-only: it may neither write nor delete.
     const readKey = `${probeKey}-r`;
     const readPut = await call(credentials.read, 'PUT', objectAt(readKey), PROBE_BYTES, { 'content-type': 'application/octet-stream' });
     discard(readPut);
@@ -127,20 +110,16 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
         if (url.search === '' && marker !== undefined) cleanup.push(() => deleteProbe(readKey, marker).then(discard));
         throw new CheckFailure('read_key_writable');
       }
-      // Reaching the versioned request means the ordinary DELETE was denied.
       if (url.search !== '' && await versionDeleteUnsupported(readDelete)) continue;
       discard(readDelete);
       if (readDelete.status !== 401 && readDelete.status !== 403) throw new CheckFailure('bucket');
     }
 
-    // The bucket must be private: an anonymous read and an anonymous list of the probe are both refused.
-    // This sees only the probe key; a policy that opens other keys or prefixes cannot be detected here.
     // Only a 2xx can return bytes or a listing; any 4xx is a refusal (R2's S3 endpoint answers
     // 400 to unsigned requests); anything else is unexpected. A 3xx is already `redirect`.
     const refusedAnonymously = (response: Response) => {
       discard(response);
       if (response.ok) throw new CheckFailure('public_bucket');
-      // A timeout or rate limit says nothing about authorization.
       if (response.status === 408 || response.status === 429) throw new CheckFailure('bucket');
       if (response.status < 400 || response.status >= 500) throw new CheckFailure('bucket');
     };
@@ -149,7 +128,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     list.search = new URLSearchParams({ 'list-type': '2', prefix: probeKey }).toString();
     refusedAnonymously(await call(undefined, 'GET', list));
 
-    // A probe multipart upload, completed and deleted.
     const created = expect(await call(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const uploadId = uploadIdPattern.exec(await boundedText(created) ?? '')?.[1];
     if (!uploadId) throw new CheckFailure('multipart');
@@ -176,13 +154,11 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     discard(expect(await deleteProbe(multipartKey, completeVersion), [200, 204], 'multipart', 'multipart'));
     cleanup.pop();
 
-    // A second multipart upload, created and aborted.
     const second = expect(await call(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const secondId = uploadIdPattern.exec(await boundedText(second) ?? '')?.[1];
     if (!secondId) throw new CheckFailure('multipart');
     const sessionUrl = (id: string) => objectAt(multipartKey, new URLSearchParams({ uploadId: id }).toString());
     cleanup.push(() => call(credentials.write, 'DELETE', sessionUrl(secondId)).then(discard));
-    // The sweeper must be able to find a session whose initiation reply was lost.
     const sessions = new URL(bucket);
     sessions.search = new URLSearchParams({ uploads: '', prefix: multipartKey, 'max-uploads': '32' }).toString();
     const listing = await boundedText(expect(await call(credentials.write, 'GET', sessions), [200], 'multipart', 'multipart')) ?? '';
@@ -205,7 +181,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   } catch (error) {
     return { ok: false, reason: error instanceof CheckFailure ? error.reason : 'network' };
   } finally {
-    // Best effort; a cleanup failure never changes the answer.
     for (const step of cleanup.reverse()) await step().catch(() => {});
   }
 }

@@ -6,9 +6,6 @@ import { Miniflare } from 'miniflare';
 import { vectors } from '../test/corpus.ts';
 import { WASM } from './rust-module.ts';
 
-// A pool of workerd instances running test-rust/fixtures/sanitise-worker.ts: each case runs in the
-// TypeScript and in the Rust module in one isolate, and only disagreements come back.
-
 export interface BatchResult {
   count: number;
   mismatched: number;
@@ -19,9 +16,7 @@ export interface BatchResult {
 }
 
 export interface Pool {
-  /** Runs `count` cases of `kind` from `seed`, split over the instances; throws with the seed and the inputs on a mismatch. */
   differential(kind: string, seed: number, count: number, options?: Record<string, unknown>, from?: number): Promise<BatchResult>;
-  /** One request to one instance. */
   request(path: string, init?: RequestInit, instance?: number): Promise<Response>;
   dispose(): Promise<void>;
 }

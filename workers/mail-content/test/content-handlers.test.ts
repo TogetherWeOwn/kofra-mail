@@ -126,7 +126,6 @@ test('local Wrangler config has exactly the two named service bindings and no st
   assert.equal(config.observability?.logs?.invocation_logs, false, 'signed request URLs must not enter invocation logs');
   assert.deepEqual(Object.keys(config).sort(), ['compatibility_date', 'compatibility_flags', 'main', 'name', 'observability', 'preview_urls', 'ratelimits',
     'services', 'vars', 'workers_dev']);
-  // File links (M3-13): the link host's flood bucket is the only rate limit; link URLs carry tokens, so invocation logs stay off.
   assert.deepEqual(config.ratelimits, [{ name: 'LINK_FLOOD', namespace_id: '2001', simple: { limit: 120, period: 60 } }]);
   assert.deepEqual(config.compatibility_flags, ['enable_request_signal']);
   assert.equal(config.vars.MAIL_CONTENT_ENABLED, 'off');
@@ -215,7 +214,6 @@ test('malformed raw and attachment records and nonexistent parts never reach sto
   assert.deepEqual(reads, []);
 });
 
-// The viewer refusals reported for the operator alert since the last call.
 const reportedRefusals = async () => await (await mf.dispatchFetch(`${origin}/__refusals`, { method: 'POST' })).json();
 
 test('body verifies raw MIME digest before rendering', async () => {
@@ -225,7 +223,6 @@ test('body verifies raw MIME digest before rendering', async () => {
   await status(path, 200);
   store.set(objectPath('alpha', key), encode.encode(alternative('wrong')));
   await status(path);
-  // A digest mismatch is not a parse refusal: nothing is reported.
   assert.deepEqual(await reportedRefusals(), []);
 });
 
@@ -263,7 +260,7 @@ test('body mints CID only for a real MIME part and serves its matching raster by
   assert.equal(inline.headers.get('content-type'), 'image/png');
   assert.equal(inline.headers.get('content-disposition'), 'inline');
   assert.deepEqual(new Uint8Array(await inline.arrayBuffer()), png);
-  await status(await cidUrl(2)); // MIME claims image/png, bytes are not PNG.
+  await status(await cidUrl(2));
 });
 
 test('oversized CID expansion falls back before emitting a body over 8 MiB', async () => {
@@ -291,9 +288,6 @@ test('oversized kept markup without CID references falls back to escaped text', 
 test('a large HTML body is sanitised from the parse in blocks, as from the whole string', async () => {
   const runtime = await createRuntime();
   try {
-    // About 3.2 MiB of HTML: decoded whole it would cost more than the viewer's
-    // pool leaves (18 x 3.2 MiB > 45 MiB - 3.2 MiB), so the parse hands the
-    // sanitiser a stream of the part; its output stays under maxBodyHtmlBytes.
     const large = `<div class="x"><a href="https://sender.example/a">link</a> caf&eacute; &amp; <b>bold</b></div>\n`.repeat(34_000);
     const whole = (await render(runtime, { html: large })).html;
     assert.ok(Buffer.byteLength(whole) < 8 * 1024 * 1024);
@@ -308,7 +302,6 @@ test('a large HTML body is sanitised from the parse in blocks, as from the whole
       assert.equal(res.status, 200);
       assert.equal(await res.text(), whole);
     }
-    // A large plain-text body: the escaped text, and the notice past the page limit.
     const text = 'Plain <text> & more\n'.repeat(100_000);
     await record(alpha, `Content-Type: text/plain; charset=utf-8\r\n\r\n${text}`);
     const page = await get(await bodyUrl());
@@ -319,14 +312,12 @@ test('a large HTML body is sanitised from the parse in blocks, as from the whole
   } finally { await runtime.dispose(); }
 });
 
-// Quoted-printable of ASCII text: '=' escaped, lines over 75 characters soft-broken.
 function qp(text: string): string {
   return text.split('\r\n').map(line => {
     const escaped = line.replaceAll('=', '=3D');
     const out: string[] = [];
     for (let at = 0; at < escaped.length;) {
       let end = Math.min(escaped.length, at + 75);
-      // No escape is cut by a soft break.
       if (end < escaped.length) end = escaped.lastIndexOf('=', end - 1) > end - 3 ? escaped.lastIndexOf('=', end - 1) : end;
       out.push(escaped.slice(at, end));
       at = end;
@@ -334,7 +325,6 @@ function qp(text: string): string {
     return out.join('=\r\n');
   }).join('\r\n');
 }
-// A quoted-printable inline forward of `message`.
 const qpForward = (message: string) => `Content-Type: message/rfc822\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n${qp(message)}`;
 const mixedParts = (boundary: string, parts: string[]) => `Content-Type: multipart/mixed; boundary=${boundary}\r\n\r\n` +
   parts.map(part => `--${boundary}\r\n${part}\r\n`).join('') + `--${boundary}--\r\n`;
@@ -342,14 +332,12 @@ const mixedParts = (boundary: string, parts: string[]) => `Content-Type: multipa
 test('the viewer accepts every message the index accepts, with quoted-printable forwards of HTML at each nesting depth', async () => {
   const htmlMessage = (bytes: number, marker: string) => `Subject: inner\r\nMIME-Version: 1.0\r\nContent-Type: text/html\r\n\r\n<p>${marker}</p>` +
     '<p class="news">A forwarded paragraph &amp; more.</p>\r\n'.repeat(Math.floor(bytes / 54));
-  // `depth` nested quoted-printable forwards around an HTML-only message, beside a plain part (so htmlToText is needed).
   const nested = (bytes: number, depth: number, marker: string, plain = 'See below.') => {
     let message = htmlMessage(bytes, marker);
     for (let level = depth; level > 1; level--) message = `Subject: level ${level}\r\nMIME-Version: 1.0\r\n${mixedParts(`l${level}`, [qpForward(message)])}`;
     return mixedParts('top', [`Content-Type: text/plain\r\n\r\n${plain}`, qpForward(message)]);
   };
   const cases: Array<[string, string]> = [
-    // The review's 821,870-byte message: outer text beside a quoted-printable HTML forward.
     ['outer text and a QP HTML forward', nested(410_000, 1, 'marker-sol', 'An outer text line.\r\n'.repeat(18_518))],
   ];
   for (const size of [256 * 1024, 1024 * 1024, 2 * 1024 * 1024]) {
@@ -389,7 +377,6 @@ test('concurrent viewers of a refused message share one raw read and each get an
     `--mix\r\nContent-Type: text/html\r\n\r\n<p>${'html '.repeat(650_000)}</p>\r\n--mix--\r\n`;
   const rawKey = await record(alpha, raw);
   const path = objectPath('alpha', rawKey);
-  // Hold the storage response so that both requests join the load before it settles.
   objectResponses.set(path, async () => {
     await new Promise(resolve => setTimeout(resolve, 250));
     const bytes = store.get(path)!;
@@ -463,7 +450,6 @@ for (const count of [6, 3]) test(`${count} concurrent CIDs all succeed on one ${
     assert.equal(urls.length, ids.length);
     for (const url of urls) tokenValues.push(new URL(url).pathname.split('/').at(-1)!);
     const path = objectPath('alpha', rawKey);
-    // Hold the storage response briefly so the HTTP requests overlap the load.
     objectResponses.set(path, async () => {
       await new Promise(resolve => setTimeout(resolve, 250));
       const bytes = store.get(path)!;
@@ -480,7 +466,6 @@ for (const count of [6, 3]) test(`${count} concurrent CIDs all succeed on one ${
     assert.deepEqual(reads.slice(start).filter(read => read === path), [path]);
     const budget = await (await get('/__mime-budget')).json() as { peak: number; inFlight: number };
     assert.equal(budget.inFlight, 0);
-    // A load charges its raw message and its text pool, within the isolate's working set.
     assert.ok(budget.peak >= Buffer.byteLength(raw) && budget.peak <= WORKING_SET_BYTES);
   } finally { objectResponses.delete(objectPath('alpha', rawKey)); store.delete(objectPath('alpha', rawKey)); }
 });
@@ -502,9 +487,7 @@ test('workerd still serves a live CID follower after the stalled read leader can
   try {
     assert.equal(await Promise.race([arrived.promise.then(() => 'origin entered'), leader.then(r => `leader returned ${r.status}`)]), 'origin entered');
     const follower = get(path).then(async live => ({ live, body: new Uint8Array(await live.arrayBuffer()) }));
-    // The body read can reject before we await it below.
     void follower.catch(() => {});
-    // The origin remains blocked while the second HTTP request joins the flight.
     await new Promise(resolve => setTimeout(resolve, 200));
     await set('cancel-flight-leader', null);
     unblock.resolve();
@@ -542,12 +525,10 @@ for (const recovered of [true, false]) test(`a CID follower ${recovered ? 'recov
   const leader = get(path);
   try {
     const failedLeader = leader.then(async failed => ({ failed, length: (await failed.arrayBuffer()).byteLength }));
-    // The body reads can reject before we await them below.
     void failedLeader.catch(() => {});
     assert.equal(await Promise.race([arrived.promise.then(() => 'origin entered'), leader.then(r => `leader returned ${r.status}`)]), 'origin entered');
     const follower = get(path).then(async replacement => ({ replacement, body: new Uint8Array(await replacement.arrayBuffer()) }));
     void follower.catch(() => {});
-    // Keep the source blocked while the real Workerd follower opts into the flight.
     await new Promise(resolve => setTimeout(resolve, 200));
     assert.equal(attempts, 1);
     failLeader.resolve();
@@ -594,7 +575,6 @@ test('an unread large CID has no MIME charge and does not delay another mailbox'
     assert.equal(image.bodyUsed, false, 'the CID must stay unread through the other mailbox request');
   } finally {
     try {
-      // Drain the first stream rather than testing cancel propagation by accident.
       if (reader) {
         for (let chunk = await reader.read(); !chunk.done; chunk = await reader.read()) {
           drained += chunk.value.byteLength;
@@ -632,7 +612,6 @@ test('saturated raw MIME admission returns 503 with Retry-After and the complete
     await set('release-mime', null);
   }
   await status(await bodyUrl(), 200);
-  // Nor is a busy admission.
   assert.deepEqual(await reportedRefusals(), []);
 });
 
@@ -667,7 +646,6 @@ test('workerd completes a verified 1 MiB transfer lasting over 61 seconds with n
   data.set(png);
   const key = `att/${await sha(data)}/${gen}`;
   const path = objectPath('alpha', key);
-  // ASCII base64 inside MIME, including the raster magic bytes.
   const raw = withParts(html, 'inline').replace(Buffer.from('download data').toString('base64'), Buffer.from(data).toString('base64'));
   await record(alpha, raw, [parts[1], { part: 2, objectKey: key }]);
   store.set(path, data);
@@ -774,7 +752,7 @@ test('every verified image request fetches upstream; expired or MAC-flipped toke
   await status(img, 200);
   const another = await sign('img', { ...alpha, ep: 2, u: remote });
   assert.ok(new URL(img).pathname !== another, 'the second token must differ');
-  await status(another, 200); // New token, same remote URL.
+  await status(another, 200);
   assert.equal(upstreamReads, before + 2);
   const offset = img.lastIndexOf('.') + 1;
   await status(`${img.slice(0, offset)}${img[offset] === 'A' ? 'B' : 'A'}${img.slice(offset + 1)}`);
@@ -824,7 +802,6 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     // A transport abort is reported by workerd, not by our application logger.
     if (level === 'error' && message.startsWith('Uncaught exception:')) continue;
     const parsed = JSON.parse(message);
-    // A message the viewer refuses to parse is logged with a fixed code and reason only.
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
       assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));

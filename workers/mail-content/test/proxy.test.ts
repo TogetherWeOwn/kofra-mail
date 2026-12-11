@@ -26,15 +26,11 @@ const failed = (result: RemoteImageResult, reason?: string) => {
   if (reason !== undefined && !result.ok) assert.equal(result.reason, reason);
 };
 
-// ---- Rule 1: methods ----
-
 test('methods: only GET is allowed; HEAD and everything else answer 405', () => {
   assert.equal(remoteImageMethodAllowed('GET'), true);
   for (const method of ['HEAD', 'get', 'POST', 'PUT', 'OPTIONS', 'DELETE', 'PATCH', 'TRACE', ''])
     assert.equal(remoteImageMethodAllowed(method), false, method);
 });
-
-// ---- Rule 2: the URL guard ----
 
 test('guard: accepts http and https DNS names on ports 80 and 443 and returns the parsed URL', () => {
   assert.equal(accepted('https://images.sender.example/a.png').href, 'https://images.sender.example/a.png');
@@ -49,14 +45,12 @@ test('guard: accepts http and https DNS names on ports 80 and 443 and returns th
 });
 
 const ipForms = [
-  // IPv4 dotted, integer, octal, hex, short and mixed forms
   'http://127.0.0.1/', 'http://10.0.0.1/', 'http://169.254.169.254/latest/meta-data/', 'http://192.168.1.1/',
   'http://8.8.8.8/', 'http://0.0.0.0/', 'http://0/', 'http://2130706433/', 'http://017700000001/',
   'http://0x7f000001/', 'http://0x7f.0.0.1/', 'http://0177.0.0.1/', 'http://127.1/', 'http://127.0.1/',
   'http://0x7f.1/', 'http://00000177.0x0.0.01/', 'http://4294967295/', 'http://127.0.0.1./', 'http://127.0.0.1:80/',
   'https://127.0.0.1:443/', 'http://%31%32%37.0.0.1/', 'http://%30x7f000001/', 'http://１２７.0.0.1/',
   'http://127。0。0。1/', 'http://1.1.1.1.', 'http://0X7F000001/',
-  // IPv6 in every bracketed form
   'http://[::1]/', 'http://[::]/', 'http://[0:0:0:0:0:0:0:1]/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:7f00:1]/',
   'http://[fe80::1]/', 'http://[fd00::1]/', 'http://[2001:db8::1]/', 'https://[2606:4700:4700::1111]:443/',
   'http://[::127.0.0.1]/', 'http://[64:ff9b::7f00:1]/',
@@ -95,7 +89,6 @@ test('guard: refuses every configured own domain and its subdomains, after lower
     for (const host of [domain, `${domain}.`, domain.toUpperCase(), `content.${domain}`, `A.B.${domain.toUpperCase()}.`])
       refused(`https://${host}/a.png`);
   }
-  // The content host itself, so the proxy can never fetch itself.
   refused(`${origins.contentOrigin}/v1/img/k.p.m`);
   refused('https://mail-content.example-acct.workers.dev/');
 });
@@ -128,7 +121,6 @@ test('guard: refuses user information in any form', () => {
     'https:\\\\:@sender.example/a.png', 'https:/\\@sender.example/', ' https://:@sender.example/', 'https://\t:@sender.example/',
     'https://:\n@sender.example/'])
     refused(url);
-  // An at sign outside the authority is not user information.
   accepted('https://sender.example/a@2x.png?u=a@b#c@d');
 });
 
@@ -136,7 +128,6 @@ test('guard: allows at most 2,048 bytes, counted in UTF-8', () => {
   const base = 'https://sender.example/';
   accepted(base + 'a'.repeat(2048 - base.length));
   refused(base + 'a'.repeat(2049 - base.length));
-  // Two-byte characters: 1,012 of them plus the base is 2,047 bytes but far fewer UTF-16 units.
   const wide = base + 'é'.repeat(Math.floor((2048 - base.length) / 2) + 1);
   assert.ok(wide.length < 2048 && new TextEncoder().encode(wide).length > 2048);
   refused(wide);
@@ -160,17 +151,14 @@ test('guard: invalid configuration fails closed for every URL', async () => {
   for (const own of bad) refused(good, remoteImageConfig(own));
   for (const limits of [{ remoteImageBytes: 0 }, { remoteImageRedirects: -1 }, { remoteImageTimeoutMs: Number.NaN },
     { maxUrlBytes: 1.5 }, { refusedZones: [''] }, { refusedZones: ['local', '1.2.3.4'] },
-    // The spec's values are ceilings: configuration may tighten them, never loosen them.
     { maxUrlBytes: 2049 }, { remoteImageBytes: 2 ** 40 }, { remoteImageBytes: 5 * MiB + 1 }, { remoteImageRedirects: 4 },
     { remoteImageTimeoutMs: 10_001 }, { remoteImageTimeoutMs: 2 ** 31 }, { remoteImageInFlightBytes: 32 * MiB + 1 },
     { remoteImageInFlightBytes: 0 }])
     refused(good, { ...config, ...limits });
-  // An oversized limit is refused as configuration, before any fetch or allocation.
   const { fetchImpl, calls } = upstream({ [good]: image('image/png', images['image/png']) });
   failed(await fetchRemoteImage(good, { ...config, remoteImageBytes: 2 ** 40 }, fetchImpl, now), 'url');
   assert.equal(calls.length, 0);
   assert.ok((await fetchRemoteImage(good, { ...config, remoteImageBytes: 5 * MiB }, fetchImpl, now)).ok);
-  // The required zones always apply: configuration can add zones, never remove them.
   for (const zones of [[], ['localhost'], ['example-extra.test']]) {
     for (const url of ['http://a.localhost/', 'http://printer.local/', 'http://metadata.google.internal/',
       'http://1.0.0.127.in-addr.arpa/', 'http://localhost/'])
@@ -179,8 +167,6 @@ test('guard: invalid configuration fails closed for every URL', async () => {
   refused('https://cdn.example-extra.test/a.png', { ...config, refusedZones: ['example-extra.test'] });
   accepted('https://cdn.example-extra.test/a.png', { ...config, refusedZones: [] });
 });
-
-// ---- Rules 3 to 5: the fetch ----
 
 const target = 'https://img.sender.example/pixel.png';
 const now = () => 0;
@@ -348,7 +334,6 @@ test('fetch: a redirect to a refused host, an IP or a bad URL is refused and nev
     'https://bucket.storage.example/k', 'https://api.account.example/', 'https://w.example-acct.workers.dev/',
     'https://sender.example:8080/', 'https://user:pw@sender.example/', 'ftp://sender.example/a', 'javascript:alert(1)',
     'data:image/png;base64,iVBORw0KGgo=', 'http://[::1', `https://sender.example/${'a'.repeat(2048)}`,
-    // Empty user information in a Location, absolute or scheme-relative.
     'https://:@other.sender.example/a.png', '//:@other.sender.example/a.png', 'https://@other.sender.example/',
     '\\\\:@other.sender.example/', 'HTTP://:@other.sender.example/',
   ];
@@ -411,7 +396,6 @@ test('fetch: the configuration is snapshotted at entry, so changing it mid-reque
   failed(await fetchRemoteImage(target, reshaped, retarget.fetchImpl, now), 'redirect');
   assert.equal(retarget.calls.length, 1);
 
-  // Tightening mid-request does not apply either: the validated redirect limit holds for the request.
   const relimited = remoteImageConfig(ownDomains);
   const next = 'https://img.sender.example/next.png';
   const hop = upstream({
@@ -443,7 +427,6 @@ test('fetch: every hop sends only the fixed Accept and User-Agent, with GET, man
     assert.equal(call.method, 'GET');
     assert.equal(call.redirect, 'manual');
     assert.ok(call.hasSignal);
-    // Worker-controlled caching is off on every hop, through `cf` (no request header) rather than `cache`.
     assert.equal(call.cache, undefined);
     assert.deepEqual(call.cf, { cacheEverything: false, cacheTtlByStatus: { '100-599': -1 } });
     assert.deepEqual(call.cf, remoteImageCacheOptions);
@@ -533,7 +516,6 @@ test('fetch: a hanging upstream is aborted by the signal at 10 s (mock timers)',
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let aborted = false;
   const hang = () => new Promise<Response>((_, reject) => {
-    // Never resolves on its own; ignores the signal, so the proxy must not rely on fetchImpl honouring it.
     void reject;
   });
   const listens = (signal: AbortSignal | undefined) => new Promise<Response>((_, reject) => {
@@ -626,8 +608,6 @@ test('fetch: reading many small chunks keeps no per-chunk abort reaction', { tim
   assert.ok(maxLive <= 2, `${maxLive} abort listeners were live at once`);
 });
 
-// ---- Rule 4: outgoing headers are rebuilt from scratch (section 3.1) ----
-
 test('headers: built from scratch with the section 3.1 set; no upstream header passes through', async () => {
   const upstreamHeaders = {
     'set-cookie': 'track=1', 'cache-control': 'public, max-age=86400', 'content-security-policy': "default-src *",
@@ -665,8 +645,6 @@ test('headers: origins must be bare https origins', () => {
   assert.throws(() => remoteImageResponseHeaders({ ...result, length: 3 }, origins), /length/);
 });
 
-// ---- Rule 7: logging ----
-
 const tokenHash = 'ab12cd34'.padEnd(64, '9');
 
 test('log line: only purpose, status, byte count and the first 8 hex characters of the token hash', async () => {
@@ -674,7 +652,6 @@ test('log line: only purpose, status, byte count and the first 8 hex characters 
   assert.deepEqual(remoteImageLogLine(tokenHash, ok), { purpose: 'img', status: 200, bytes: 64, token: 'ab12cd34' });
   const bad = await fetchRemoteImage('http://127.0.0.1/', config, upstream({}).fetchImpl, now);
   assert.deepEqual(remoteImageLogLine(tokenHash, bad), { purpose: 'img', status: 404, bytes: 0, token: 'ab12cd34' });
-  // Anything that is not a lowercase SHA-256 hex digest (for example a raw token) is never logged, even in part.
   for (const notHash of ['v1.eyJ2IjoxfQ.mac', tokenHash.toUpperCase(), tokenHash.slice(0, 63), `${tokenHash}0`, ''])
     assert.deepEqual(remoteImageLogLine(notHash, ok), { purpose: 'img', status: 200, bytes: 64, token: null });
 });

@@ -4,11 +4,6 @@ import { parse, type DefaultTreeAdapterMap } from 'parse5';
 import { floodKey, keyWithin, linkHosts, parseRange, serveFileLink, type FileLinkEnv } from '../src/file-link.ts';
 import { escapeHtml, limitPage, LINK_PAGE_CSP, linkDisposition, linkPage, visibleText } from '../src/link-page.ts';
 
-// The link host's page and routing (docs/m3-outbound-plan.md, M3-13), without
-// workerd: escaping, bidi removal, headers, ranges, and that the flood bucket
-// runs before any lookup. The end-to-end acceptance runs in
-// workers/mail-backend/test/file-links.test.ts against the real mailbox.
-
 const RLO = String.fromCodePoint(0x202e), LRI = String.fromCodePoint(0x2066), PDI = String.fromCodePoint(0x2069), ALM = String.fromCodePoint(0x061c);
 const TOKEN = 'abcdefghijklmnopqrstuA';
 type Node = DefaultTreeAdapterMap['childNode'];

@@ -36,7 +36,6 @@ type Waiter = {
 };
 
 const flights = new Map<string, Flight>();
-// Includes stale generations that are no longer advertised to new members.
 const activeLoads = new Set<Flight>();
 const leaders = new Map<string, Flight>();
 const waiting: Waiter[] = [];
@@ -95,15 +94,11 @@ function leave({ flight, purpose }: Member) {
 
 function closeStale(flight: Flight) {
   if (!flight.loadActive || flight.retired) return;
-  // Close admission, not accounting: a successor uses the ordinary byte
-  // gate while this generation retains its charge until settlement/watchdog.
   flight.loading = false;
   if (flights.get(flight.key) === flight) flights.delete(flight.key);
 }
 
 function expire(flight: Flight) {
-  // The watchdog is only for a lost loader. A settled load's prepares keep
-  // the charge, even if they run longer than the load watchdog deadline.
   if (flight.retired || !flight.loadActive) return;
   const error = new DOMException('raw MIME load watchdog expired', 'TimeoutError');
   flight.expired = error;
@@ -146,7 +141,6 @@ function drain() {
     if (elapsed >= watchdogMs) expire(flight);
     else if (elapsed >= followerTimeoutMs) closeStale(flight);
   }
-  // Do not let a blocked key or subject sit in front of an independent mailbox.
   for (let i = 0; i < waiting.length;) {
     const waiter = waiting[i];
     const now = Date.now();
@@ -189,7 +183,6 @@ async function admit(key: string, sub: string, signal: AbortSignal, purpose: Pur
   function abort() {
     const member = granted;
     if (!member) { withdraw(signal.reason); return; }
-    // Revoke only an unclaimed grant; no load or preparation started.
     granted = undefined;
     leave(member);
   }
@@ -247,7 +240,6 @@ function startLoad(flight: Flight, load: Load, byteWaitMs: number, retain: (work
   retain(work);
 }
 
-/** Share only the verified parse. A failed shared load gets at most one independent attempt. */
 export async function shareMime<T>(key: string, sub: string, signal: AbortSignal, load: Load,
     prepare: (mail: MailMime) => T | Promise<T>, purpose: Purpose = 'body', keepAlive?: KeepAlive): Promise<T> {
   try {
@@ -256,12 +248,9 @@ export async function shareMime<T>(key: string, sub: string, signal: AbortSignal
     signal.throwIfAborted();
     if (!(error instanceof SharedLoadUnavailable)) throw error;
   }
-  // Use the same admission gate. Multiple recovering followers join the
-  // same successor when it is open, not one replacement per requester.
   try { return await useFlight(key, sub, signal, load, prepare, purpose, keepAlive); }
   catch (error) {
     signal.throwIfAborted();
-    // A refused parse answers like the first attempt would have (an empty 404).
     if (error instanceof MailParseRefused) throw error;
     throw new MimeBusy();
   }
@@ -287,7 +276,6 @@ async function useFlight<T>(key: string, sub: string, signal: AbortSignal, load:
   void parsed.promise.catch(() => {});
   void interrupted.promise.catch(() => {});
   const abort = () => interrupted.reject(signal.reason);
-  // A refused parse is final for every member: no member opens another read.
   const loadError = (error: unknown) => producer || error instanceof MailParseRefused ? error : new SharedLoadUnavailable();
   const notify = () => {
     if (flight.expired) interrupted.reject(loadError(flight.expired));
@@ -302,8 +290,6 @@ async function useFlight<T>(key: string, sub: string, signal: AbortSignal, load:
   try {
     let prepared: T;
     try {
-      // An unclaimed leader can cancel before any I/O exists. A live member
-      // claims the load in its own invocation rather than failing the flight.
       if (producer) startLoad(flight, load, byteWaitMs, retain);
       watchdog.arm();
       const mail = await Promise.race([interrupted.promise, parsed.promise]);
@@ -317,7 +303,6 @@ async function useFlight<T>(key: string, sub: string, signal: AbortSignal, load:
       retain(work);
       prepared = await Promise.race([interrupted.promise, work]);
     } finally { leave(member); }
-    // All active work has really settled before a response starts transfer.
     await Promise.race([interrupted.promise, watchdog.drained]);
     signal.throwIfAborted();
     return prepared;

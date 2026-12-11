@@ -1,8 +1,3 @@
-// Differential tests for crates/riaklo-mail-content/src/css.rs: sanitiseCss in src/css.ts is the spec, and the
-// Rust compiled to wasm must return the same parts for every input, inline and as a stylesheet. Seeds are fixed;
-// a failure prints the seed, the mode and the escaped input.
-//
-// Build first: cargo build --release --target wasm32-unknown-unknown -p riaklo-mail-content
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { after, before, describe, test } from 'node:test';
@@ -15,7 +10,6 @@ import { chance, esc, int, mulberry32, mutate, pick, type Rng } from './fuzz-uti
 import { rustSanitiseCss } from './urls-css-glue.ts';
 
 let cases = 0;
-// FUZZ_SALT shifts every seed, for a longer hunt than the fixed run; the default run is deterministic.
 const SALT = Number(process.env.FUZZ_SALT ?? 0);
 const seeded = (seed: number) => mulberry32(seed + SALT);
 
@@ -25,7 +19,6 @@ before(async () => {
 });
 after(() => console.log(`css differential cases compared: ${cases}`));
 
-/** Runs the input in both modes through both implementations and compares the parts. */
 function both(input: string, seed: number | string): void {
   for (const inline of [true, false]) {
     cases++;
@@ -214,8 +207,6 @@ describe('named regressions', () => {
     for (const name of ['url', 'var', 'attr', 'env', 'expression', 'image', 'image-set', 'element', 'paint', 'src', 'format', 'local', 'counter', 'counters', 'toggle', 'inherit', 'initial', 'abs', 'sign', 'round', 'mod', 'rem', 'sin', 'cos', 'tan', 'pow', 'sqrt', 'hypot', 'log', 'exp', 'light-dark', 'rgb-', 'rgba1', '']) both(`a: ${name}(1)`, name);
   });
 });
-
-// ---- fuzzers ------------------------------------------------------------------------------------------------
 
 const UNICODE_WS = ['\u00a0', '\u1680', '\u2000', '\u2003', '\u200a', '\u2028', '\u2029', '\u202f', '\u205f', '\u3000', '\ufeff', '\u0085', '\u180e', '\u200b', '\t', '\u000b', '\f', '\r', '\n', ' '];
 const LONE = ['\ud800', '\udbff', '\udc00', '\udfff'];

@@ -4,9 +4,6 @@ import { sanitiseLimits } from '../../src/rust-sanitise.ts';
 import { boundedPlainText, fillRefs, sanitise, sanitisePlainText, type ContentRef } from '../../src/sanitise.ts';
 import { caseRand, genFillCase, genHtmlCase, genPieces, genPlainText, pick, pickBound, utf8Length, type Rand } from '../sanitise-gen.ts';
 
-// The differential worker: every case runs once with the flag off (the TypeScript) and once with it on (the
-// Rust module), in this one isolate, and only disagreements come back. It also checks that the flag-on run
-// really reached the module, so a trap that falls back to the TypeScript cannot hide a difference.
 installRustContent(rustContent);
 
 interface RunRequest { kind: string; seed: number; from: number; count: number; options?: Record<string, unknown> }
@@ -124,7 +121,6 @@ async function prepare(kind: string, seed: number, index: number, options: Recor
   }
 }
 
-// A sanitiser run, then both fills of its result (so the references the Rust module returns are used too).
 async function prepareSanitise(html: string, ri: boolean, verdict: string | undefined, boundKind: number, extra: unknown): Promise<Prepared> {
   enableRustContent(undefined);
   const base = await sanitise(html, { ri, verdict });
@@ -139,7 +135,6 @@ async function prepareSanitise(html: string, ri: boolean, verdict: string | unde
   };
 }
 
-// Large structured inputs, for the limits: output too large, ambiguous markup, depth, dropped styles.
 function prepareShape(options: Record<string, unknown>): Prepared {
   const shape = String(options.shape);
   const n = Number(options.n);
@@ -192,7 +187,6 @@ function hash(text: string): string {
 }
 
 async function runBatch(request: RunRequest) {
-  // The caps are the production ones unless a case raises them (to reach an output that needs a larger input).
   sanitiseLimits.maxUnits = typeof request.options?.maxUnits === 'number' ? request.options.maxUnits : defaultLimits.maxUnits;
   sanitiseLimits.maxFillUnits = typeof request.options?.maxFillUnits === 'number' ? request.options.maxFillUnits : defaultLimits.maxFillUnits;
   const mismatches: Mismatch[] = [];
@@ -222,7 +216,6 @@ export default {
     }
     if (path === '/run') return Response.json(await runBatch(await request.json<RunRequest>()));
     if (path === '/probe') {
-      // The flag as the Worker entry sets it from its environment: the whole point of the flag test.
       enableRustContent(env.MAIL_RUST_CONTENT);
       const html = '<p style="color:red" title="a&amp;b">Hello <a href="https://l.example/x">link</a><img src="cid:logo"></p>';
       const out = await sanitise(html, { ri: true });

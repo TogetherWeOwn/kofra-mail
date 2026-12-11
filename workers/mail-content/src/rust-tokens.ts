@@ -1,11 +1,3 @@
-// The Rust half of tokens.ts (crates/riaklo-mail-content/src/tokens.rs), used only while
-// MAIL_RUST_CONTENT is 'on'. The signing key never enters the module: HMAC stays here, through
-// crypto.subtle, on the non-extractable keys of keys.ts. Rust owns the token structure and limits,
-// strict base64url, JSON claim parsing and rules, the canonical payload, the signing input bytes and
-// the time rule. Every function returns undefined when the flag is off or the module cannot be
-// used, and the caller then runs the TypeScript it has always run.
-//
-// This file imports only types from tokens.ts (which imports it), and it logs nothing.
 import type { ContentUrlKeys } from './keys.ts';
 import { putUnits, RUST_MAX_UNITS, packFields, unpackFields, withRust, rustContentEnabled, type Exports } from './rust-content.ts';
 
@@ -13,26 +5,18 @@ const PURPOSE_CODES: Readonly<Record<string, number>> = { __proto__: null as nev
 
 const CHUNK = 8192;
 
-/** `checkTokenRust` could not finish with the module; the caller runs the TypeScript. */
 export const RUST_UNAVAILABLE = Symbol('rust tokens unavailable');
-/** `mintRust` refused the claims: the caller throws ContentClaimsError. */
 export const RUST_REFUSED = Symbol('rust tokens refused');
 
-// What the module made of a token. Only its kid and payload text are used, and only as a cross-check: the HMAC
-// input and MAC are rebuilt here from the token's own text and this file's purpose, so a fault in the module
-// cannot change which bytes are signed or checked (see finishCheck and tokens.ts `sign`).
 interface Parsed { kid: string; payload: string }
-/** The pieces of tokens.ts that decide what is signed and checked. */
 export interface TokenBytes {
   signed(purpose: string, payload: string): Uint8Array;
   decode(text: string): Uint8Array | undefined;
 }
 const NOT_VALID = Symbol('not a valid token');
-/** How many checks the module began and the TypeScript had to finish; zero in any healthy run (tests assert it). */
 export const rustTokenStats = { fallbacks: 0 };
 const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
-/** Copies the published token result out of module memory, then zeroes and drops it in the module. */
 function takeTokenResult(rust: Exports): string {
   try {
     const out = new Uint16Array(rust.memory.buffer, (rust.rmc_token_result_ptr as () => number)(), (rust.rmc_token_result_len as () => number)());
@@ -44,7 +28,6 @@ function takeTokenResult(rust: Exports): string {
   }
 }
 
-/** Runs `call` with `text` copied into module memory, and zeroes that copy before freeing it. */
 function withInput<T>(rust: Exports, text: string, call: (ptr: number, units: number) => T): T {
   const { ptr, units } = putUnits(rust, text);
   try {
@@ -64,12 +47,6 @@ function parseToken(rust: Exports, code: number, token: string): Parsed | typeof
   return { kid: fields[0], payload: fields[1] };
 }
 
-/**
- * Verification steps 1-3 of `checkToken` with the Rust module, or undefined to run the TypeScript
- * (synchronously, before any other work, when the flag is off or the module is unusable). The
- * promise resolves to the claims (the JSON.parse of the payload, as the TypeScript returns), to
- * undefined for a refusal, or to RUST_UNAVAILABLE if the module failed after the MAC check.
- */
 export function checkTokenRust(keys: ContentUrlKeys, purpose: unknown, token: unknown, now: unknown, bytes: TokenBytes): Promise<unknown> | undefined {
   if (!rustContentEnabled() || typeof purpose !== 'string' || typeof token !== 'string' || typeof now !== 'number') return undefined;
   const code = PURPOSE_CODES[purpose];
@@ -81,9 +58,6 @@ export function checkTokenRust(keys: ContentUrlKeys, purpose: unknown, token: un
 
 async function finishCheck(keys: ContentUrlKeys, purpose: string, token: string, parsed: Parsed | typeof NOT_VALID, now: number, bytes: TokenBytes): Promise<unknown> {
   if (parsed === NOT_VALID) return undefined;
-  // The module must have parsed this token's own segments: its kid is the token's kid, and its payload text
-  // (the module sends the decoded JSON) is what the token's own base64url payload segment decodes to. The MAC is
-  // decoded and checked from the token's own segments here.
   const [kid, segment, mac] = token.split('.');
   const macBytes = mac === undefined ? undefined : bytes.decode(mac);
   const payloadBytes = segment === undefined ? undefined : bytes.decode(segment);
@@ -105,11 +79,6 @@ async function finishCheck(keys: ContentUrlKeys, purpose: string, token: string,
 
 export interface MintedRust { payload: string }
 
-/**
- * The validation, serialisation and encoding half of `sign`, on the claims object it has already
- * assembled (so odd JavaScript values were handled by its own code). Returns undefined to run the
- * TypeScript, RUST_REFUSED for claims that must not be signed, or the payload and signing bytes.
- */
 export function mintRust(
   purpose: string, full: Record<string, unknown>, extra: string, now: number, latestIat: number,
 ): MintedRust | typeof RUST_REFUSED | undefined {

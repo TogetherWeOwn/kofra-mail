@@ -11,7 +11,6 @@ import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { createServer } from 'vite';
 /** @typedef {import('vite').ViteDevServer} ViteDevServer */
 
-// Keep the Workerd test types in the backend project; the browser receives only the URLs.
 const fixture = new URL('../../../../workers/mail-backend/test/fixtures/mail-http.ts', import.meta.url);
 const { startMailHttpFixture } = await import(fixture.href);
 let backend;
@@ -38,8 +37,6 @@ async function releaseSend(backend, sendId, outcome) {
   }
 }
 
-// A file link (M3-13) sent from the demo mailbox, with a hostile file name and
-// sender name, released so its page is live on the content bridge's host.
 async function sendFileLink(fixture) {
   const rlo = String.fromCodePoint(0x202e);
   const name = `<img src=x onerror="window.pwned=1">${rlo}fdp.exe`;
@@ -122,8 +119,6 @@ try {
   let realContent;
   const inlineCids = process.argv.includes('--inline-cids');
   if (process.argv.includes('--real-content')) {
-    // Browser HTTP bridge only: the content response and its security headers
-    // are owned by the Worker. No local certificate, DNS, or upstream network.
     contentHttp = createHttpServer(async (req, res) => {
       try {
         if (inlineCids && req.url === '/__fixture/raw-reads') {
@@ -153,7 +148,6 @@ try {
   process.env.MAIL_DEV_API_ORIGIN = backend.origin;
   process.env.MAIL_DEMO_CONTENT_ORIGIN = process.argv.includes('--plain') ? '' : backend.contentOrigin;
 
-  // The loopback relay talks to the workerd fixture.
   server = await createServer({
     configFile: false,
     plugins: [
@@ -171,7 +165,6 @@ try {
     cacheDir: join(scratch, 'vite'),
     server: {
       middlewareMode: true, hmr: false, ws: false,
-      // The production check/build owns this directory. Its rewrites must not invalidate this SSR module graph.
       watch: { ignored: [fileURLToPath(new URL('../../.svelte-kit', import.meta.url)), '**/.svelte-kit/**'] },
     },
   });

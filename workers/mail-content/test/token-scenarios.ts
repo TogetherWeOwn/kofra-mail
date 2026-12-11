@@ -1,6 +1,3 @@
-// Runtime-neutral acceptance scenarios for package C1 (docs/content-origin.md sections 2 and 6).
-// tokens.test.ts runs each one in Node and again inside workerd (token-fixture-worker.ts).
-// Keys are generated per scenario with crypto.getRandomValues; nothing secret-looking is committed.
 import { ContentKeysError, contentUrlKeys, loadContentUrlKeys, type ContentUrlKeys } from '../src/keys.ts';
 import { CONTENT_URL_SECONDS, checkToken, mint, mintForWeb, type Purpose } from '../src/tokens.ts';
 import {
@@ -51,12 +48,10 @@ async function makeKeys(current: string, kids: string[], reuse?: Map<string, Uin
   return { secret, raw, keys: await loadContentUrlKeys(secret) };
 }
 
-/** The spec's MAC, computed independently of src/. */
 async function sign(raw: Uint8Array, purpose: string, payload: string): Promise<string> {
   const key = await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   return b64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, encoder.encode(`${DOMAIN}\n${purpose}\n${payload}`))));
 }
-/** A correctly MACed token over arbitrary claims, so a refusal can only come from a format or time rule. */
 async function forge(k: TestKeys, kid: string, purpose: string, claims: unknown): Promise<string> {
   const payload = b64url(typeof claims === 'string' ? encoder.encode(claims) : claims instanceof Uint8Array ? claims : encoder.encode(JSON.stringify(claims)));
   return `${kid}.${payload}.${await sign(k.raw.get(kid)!, purpose, payload)}`;
@@ -146,8 +141,6 @@ const ALL: Purpose[] = ['body', 'cid', 'att', 'img'];
 export const scenarios: Scenario[] = [];
 const s = (name: string, run: Scenario['run']) => { scenarios.push({ name, run }); };
 
-// 1. Tokens
-
 s('tokens: round trip for every purpose, MAC matches the spec construction', async (ctx) => {
   const { k, ids, world, verifier, issue } = await setup(ctx);
   for (const purpose of ALL) {
@@ -174,7 +167,7 @@ s('tokens: every flipped bit in the payload or the MAC fails', async (ctx) => {
   for (let bit = 0; bit < bytes.length * 8; bit++) {
     const flipped = bytes.slice();
     flipped[bit >> 3] ^= 1 << (bit & 7);
-    try { if (JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(flipped)).v === 1) wellFormed++; } catch { /* format refusal */ }
+    try { if (JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(flipped)).v === 1) wellFormed++; } catch {}
     await refused(verifier.verify('body', `${kid}.${b64url(flipped)}.${mac}`, NOW), `payload bit ${bit}`);
   }
   check(wellFormed > 0, 'some flips leave a well-formed payload, so the MAC step is exercised');
@@ -195,7 +188,6 @@ s('tokens: a token on another purpose path fails, and lnk is refused', async (ct
       await refused(verifier.verify(path, token, NOW), `${purpose} token on ${JSON.stringify(path)}`);
     }
   }
-  // cid and att share a claim shape, so only the MAC separates them.
   const att = await issue('att', { part: 1 });
   await refused(verifier.verify('cid', att, NOW), 'att token on the cid path');
   const lnk = await forge(k, 'k1', 'lnk', full(ids, { part: 1 }));
@@ -251,12 +243,11 @@ s('tokens: iat 31 s ahead fails at verify (30 and 29 s pass), exp is exclusive, 
 
 s('tokens: a payload over 4 KiB fails', async (ctx) => {
   const { k, ids, verifier, issue } = await setup(ctx);
-  const quoted = '"'.repeat(2000); // within the 2,048-byte URL limit, but JSON escaping doubles it
+  const quoted = '"'.repeat(2000);
   const big = await forge(k, 'k1', 'img', full(ids, { u: quoted }));
   check(parts(big).payload.length > 4096 && encoder.encode(quoted).length <= 2048, 'fixture: an oversized payload with valid claims');
   await refused(verifier.verify('img', big, NOW), 'payload over 4 KiB');
   await throws(() => mintAny(k.keys, 'img', { ...ids, ep: 1, u: quoted }, NOW), 'mint payload over 4 KiB');
-  // At the boundary: the whole token stays short, so only the payload rule can refuse it.
   const url = (n: number) => `https://sender.example/${'"'.repeat(n)}`;
   const sized = (n: number) => full(ids, { u: url(n) });
   const length = (n: number) => b64url(encoder.encode(JSON.stringify(sized(n)))).length;
@@ -368,8 +359,6 @@ s('tokens: the MAC is decided by crypto.subtle.verify alone', async (ctx) => {
   void k; void ids;
 });
 
-// 2. Authorisation
-
 s('authorisation: a raised epoch fails once the 60 s cache entry lapses, not later', async (ctx) => {
   const { world, ids, verifier, issue, k } = await setup(ctx);
   const token = await issue('body', { ri: false });
@@ -377,15 +366,12 @@ s('authorisation: a raised epoch fails once the 60 s cache entry lapses, not lat
   world.epochs.set(ids.sub, 2);
   const epochCalls = () => world.calls.filter(([op]) => op === 'credentialEpoch').length;
   check(epochCalls() === 1, 'one account-service call');
-  // Within the TTL the cached answer may still be served (the spec allows up to 60 s).
   const within = await verifier.verify('body', token, NOW + 59);
   check(within !== REFUSED && epochCalls() === 1, 'the answer is cached for up to 60 s');
   await refused(verifier.verify('body', token, NOW + 60), 'refused when the cache entry is 60 s old');
   await refused(verifier.verify('body', token, NOW + 61), 'still refused later');
-  // A verifier with no cached answer refuses at once.
   const fresh = createVerifier({ keys: k.keys, ports: world, epochs: new EpochCache() });
   await refused(fresh.verify('body', token, NOW + 1), 'uncached');
-  // cid and att are checked the same way.
   await refused(fresh.verify('cid', await issue('cid', { part: 1 }), NOW + 1), 'cid with the old epoch');
   await refused(fresh.verify('att', await issue('att', { part: 1 }), NOW + 1), 'att with the old epoch');
   world.epochs.delete(ids.sub);
@@ -401,7 +387,6 @@ s('authorisation: a newer token refreshes a stale cached epoch, which then refus
   ctx.sensitive(renewed);
   await accepted(verifier.verify('body', renewed, NOW + 5), 'a token minted after the change');
   await refused(verifier.verify('body', old, NOW + 6), 'the old token after the refresh');
-  // A token claiming a higher epoch than the account service knows is refused.
   const ahead = await mintAny(k.keys, 'body', { ...ids, ep: 3, ri: false }, NOW + 7);
   ctx.sensitive(ahead);
   await refused(verifier.verify('body', ahead, NOW + 7), 'an epoch ahead of the account service');
@@ -435,7 +420,6 @@ s('authorisation: the epoch cache is keyed by sub, bounded, and expires', async 
   check(failures() === 2, 'two attempts');
   const nulls = async () => { counter.failures++; return null; };
   check(await cache.epoch('e', NOW, nulls) === null && await cache.epoch('e', NOW, nulls) === null && failures() === 4, 'unknown users are not cached');
-  // Overlapping loads: a slow reply from before the epoch rose must not replace the newer answer.
   const race = new EpochCache();
   let answerOld!: (ep: number) => void;
   const slow = race.epoch('f', NOW, () => new Promise<number>((resolve) => { answerOld = resolve; }));
@@ -575,8 +559,6 @@ s('authorisation: img tokens skip steps 4 and 5', async (ctx) => {
   check(world.calls.length === 0, 'no port called');
 });
 
-// 3. Rotation and key loading
-
 s('rotation: old kid verifies while present, fails after removal and after emergency revocation', async (ctx) => {
   const ids = newIds();
   const world = new World();
@@ -646,8 +628,6 @@ s('keys: CONTENT_URL_KEYS is parsed strictly and errors never echo it', async (c
   check((await contentUrlKeys(rotated)).current === 'k2', 'a changed secret reloads');
 });
 
-// mintFromBody (section 2.2)
-
 s('derived: cid and img claims copy the verified body token, and expire with it', async (ctx) => {
   const { k, ids, verifier, issue, world } = await setup(ctx);
   const body = await accepted(verifier.verify('body', await issue('body', { ri: true }, NOW - 100), NOW), 'body') as VerifiedBody;
@@ -676,7 +656,6 @@ s('derived: only a verifier-issued body result is accepted, img needs ri, and sk
   await throws(() => mintFromBody(k.keys, copy, { purpose: 'img', u: 'https://sender.example/' }, NOW), 'an object not issued by the verifier');
   const att = await accepted(verifier.verify('att', await issue('att', { part: 1 }), NOW), 'att');
   await throws(() => mintFromBody(k.keys, att as unknown as VerifiedBody, { purpose: 'cid', part: 1 }, NOW), 'a verified att result');
-  // A body minted on a clock 20 s ahead: the derived iat is never before the body iat, so the span stays <= 300.
   const ahead = await accepted(verifier.verify('body', await issue('body', { ri: true }, NOW + 20), NOW), 'skewed body') as VerifiedBody;
   const derived = await mintFromBody(k.keys, ahead, { purpose: 'img', u: 'https://sender.example/' }, NOW);
   ctx.sensitive(derived, 'https://sender.example/');
@@ -685,8 +664,6 @@ s('derived: only a verifier-issued body result is accepted, img needs ri, and sk
   await accepted(verifier.verify('img', derived, NOW), 'derived token verifies');
   void ids;
 });
-
-// 4. Logs: the runner captures console output for every scenario; this one walks every refusal path once more.
 
 s('logs: no path writes to the console', async (ctx) => {
   const { k, ids, world, verifier, issue } = await setup(ctx);
@@ -716,7 +693,6 @@ export async function runScenario(name: string): Promise<ScenarioResult> {
     await scenario.run({ sensitive: (...values) => { sensitive.push(...values.filter(Boolean)); } });
     return { ok: true, logs, sensitive };
   } catch (error) {
-    // Check labels are fixed strings; anything else is reported by type only so no value can leak.
     return { ok: false, error: error instanceof CheckError ? error.message : `${(error as Error)?.name}: ${(error as Error)?.message}`, logs, sensitive };
   } finally {
     methods.forEach((method, i) => { console[method] = saved[i]; });

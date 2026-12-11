@@ -113,8 +113,6 @@
     return { view: view === 'drafts' ? 'inbox' : view };
   }
   function showError(cause: unknown) { error = cause instanceof Error ? cause.message : 'This action did not complete.'; }
-  // Restore only for the same user and mailbox IDs in the same workspace.
-  // An observed transfer, a denial, or a reload purges the in-memory copy.
   function matchingDraft(current: Session | undefined): RetainedDraft | undefined {
     const saved = retainedDraft;
     return saved && current && current.user.id === saved.userId && current.workspace.id === saved.workspaceId &&
@@ -130,7 +128,6 @@
       session?.mailbox?.id !== next?.mailbox?.id;
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
     if (changed) {
-      // Invalidate in-flight mailbox work before dropping its data from the UI.
       access++; request++; threadRequest++;
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
@@ -155,8 +152,6 @@
         await restoreRetainedDraft();
       }
     } catch {
-      // The problem handler clears access on a definitive denial. A network
-      // failure alone does not prove that the binding or session is gone.
     } finally { recoveringAccess = false; }
   }
   function handleProblem(failure: MailApiError, operation: Operation) {
@@ -380,7 +375,6 @@
         catch (cause) {
           if (!saved || !reference || !isMailApiError(cause) || cause.status !== 404) throw cause;
           if (scope !== access || retainedDraft !== saved) return;
-          // The record is gone. Keep the local fields, but never retry its id.
           const { existing: _deleted, ...edits } = saved.edits;
           saved = { ...saved, edits };
           retainedDraft = saved;
@@ -389,8 +383,6 @@
         if (existing) {
           restoredEdits = saved?.edits;
           if (saved) forgetRetainedDraft();
-          // Keep the original revision so concurrently saved edits still
-          // produce an If-Match conflict on the freshly authorized record.
           draft = reference ? { ...existing, id: reference.id, revision: reference.revision } : existing;
           return;
         }
@@ -398,8 +390,6 @@
       const preferences = await api.getSettings();
       if (scope !== access || (saved && retainedDraft !== saved)) return;
       if (saved) {
-        // A draft lookup can also return 404 after a binding change. Confirm
-        // the scope before consuming retained text in a new compose editor.
         const current = await api.getSession();
         if (scope !== access || retainedDraft !== saved) return;
         if (applySession(current)) { await refresh(); return; }
@@ -445,8 +435,6 @@
       void refreshOpenThread();
       if (view === 'sent' && session?.features.m3) void refresh(true);
     }, send.undoRemainingMs));
-    // The composer returns focus to its opener when closing. Give keyboard
-    // users the short-lived action directly instead of requiring a full tab cycle.
     if (keyboard) void tick().then(() => document.getElementById(`undo-${send.id}`)?.focus());
   }
   function removeUndo(id: string) {
@@ -535,7 +523,6 @@
       const latest = await api.getThread(id);
       if (ticket !== threadRequest) return;
       thread = latest;
-      // Do not steal focus if the user began using the shell while mail loaded.
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
       if (ticket !== threadRequest || !latest.thread.unread) return;
       await api.updateThreads({ ids: [id], set: { unread: false } });

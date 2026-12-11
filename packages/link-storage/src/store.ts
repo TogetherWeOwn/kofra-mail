@@ -1,7 +1,3 @@
-// Link storage rows in the directory database (migration 0010). Every query is
-// a primary-key lookup, a per-workspace page of at most `MAX_WORKSPACE_LOCATIONS`
-// rows, or an indexed key-version lookup with a limit.
-
 import type { CredentialRole, S3Credentials } from './credentials.ts';
 import { openCredential, sealCredential, type LinkKek } from './kek.ts';
 import { locationFingerprint, type DeploymentLocations, type LinkLocationFields } from './location.ts';
@@ -27,8 +23,7 @@ export const MAX_WORKSPACE_LOCATIONS = 8;
 
 /**
  * Whether anything still references a location: a live link, a pending delete, a
- * draft attachment or an unfinished upload. M3-13 and M3-15b provide it; until
- * then no deployment binds one, and deleting a location fails closed.
+ * draft attachment or an unfinished upload.
  */
 export interface LinkLocationUsage {
   inUse(location: { workspaceId: string; locationId: string }): Promise<boolean>;
@@ -68,7 +63,6 @@ const asLocation = (row: LocationRow): StoredLocation => ({
   prefix: row.prefix, pathStyle: row.path_style === 1, current: row.current === 1, state: row.state, readKeyLast4: row.read_key_last4,
   writeKeyLast4: row.write_key_last4, createdAt: row.created_at, rotatedAt: row.rotated_at,
 });
-// Fixed column names per role: never interpolated from input.
 const sealedColumns = {
   read: { version: 'read_key_version', sealed: 'read_sealed' },
   write: { version: 'write_key_version', sealed: 'write_sealed' },
@@ -149,7 +143,6 @@ export class LinkStorageStore {
     const read = await sealCredential(kek, workspaceId, locationId, 'read', credentials.read);
     const write = await sealCredential(kek, workspaceId, locationId, 'write', credentials.write);
     const fingerprint = await locationFingerprint(fields);
-    // `guard` is an extra condition (with its binds) every statement requires, such as the caller's idempotency claim.
     const room = `${HAS_ROOM} AND (${guard.sql})`;
     return [
       this.#db.prepare(`UPDATE link_storage_locations SET current = 0 WHERE workspace_id = ? AND current = 1 AND ${room}`)
@@ -169,8 +162,6 @@ export class LinkStorageStore {
     now: number): Promise<StoredLocation | null> {
     const read = await sealCredential(kek, workspaceId, locationId, 'read', credentials.read);
     const write = await sealCredential(kek, workspaceId, locationId, 'write', credentials.write);
-    // One statement: the new keys, and the heal of a delete claim already expired at `now`
-    // (a live claim is left alone). It returns the row it wrote, so nothing can fail after it.
     const stale = `(state = 'deleting' AND delete_claimed_at <= ?10)`;
     const row = await this.#db.prepare(`UPDATE link_storage_locations SET read_key_last4 = ?1, read_key_version = ?2, read_sealed = ?3,
         write_key_last4 = ?4, write_key_version = ?5, write_sealed = ?6, rotated_at = ?7,
@@ -192,15 +183,11 @@ export class LinkStorageStore {
    */
   async delete(workspaceId: string, locationId: string, usage: LinkLocationUsage, now = Date.now()):
     Promise<'deleted' | 'in_use' | 'pending' | 'not_found'> {
-    // A claim stamps the row; only its holder may restore or delete it. A claim older
-    // than DELETE_CLAIM_MS (its holder failed or gave up) can be taken over, so a
-    // location is never left hidden for good.
     const claim = crypto.randomUUID();
     const marked = await this.#db.prepare(`UPDATE link_storage_locations SET state = 'deleting', delete_claim = ?, delete_claimed_at = ?
       WHERE workspace_id = ? AND location_id = ? AND (state = 'active' OR (state = 'deleting' AND delete_claimed_at <= ?))`)
       .bind(claim, now, workspaceId, locationId, now - DELETE_CLAIM_MS).run();
     if (!marked.meta.changes) {
-      // Another delete of this location is checking its usage right now.
       const pending = await this.#db.prepare(`SELECT 1 AS pending FROM link_storage_locations
         WHERE workspace_id = ? AND location_id = ? AND state = 'deleting'`).bind(workspaceId, locationId).first();
       return pending ? 'pending' : 'not_found';
@@ -209,7 +196,6 @@ export class LinkStorageStore {
       WHERE workspace_id = ? AND location_id = ? AND state = 'deleting' AND delete_claim = ?`).bind(workspaceId, locationId, claim).run();
     let used = true;
     try {
-      // A usage check that takes too long keeps the location and fails, well before the claim can be taken over.
       let timer: ReturnType<typeof setTimeout> | undefined;
       const timeout = new Promise<boolean>((_, reject) => { timer = setTimeout(() => reject(new Error('Link location usage check timed out')), USAGE_TIMEOUT_MS); });
       try {
@@ -226,7 +212,6 @@ export class LinkStorageStore {
       deleted = await this.#db.prepare(`DELETE FROM link_storage_locations
         WHERE workspace_id = ? AND location_id = ? AND state = 'deleting' AND delete_claim = ?`).bind(workspaceId, locationId, claim).run();
     } catch (error) {
-      // If this restore fails too, the claim expires and a retried delete takes it over.
       await restore().catch(() => {});
       throw error;
     }
@@ -242,7 +227,6 @@ export class LinkStorageStore {
   async credential(kek: LinkKek, workspaceId: string, locationId: string, role: CredentialRole,
     { rewrap = true }: { rewrap?: boolean } = {}): Promise<S3Credentials | null> {
     const column = sealedColumns[role];
-    // No state filter: links made with a location keep their key while a delete checks its usage.
     const row = await this.#db.prepare(`SELECT ${column.version} AS key_version, ${column.sealed} AS sealed FROM link_storage_locations
       WHERE workspace_id = ? AND location_id = ?`).bind(workspaceId, locationId).first<SealedRow>();
     if (!row) return null;
@@ -275,7 +259,6 @@ export class LinkStorageStore {
     let failed = 0;
     let budget = bound;
     const roles = ['read', 'write'] as const;
-    // The next stale version of a column after `after`, by index seeks; 0 if none.
     const nextVersion = async (column: string, after: number): Promise<number> => {
       for (;;) {
         const row = await this.#db.prepare(`SELECT ${column} AS version FROM link_storage_locations WHERE ${column} > ? ORDER BY ${column} LIMIT 1`)
@@ -332,12 +315,10 @@ export class LinkStorageStore {
    */
   async keyVersionsInUse(now = Date.now()): Promise<number[]> {
     const versions = new Set<number>();
-    // At most 255 rows: one per version.
     const { results } = await this.#db.prepare('SELECT key_version FROM link_fingerprint_versions WHERE used_until > ? LIMIT 255')
       .bind(now).all<{ key_version: number }>();
     for (const row of results) versions.add(row.key_version);
     for (const column of ['read_key_version', 'write_key_version'] as const) {
-      // Each step is one index seek past the previous version: at most 255 seeks per column.
       let after = 0;
       for (;;) {
         const row = await this.#db.prepare(`SELECT ${column} AS version FROM link_storage_locations WHERE ${column} > ? ORDER BY ${column} LIMIT 1`)

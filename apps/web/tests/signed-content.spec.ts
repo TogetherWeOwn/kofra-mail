@@ -37,11 +37,9 @@ test.describe('inline CID browser burst', () => {
     await expect(frame).toHaveAttribute('sandbox', 'allow-popups allow-popups-to-escape-sandbox');
     const images = frame.contentFrame().locator('img');
     await expect(images).toHaveCount(6);
-    // Only observe the DOM; never reassign src, reload, or retry an HTTP request.
     await expect.poll(() => images.evaluateAll(elements => elements.map(image => (image as HTMLImageElement).naturalWidth)))
       .toEqual(Array(6).fill(1));
     const rawReads = await (await request.get(count)).json();
-    // The earlier body-render read discovers the CIDs. The six HTTP image requests share one subsequent read.
     expect(rawReads).toBe(1 + 1);
   });
 });

@@ -16,9 +16,6 @@ export class MimeBusy extends Error {
 export function mimeBudgetUsage() { return rustMimeBudget.usage() ?? { inFlight: held, peak }; }
 
 function drain() {
-  // Charge one parse's working set (its raw message and what its text may
-  // cost, see viewTextPool) during processing, not during transfer, across the
-  // isolate. Recheck the deadline even if a timer was delayed.
   while (waiting.length) {
     const waiter = waiting[0];
     if (Date.now() >= waiter.until) {
@@ -42,14 +39,10 @@ function drain() {
 
 /** Grants queue space only; it never transfers a stream or I/O across requests. Claim immediately before reading. */
 export async function reserveMime(bytes: number, signal: AbortSignal, waitMs = mimeAdmissionMs): Promise<Claim> {
-  // While MAIL_RUST_CONTENT is on at the isolate's first reservation, the Rust core does the accounting
-  // (rust-mime-budget.ts); the choice is latched so the two implementations never share state. Otherwise
-  // the code below runs unchanged.
   const rust = rustMimeBudget.begin(MimeBusy, bytes, signal, waitMs);
   if (rust) { try { return await rust.promise; } finally { rust.settled(); } }
   if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > WORKING_SET_BYTES) throw new Error('invalid MIME size');
   signal.throwIfAborted();
-  // A caller that already used its wait budget may still take immediately free bytes.
   if (waitMs === 0 && (waiting.length || held + bytes > WORKING_SET_BYTES)) throw new MimeBusy();
   const { promise, resolve, reject } = Promise.withResolvers<Claim>();
   let granted: Release | undefined;

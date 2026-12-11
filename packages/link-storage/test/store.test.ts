@@ -7,7 +7,6 @@ import {
 } from '../src/index.ts';
 import { testDatabase } from './d1.ts';
 
-// Synthetic values only.
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
 const WRITE = { accessKeyId: 'FAKEWRITEKEY002', secretAccessKey: 'fake-write-secret-value-0002' };
 const READ2 = { accessKeyId: 'FAKEREADKEY0003', secretAccessKey: 'fake-read-secret-value-0003' };
@@ -45,11 +44,9 @@ test('the AAD binds a sealed credential to its workspace, location, key version 
     ['ws-a', 'loc-a', 'write', 2]] as const) {
     await assert.rejects(openCredential(k, ws, loc, role, version, sealed.sealed), CredentialSealError, `${ws} ${loc} ${role} ${version}`);
   }
-  // A relabelled version byte also fails: it changes the AAD.
   const bytes = Buffer.from(sealed.sealed, 'base64url');
   bytes[0] = 2;
   await assert.rejects(openCredential(k, 'ws-a', 'loc-a', 'write', 2, bytes.toString('base64url')), CredentialSealError);
-  // A tampered byte fails, and so does a different KEK.
   bytes[0] = 1;
   bytes[20] ^= 1;
   await assert.rejects(openCredential(k, 'ws-a', 'loc-a', 'write', 1, bytes.toString('base64url')), CredentialSealError);
@@ -65,12 +62,10 @@ test('a row copied to another workspace or location, or a column swapped, fails 
   const b = await created(store, db, k, 'ws-b');
   assert.deepEqual((await store.credential(k, 'ws-a', a, 'read'))!.reveal(), READ);
   assert.deepEqual((await store.credential(k, 'ws-b', b, 'write'))!.reveal(), WRITE);
-  // Copy ws-a's sealed values into ws-b's row: they still belong to ws-a.
   db.raw.prepare(`UPDATE link_storage_locations SET read_sealed = (SELECT read_sealed FROM link_storage_locations WHERE workspace_id = 'ws-a'),
     write_sealed = (SELECT write_sealed FROM link_storage_locations WHERE workspace_id = 'ws-a') WHERE workspace_id = 'ws-b'`).run();
   await assert.rejects(store.credential(k, 'ws-b', b, 'read'), CredentialSealError);
   await assert.rejects(store.credential(k, 'ws-b', b, 'write'), CredentialSealError);
-  // Swap ws-a's read and write columns: the read-only path cannot open the write credential.
   db.raw.prepare(`UPDATE link_storage_locations SET read_sealed = write_sealed, write_sealed = read_sealed WHERE workspace_id = 'ws-a'`).run();
   await assert.rejects(store.credential(k, 'ws-a', a, 'read'), CredentialSealError);
   await assert.rejects(store.credential(k, 'ws-a', a, 'write'), CredentialSealError);
@@ -90,7 +85,6 @@ test('no secret is stored, serialised, inspected or thrown in plain form', async
   for (const secret of SECRETS) assert.ok(!shown.includes(secret), 'secret appears');
   for (const { accessKeyId } of [READ, WRITE, READ2, WRITE2]) assert.ok(!shown.includes(accessKeyId), 'full key id appears');
   assert.match(shown, /0003/);
-  // A malformed secret map is refused without echoing it.
   assert.equal(credentialSecret(JSON.stringify({ main: { accessKeyId: 'x', secretAccessKey: SECRETS[0] } })), undefined);
 });
 
@@ -102,7 +96,6 @@ test('credentials rotate in place', async () => {
   const before = (await store.get('ws-a', id))!;
   assert.equal((await store.rotate(k, 'ws-a', id, rotated, 2_000))?.locationId, id);
   const after = (await store.get('ws-a', id))!;
-  // Same location, same fields, still current; only the credentials changed.
   assert.deepEqual({ ...after, readKeyLast4: before.readKeyLast4, writeKeyLast4: before.writeKeyLast4, rotatedAt: null }, before);
   assert.deepEqual([after.readKeyLast4, after.writeKeyLast4, after.rotatedAt], ['0003', 'Y004', 2_000]);
   assert.deepEqual((await store.credential(k, 'ws-a', id, 'read'))!.reveal(), READ2);
@@ -119,11 +112,8 @@ test('a location still in use cannot be deleted', async () => {
   const id = await created(store, db, k);
   const seen: string[] = [];
   const usage = (answer: boolean | Error): LinkLocationUsage => ({ async inUse({ workspaceId, locationId }) {
-    // While the check runs, the row is `deleting`: no new reference may be attached to it.
     seen.push(String(db.raw.prepare('SELECT state FROM link_storage_locations WHERE location_id = ?').get(locationId)?.state));
-    // A second delete meanwhile learns that the first is still deciding, not that the location is gone.
     assert.equal(await store.delete(workspaceId, locationId, { inUse: async () => false }), 'pending');
-    // Links made with it still resolve, and it is listed as `deleting`.
     assert.equal((await store.get(workspaceId, locationId))?.state, 'deleting');
     assert.deepEqual((await store.credential(k, workspaceId, locationId, 'read', { rewrap: false }))!.reveal(), READ);
     if (answer instanceof Error) throw answer;
@@ -149,7 +139,6 @@ test('a workspace has one current location and a bounded number of locations', a
   const ids = [];
   for (let i = 0; i < 8; i++) ids.push(await created(store, db, k));
   assert.deepEqual((await store.list('ws-a')).filter(l => l.current).map(l => l.locationId), [ids[7]]);
-  // A ninth changes nothing, not even which one is current.
   const ninth = await created(store, db, k);
   assert.equal(await store.get('ws-a', ninth), null);
   assert.deepEqual((await store.list('ws-a')).filter(l => l.current).map(l => l.locationId), [ids[7]]);
@@ -166,22 +155,18 @@ test('rotation of the KEK: lazy rewrap on use, a bounded job, and the versions s
   const ids = [await created(store, db, v1, 'ws-a'), await created(store, db, v1, 'ws-b'), await created(store, db, v1, 'ws-c')];
   assert.deepEqual(await store.keyVersionsInUse(), [1]);
   const v2 = await kek(2, [1, 2]);
-  // A use rewraps that one credential.
   assert.deepEqual((await store.credential(v2, 'ws-a', ids[0], 'read'))!.reveal(), READ);
   const row = (ws: string) => db.raw.prepare('SELECT read_key_version, write_key_version FROM link_storage_locations WHERE workspace_id = ?').get(ws);
   assert.deepEqual({ ...row('ws-a') }, { read_key_version: 2, write_key_version: 1 });
   assert.deepEqual(await store.keyVersionsInUse(), [1, 2]);
-  // The operator job rewraps at most `limit` per call and resumes from its cursor.
   const first = await store.rewrapStale(v2, 2);
   assert.deepEqual([first.rewrapped, first.failed, typeof first.next], [2, 0, 'string']);
   assert.deepEqual(await store.rewrapStale(v2, 100, first.next), { rewrapped: 3, failed: 0, next: null });
   assert.deepEqual(await store.rewrapStale(v2, 100), { rewrapped: 0, failed: 0, next: null });
   await assert.rejects(store.rewrapStale(v2, 1, 'not a cursor'), /Invalid rewrap cursor/);
   assert.deepEqual(await store.keyVersionsInUse(), [2]);
-  // Version 1 can now be removed, and everything still opens.
   const only2 = (await linkKek(JSON.stringify({ current: '2', keys: { 2: keyBytes(2) } })))!;
   for (const [i, ws] of ['ws-a', 'ws-b', 'ws-c'].entries()) assert.deepEqual((await store.credential(only2, ws, ids[i], 'write'))!.reveal(), WRITE);
-  // A value that cannot be opened is counted and left alone.
   db.raw.prepare(`UPDATE link_storage_locations SET read_key_version = 3 WHERE workspace_id = 'ws-c'`).run();
   const v4 = await kek(4, [2, 4]);
   assert.deepEqual(await store.rewrapStale(v4, 100), { rewrapped: 5, failed: 1, next: null });
@@ -192,7 +177,6 @@ test('the rewrap job moves past values it cannot open', async () => {
   const store = new LinkStorageStore(db);
   const v1 = await kek(1, [1]);
   for (const ws of ['ws-a', 'ws-b', 'ws-c']) await created(store, db, v1, ws);
-  // Two unreadable read values (under a missing version 3) come first in the walk.
   db.raw.prepare(`UPDATE link_storage_locations SET read_key_version = 3 WHERE workspace_id IN ('ws-a', 'ws-b')`).run();
   const v2 = await kek(2, [1, 2]);
   let next: string | null = null;
@@ -217,15 +201,12 @@ test('a content-lookup read does not rewrap, and a failed final delete keeps the
   const before = JSON.stringify(db.dump('link_storage_locations'));
   assert.deepEqual((await store.credential(v2, 'ws-a', id, 'read', { rewrap: false }))!.reveal(), READ);
   assert.equal(JSON.stringify(db.dump('link_storage_locations')), before);
-  // The final DELETE fails once: the row is active again, visible and deletable later.
   const failing = { ...db, prepare(sql: string) {
     const statement = db.prepare(sql);
     return sql.startsWith('DELETE FROM link_storage_locations') ? { ...statement, bind: () => ({ ...statement, run: async () => { throw new Error('d1 down'); } }) } as typeof statement : statement;
   } };
   await assert.rejects(new LinkStorageStore(failing).delete('ws-a', id, { inUse: async () => false }), /d1 down/);
   assert.ok(await store.get('ws-a', id));
-  // Both the delete and its restore fail: the row stays `deleting` until its claim expires,
-  // then the next delete takes the claim over and finishes.
   const broken = { ...db, prepare(sql: string) {
     const statement = db.prepare(sql);
     const fails = sql.startsWith('DELETE FROM link_storage_locations') || sql.includes("SET state = 'active'");
@@ -252,9 +233,7 @@ test('while a delete checks usage, downloads resolve and new links wait instead 
   const started = new Promise<void>(resolve => { checking = resolve; });
   const pending = store.delete('ws-a', id, { inUse: () => { checking(); return new Promise<boolean>(resolve => { answer = resolve; }); } }, 1_000);
   await started;
-  // A download of an existing link still gets the read key.
   assert.deepEqual((await store.credential(k, 'ws-a', id, 'read', { rewrap: false }))!.reveal(), READ);
-  // A new link neither uses the deployment bucket nor the location: retry later.
   await assert.rejects(store.currentLocation('ws-a', deployment, 1_001), LocationPendingDeleteError);
   assert.deepEqual((await store.list('ws-a', 1_001)).map(l => [l.locationId, l.state]), [[id, 'deleting']]);
   answer(true);
@@ -273,11 +252,9 @@ test('a location whose restore failed after an in-use answer heals itself', asyn
     return sql.includes("SET state = 'active'") ? { ...statement, bind: () => ({ ...statement, run: async () => { throw new Error('d1 down'); } }) } as typeof statement : statement;
   } };
   await assert.rejects(new LinkStorageStore(broken).delete('ws-a', id, { inUse: async () => true }, 5_000), /d1 down/);
-  // Until the claim is stale the row is `deleting`; downloads still work.
   assert.equal((await store.get('ws-a', id))?.state, 'deleting');
   assert.ok(await store.credential(k, 'ws-a', id, 'read', { rewrap: false }));
   await assert.rejects(store.currentLocation('ws-a', deployment, 5_000 + DELETE_CLAIM_MS - 1), LocationPendingDeleteError);
-  // Then it heals without anyone retrying the delete.
   const current = await store.currentLocation('ws-a', deployment, 5_000 + DELETE_CLAIM_MS);
   assert.deepEqual([current?.kind, current?.kind === 'workspace' && current.location.state], ['workspace', 'active']);
   assert.deepEqual((await store.list('ws-a', 5_000 + DELETE_CLAIM_MS)).map(l => l.state), ['active']);
@@ -295,7 +272,6 @@ test('a delete whose claim was taken over can neither delete nor restore the loc
     const first = store.delete('ws-a', id, { inUse: () => { checking(); return new Promise<boolean>(resolve => { answer = resolve; }); } }, 1_000);
     await started;
     const firstClaim = state()!.delete_claim;
-    // The second delete takes the stale claim over and holds it while it checks.
     let release!: (value: boolean) => void;
     let secondChecking!: () => void;
     const secondStarted = new Promise<void>(resolve => { secondChecking = resolve; });
@@ -304,11 +280,9 @@ test('a delete whose claim was taken over can neither delete nor restore the loc
     await secondStarted;
     const secondClaim = state()!.delete_claim;
     assert.notEqual(secondClaim, firstClaim);
-    // The late first delete answers now: it may not delete (false) or reactivate (true) the row.
     answer(lateAnswer);
     assert.equal(await first, lateAnswer ? 'in_use' : 'pending');
     assert.deepEqual({ ...state() }, { state: 'deleting', delete_claim: secondClaim });
-    // The second delete decides: in use, so the row is active again.
     release(true);
     assert.equal(await second, 'in_use');
     assert.deepEqual({ ...state() }, { state: 'active', delete_claim: null });
@@ -344,7 +318,6 @@ test('a deployment location id is never silently repointed', async () => {
 test('the deployment config parses strictly', () => {
   const ok = deploymentLocations(JSON.stringify({ current: 'main', locations: { main: fields, old: { ...fields, bucket: 'old-links' } } }));
   assert.deepEqual([ok?.current, [...ok!.locations.keys()]], ['main', ['main', 'old']]);
-  // The operator's own storage domain is allowed in the deployment config.
   assert.ok(deploymentLocations(JSON.stringify({ current: 'k', locations: { k: { ...fields, endpoint: 'https://s3.kofra-fixture.test' } } })));
   for (const value of [undefined, 'x', { current: 'missing', locations: { main: fields } }, { current: 'main', locations: { main: { ...fields, endpoint: 'https://localhost' } } },
     { current: 'main', locations: { main: { ...fields, extra: 1 } } }, { current: 'Main', locations: { Main: fields } }, { current: 'main', locations: { main: fields }, more: 1 }]) {

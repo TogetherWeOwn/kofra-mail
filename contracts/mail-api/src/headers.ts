@@ -39,7 +39,6 @@ export const MESSAGE_ID_MAX = 998 - 'In-Reply-To: '.length;
 export function indexedAttachmentName(name: string): string {
   let clean = '';
   let size = 0;
-  // One pass, whole code points only.
   // Bidirectional controls go too, so a name cannot display as `invoice<RLO>fdp.exe`.
   for (const character of name.replace(/[\p{Cc}\p{Bidi_Control}/\\]/gu, '')) {
     size += utf8Bytes(character);
@@ -81,12 +80,12 @@ export function threadingHeaders(input: readonly string[], limits: Pick<Limits, 
   for (let i = parent; i >= 1 && recent.length < REFERENCES_RECENT; i--) recent.push(i);
   const order = parent === 0 ? [0] : [parent, 0, ...recent.slice(1)];
   const kept = new Set<number>();
-  let total = -1; // No separator before the first id.
+  let total = -1;
   for (const i of order) {
     const size = utf8Bytes(chain[i]);
     if (size > max) continue;
     if (total + 1 + size > max) {
-      if (i === 0) continue; // The first id did not fit next to the parent; the recent run may still.
+      if (i === 0) continue;
       break;
     }
     kept.add(i);

@@ -3,8 +3,6 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { expect, test } from './fixtures/mail';
 
-// A recipient's view of a revocable file link (M3-13): the page served by the
-// real content Worker on the link host, with the file in a local fake S3 bucket.
 test.use({ realContent: true, fileLinks: true });
 
 const BIDI = /[\p{Bidi_Control}]/u;
@@ -64,7 +62,6 @@ test('a recipient downloads a linked file from its page, and hostile names rende
   expect(headers['referrer-policy']).toBe('no-referrer');
   expect(headers['cache-control']).toBe('private, no-store');
   await expect(page.getByRole('heading', { name: 'Shared file' })).toBeVisible();
-  // The names are shown as the text they are, without their bidi controls.
   await expect(page.locator('.file')).toHaveText(link.name.replace(BIDI, ''));
   await expect(page.getByText(`${link.senderName.replace(BIDI, '')} <${link.senderEmail}>`)).toBeVisible();
   expect(await page.locator('main img, main script').count()).toBe(0);

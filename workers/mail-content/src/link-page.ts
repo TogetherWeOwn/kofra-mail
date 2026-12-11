@@ -1,22 +1,11 @@
-// The download page of a file link (docs/m3-outbound-plan.md, M3-13): the file's
-// name and size, who sent it, until when it is available, a Download button and
-// "Report abuse". It has its own CSP and no script. Every untrusted value (file
-// name, sender name and address) is HTML-escaped for its context, with bidi and
-// other control characters removed, so a name can only ever render as text.
-
-/** The page's own policy: no script, no subresource, inline style only, forms back to this host only. */
 export const LINK_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
-/** Downloads are never rendered (content-origin sections 3.1 and 3.4). */
 export const LINK_DOWNLOAD_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox";
 
-/** Removes bidi controls and every other control character. */
 export const visibleText = (value: string) => value.toWellFormed().replace(/[\p{Bidi_Control}\p{Cc}]/gu, '');
 
 const ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
-/** HTML-escapes text for element content and quoted attribute values, after removing controls. */
 export const escapeHtml = (value: string) => visibleText(value).replace(/[&<>"']/g, char => ESCAPES[char]);
 
-/** A size for people: bytes, then KB, MB and GB (1,024-based), one decimal below 10. */
 export function formatSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
   const units = ['KB', 'MB', 'GB', 'TB'];
@@ -25,7 +14,6 @@ export function formatSize(bytes: number): string {
   return `${value < 10 ? (Math.floor(value * 10) / 10).toFixed(1) : Math.floor(value)} ${units[unit]}`;
 }
 
-/** `YYYY-MM-DD HH:MM UTC`, as the message printed it. */
 export const formatExpiry = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 const STYLE = `:root{color-scheme:light dark;--bg:#f6f6f3;--surface:#fff;--ink:#121412;--body:#3f423d;--muted:#5f625c;--line:#dadad3;
@@ -56,7 +44,6 @@ function document(title: string, body: string): string {
 }
 
 export type LinkPageInput = {
-  /** The link token, already checked to be 22 base64url characters. */
   token: string;
   name: string;
   size: number;
@@ -64,7 +51,6 @@ export type LinkPageInput = {
   expiresAt: number | null;
 };
 
-/** The download page. Only the token reaches a URL, and it was validated before this call. */
 export function linkPage(input: LinkPageInput): string {
   if (!/^[A-Za-z0-9_-]{22}$/.test(input.token)) throw new Error('Invalid link token');
   const sender = visibleText(input.sender.name).trim();
@@ -78,11 +64,9 @@ export function linkPage(input: LinkPageInput): string {
     + `<form method="post" action="/f/${input.token}/report"><button class="report" type="submit">Report abuse</button></form>`);
 }
 
-/** The one answer for an unknown, revoked, expired or undone link: it reveals nothing. */
 export const unavailablePage = () => document('Link unavailable',
   '<h1>Link unavailable</h1><p class="file">This link has expired or was removed.</p><p>Ask the sender for a new link.</p>');
 
-/** The limit page keeps "Report abuse": a link spent by abuse can still be reported. */
 export const limitPage = (token: string) => {
   if (!/^[A-Za-z0-9_-]{22}$/.test(token)) throw new Error('Invalid link token');
   return document('Download limit reached', '<h1>Download limit reached</h1><p class="file">This file has been downloaded too often.</p>'
@@ -94,7 +78,6 @@ export const busyPage = () => document('Try again', '<h1>Try again</h1><p class=
 
 export const reportedPage = () => document('Report sent', '<h1>Report sent</h1><p class="file">Thank you. The link was reported.</p>');
 
-/** Headers for the page and every HTML answer of a link route. */
 export function linkPageHeaders(): Headers {
   return new Headers({
     'content-type': 'text/html; charset=utf-8',
@@ -106,11 +89,6 @@ export function linkPageHeaders(): Headers {
   });
 }
 
-/**
- * `attachment; filename="<ASCII fallback>"; filename*=UTF-8''<percent-encoded name>`
- * (content-origin section 3.4): controls, bidi controls, `/` and `\` removed, at
- * most 255 bytes; in the fallback `"`, `\`, `;` and every non-ASCII character become `_`.
- */
 export function linkDisposition(filename: string): string {
   let name = visibleText(filename).replace(/[/\\]/g, '');
   const encoder = new TextEncoder();

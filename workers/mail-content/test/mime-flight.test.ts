@@ -6,7 +6,6 @@ import { MimeBusy, mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
 import { shareMime } from '../src/mime-flight.ts';
 import type { MailMime } from '../src/object-reader.ts';
 
-// Only the HTML template stands in for a parsed message here.
 const fixture = (html: string) => ({ html: { template: html } }) as unknown as MailMime;
 const mail = fixture('<p>fixture</p>');
 
@@ -163,7 +162,7 @@ for (const cancelled of [false, true]) test(`a lost continuation ${cancelled ? '
     async (install: (release: () => void) => void, _: number, signal = member.signal) => {
       install((await reserveMime(16, signal))());
       entered.resolve();
-      await settle.promise; // Simulate a continuation that never observes cancellation.
+      await settle.promise;
       return mail;
     }, () => 'unexpected');
   let outcome = 'pending';
@@ -232,7 +231,7 @@ for (const bothFit of [true, false]) test(`a follower re-leads at 27 seconds and
     async (install: (release: () => void) => void, _: number, controller = signal) => {
       install((await reserveMime(oldBytes, controller))());
       entered.resolve();
-      await lost.promise; // The old producer is not available to observe its timeout.
+      await lost.promise;
       return mail;
     }, () => 'stale response', 'cid');
   const leaderDone = leader.then(() => {}, () => {});

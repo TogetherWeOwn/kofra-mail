@@ -1,18 +1,10 @@
-// The Rust sanitiser (crates/riaklo-mail-content/src/sanitise.rs), called from sanitise.ts only while
-// MAIL_RUST_CONTENT is 'on'. Every function here returns undefined when the module is not in use
-// (flag off, no module, too large an input, a trap), and the caller then runs the TypeScript it has
-// always run. Nothing here changes what the sanitiser returns; sanitise.ts keeps the result shape.
 import { packFields, putUnits, RUST_MAX_UNITS, takeResult, unpackFields, withRust, type Exports } from './rust-content.ts';
-import type { ContentRef } from './sanitise.ts'; // a type, so there is no import cycle at run time
+import type { ContentRef } from './sanitise.ts';
 import { measureHtml } from './urls.ts';
 
 // Wasm memory never shrinks, so these keep the module's peak small. A larger value stays on the TypeScript path.
-// The sanitiser holds the input as UTF-16 and UTF-8, the first pass's copy, and an output that can be six
-// times the input. test-rust/memory.test.ts holds the module to RUST_MAX_MEMORY_BYTES at both caps.
 export const sanitiseLimits = {
-  /** Longest HTML (or plain text) input, in UTF-16 code units. */
   maxUnits: RUST_MAX_UNITS,
-  /** Longest sanitised page plus its minted URLs, in UTF-16 code units, that `fillRefs` takes. */
   maxFillUnits: 3 * 1024 * 1024,
 };
 
@@ -21,7 +13,6 @@ const FLAG_PHISHING = 2;
 
 type PointerCall = (ptr: number, units: number, ...rest: number[]) => unknown;
 
-// Copies `input` into the module, calls `name(ptr, units, ...numbers)` and reads what it published.
 function call(rust: Exports, name: string, input: string, ...numbers: number[]): string {
   const { ptr, units } = putUnits(rust, input);
   try {
@@ -32,7 +23,6 @@ function call(rust: Exports, name: string, input: string, ...numbers: number[]):
   return takeResult(rust);
 }
 
-// A module that answers in a shape this file does not know is as unusable as one that traps.
 function fieldsOf(result: string, atLeast: number): string[] {
   const fields = unpackFields(result);
   if (!fields || fields.length < atLeast) throw new Error('unexpected result from the Rust content module');
@@ -45,7 +35,6 @@ export interface RustSanitised {
   unsafe?: 'ambiguous_markup' | 'output_too_large';
 }
 
-/** `sanitise` for a string input. */
 export function rustSanitise(html: string, ri: boolean, verdict: string | undefined): RustSanitised | undefined {
   if (html.length > sanitiseLimits.maxUnits) return undefined;
   return withRust(rust => {
@@ -65,13 +54,11 @@ export function rustSanitise(html: string, ri: boolean, verdict: string | undefi
   });
 }
 
-/** `sanitisePlainText(text).html`. */
 export function rustSanitisePlainText(text: string): string | undefined {
   if (text.length > sanitiseLimits.maxUnits) return undefined;
   return withRust(rust => call(rust, 'rmc_sanitise_plain_text', text));
 }
 
-// A packed `[status, html]` as `boundedPlainText` returns it: the page, or null; undefined for a framing error.
 function boundedResult(result: string): string | null | undefined {
   const fields = fieldsOf(result, 2);
   if (fields[0] === '\u0000') return fields[1];
@@ -79,13 +66,11 @@ function boundedResult(result: string): string | null | undefined {
   return undefined;
 }
 
-/** `boundedPlainText(text, maxBytes)` for a string: the page, null if it is too large, undefined to run the TypeScript. */
 export function rustBoundedPlainText(text: string, maxBytes: number): string | null | undefined {
   if (text.length > sanitiseLimits.maxUnits) return undefined;
   return withRust(rust => boundedResult(call(rust, 'rmc_bounded_plain_text', text, maxBytes)));
 }
 
-/** `boundedPlainText(pieces, maxBytes)` for pieces already in hand. */
 export function rustBoundedPlainTextPieces(pieces: readonly string[], maxBytes: number): string | null | undefined {
   let total = 0;
   for (const piece of pieces) {
@@ -96,10 +81,6 @@ export function rustBoundedPlainTextPieces(pieces: readonly string[], maxBytes: 
   return withRust(rust => boundedResult(call(rust, 'rmc_bounded_plain_text_pieces', packFields(pieces), maxBytes)));
 }
 
-/**
- * `measureHtml(piece, left, 'text')` for a text read piece by piece, so the caller stops at the piece the
- * TypeScript stops at. Always answers: the Rust module when it can, the TypeScript otherwise.
- */
 export function measureTextPiece(piece: string, left: number): number | null {
   const size = piece.length > sanitiseLimits.maxUnits ? undefined : withRust(rust => {
     const { ptr, units } = putUnits(rust, piece);
@@ -113,7 +94,6 @@ export function measureTextPiece(piece: string, left: number): number | null {
   return size < 0 ? null : size;
 }
 
-/** `fillRefs` with the minted URLs already in hand (`urls[i]` for reference `i`; a falsy URL is a missing one). */
 export function rustFillRefs(html: string, urls: readonly (string | null | undefined)[], maxBytes: number | undefined): string | null | undefined {
   let total = html.length;
   const fields = [html];
@@ -124,8 +104,6 @@ export function rustFillRefs(html: string, urls: readonly (string | null | undef
     fields.push(url);
   }
   if (total > sanitiseLimits.maxFillUnits) return undefined;
-  // The page can be far larger than what goes in (a repeated reference fills to its whole URL each time), so the
-  // module is told how long a page it may build and answers status 3 for a longer one: the TypeScript fills that.
   const max = sanitiseLimits.maxFillUnits;
   return withRust(rust => {
     if (maxBytes === undefined) {

@@ -22,7 +22,6 @@ export type Env = MailObservationEnv & {
   DIRECTORY: Pick<D1Database, 'prepare'>;
   MAILBOX: Namespace<SendMailbox>;
   ALERTS: AlertBinding;
-  // A missing binding refuses dispatch even if both flags are on.
   SEND_QUOTA?: SendQuotaBinding;
   EMAIL?: EmailBinding;
   MAIL_SEND_ERROR_METRICS?: AnalyticsEngineDataset;
@@ -36,9 +35,8 @@ function isNotice(value: unknown): value is ResultNotice {
 }
 
 function countError(env: Env, code: string): void {
-  // A metrics failure must not change queue acknowledgements or retries.
   try { env.MAIL_SEND_ERROR_METRICS?.writeDataPoint({ indexes: [code], blobs: [code], doubles: [1] }); }
-  catch { /* Analytics Engine writes are best effort. */ }
+  catch {}
 }
 
 function logError(env: Env, code: string): void {
@@ -98,8 +96,6 @@ export async function consumeBatch(batch: Pick<MessageBatch<unknown>, 'queue' | 
           failed = true;
           logError(env, 'send_notice_rpc_failed');
         }
-        // A notice is only a hint. The mailbox may back off its row while
-        // restoring; a failed RPC still leaves the durable row for the cron.
         message.ack();
       } else if (env.MAIL_SEND_ENABLED !== 'on') {
         message.ack();

@@ -7,11 +7,6 @@ import { runScenario, scenarios } from '../test/token-scenarios.ts';
 import { fuzzCheck, fuzzEdges, fuzzMint, makeWorld, type FuzzStats } from './token-fuzz.ts';
 import { installBuiltModule } from './rust-module.ts';
 
-// Slice 4 (signed content-URL tokens) in Rust: the C1 scenarios with MAIL_RUST_CONTENT on, and seeded
-// differential fuzzers that run the same input with the flag off (the TypeScript) and on (the Rust
-// module, with HMAC still in crypto.subtle) and require identical results. The scale is set by
-// TOKEN_FUZZ_SCALE (1 = the default of about 240,000 cases).
-
 const SCALE = Number(process.env.TOKEN_FUZZ_SCALE ?? '1');
 const SEEDS = [0x51ed270b, 0x9e3779b9, 0x2545f491, 0xc0ffee11];
 const CHECK_PER_SEED = Math.round(36_000 * SCALE);

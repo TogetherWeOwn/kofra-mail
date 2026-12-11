@@ -5,8 +5,6 @@ import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import { html, images, svg } from './proxy-fixtures.ts';
 
-// The upstream is a Miniflare outbound service: every subrequest the Worker
-// makes lands here, so nothing reaches the real network.
 interface Seen { url: string; method: string; headers: [string, string][] }
 const seen: Seen[] = [];
 const routes = new Map<string, () => Response | Promise<Response>>();
@@ -41,7 +39,6 @@ const forbidden = /^(cookie|cookie2|referer|origin|authorization|forwarded|x-for
 const tokenHash = 'c0ffee12'.padEnd(64, '3');
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
-/** Calls the handler-shaped `/image` path; failures must be an empty-body 404. */
 async function serve(url: string, extra: { timeoutMs?: number; inFlightBytes?: number } = {}) {
   const started = Date.now();
   const response = await mf.dispatchFetch('https://content.content-zone.example/image', {
@@ -159,7 +156,6 @@ test('workerd: the deadline is total across hops and covers a hanging upstream',
       return new Response(null, { status: 302, headers: { location: `/${i + 1}` } });
     });
   routes.set('https://slow.sender.example/3', () => new Response(images['image/png'], { headers: { 'content-type': 'image/png' } }));
-  // Each hop alone is well inside the limit; together they are not.
   const chained = await serve('https://slow.sender.example/0', { timeoutMs: 300 });
   assertEmpty404(chained);
   assert.ok(chained.elapsed < 2_000, `took ${chained.elapsed} ms`);
@@ -224,9 +220,7 @@ test('workerd: separate requests in one isolate share the in-flight budget', { t
     releases.push(() => controller.close());
     return new Response(body, { headers: { 'content-type': 'image/png' } });
   });
-  // No declared length, so each open read reserves the full 5 MiB; two fill a 10 MiB budget exactly.
   const budget = { inFlightBytes: 10 * 1024 * 1024 };
-  // Wait for the Worker's own reservation count, not just for the upstream handlers to run.
   const inFlight = async () => await (await mf.dispatchFetch('https://content.content-zone.example/inflight')).json() as number;
   const waitForReserved = async (bytes: number) => {
     const until = Date.now() + 5_000;
@@ -238,7 +232,6 @@ test('workerd: separate requests in one isolate share the in-flight budget', { t
     }
     assert.equal(reserved, bytes);
   };
-  // Two rounds: if any reservation leaked from round one, round two cannot fit both reads.
   for (const round of [1, 2]) {
     held(`${round}a`);
     held(`${round}b`);
@@ -249,7 +242,6 @@ test('workerd: separate requests in one isolate share the in-flight budget', { t
       await waitForReserved(budget.inFlightBytes);
       assertEmpty404(await serve(`https://held.sender.example/${round}c`, budget));
     } finally {
-      // Close every held stream and settle both dispatches even if setup failed.
       for (const release of releases.splice(0)) release();
       await Promise.allSettled([first, second]);
     }

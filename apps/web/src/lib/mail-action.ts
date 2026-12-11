@@ -1,6 +1,5 @@
 import type { Idempotent } from '@riaklo/mail-contract';
 
-/** Retain the key if a user retries the same action after an ambiguous failure. */
 export function mailAction() {
   let attempt: { fingerprint: string; options: Idempotent } | undefined;
   return {

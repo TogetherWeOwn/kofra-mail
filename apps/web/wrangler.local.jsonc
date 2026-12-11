@@ -1,5 +1,4 @@
 {
-  // Local emulation only. The M2 dev session is not enabled here.
   "name": "mail-web-local",
   "main": ".svelte-kit/cloudflare/_worker.js",
   "compatibility_date": "2026-11-22",

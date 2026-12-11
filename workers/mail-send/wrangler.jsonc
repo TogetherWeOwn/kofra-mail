@@ -1,5 +1,4 @@
 {
-  // Production template. Replace the directory ID and resource names per environment.
   "name": "mail-send",
   "main": "src/entry.ts",
   "compatibility_date": "2026-06-25",
