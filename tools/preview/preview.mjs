@@ -4,17 +4,12 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import ts from 'typescript';
 
-// A pull request preview is the web Worker alone, on its own *.workers.dev
-// address: no route, custom domain, production binding or production data.
-// Every resource is named ts-kofra-mail-pr<N>-web, the test-site namespace the
-// hourly sweep owns (docs/operations/02_production_deploy.md).
 const root = new URL('../../', import.meta.url);
 
 export class PreviewError extends Error {}
 
 /**
- * True when Wrangler's failed `delete` output says the Worker is absent. The
- * request path in parentheses carries the Worker name, so it is dropped first: a
+ * The request path in parentheses carries the Worker name, so it is dropped first: a
  * name or pull request number that contains `10007` must not read as not found.
  */
 export function workerAbsent(output) {
@@ -27,7 +22,6 @@ export function previewName(pr) {
   return `ts-kofra-mail-pr${pr}-web`;
 }
 
-/** The preview deploy config, built from the web template's entry point and assets only. */
 export function previewConfig(pr, templateText) {
   const { config: template, error } = ts.parseConfigFileTextToJson('wrangler.jsonc', templateText);
   if (error) throw new PreviewError('Web template is not readable');
@@ -64,7 +58,6 @@ if (import.meta.main) {
         { mode: 0o600 });
       wrangler(['deploy', '--config', config], web);
     } else if (mode === 'destroy') {
-      // Deleting an absent Worker must not fail a retry.
       const bin = fileURLToPath(new URL('node_modules/wrangler/bin/wrangler.js', root));
       const result = spawnSync(process.execPath, [bin, 'delete', '--name', name, '--force'], { cwd: web, encoding: 'utf8',
         env: { ...process.env, WRANGLER_SEND_METRICS: 'false', CI: 'true' } });

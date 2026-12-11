@@ -13,7 +13,6 @@ async function publicJson(url, accept, errorMessage) {
     });
     if (response.ok) return await response.json();
   } catch {
-    // Keep resolver and provider payloads out of deployment logs.
   }
   throw new DeployError(errorMessage);
 }

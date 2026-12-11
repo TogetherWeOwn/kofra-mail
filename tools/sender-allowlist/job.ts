@@ -39,7 +39,6 @@ const LOWER = `WITH candidates(address_norm, workspace_id) AS (
   WHERE addresses.address_norm = candidates.address_norm AND addresses.workspace_id = candidates.workspace_id
     AND addresses.send_as_policy = 'active'`;
 
-// Match the read's workspace as well as its address, and recheck domain eligibility at mutation time.
 const PROMOTE = `WITH candidates(address_norm, workspace_id, domain) AS (
   SELECT json_extract(value, '$[0]'), json_extract(value, '$[1]'), json_extract(value, '$[2]') FROM json_each(?)
 )
@@ -51,8 +50,6 @@ const PROMOTE = `WITH candidates(address_norm, workspace_id, domain) AS (
 
 async function updateRows(client: CloudflareMail, sql: string, rows: string[][]) {
   if (!rows.length) return 0;
-  // One bounded SQLite statement per phase: a failed row cannot commit an
-  // earlier chunk, and retrying after a lost successful response is a no-op.
   const candidates = JSON.stringify(rows);
   if (Buffer.byteLength(candidates) > 2_000_000) throw new Error('D1 candidate parameter is too large');
   const result = await client.query(sql, [candidates]);

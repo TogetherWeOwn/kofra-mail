@@ -1,8 +1,3 @@
-// The deploy-time check of the deployment's link storage (docs/m3-outbound-plan.md, M3-15a).
-// It reads the config and both credential secrets from its own environment, runs the
-// same check as the save-time check on every location, and, given Cloudflare API
-// access, confirms that each Worker binds only the link secrets it needs. It prints
-// location ids, Worker and secret names and fixed codes only: never a secret value.
 import {
   checkLinkLocation, credentialSecret, deploymentLocations, linkSecretViolations, refusedZones,
   type Fetcher, type LinkWorkerRole,
@@ -18,29 +13,14 @@ export type CheckLine =
 
 const label = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
 const dnsName = (value: string) => value.length <= 253 && value.split('.').length >= 2 && value.split('.').every(part => label.test(part));
-// The registrable domain, approximated by the last two labels. With a multi-label
-// public suffix (such as co.uk) this over-matches, which refuses more, never less.
 const registrable = (host: string) => host.split('.').slice(-2).join('.');
 
-/**
- * The link host (docs/m3-outbound-plan.md, M3-13). A deploy is link-enabled when
- * LINK_HOST is set; it then needs LINK_HOSTS (mail-content's served hosts, every
- * entry valid, LINK_HOST first) and valid https MAIL_APP_ORIGIN and CONTENT_ORIGIN,
- * and fails closed without them. The current LINK_HOST must be a registrable domain
- * separate from both origins, so a Safe Browsing flag on one link cannot block
- * reading mail; older hosts still listed in LINK_HOSTS keep serving their links
- * and are not held to it. A shared domain is refused unless
- * LINK_HOST_ALLOW_SHARED_DOMAIN=1, which passes with `shared_domain_allowed` so the
- * risk is printed at every deploy. Without LINK_HOST, a LINK_HOSTS list (old hosts
- * still served) must still be valid.
- */
 export function linkHostCheck(env: Record<string, string | undefined>): CheckLine | undefined {
   const host = env.LINK_HOST;
   const listed = env.LINK_HOSTS;
   if (host === undefined && listed === undefined) return undefined;
   let hosts: string[] | undefined;
   if (listed !== undefined) {
-    // mail-content serves no link host at all if any entry is invalid, so every entry is checked.
     hosts = listed.toLowerCase().split(/[\s,]+/).filter(Boolean);
     if (!hosts.length || !hosts.every(entry => /^[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?(?::\d{1,5})?$/.test(entry))) {
       return { linkHost: 'LINK_HOSTS', result: 'invalid' };
@@ -50,7 +30,6 @@ export function linkHostCheck(env: Record<string, string | undefined>): CheckLin
   if (!dnsName(host)) return { linkHost: 'LINK_HOST', result: 'invalid' };
   if (!hosts) return { linkHost: 'LINK_HOSTS', result: 'invalid' };
   if (hosts[0] !== host) return { linkHost: host, result: 'not_first' };
-  // mail-content's own rule: canonical https origins (no path, no trailing slash) on separate hosts.
   let origins: string[];
   try {
     const { content, app } = separateOrigins({ contentOrigin: env.CONTENT_ORIGIN ?? '', appOrigin: env.MAIL_APP_ORIGIN ?? '' });
@@ -83,11 +62,6 @@ async function secretNames(env: Record<string, string | undefined>, script: stri
   }
 }
 
-/** Runs the check; `ok` is false if any location or Worker fails. */
-/**
- * `vars.LINK_HOST` of a Wrangler config (JSONC), as mail-backend deploys it; undefined if absent.
- * Throws if the file cannot be parsed.
- */
 export function configuredLinkHost(jsonc: string): string | undefined {
   const { config, error } = ts.parseConfigFileTextToJson('wrangler.jsonc', jsonc);
   if (error || !config || typeof config !== 'object') throw new Error('Invalid Wrangler config');
@@ -96,11 +70,6 @@ export function configuredLinkHost(jsonc: string): string | undefined {
   return host;
 }
 
-/**
- * Runs the check. `configHost` is mail-backend's deployed `vars.LINK_HOST`: it is
- * used when the environment has no LINK_HOST, and a different LINK_HOST in the
- * environment fails the check (`mismatch`). `ok` is false if anything fails.
- */
 export async function deployCheck(env: Record<string, string | undefined>, request: Fetcher = r => fetch(r), configHost?: string):
   Promise<{ ok: boolean; lines: CheckLine[] }> {
   if (configHost !== undefined && env.LINK_HOST !== undefined && env.LINK_HOST !== configHost) {

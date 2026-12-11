@@ -40,8 +40,6 @@ const STAFF_SCOPE = ['MAIL_STAFF_WORKSPACE_ID', 'MAIL_STAFF_MAILBOX_ID'];
 const ACCESS_CONFIG = ['MAIL_ACCESS_ISSUER', 'MAIL_ACCESS_AUDIENCE'];
 const CONTENT_HOSTS = ['CONTENT_ZONE', 'CONTENT_SUITE_DOMAIN', 'CONTENT_STORAGE_DOMAIN',
   'CONTENT_ACCOUNT_DOMAIN', 'CONTENT_WORKERS_DEV_DOMAIN'];
-// These values are provided to Workers out of band. The OIDC client-secret
-// name is not fixed yet; do not accept it under any OIDC secret name.
 const WORKER_SECRETS = new Set([
   'KOFRA_S3_ACCESS_KEY_ID', 'KOFRA_S3_SECRET_ACCESS_KEY', 'CONTENT_S3_ACCESS_KEY_ID', 'CONTENT_S3_SECRET_ACCESS_KEY',
   'CONTENT_URL_KEYS', 'LINK_CRED_KEK', 'LINK_WRITE_CREDENTIALS', 'LINK_READ_CREDENTIALS', 'R2_PROBE_SECRET',
@@ -138,8 +136,7 @@ export function checkMigrationBaseline(previous, candidate) {
   validateMigrations('backend', candidate, previous, 'Durable Object baseline: append-only');
 }
 
-// GitHub Actions exports an absent variable as an empty string. An empty
-// secret- or dev-session-named entry is still forbidden, not silently ignored.
+// GitHub Actions exports an absent variable as an empty string.
 export function inputsFromEnvironment(env) {
   return Object.fromEntries(Object.entries(env).filter(([name, value]) =>
     value !== '' || secretName(name) || name === 'MAIL_DEV_SESSION'));
@@ -258,7 +255,6 @@ function readInputs(input, roles) {
   if (input.MAIL_RATE_NAMESPACE_IDS !== undefined || roles.includes('web')) {
     const message = 'MAIL_RATE_NAMESPACE_IDS: expected seven named numeric IDs';
     const parsed = json(input.MAIL_RATE_NAMESPACE_IDS, message);
-    // JSON.parse rejects non-JSON syntax; the JSONC check also rejects duplicate keys.
     parseJsonc(input.MAIL_RATE_NAMESPACE_IDS, message);
     if (!record(parsed) || Object.keys(parsed).length !== WEB_RATES.length) refuse(message);
     for (const { binding } of WEB_RATES) {
@@ -384,7 +380,6 @@ function render(role, config, input, settings) {
     for (const rate of WEB_RATES) limitBinding(config, rate, ids[rate.binding]);
     if (flags.MAIL_CONTENT_ENABLED === 'on') service(config, 'MAIL_CONTENT', 'mail-content', 'ContentMint');
     else config.services = list(config.services).filter(entry => entry?.binding !== 'MAIL_CONTENT');
-    // A workspace can manage its own locations independently of a deployment-default link host.
     service(config, 'LINK_USAGE', 'mail-backend', 'LinkUsage');
     put(vars, 'MAIL_CONTENT_ORIGIN', contentOrigin);
     put(vars, 'LINK_LOCATIONS', input.LINK_LOCATIONS);
@@ -410,7 +405,6 @@ function render(role, config, input, settings) {
   return config;
 }
 
-/** Pure, no I/O. Pass only the roles being generated; errors never contain their input values. */
 export function generateProductionConfigs(templates, input) {
   const roles = Object.keys(templates);
   if (!roles.length || roles.some(role => !Object.hasOwn(TEMPLATE_PATHS, role))) refuse('Production templates: invalid roles');

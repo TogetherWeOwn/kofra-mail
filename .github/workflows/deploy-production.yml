@@ -4,9 +4,6 @@ on:
   push:
     branches:
       - main
-  # Redeploys main after a variable or secret change. The deploy converges the
-  # Workers to main's tip and skips an upload when the live release already
-  # matches it, so a dispatch with nothing to change is a no-op.
   workflow_dispatch:
 
 permissions:
@@ -19,14 +16,9 @@ jobs:
     # A manual run from another branch would deploy that branch to production.
     if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    # Apply (4) + rollback (10) = 14 minutes worst case, inside this 15. The rollback
-    # step must cover reverting every installed role, so raise it only together with
-    # this limit. The setup steps before apply are short and bounded separately.
     timeout-minutes: 15
-    # One production writer at a time, shared with sender-allowlist.yml (the only path
-    # that deploys the sending Worker), so the two never write Workers together. Job-level,
-    # so a manual run from another branch (skipped by the `if`) never takes the pending
-    # slot and replaces a waiting deploy.
+    # Job-level, so a manual run from another branch (skipped by the `if`) never takes the
+    # pending slot and replaces a waiting deploy.
     concurrency:
       group: mail-production
       cancel-in-progress: false
@@ -50,8 +42,6 @@ jobs:
         timeout-minutes: 2
       - run: npm ci --prefix workers/mail-backend --ignore-scripts --no-audit --no-fund
         timeout-minutes: 1
-      # MAIL_S3_PHASE picks which Workers the release carries (unset: S2, no content
-      # Worker). It is rollout configuration, not an approval.
       - id: phase
         env:
           MAIL_S3_PHASE: ${{ vars.MAIL_S3_PHASE }}

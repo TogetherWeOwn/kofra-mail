@@ -276,7 +276,6 @@ test('CLI interprets empty GitHub variables as unset without writing them into p
     for (const path of ['node_modules', 'packages', 'tools/limiter-verify', 'tools/link-storage-check']) {
       symlinkSync(join(root, path), join(temporary, path));
     }
-    // The link guard imports mail-content's pure origins helper.
     symlinkSync(join(root, 'workers/mail-content'), join(temporary, 'workers/mail-content'));
     cpSync(join(root, 'tools/production-config'), join(temporary, 'tools/production-config'), { recursive: true });
     writeFileSync(join(temporary, paths.backend), templates().backend);
@@ -309,15 +308,12 @@ test('CLI errors log no setting values or underlying path diagnostics', () => {
   assert.ok(!result.stderr.includes(fixture));
 });
 
-// Slice 4 of the Rust port (docs/rust-port-plan.md): MAIL_RUST_CONTENT is read by mail-content from its
-// environment and is unset in every environment until a later, separate production change.
 test('no generated or checked-in configuration sets a MAIL_RUST_ flag', () => {
   const sources = templates();
   for (const [role, source] of Object.entries(sources)) assert.ok(!source.includes('MAIL_RUST_'), `${role} template`);
   for (const path of ['workers/mail-content/wrangler.local.jsonc', 'workers/mail-backend/wrangler.local.jsonc']) {
     assert.ok(!readFileSync(new URL(`../../${path}`, import.meta.url), 'utf8').includes('MAIL_RUST_'), path);
   }
-  // Even an input of that name is not carried into any role's generated variables.
   const { configs } = generateProductionConfigs(sources, {
     ...inputs, MAIL_RUST_CONTENT: 'on', MAIL_RUST_PARSE: 'on',
   });

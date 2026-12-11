@@ -29,8 +29,6 @@ export function values(spec, context, successful) {
     typeof value === 'string' && value.trim().startsWith('${{') ? evaluate(value, context, successful).coerceString() : String(value)]));
 }
 
-// Interpret the checked-in job and step conditions with GitHub's evaluator.
-// Run only the local shell gates; provider operations are explicit fake ports.
 export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prepareSender = () => {}, inputMode = 'deploy' }) {
   const isSender = kind === 'sender';
   const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'deploy-production.yml');

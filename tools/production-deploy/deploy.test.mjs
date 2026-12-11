@@ -507,7 +507,6 @@ test('workflow conditions: all four pending replacements converge backend; only 
     const survivingRun = executeWorkflow(t, surviving, f);
     assert.equal(await firstRun.prepare(), true);
     assert.equal(await survivingRun.prepare(), true);
-    // Both qualified to join the same pending slot; only the last executes.
     await survivingRun.finish();
     assert.deepEqual(displaced.events, []);
     assert.deepEqual(writes(f), [...uploads, ...(surviving === 'sender' ? ['allow-list:deploy'] : [])], `${first}→${surviving}`);
@@ -544,8 +543,6 @@ test('workflow conditions: a stale sender survivor hands off once without upload
     const displaced = fixture({ activeTarget });
     const pendingMain = executeWorkflow(t, 'release', displaced);
     assert.equal(await pendingMain.prepare(), true);
-    // Scheduling admits the already-gated A after B was queued. The actual
-    // post-slot shell check classifies A as stale and drives the hand-off.
     await run.finish();
     assert.deepEqual(displaced.events, []);
     assert.deepEqual(stale.events, []);

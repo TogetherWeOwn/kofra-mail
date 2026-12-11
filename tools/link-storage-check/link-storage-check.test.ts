@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import { ALL_OPS, fakeS3, READ_OPS, type S3Op } from '../../packages/link-storage/test/fake-s3.ts';
 import { configuredLinkHost, deployCheck, linkHostCheck } from './check.ts';
 
-// Synthetic values only: a local fake S3 endpoint and a fake Cloudflare API.
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
 const WRITE = { accessKeyId: 'FAKEWRITEKEY002', secretAccessKey: 'fake-write-secret-value-0002' };
 const TOKEN = 'fake-cloudflare-token-value';
@@ -110,16 +109,13 @@ test('the link host must be a domain of its own unless the shared-domain overrid
   assert.deepEqual(check('https://files.example.com'), { linkHost: 'LINK_HOSTS', result: 'invalid' });
   assert.deepEqual(linkHostCheck({ ...origins, LINK_HOST: 'https://files.example.com', LINK_HOSTS: 'files.example.com' }),
     { linkHost: 'LINK_HOST', result: 'invalid' });
-  // Only the current host must be separate: an old shared host may stay listed for its links.
   assert.deepEqual(check('files.mail-links.example', { LINK_HOSTS: 'files.mail-links.example old.mail-suite.example' }),
     { linkHost: 'files.mail-links.example', result: 'ok' });
   assert.deepEqual(check('files.example.com', { LINK_HOSTS: 'old.example.net files.example.com' }), { linkHost: 'files.example.com', result: 'not_first' });
   assert.deepEqual(check('files.example.com', { LINK_HOSTS: 'files.example.com https://old.example.net' }),
     { linkHost: 'LINK_HOSTS', result: 'invalid' }, 'mail-content would serve no host at all');
   assert.deepEqual(check('files.example.com', { LINK_HOSTS: 'files.example.com, old.example.net' }), { linkHost: 'files.example.com', result: 'ok' });
-  // A link-enabled deploy fails closed without its served hosts or either origin.
   assert.deepEqual(linkHostCheck({ ...origins, LINK_HOST: 'files.example.com' }), { linkHost: 'LINK_HOSTS', result: 'invalid' });
-  // mail-content's own origin rule: canonical https origins (no path, no trailing slash) on separate hosts.
   for (const [name, value] of [['MAIL_APP_ORIGIN', undefined], ['MAIL_APP_ORIGIN', 'mail.example.com'], ['CONTENT_ORIGIN', undefined],
     ['CONTENT_ORIGIN', 'http://content.example.org'], ['CONTENT_ORIGIN', 'https://content.example.org/path'],
     ['CONTENT_ORIGIN', 'https://content.mail-content.example/'], ['MAIL_APP_ORIGIN', 'https://mail.mail-suite.example/'],
@@ -127,7 +123,6 @@ test('the link host must be a domain of its own unless the shared-domain overrid
     const env: Record<string, string | undefined> = { ...origins, LINK_HOST: 'files.example.com', LINK_HOSTS: 'files.example.com', [name]: value };
     assert.deepEqual(linkHostCheck(env), { linkHost: 'origins', result: 'invalid' }, `${name}=${value}`);
   }
-  // Without LINK_HOST the deploy is not link-enabled: nothing is required, and a listed old host must still be valid.
   assert.equal(linkHostCheck({}), undefined);
   assert.deepEqual(linkHostCheck({ LINK_HOSTS: 'old.example.net' }), { linkHost: 'LINK_HOSTS', result: 'ok' });
   assert.deepEqual(linkHostCheck({ LINK_HOSTS: 'old.example.net/x' }), { linkHost: 'LINK_HOSTS', result: 'invalid' });

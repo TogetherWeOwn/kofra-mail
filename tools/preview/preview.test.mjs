@@ -30,7 +30,6 @@ test('a failed delete counts as success only when Wrangler reports the Worker ab
   const absent = 'A request to the Cloudflare API (/accounts/abc/workers/scripts/ts-kofra-mail-pr7-web) failed.\n  This Worker does not exist on your account. [code: 10007]';
   assert.equal(workerAbsent(absent), true);
   assert.equal(workerAbsent('This Worker does not exist on your account.'), true);
-  // The request path names the Worker; a number in it is not a not-found code.
   assert.equal(workerAbsent('A request to the Cloudflare API (/accounts/abc/workers/scripts/ts-kofra-mail-pr10007-web) failed.\n  Authentication error [code: 10000]'), false);
   assert.equal(workerAbsent('Could not delete ts-kofra-mail-pr10007-web: 10007 requests queued'), false);
   assert.equal(workerAbsent('Route not found'), false);

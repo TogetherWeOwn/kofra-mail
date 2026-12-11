@@ -1,6 +1,5 @@
 const period = 60;
 
-// Verification expectations only. The deployed configuration controls the limits.
 export const EXPECTED_BUCKETS = {
   reads: { binding: 'MAIL_RATE_READS', limit: 600, period },
   writes: { binding: 'MAIL_RATE_WRITES', limit: 120, period },

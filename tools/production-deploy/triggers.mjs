@@ -69,8 +69,6 @@ async function triggerPlan(worker, config, get) {
   return patches;
 }
 
-// Use only the schedules and queue-consumer endpoints. Wrangler's broad
-// trigger commands are not needed, and this path cannot touch routes or DNS.
 export async function reconcileTriggers(worker, config, { get, write, assertCurrent }) {
   const patches = await triggerPlan(worker, config, get);
   for (const { method, path, body } of patches) {

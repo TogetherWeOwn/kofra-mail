@@ -1,4 +1,2 @@
-# git autocrlf=true converts LF to CRLF on Windows, causing issues with oxfmt
 * text=auto eol=lf
-# The parser wasm is built by tools/rust-mime/build-wasm.sh and committed.
 *.wasm binary
