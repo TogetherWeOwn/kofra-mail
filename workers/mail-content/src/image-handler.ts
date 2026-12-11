@@ -1,4 +1,5 @@
-import { fetchRemoteImage, remoteImageResponseHeaders, type ContentOrigins, type RemoteImageConfig } from './proxy.ts';
+import { fetchRemoteImage, remoteImageResponseHeaders, type RemoteImageConfig } from './proxy.ts';
+import { type ContentOrigins } from './origins.ts';
 
 export async function serveImage(url: string, origins: ContentOrigins, config: RemoteImageConfig,
     signal: AbortSignal): Promise<{ response: Response; bytes: number } | null> {

@@ -7,7 +7,7 @@ import { Miniflare } from 'miniflare';
 import type { AlarmPlumbing } from './fixtures/mailbox-alarm-plumbing.ts';
 import type { FixtureMailbox } from './fixtures/mailbox-worker.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 
 async function setup(t: TestContext) {
   const bundle = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/mailbox-alarm-plumbing.ts', import.meta.url))],

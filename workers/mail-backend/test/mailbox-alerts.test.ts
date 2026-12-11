@@ -5,7 +5,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import type { AlarmPlumbing } from './fixtures/mailbox-alarm-plumbing.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 
 async function setup(t: TestContext) {
   const bundle = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/mailbox-alarm-plumbing.ts', import.meta.url))],

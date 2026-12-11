@@ -4,7 +4,8 @@ import test from 'node:test';
 import PostalMime from 'postal-mime';
 import type { FileLink, LinkExpiry, MailService } from '../../../contracts/mail-api/src/index.ts';
 import { locationFingerprint } from '../../../packages/link-storage/src/location.ts';
-import type { SendLink, StoredFileLink } from '../src/file-links.ts';
+import type { SendLink } from '../src/file-links.ts';
+import type { StoredFileLink } from '../src/link-values.ts';
 import type { EmailCall } from './fixtures/send-consumer.ts';
 import {
   DEPLOYMENT_LOCATION, LINK_HOST, startMailHttpFixture, WORKSPACE_LOCATION, WORKSPACE_LOCATION_ID, type FileLinkOptions,

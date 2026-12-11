@@ -1,3 +1,5 @@
+import { formatExpiry, formatSize } from '../../mail-backend/src/link-format.ts';
+
 export const LINK_PAGE_CSP = "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'";
 export const LINK_DOWNLOAD_CSP = "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; sandbox";
 
@@ -5,16 +7,6 @@ export const visibleText = (value: string) => value.toWellFormed().replace(/[\p{
 
 const ESCAPES: Record<string, string> = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' };
 export const escapeHtml = (value: string) => visibleText(value).replace(/[&<>"']/g, char => ESCAPES[char]);
-
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024, unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
-  return `${value < 10 ? (Math.floor(value * 10) / 10).toFixed(1) : Math.floor(value)} ${units[unit]}`;
-}
-
-export const formatExpiry = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 const STYLE = `:root{color-scheme:light dark;--bg:#f6f6f3;--surface:#fff;--ink:#121412;--body:#3f423d;--muted:#5f625c;--line:#dadad3;
 --action:#1f4fd1;--action-ink:#fff;--accent:#1d49c2;--warning:#805200;--warning-bg:#fbf0d8}

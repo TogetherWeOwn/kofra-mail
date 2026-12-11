@@ -3,7 +3,8 @@ import { MAX_RAW_BYTES, sha256 } from './bytes.ts';
 import { isObjectKey } from './kofra.ts';
 import { ObjectInvalidError, ObjectMissingError } from './object-errors.ts';
 import { MailJournal, type JournalEvent, type JournalRow, type SendRecipientKind, type SendRecord, type SentCopy } from './mail-journal.ts';
-import { isLinkId, isLinkUploadId } from './file-links.ts';
+import { isLinkId } from './file-links.ts';
+import { isLinkUploadId } from './link-values.ts';
 import {
   checkDispatch, checkFence, checkKinds, checkMark, checkReleaseEntry, checkSendRecord, epochMs, LEDGER_STATES, SEND_FAILURES, sendRow, sentCopyId,
   TERMINAL, validReason, validSendId,
@@ -18,7 +19,8 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
-import { MailParseRefused, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
   get(key: string): Promise<Uint8Array<ArrayBuffer>>;

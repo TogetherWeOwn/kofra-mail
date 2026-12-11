@@ -15,7 +15,8 @@ import { deltaRange, journalPrefix } from '../../src/journal-backup.ts';
 import { Outbox } from '../../src/outbox.ts';
 import { Sweeper as MailSweeper } from '../../src/sweeper-do.ts';
 import { SweepLedger, type ConfirmEntry } from '../../src/sweep-ledger.ts';
-import { handleScheduled, handoffPorts, mailboxName, releaseDeliveryHolder, type Env as BackendEnv, type SendDispatch } from '../../src/worker.ts';
+import { handleScheduled, handoffPorts, releaseDeliveryHolder, type Env as BackendEnv, type SendDispatch } from '../../src/worker.ts';
+import { mailboxName } from '../../src/mailbox-name.ts';
 import { expandHandoff, reconcileHandoffs, type HandoffStep } from '../../src/internal-handoff.ts';
 import { SEND_DRIVE } from '../../src/mailbox-send-store.ts';
 import type { SendStep } from '../../src/mailbox-send.ts';
@@ -30,7 +31,8 @@ import { quotaFixture } from './send-quota-worker.ts';
 import { sendConsumerFixture } from './send-consumer.ts';
 import { ContentLookup as RealContentLookup } from '../../src/content-lookup.ts';
 import { revokeFileLink } from '../../src/admin.ts';
-import { fileLinkUsage, type StoredFileLink } from '../../src/file-links.ts';
+import { fileLinkUsage } from '../../src/file-links.ts';
+import { type StoredFileLink } from '../../src/link-values.ts';
 import type { LinkExpiry } from '../../../../contracts/mail-api/src/wire.ts';
 
 export interface FixturePrincipal {

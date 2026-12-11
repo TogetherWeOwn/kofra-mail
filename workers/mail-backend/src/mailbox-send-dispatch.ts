@@ -1,11 +1,10 @@
 import type { MailboxIndex } from './mailbox-index.ts';
-import { fenceBefore, fenceKey, sameFence, validFence, type QuotaPort, type QuotaScope, type SendFence } from './mailbox-send-quota.ts';
+import { fenceBefore, fenceKey, sameFence, validFence, type QuotaPort, type SendFence } from './mailbox-send-quota.ts';
 import { senderActive } from './mailbox-send-sender.ts';
 import { linkFloorBelow } from './file-links.ts';
 import { SendStalls } from './mailbox-send-stalls.ts';
 import { stageSendEvent, stageSendSuppression, type SendEventCode } from './send-alert-events.ts';
 import { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
-export { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
 import {
   dispatchRow, fenceRows, ledger, markRows, releaseList, SEND_DRIVE, sendRow, sentCopyId, TERMINAL, validErrorCode, validProviderId, validReason,
   validSendId,
@@ -19,12 +18,6 @@ import type {
 
 export const LEASE_MS = 5 * 60_000;
 export const CLOCK_SKEW_MS = 30_000;
-export function sendClockSkewMs(configured?: string): number {
-  if (configured === undefined || configured === '') return CLOCK_SKEW_MS;
-  const seconds = Number(configured);
-  if (!Number.isSafeInteger(seconds) || seconds < 1 || seconds > 600) throw new Error('Invalid send clock skew');
-  return seconds * 1000;
-}
 export const DISPATCH_WINDOW_MS = 10_000;
 export const AMBIGUOUS_CAP = 3;
 export const AMBIGUOUS_BACKOFF_MS = 30 * 60_000;
@@ -1008,4 +1001,3 @@ function storedResult(row: StoredRow): ProviderResult {
   }
 }
 
-export type { QuotaScope };

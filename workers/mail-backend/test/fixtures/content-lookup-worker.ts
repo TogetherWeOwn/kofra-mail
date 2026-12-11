@@ -2,7 +2,7 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { ContentLookup } from '../../src/entry.ts';
 import { Mailbox } from '../../src/mailbox-do.ts';
 import { getThread } from '../../src/mailbox-api-messages.ts';
-import { mailboxName } from '../../src/worker.ts';
+import { mailboxName } from '../../src/mailbox-name.ts';
 import { MailAlerts } from '../../src/mail-alerts.ts';
 
 export { ContentLookup };

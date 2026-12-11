@@ -1,4 +1,5 @@
-import { handleEmail, handleQueue, mailboxName, type Env } from '../../src/worker.ts';
+import { handleEmail, handleQueue, type Env } from '../../src/worker.ts';
+import { mailboxName } from '../../src/mailbox-name.ts';
 import { Mailbox, Sweeper } from '../../src/entry.ts';
 import { mailNamespace } from '../../src/staff-inbox.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';

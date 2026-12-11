@@ -1,7 +1,7 @@
 import { DurableObject } from 'cloudflare:workers';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { mailAlert, type AlertBinding } from './alerts.ts';
-import { LEASE_MS, RELEASE_BATCH, sendClockSkewMs } from './mailbox-send-dispatch.ts';
+import { CLOCK_SKEW_MS, LEASE_MS, RELEASE_BATCH } from './mailbox-send-dispatch.ts';
 import { fenceBefore, sameFence, validFence, type QuotaAnswer, type QuotaPort, type QuotaScope, type SendFence } from './mailbox-send-quota.ts';
 import { validSendId } from './mailbox-send-store.ts';
 import { MailboxWork } from './mailbox-work.ts';
@@ -12,7 +12,6 @@ export type SendQuotaConfig = {
   MAIL_SEND_DAILY_QUOTA?: string;
   MAIL_SEND_MONTHLY_CEILING?: string;
   MAIL_SEND_DAILY_RESET_UTC?: string;
-  MAIL_SEND_CLOCK_SKEW_SECONDS?: string;
   MAIL_ENVIRONMENT?: string;
   ALERTS?: AlertBinding;
 };
@@ -187,7 +186,7 @@ export class SendQuota extends DurableObject<SendQuotaConfig> implements QuotaPo
     validate(scope, release, recipients);
     if (!validFence(fence)) throw new Error('Invalid send quota request');
     const now = this.now();
-    if (expiresAt !== null && expiresAt > now + LEASE_MS + RESERVATION_GRACE_MS + 2 * sendClockSkewMs(this.env.MAIL_SEND_CLOCK_SKEW_SECONDS)) {
+    if (expiresAt !== null && expiresAt > now + LEASE_MS + RESERVATION_GRACE_MS + 2 * CLOCK_SKEW_MS) {
       throw new Error('Invalid send quota request');
     }
     const dailyQuota = ceiling(this.env.MAIL_SEND_DAILY_QUOTA, 1);

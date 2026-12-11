@@ -193,10 +193,6 @@ function mediaType(header: string | null): string | undefined {
 }
 
 const inlineImageTypes = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp']);
-export function isInlineImage(type: string, bytes: Uint8Array): boolean {
-  return inlineImageTypes.has(type) && imageTypes.get(type)!(bytes);
-}
-
 const INLINE_SNIFF_BYTES = 12;
 export function isInlineImagePart(type: string, part: { head(bytes: number): Uint8Array }): boolean {
   return inlineImageTypes.has(type) && imageTypes.get(type)!(part.head(INLINE_SNIFF_BYTES));
@@ -408,7 +404,6 @@ function reservedImageBody(bytes: Uint8Array, release: () => void) {
   } };
 }
 
-export type { ContentOrigins } from './origins.ts';
 
 export function contentSecurityHeaders(origins: ContentOrigins): Headers {
   const { content, app } = separateOrigins(origins);

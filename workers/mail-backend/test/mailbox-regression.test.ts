@@ -8,7 +8,7 @@ import { Miniflare, Response, type Request } from 'miniflare';
 import type { JournalEvent, JournalRow } from '../src/mail-journal.ts';
 import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 

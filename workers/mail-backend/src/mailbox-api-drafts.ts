@@ -5,10 +5,12 @@ import { sha256 } from './bytes.ts';
 import { attachmentRow, displayOf, messageRow, partNumber } from './mailbox-api-messages.ts';
 import { fail, invalid, isId, iso, need, object, requireId, text, utf8 } from './mailbox-api-input.ts';
 import type { ApiDraftRef, MailboxIndex } from './mailbox-index.ts';
-import { MailParseRefused, MAX_INDEXED_ATTACHMENTS, parseMail, readMailMime } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, parseMail, readMailMime } from './parse-mail.ts';
+import { MailParseRefused } from './bounded-mime.ts';
 import { unusableSource, uploadReferenced, uploadRow } from './mailbox-upload.ts';
 import { ObjectInvalidError } from './object-errors.ts';
-import { draftLinkExpiry, isLinkFileName, isStoredFileLink, type StoredFileLink } from './file-links.ts';
+import { draftLinkExpiry, isStoredFileLink } from './file-links.ts';
+import { isLinkFileName, type StoredFileLink } from './link-values.ts';
 import { parseObjectKey } from './object-key.ts';
 
 export type DraftObjectRef = Omit<ApiDraftRef, 'holder'>;

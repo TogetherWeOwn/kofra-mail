@@ -477,7 +477,7 @@ test('HTTP check passes exact sequences on all enabled buckets and separates the
 for (const mode of ['never', 'none admitted', 'late', 'wrong retry-after', 'wrong body period'] as const) {
   test(`HTTP check rejects ${mode} rate limiting`, async () => {
     const { limit } = EXPECTED_BUCKETS.writes;
-    const { min, max } = refusalBand(limit);
+    const { max } = refusalBand(limit);
     const { result, calls, waits } = await fakeServer(mode, ['writes']);
     assert.deepEqual(result, [{ bucket: 'writes', pass: false }]);
     assert.equal(calls, { never: 2 * (max + 1), 'none admitted': 2, late: max + 1 + 1, 'wrong retry-after': limit + 1, 'wrong body period': limit + 1 }[mode]);

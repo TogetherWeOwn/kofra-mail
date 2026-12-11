@@ -2,7 +2,8 @@ import { WorkerEntrypoint } from 'cloudflare:workers';
 import { workspaceMailBucket } from './directory.ts';
 import { linkCredentialKeyVersions, rewrapLinkCredentials } from './link-credentials.ts';
 import { isDeliveryId, Outbox } from './outbox.ts';
-import { enabled, mailboxName, type Env } from './worker.ts';
+import { enabled, type Env } from './worker.ts';
+import { mailboxName } from './mailbox-name.ts';
 import { linkRoute, linkRouteById } from './file-links.ts';
 import { mailNamespace } from './staff-inbox.ts';
 

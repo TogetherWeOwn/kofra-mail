@@ -30,13 +30,14 @@ import { markSendHeld, SendApi, sendDrive, sendRequestFor, type SendCommit, type
 import { SEND_DRIVE, sendRow, UnpublishedSend, unpublishedProgress, validSendId } from './mailbox-send-store.ts';
 import { SendStalls } from './mailbox-send-stalls.ts';
 import {
-  SendDispatcher, sendClockSkewMs, type AbandonAnswer, type AuthorizeAnswer, type ClaimAnswer, type DelayAnswer, type MarkAnswer, type ProviderResult,
+  SendDispatcher, CLOCK_SKEW_MS, type AbandonAnswer, type AuthorizeAnswer, type ClaimAnswer, type DelayAnswer, type MarkAnswer, type ProviderResult,
   type ReportAnswer, type RequestAnswer, type StoredAnswer,
 } from './mailbox-send-dispatch.ts';
 import { accountSendQuota, validFence, type QuotaPort, type SendFence } from './mailbox-send-quota.ts';
 import { HANDOFF_CALL_MS, type HandoffPorts, type HandoffStep } from './internal-handoff.ts';
 import { isDeliveryId, Outbox, PRUNE_PAGE } from './outbox.ts';
-import { isLinkId, isLinkUploadId, linkTestExpirySeconds, linkTokenHash } from './file-links.ts';
+import { isLinkId, linkTestExpirySeconds, linkTokenHash } from './file-links.ts';
+import { isLinkUploadId } from './link-values.ts';
 import { LINK_UPLOAD_OPS, linkObject, linkUploadGate, objectMultipart, runLinkUpload, storedLink } from './link-uploads.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { chargeLink, fileLink, linkBudget, linkPage, linkRow, linkStateEvent, linkTarget, liveLink, type ChargeAnswer, type LinkTarget } from './mailbox-links.ts';
@@ -44,7 +45,8 @@ import type { LinkDisposition } from './link-sweep.ts';
 import { sha256 } from './bytes.ts';
 import { RETENTION_MS } from './reconcile.ts';
 import { mailNamespace, staffInboxOperation, staffInboxScope, staffInboxThreadChange } from './staff-inbox.ts';
-import { enabled, mailboxName, type Env } from './worker.ts';
+import { enabled, type Env } from './worker.ts';
+import { mailboxName } from './mailbox-name.ts';
 import { enableRustMime, enableRustSendMime } from './rust-mime.ts';
 import { enableRustContract } from './rust-contract.ts';
 
@@ -233,7 +235,7 @@ export class Mailbox extends DurableObject<Env> {
         };
         return sendRequestFor(sources, this.sendMime, record, recipients);
       },
-      clockSkewMs: sendClockSkewMs(this.env.MAIL_SEND_CLOCK_SKEW_SECONDS),
+      clockSkewMs: CLOCK_SKEW_MS,
       now: () => this.mailApiNow(),
       sending: this.env.MAIL_SEND_ENABLED === 'on',
     });

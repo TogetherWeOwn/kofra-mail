@@ -1,7 +1,6 @@
 import type { FileLink } from '../../../contracts/mail-api/src/wire.ts';
-import {
-  HOUR_MS, isLinkId, LINK_HOURLY_FACTOR, LINK_TOTAL_FACTOR, linkUnexpired, linkUrl, type LinkLocationRef, type SendLink,
-} from './file-links.ts';
+import { HOUR_MS, isLinkId, LINK_HOURLY_FACTOR, LINK_TOTAL_FACTOR, linkUnexpired, linkUrl, type SendLink } from './file-links.ts';
+import { type LinkLocationRef } from './link-values.ts';
 import { iso } from './mailbox-api-input.ts';
 import { sendRow, type SendRow } from './mailbox-send-store.ts';
 

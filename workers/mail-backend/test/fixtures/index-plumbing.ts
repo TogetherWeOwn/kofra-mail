@@ -1,6 +1,7 @@
 import { kofra, type KofraConfig } from '../../src/kofra.ts';
 import { MailboxIndex, PermanentMailError } from '../../src/mailbox-index.ts';
-import { boundedMime, partDigest, partStream } from '../../src/parse-mail.ts';
+import { partDigest, partStream } from '../../src/parse-mail.ts';
+import { boundedMime } from '../../src/bounded-mime.ts';
 import { FixtureMailbox, fixturePutStream } from './mailbox-worker.ts';
 
 const unhandled: string[] = [];

@@ -48,7 +48,7 @@ function startsWith(s: string, at: number, word: string, fold = true): boolean {
 const boundaryAt = (s: string, at: number) => at >= s.length || !WORD.test(s[at]);
 const tag = (s: string, at: number, word: string, fold = true) => startsWith(s, at, word, fold) && boundaryAt(s, at + word.length);
 
-function forward(s: string, find: (from: number) => number) {
+function forward(find: (from: number) => number) {
   let searched = -1;
   let found = -1;
   return (from: number): number => {
@@ -58,9 +58,9 @@ function forward(s: string, find: (from: number) => number) {
     return found;
   };
 }
-const indexer = (s: string, needle: string) => forward(s, from => s.indexOf(needle, from));
+const indexer = (s: string, needle: string) => forward(from => s.indexOf(needle, from));
 function terminators(s: string) {
-  return forward(s, from => {
+  return forward(from => {
     TERMINATOR.lastIndex = from;
     return TERMINATOR.exec(s)?.index ?? -1;
   });
@@ -109,7 +109,7 @@ function comments(s: string): string {
 function scripts(s: string): string {
   const nextGt = indexer(s, '>');
   const terminator = terminators(s);
-  const closing = forward(s, from => {
+  const closing = forward(from => {
     for (let q = s.indexOf('<', from); q >= 0; q = s.indexOf('<', q + 1)) if (tag(s, q, '</script')) return q;
     return -1;
   });

@@ -34,7 +34,8 @@ import {
   acknowledgeHandoff, bounded, expandHandoff, HANDOFF_CALL_MS, HANDOFF_KEY_MAX, handoffHolder, handoffKey, handoffLinkFloorBelow, readHandoff, writeHandoff, type HandoffAddress, type HandoffPorts,
 } from './internal-handoff.ts';
 import { ulid } from 'ulid';
-import { isLinkHost, linkedBodyHtml, linkExpiresAt, linkTextLines, newLinkId, newLinkToken, routeLinks, type SendLink } from './file-links.ts';
+import { linkedBodyHtml, linkExpiresAt, linkTextLines, newLinkId, newLinkToken, routeLinks, type SendLink } from './file-links.ts';
+import { isLinkHost } from './link-values.ts';
 
 export type SendScope = { workspaceId: string; mailboxId: string; holderScope: string };
 type Ready = { incarnation: string; index: MailboxIndex; scope: SendScope; epoch: number; restoredAt: number };

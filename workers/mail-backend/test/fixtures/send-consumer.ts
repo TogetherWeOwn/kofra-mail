@@ -4,7 +4,8 @@ import type { SendRequest } from '../../src/send-mime.ts';
 import {
   dispatchSend, storeSendResult, type ConsumerMailbox, type ConsumerPorts, type DispatchOutcome, type ResultNotice,
 } from '../../src/send-consumer.ts';
-import { mailboxName, type SendDispatch } from '../../src/worker.ts';
+import { type SendDispatch } from '../../src/worker.ts';
+import { mailboxName } from '../../src/mailbox-name.ts';
 
 type Env = {
   MAILBOX: { getByName(name: string): ConsumerMailbox & { sendQueue(): Promise<unknown[]> } };

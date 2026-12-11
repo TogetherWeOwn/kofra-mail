@@ -10,9 +10,8 @@ import { enableRustContent, installRustContent } from './rust-content.ts';
 import { MailParseRefused } from '../../mail-backend/src/bounded-mime.ts';
 import { checkedRecord, EXTERNAL_PART_BYTES, htmlInput, proveAttachment, readOnlyObjects,
   type AttachmentProof, type ContentStoreConfig, type MailMime } from './object-reader.ts';
-import {
-  checkRemoteImageUrl, contentSecurityHeaders, isInlineImagePart, remoteImageConfig, remoteImageMethodAllowed, type ContentOrigins,
-} from './proxy.ts';
+import { checkRemoteImageUrl, contentSecurityHeaders, isInlineImagePart, remoteImageConfig, remoteImageMethodAllowed } from './proxy.ts';
+import { type ContentOrigins } from './origins.ts';
 import { boundedPlainText, fillRefs, maxBodyHtmlBytes, sanitise, sanitisePlainText } from './sanitise.ts';
 import { CONTENT_URL_SECONDS, isPurpose, mintForWeb, type ClaimsByPurpose, type Purpose, type WebPurpose } from './tokens.ts';
 import { attachmentFor, createVerifier, EpochCache, mintFromBody, type MessageAttachment, type Verified } from './verify.ts';

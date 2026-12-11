@@ -49,7 +49,6 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
   MAIL_RUST_SEND_MIME?: string;
   MAIL_RUST_CONTRACT?: string;
   MAIL_SEND_ENABLED?: string;
-  MAIL_SEND_CLOCK_SKEW_SECONDS?: string;
   MAIL_ENVIRONMENT?: string;
   LINK_CRED_KEK?: string;
   LINK_HOST?: string;
@@ -69,7 +68,6 @@ export type Env = KofraConfig & import('./link-uploads.ts').LinkUploadEnv & Mail
 };
 type MailboxNamespace = Namespace<MailboxDelivery> & { idFromName(name: string): DurableObjectId };
 
-export { mailboxName } from './mailbox-name.ts';
 
 export function releaseDeliveryHolder(sweeper: Pick<SweeperReferences, 'release' | 'releaseTombstoned'>, key: string, id: string,
   source: DeliverySource): Promise<void> {

@@ -88,7 +88,6 @@ export async function objectMultipart(db: LinkDatabase, env: LinkUploadEnv, row:
 
 export const storedLink = (row: LinkObject): StoredFileLink => ({ location: { kind: row.location_kind, id: row.location_id }, key: row.object_key, fingerprint: row.fingerprint, uploadId: row.id });
 export const linkObject = (db: LinkDatabase, ws: string, mb: string, id: string) => db.prepare('SELECT * FROM link_objects WHERE workspace_id = ? AND mailbox_id = ? AND id = ?').bind(ws, mb, id).first<LinkObject>();
-export const linkObjectByKey = (db: LinkDatabase, ws: string, mb: string, key: string) => db.prepare('SELECT * FROM link_objects WHERE workspace_id = ? AND mailbox_id = ? AND object_key = ?').bind(ws, mb, key).first<LinkObject>();
 
 function wire(row: LinkObject, state: LinkUpload['state']): LinkUpload {
   return { id: row.id, name: row.name, size: row.size, partSize: PART, parts: row.parts, state, expiresAt: new Date(row.created_at + LIFE).toISOString() };

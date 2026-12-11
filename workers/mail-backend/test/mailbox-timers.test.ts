@@ -5,7 +5,7 @@ import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import type { TimerMailbox } from './fixtures/mailbox-timers.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
-import { mailboxName } from '../src/worker.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 
 type Row = { due_at: number; kind: string; ref: string };
 type Fired = { label: string; kind: string; ref: string; now: number; flushed: number };

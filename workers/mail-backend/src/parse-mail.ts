@@ -8,7 +8,6 @@ import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type Threadin
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../contracts/mail-api/src/wire.ts';
 
-export { boundedMime, decodedAttachment, MailParseRefused, type PartSource } from './bounded-mime.ts';
 
 const EXTERNAL_ATTACHMENT_BYTES = 256 * 1024;
 export const MAX_INDEXED_ATTACHMENTS = 512;

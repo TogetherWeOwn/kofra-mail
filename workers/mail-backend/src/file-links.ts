@@ -3,8 +3,8 @@ import type { LinkExpiry } from '../../../contracts/mail-api/src/wire.ts';
 import { newLocationId } from '../../../packages/link-storage/src/store.ts';
 import { isLocationId } from '../../../packages/link-storage/src/location.ts';
 import type { LinkLocationUsage } from '../../../packages/link-storage/src/store.ts';
+import { formatExpiry, formatSize } from './link-format.ts';
 import { isLinkFileName, isLinkHost, isLinkUploadId, type LinkLocationRef, type StoredFileLink } from './link-values.ts';
-export { isLinkFileName, isLinkHost, isLinkUploadId, type LinkLocationRef, type StoredFileLink } from './link-values.ts';
 
 export const HOUR_MS = 60 * 60_000;
 export const DAY_MS = 24 * HOUR_MS;
@@ -101,16 +101,6 @@ export const linkUrl = (link: Pick<SendLink, 'host' | 'token'>) => `https://${li
 
 const BIDI = /[\u061C\u200E\u200F\u202A-\u202E\u2066-\u2069]/gu;
 export const withoutBidi = (value: string) => value.replace(BIDI, '');
-
-export function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} ${bytes === 1 ? 'byte' : 'bytes'}`;
-  const units = ['KB', 'MB', 'GB', 'TB'];
-  let value = bytes / 1024, unit = 0;
-  while (value >= 1024 && unit < units.length - 1) { value /= 1024; unit++; }
-  return `${value < 10 ? (Math.floor(value * 10) / 10).toFixed(1) : Math.floor(value)} ${units[unit]}`;
-}
-
-export const formatExpiry = (at: number) => `${new Date(at).toISOString().slice(0, 16).replace('T', ' ')} UTC`;
 
 export function linkTextLines(links: readonly SendLink[] | undefined): string[] {
   if (!links?.length) return [];

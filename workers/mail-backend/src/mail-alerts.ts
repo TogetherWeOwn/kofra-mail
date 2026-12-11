@@ -2,7 +2,8 @@ import type { AlertEvent } from './deliver.ts';
 import type { RefusalReason } from './bounded-mime.ts';
 import type { HandoffStuckAlert } from './internal-handoff.ts';
 import { isDeliveryId } from './outbox.ts';
-import { isLinkId, isLinkUploadId } from './file-links.ts';
+import { isLinkId } from './file-links.ts';
+import { isLinkUploadId } from './link-values.ts';
 import {
   dailySendAlert, dailySendAlertKey, dailySendAlertPrefix, SEND_ALERT_DAY_MS, SUPPRESSION_DIGEST, type DailySendAlert, type SendEventCode,
 } from './send-alert-events.ts';
