@@ -5,7 +5,7 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
-    "test": "node --test test/*.test.ts",
+    "test": "node --test --test-timeout=120000 --test-force-exit test/*.test.ts",
     "test:rust": "node --test test-rust/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
