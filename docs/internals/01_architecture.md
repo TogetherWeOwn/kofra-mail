@@ -14,15 +14,13 @@ Riaklo Mail runs as Cloudflare Workers:
 
 ## Data
 
-Per-mailbox data lives in SQLite-backed Durable Objects (`Mailbox`, `Sweeper`, `SendQuota`) hosted by `mail-backend`. The D1 database `mail-directory` holds the shared directory; its migrations live in `workers/mail-backend/migrations`. R2 `mail-state` and the `mail-deliver` and `send` queues (each with a dead-letter queue) complete the storage. There is no Postgres or Hyperdrive.
+Per-mailbox data lives in SQLite-backed Durable Objects hosted by `mail-backend`. The D1 database `mail-directory` holds the shared directory. R2 `mail-state` and the queues complete the storage. There is no Postgres or Hyperdrive.
 
 Deployed resource names keep their `kofra-mail` names even though the product is Riaklo Mail. Renaming a Worker script that owns Durable Object data loses that data, so a deployed name changes only through its own cut-over.
-
-Durable Object migrations are append-only: `workers/mail-backend/wrangler.do-migrations.json` is the reviewed baseline, and a test compares it against the pull request's base commit.
 
 ## Trust boundaries
 
 - **Content origin.** Message HTML, inline images, remote images and attachment bytes never run or render on the app's origin. They are served from a dedicated, cookie-free registrable domain. The full design is in [content-origin.md](../content-origin.md).
-- **API contract.** The web app and backend speak only through [`contracts/mail-api`](../../contracts/mail-api/README.md); the fake, the backend and the browser client all implement the same `MailService`.
+- **API contract.** The web app reaches mailbox data only with [`contracts/mail-api`](../../contracts/mail-api/README.md) operations, over the `Mailbox` Durable Object's `mailApi` RPC, and the conformance suite runs the same cases against the fake and the backend. `apps/web` also imports four `mail-backend` helpers directly; that exception should not grow.
 - **Outbound mail.** Only a dispatch can call the provider, and `mail-send` deploys only through the protected sender allow-list workflow. The design is in [m3-outbound-plan.md](../m3-outbound-plan.md).
 - **Launch flags.** Production environment variables keep launch features off (`MAIL_*_ENABLED`). Enabling live sending, the sender allow-list or the monthly sending ceiling needs launch approval.

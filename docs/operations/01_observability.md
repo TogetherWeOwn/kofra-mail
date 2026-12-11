@@ -6,15 +6,7 @@ Mail web responses carry an `X-Request-Id` when they go through the application.
 
 Open **Workers & Pages → mail-observability → Observability** and filter by `requestId`. For a Ray reference, filter by `cfRay` with the data center suffix removed. The event and RPC span share the same request ID.
 
-| Field | Meaning |
-| --- | --- |
-| `source` | `kofra-mail-web`, `mail-backend` or `mail-send` |
-| `operation` | A fixed page, API, inbound email, queue or scheduled operation name |
-| `requestId` | A generated UUID for the HTTP request or Worker invocation |
-| `version` | The source Worker's Cloudflare version UUID |
-| `durationMs` | Time to the web response headers or handler settlement |
-| `outcome` | `ok`, `rejected`, `retry`, `failed` or `disabled` |
-| `status`, `cfRay` | Web response status and normalized Ray ID when available |
+The event fields are the `MailObservation` type in [observability.ts](../../packages/mail-core/src/observability.ts).
 
 Collection runs through a private RPC entrypoint with no routes, public hostname, storage or outbound bindings. Cloudflare can attach URL paths, email envelopes and storage identifiers to automatic telemetry. Mail processing Workers keep native Logs and Traces disabled and forward only the fields above. The collector records the operation duration as an attribute on its own RPC span. Each queue batch or retry has a fresh reference.
 
