@@ -19,7 +19,7 @@ The Worker does nothing unless `MAIL_BACKEND_ENABLED=on`. The send path, file li
 - **Alerts.** The alert receiver must accept the `mail:*` sources at its bound entrypoint. Verify the SMTP status that Worker exceptions return before you enable live ingress.
 - **Recipient lookup** lowercases the local part and strips a `+` tag. It does no Unicode case folding and is not full SMTP address validation.
 - **Quota.** `mail-backend` and `mail-send` must resolve the same `account` `SendQuota` object. Never create one per mailbox. Use distinct `MAIL_ENVIRONMENT` names if deployments share an alert endpoint, because the alert idempotency key includes it.
-- **File links.** Remove a host from `LINK_HOSTS` only once no link on it can still be live and no unfinished send uses it. Links keep the host they were sent with, so a host with never-expiring links stays listed until those links are revoked. To stop new uploads, turn off admission and keep `MAIL_FILE_LINK_SWEEP_ENABLED=on` and the write credentials, so existing objects can still be retired.
+- **File links.** Remove a host from `LINK_HOSTS` only once no link on it can still be live and no unfinished send uses it. Links keep the host they were sent with, so a host with never-expiring links stays listed until those links are revoked. Before turning admission on (`MAIL_FILE_LINKS_ENABLED`), configure the sweeper, verify the link host and provider, and bind and verify a dedicated `MAIL_RATE_LINK_PARTS` limiter with a 60-second period in mail-web. `tools/limiter-verify` does not check that bucket. To stop new uploads, turn off admission and keep `MAIL_FILE_LINK_SWEEP_ENABLED=on` and the write credentials, so existing objects can still be retired.
 
 ## Restoring a mailbox
 

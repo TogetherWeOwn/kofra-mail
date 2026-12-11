@@ -9,7 +9,7 @@ This package holds the wire contract between the Riaklo Mail web app and its bac
 3. **JMAP's data model, plain REST transport.** Ids are opaque. Mailbox listings, `getThread`, `getSession` and `updateThreads` carry the mailbox `state` (section 5 lists them); every change is pushed as the new `state` (section 9). Folders, labels and keywords follow Gmail and JMAP. A JMAP endpoint can be added later without changing the data.
 4. **Writes are retry-safe by construction.** Batch updates use set semantics, never toggles. Creates, sends and undo require an `Idempotency-Key`. Draft writes require `If-Match`, so two tabs cannot silently overwrite each other.
 5. **The app origin never renders message content.** Formatted bodies, inline images, remote images and attachment downloads come from signed, short-lived URLs on a separate content domain ([content-origin.md](../../docs/content-origin.md)). The API never returns message HTML.
-6. **Drive is reached only through per-action grants.** Mail never lists a user's Drive. "Attach from Drive" opens a Drive-hosted picker that returns a `pickId` for the chosen files only. The M2 fake's `listDriveFiles` is a demo stand-in and is not part of this contract.
+6. **Drive is reached only through per-action grants.** Mail never lists a user's Drive. "Attach from Drive" opens a Drive-hosted picker that returns a `pickId` for the chosen files only.
 
 ## 2. Transport
 

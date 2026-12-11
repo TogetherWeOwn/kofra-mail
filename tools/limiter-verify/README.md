@@ -21,7 +21,7 @@ Run from the repository root with Node.js 24. The clients print only `bucket PAS
 
 ## Step 2: relevant flag on, before user traffic
 
-The deployed gateway serves none of the routes these buckets use, so run this step against a local fixture until one does; turning on a flag alone does not expose them. Use a dedicated operator account with a provisioned mailbox and a clean limiter window. The `admin_writes` check needs a workspace admin session reauthenticated within the last 10 minutes. Put the full Cookie header in `R2_MAIL_COOKIE` and the session's CSRF value in `R2_MAIL_CSRF`. Run only buckets whose routes are enabled:
+The deployed gateway serves none of the routes these buckets use, so run this step against a local fixture until one does; turning on a flag alone does not expose them. Use a dedicated operator account with a provisioned mailbox and a clean limiter window. The `admin_writes` check needs a workspace admin session reauthenticated within the last 10 minutes and a clean workspace counter. Put the full Cookie header in `R2_MAIL_COOKIE` and the session's CSRF value in `R2_MAIL_CSRF`. Run only buckets whose routes are enabled:
 
 ```sh
 # Base API buckets (also the default if no buckets are listed)

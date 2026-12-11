@@ -24,7 +24,7 @@ The rest of this document is meant to help you navigate the codebase and make ch
 ## The ways to hurt yourself
 
 1. **Killing by pattern.** Never `pkill -f`, `pgrep | kill`, or `kill` a PID you found by matching a name, path, or worktree string. Your own agent process has this worktree's path in its argv, and this machine runs several other dev servers at once. Kill only a PID you captured at spawn, or the owner of your port from `ss -H -ltnp` after confirming `/proc/<pid>/cwd` is your worktree.
-2. **Renaming a deployed resource.** Renaming a Worker script that owns Durable Object data loses that data. `tools/production-config/generate.mjs` pins the deployed names; never change those pins. The `kofra-mail*` token and key-derivation strings and `urn:kofra-mail:problem:` stay too, as does "Kofra" where Mail talks to Kofra S3 or kofra-api.
+2. **Renaming a deployed resource.** Renaming a Worker script that owns Durable Object data loses that data. `tools/production-config/generate.mjs` and its tests pin the deployed names; never change those pins. The `kofra-mail*` token and key-derivation strings and `urn:kofra-mail:problem:` stay too, as does "Kofra" where Mail talks to Kofra S3 or kofra-api.
 3. **Merging is deploying.** Every merge to `main` deploys production with no further approval. The gate is the required `Check`, CodeQL and resolved review threads; no approving review is required. Merge one change at a time. Ship a database change only as a rollback-safe expand/contract migration: the `Rollback-safe migrations` check catches drops, renames and `NOT NULL` without `DEFAULT`, but not data changes such as row deletes, which need review and a written recovery step. Read [02_production_deploy.md](docs/operations/02_production_deploy.md) before merging or touching the deploy pipeline.
 4. **Editing a Wrangler template as if it were the deployed config.** The checked-in `wrangler.jsonc` files are templates; `tools/production-config` generates the production configs.
 5. **Deploying `mail-send` from CI.** Only the Sender allow-list workflow, dispatched on `main` in deploy mode, deploys `mail-send`. Live sending and real sender promotion wait for launch approval.
@@ -49,7 +49,7 @@ See [00_development.md](docs/operations/00_development.md) for setup, the local 
 
 ## Verifying
 
-- Before you push, run `make typecheck` and `make test TEST_ARGS=<the test files you touched>`. The pre-commit hook runs `cargo fmt` and clippy; nothing formats or lints TypeScript or Svelte. **Do not run repo-wide or full-matrix checks** unless asked; CI owns the full suite.
+- Before you push, run `make typecheck` and `make test TEST_ARGS=<the test files you touched>`. The pre-commit hook runs `cargo fmt --check` and clippy; nothing formats or lints TypeScript or Svelte. **Do not run repo-wide or full-matrix checks** unless asked; CI owns the full suite.
 - Commit a new test only when it clears the keep bar in [15_testing.md](docs/internals/15_testing.md). Zero new tests is valid, and a single bug fix almost never earns a new standalone test file.
 - Give user-facing changes one integrated pass in a real client with `test-app` (primary agent only; subagents do not launch dev servers). Walk the flow as a user, checking layout, visual hierarchy, and ergonomics, and fix anything rough before handing back.
 
@@ -103,7 +103,7 @@ When a reviewer corrects the same mistake twice, add a check whose error names t
 | No `@ts-ignore`, `@ts-expect-error`, `@ts-nocheck`, or `any` in source | `.github/scripts/repo-rules.test.cjs` |
 | `apps/web` adds no imports of Worker source | `.github/scripts/repo-rules.test.cjs` |
 | Every `*.test.*` file runs | `.github/scripts/repo-rules.test.cjs` |
-| A hung test fails by name | `--test-timeout` in the `node --test` scripts |
+| A hung test fails by name | `--test-timeout` in each package's `test` script and in `make test` |
 | Deploy production never deploys `mail-send` | `tools/production-deploy/deploy.test.mjs` |
 
 ## Taste
