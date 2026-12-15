@@ -236,8 +236,11 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 - `copy` returns uploads. `link` returns link attachments for workspace members.
 
 **`saveAttachmentToDrive`:** saves the attachment into the user's own Drive, at the top of their library.
-- Mail calls `MailSave.save(accountId, operationId, name, bytes)` over the private service binding. Drive trusts the account id because only Mail can bind it, adds the file only for a member who holds a Drive seat, and never lists or reads the user's other files.
-- The operation id of section 5 is the Drive upload id, so Drive stores it with the file durably and a repeat of the same operation id returns the original file instead of a new one.
+- Mail calls `MailSave.save(accountId, operationId, name, bytes)` over the private service binding. Drive trusts the account id because only Mail can bind it, adds the file only for an account a Drive session would admit, and never lists or reads the user's other files.
+- Drive derives the file's id from the account and the operation id of section 5 with a key only Drive holds, so a repeat of the same operation id returns the original file instead of a new one, and `MailSave.find` returns only a file Mail saved for that account.
+- If the name is taken, Drive saves the file as `name (2).ext`, then `(3)` and so on, within its name limit. It never replaces or renames an existing item.
+- A final Drive refusal (too large, over quota, no free name, not admitted) answers its 4xx without `Retry-After`, and frees a key that no earlier request used. Only a Drive outage answers 503 with `Retry-After`.
+- A replay asks Drive for the file again, so it answers 403 once the account loses Drive and 404 once the file is gone, instead of repeating the stored result.
 - The key's record lives in `directory_api_keys`, under a key derived from the account user, the mailbox and the `Idempotency-Key`.
 - Mail writes its in-progress marker, **with the request's fingerprint**, before the Drive call. For this route the marker never simply expires: if no result is stored, it becomes the pin above when its 5 minutes run out, so a crash after Drive stored the file still binds the key to that fingerprint for `idempotencyRetentionSeconds`. A 5xx or lost reply that the server saw ends the 5 minutes at once. A retry after a crash, a 5xx or a lost reply first asks Drive for the operation id's file (`MailSave.find`), before reading the attachment again, so it succeeds even if the source message expired in between; only an unknown operation id reads the attachment and uploads it. Mail then stores the returned file as the result.
 

@@ -27,9 +27,11 @@ export interface DriveSaveRequest {
 const IN_PROGRESS_MS = 5 * 60 * 1000;
 type Slot = { until: number } | { file: DriveSave };
 
-const driveErrors: Record<string, MailErrorCode> = {
-  missing: 'not_found', tooLarge: 'payload_too_large', quota: 'limit_reached', invalid: 'invalid_request',
-  unauthorized: 'forbidden', accountClosed: 'forbidden',
+// Drive problems a retry can clear. Every other problem is final for this request.
+const transient = new Set(['unavailable', 'readOnly', 'pendingUploadsFull']);
+const final: Record<string, MailErrorCode> = {
+  missing: 'not_found', tooLarge: 'payload_too_large', quota: 'limit_reached', duplicate: 'limit_reached',
+  invalid: 'invalid_request', unauthorized: 'forbidden', accountClosed: 'forbidden',
 };
 const fail = (code: MailErrorCode, extra: { retryAfterSeconds?: number } = {}): never => { throw new MailApiError(problem(code, extra)); };
 
@@ -45,7 +47,9 @@ function uuid(bytes: Uint8Array): string {
 
 function driveFile(result: DriveFile): DriveSave | undefined {
   if (result.ok) return { driveFileId: result.value.id, name: result.value.name };
-  if (result.problem !== 'missing') fail(driveErrors[result.problem] ?? 'unavailable', { retryAfterSeconds: 1 });
+  if (result.problem === 'missing') return undefined;
+  if (transient.has(result.problem)) fail('unavailable', { retryAfterSeconds: 1 });
+  fail(final[result.problem] ?? 'internal');
 }
 
 /**
@@ -67,7 +71,8 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   if (row) {
     if (row.fingerprint !== fingerprint) fail('idempotency_key_reused');
     const slot = JSON.parse(row.result) as Slot;
-    if ('file' in slot) return { body: slot.file, replayed: true };
+    // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
+    if ('file' in slot) return { body: driveFile(await drive.find(accountId, operationId)) ?? fail('not_found'), replayed: true };
     if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(claim, workspaceId, key, row.result).run();
@@ -79,6 +84,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     if (!inserted.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   }
 
+  const inherited = !!row;
   let started = false;
   try {
     let file = driveFile(await drive.find(accountId, operationId));
@@ -91,8 +97,10 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
       .bind(JSON.stringify({ file } satisfies Slot), workspaceId, key, claim).run();
     return { body: file };
   } catch (error) {
-    // Once the save may have reached Drive the key stays bound to this request, and a retry reconciles at once.
-    const release = started
+    // A key that an earlier request or this save may have used stays bound to this request, and a retry
+    // reconciles at once. A fresh key is freed when nothing reached Drive or Drive refused the save outright.
+    const refused = error instanceof MailApiError && error.problem.status < 500;
+    const release = inherited || (started && !refused)
       ? db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0 }), workspaceId, key, claim)
       : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim);
     await release.run().catch(() => {});

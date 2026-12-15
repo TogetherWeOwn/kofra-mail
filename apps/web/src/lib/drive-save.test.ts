@@ -17,22 +17,40 @@ function fixture(t: TestContext) {
   t.mock.method(Date, 'now', () => clock);
   const db = testDatabase();
   db.raw.exec("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('mailbox-a', 'workspace-a', 'member-user', 'member@example.com')");
-  const attachments = new Map([['m1:1', 'agenda bytes'], ['m1:2', 'budget bytes']]);
-  const files = new Map<string, { account: string; name: string; bytes: string }>();
+  const attachments = new Map([['m1:1', ['part-1.txt', 'agenda bytes']], ['m1:2', ['part-2.txt', 'budget bytes']],
+    ['m2:1', ['part-1.txt', 'other agenda bytes']]]);
+  // Like Drive: the entry id is not the operation id, a taken name gets " (2)", and only eligible accounts get answers.
+  const files = new Map<string, { id: string; account: string; name: string; bytes: string }>();
+  const eligible = new Set(['account-member', 'account-owner']);
+  const problems: { find?: string; save?: string } = {};
   let fault: 'lose' | 'crash' | undefined;
   let crashed = false;
   const drive: DriveBinding = {
     async find(accountId, operationId) {
+      const injected = problems.find;
+      delete problems.find;
+      if (injected) return { ok: false, problem: injected };
+      if (!eligible.has(accountId)) return { ok: false, problem: 'unauthorized' };
       const file = files.get(operationId);
-      return file?.account === accountId ? { ok: true, value: { id: operationId, name: file.name } } : { ok: false, problem: 'missing' };
+      return file?.account === accountId ? { ok: true, value: { id: file.id, name: file.name } } : { ok: false, problem: 'missing' };
     },
     async save(accountId, operationId, name, bytes) {
-      if (!files.has(operationId)) files.set(operationId, { account: accountId, name, bytes: new TextDecoder().decode(bytes) });
-      const injected = fault;
+      const injected = problems.save;
+      delete problems.save;
+      if (injected) return { ok: false, problem: injected };
+      if (!eligible.has(accountId)) return { ok: false, problem: 'unauthorized' };
+      if (!files.has(operationId)) {
+        const taken = new Set([...files.values()].filter((file) => file.account === accountId).map((file) => file.name));
+        let free = name;
+        for (let n = 2; taken.has(free); n++) free = name.replace(/(\.[^.]*)?$/, ` (${n})$1`);
+        files.set(operationId, { id: `file-${files.size + 1}`, account: accountId, name: free, bytes: new TextDecoder().decode(bytes) });
+      }
+      const file = files.get(operationId)!;
+      const lost = fault;
       fault = undefined;
-      if (injected === 'crash') crashed = true;
-      if (injected) throw new Error('reply lost after Drive stored the file');
-      return { ok: true, value: { id: operationId, name } };
+      if (lost === 'crash') crashed = true;
+      if (lost) throw new Error('reply lost after Drive stored the file');
+      return { ok: true, value: { id: file.id, name: file.name } };
     },
   };
   // A crash after Drive stored the file: no further write of this request reaches D1.
@@ -48,9 +66,10 @@ function fixture(t: TestContext) {
   const box = {
     async mailApi() { return { body: { state: 'fixture' } }; },
     async mailContent(_ws: string, _mb: string, messageId: string, part: number) {
-      const text = attachments.get(`${messageId}:${part}`);
-      if (text === undefined) return { error: { code: 'not_found' as const } };
-      return { body: { stream: new Blob([text]).stream(), name: `part-${part}.txt`, sizeBytes: text.length } };
+      const found = attachments.get(`${messageId}:${part}`);
+      if (found === undefined) return { error: { code: 'not_found' as const } };
+      const [name, text] = found;
+      return { body: { stream: new Blob([text]).stream(), name, sizeBytes: text.length } };
     },
   };
   const limiter = { async limit() { return { success: true }; } };
@@ -68,11 +87,12 @@ function fixture(t: TestContext) {
     const response = await handleMailApi(new Request(url, { method, headers }), env);
     crashed = false;
     const text = await response.text();
-    return { status: response.status, body: text ? JSON.parse(text) : undefined, replayed: response.headers.get('idempotency-replayed') };
+    return { status: response.status, body: text ? JSON.parse(text) : undefined, replayed: response.headers.get('idempotency-replayed'),
+      retryAfter: response.headers.get('retry-after') };
   }
-  const save = (part: string, key: string) => call('saveAttachmentToDrive', { messageId: 'm1', part }, key);
+  const save = (part: string, key: string, messageId = 'm1') => call('saveAttachmentToDrive', { messageId, part }, key);
   return {
-    env, files, save, call, attachments,
+    env, files, save, call, attachments, eligible, problems,
     as(next: LocalPrincipal) { user = next; },
     advance(ms: number) { clock += ms; },
     fail(next: 'lose' | 'crash') { fault = next; },
@@ -97,7 +117,7 @@ test('an attachment is saved once into the account user\'s Drive and a retry ret
   const first = await f.save('1', 'save-1');
   assert.equal(first.status, 201);
   assert.equal(first.body.name, 'part-1.txt');
-  assert.deepEqual([...f.files.values()], [{ account: 'account-member', name: 'part-1.txt', bytes: 'agenda bytes' }]);
+  assert.deepEqual([...f.files.values()], [{ id: 'file-1', account: 'account-member', name: 'part-1.txt', bytes: 'agenda bytes' }]);
   const again = await f.save('1', 'save-1');
   assert.deepEqual([again.status, again.body, again.replayed], [201, first.body, 'true']);
   assert.equal((await f.save('2', 'save-1')).body.code, 'idempotency_key_reused');
@@ -147,4 +167,56 @@ test('a new mailbox owner saves into their own Drive, even with the previous own
   assert.equal(theirs.replayed, null);
   assert.notEqual(theirs.body.driveFileId, before.body.driveFileId);
   assert.deepEqual([...f.files.values()].map(({ account }) => account), ['account-member', 'account-owner']);
+});
+
+test('two messages with the same attachment name each get their own file, and each retry returns its own', async (t) => {
+  const f = fixture(t);
+  const first = await f.save('1', 'first-message');
+  f.fail('lose');
+  assert.equal((await f.save('1', 'second-message', 'm2')).status, 503);
+  const second = await f.save('1', 'second-message', 'm2');
+  assert.deepEqual([first.body.name, second.body.name], ['part-1.txt', 'part-1 (2).txt']);
+  assert.deepEqual(await Promise.all([f.save('1', 'first-message'), f.save('1', 'second-message', 'm2')]).then((all) => all.map((r) => r.body)),
+    [first.body, second.body]);
+  assert.deepEqual([...f.files.values()].map(({ name, bytes }) => [name, bytes]),
+    [['part-1.txt', 'agenda bytes'], ['part-1 (2).txt', 'other agenda bytes']]);
+});
+
+test('a final Drive refusal is not retried and frees a fresh key, while an outage keeps it pinned', async (t) => {
+  const f = fixture(t);
+  for (const [problem, status, code] of [['tooLarge', 413, 'payload_too_large'], ['duplicate', 422, 'limit_reached'], ['partMismatch', 500, 'internal']] as const) {
+    f.problems.save = problem;
+    const refused = await f.save('1', `refused-${problem}`);
+    assert.deepEqual([refused.status, refused.body.code, refused.retryAfter], [status, code, null]);
+  }
+  assert.equal((await f.save('2', 'refused-tooLarge')).status, 201, 'a refused request leaves its key free');
+  f.problems.save = 'unavailable';
+  const outage = await f.save('1', 'outage');
+  assert.deepEqual([outage.status, outage.retryAfter], [503, '1']);
+  assert.equal((await f.save('2', 'outage')).body.code, 'idempotency_key_reused');
+  assert.equal((await f.save('1', 'outage')).status, 201);
+});
+
+test('an inherited key stays pinned when Drive cannot be asked, then reconciles to the one file', async (t) => {
+  const f = fixture(t);
+  f.fail('crash');
+  assert.equal((await f.save('1', 'inherited')).status, 503);
+  f.advance(5 * minute);
+  f.problems.find = 'unavailable';
+  assert.equal((await f.save('1', 'inherited')).status, 503);
+  assert.equal((await f.save('2', 'inherited')).body.code, 'idempotency_key_reused');
+  assert.equal((await f.save('1', 'inherited')).status, 201);
+  assert.equal(f.files.size, 1);
+});
+
+test('a replay asks Drive again, so it shows nothing to an account that lost Drive or a file that is gone', async (t) => {
+  const f = fixture(t);
+  const saved = await f.save('1', 'replay');
+  f.eligible.delete('account-member');
+  assert.deepEqual([(await f.save('1', 'replay')).status, f.files.size], [403, 1]);
+  f.eligible.add('account-member');
+  f.files.clear();
+  assert.equal((await f.save('1', 'replay')).status, 404);
+  assert.equal(f.files.size, 0, 'a replay never saves again');
+  assert.equal(saved.status, 201);
 });
