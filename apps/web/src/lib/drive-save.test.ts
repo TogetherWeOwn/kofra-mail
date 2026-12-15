@@ -5,6 +5,7 @@ import type { Operation } from '@riaklo/mail-contract';
 import { testDatabase } from '../../../../packages/link-storage/test/d1.ts';
 import { handleMailApi, type LocalPrincipal, type MailApiEnvironment } from './server/mail-api.ts';
 import type { DriveBinding } from './server/drive-save.ts';
+import { DRIVE_SAVE_SWEEP_LIMIT, sweepDriveSaves } from '../../../../workers/mail-backend/src/drive-save-sweep.ts';
 
 const origin = 'http://127.0.0.1:4178';
 const member: LocalPrincipal = { userId: 'member-user', accountId: 'account-member', name: 'Member', workspaceId: 'workspace-a',
@@ -92,7 +93,7 @@ function fixture(t: TestContext) {
   }
   const save = (part: string, key: string, messageId = 'm1') => call('saveAttachmentToDrive', { messageId, part }, key);
   return {
-    env, files, save, call, attachments, eligible, problems,
+    db, env, files, save, call, attachments, eligible, problems,
     as(next: LocalPrincipal) { user = next; },
     advance(ms: number) { clock += ms; },
     fail(next: 'lose' | 'crash') { fault = next; },
@@ -219,4 +220,49 @@ test('a replay asks Drive again, so it shows nothing to an account that lost Dri
   assert.equal((await f.save('1', 'replay')).status, 404);
   assert.equal(f.files.size, 0, 'a replay never saves again');
   assert.equal(saved.status, 201);
+});
+
+test('Mail keeps only a completion marker, and a record that still holds the file replays through Drive', async (t) => {
+  const f = fixture(t);
+  const saved = await f.save('1', 'marker');
+  const rows = f.db.dump('directory_api_keys') as { result: string }[];
+  assert.deepEqual(rows.map(({ result }) => result), ['{"done":true}']);
+  const stored = JSON.stringify(rows);
+  assert.ok(!stored.includes(saved.body.driveFileId) && !stored.includes(saved.body.name), 'no Drive file id or name stays in Mail');
+  f.db.raw.prepare('UPDATE directory_api_keys SET result = ?').run(JSON.stringify({ file: saved.body }));
+  f.attachments.clear();
+  const replay = await f.save('1', 'marker');
+  assert.deepEqual([replay.status, replay.body, replay.replayed, f.files.size], [201, saved.body, 'true', 1]);
+});
+
+test('the scheduled sweep deletes expired Drive save records in bounded batches and leaves every other record', async (t) => {
+  const f = fixture(t);
+  const retention = LIMITS.idempotencyRetentionSeconds * 1000;
+  const expired = await f.save('1', 'expires');
+  // Other records share the table: an admin key, a link storage key and another workspace's Drive saves.
+  const row = f.db.raw.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?)');
+  row.run('workspace-a', 'admin-key', 'f', '{"body":{}}', Date.now() + retention);
+  row.run('workspace-a', 'link-storage:key', 'f', '{"body":{}}', Date.now() + retention);
+  for (let i = 0; i < DRIVE_SAVE_SWEEP_LIMIT + 20; i++) row.run('workspace-b', `drive:${i}`, 'f', '{"done":true}', Date.now() + retention);
+  row.run('workspace-b', 'drive:live', 'f', '{"done":true}', Date.now() + 2 * retention);
+  f.advance(retention - 2 * minute);
+  f.fail('crash');
+  assert.equal((await f.save('2', 'active')).status, 503);
+  f.advance(2 * minute);
+  const keys = () => (f.db.dump('directory_api_keys') as { workspace_id: string; key: string }[]).map((r) => `${r.workspace_id}/${r.key}`);
+  const before = keys();
+  assert.equal(await sweepDriveSaves(f.db, Date.now()), DRIVE_SAVE_SWEEP_LIMIT, 'one run deletes at most one batch');
+  assert.equal(await sweepDriveSaves(f.db, Date.now()), 21);
+  assert.equal(await sweepDriveSaves(f.db, Date.now()), 0);
+  const after = keys();
+  assert.deepEqual(after, before.filter((key) => after.includes(key)), 'nothing is added or rewritten');
+  assert.deepEqual(after.filter((key) => !key.includes('/drive:')), ['workspace-a/admin-key', 'workspace-a/link-storage:key'], 'only Drive save records are swept');
+  assert.equal(after.filter((key) => key.startsWith('workspace-b/')).join(), 'workspace-b/drive:live', 'another workspace keeps its live record');
+  assert.equal(after.filter((key) => key.startsWith('workspace-a/drive:')).length, 1, 'the active retry keeps its pin');
+  assert.equal((await f.save('1', 'active')).body.code, 'idempotency_key_reused');
+  f.advance(5 * minute);
+  const recovered = await f.save('2', 'active');
+  assert.deepEqual([recovered.status, f.files.size], [201, 2], 'the active retry reconciles to its one file');
+  const again = await f.save('1', 'expires');
+  assert.deepEqual([again.status, again.body, f.files.size], [201, expired.body, 2], 'a swept key asks Drive first, so it finds the same file');
 });

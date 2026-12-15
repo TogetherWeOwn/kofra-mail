@@ -16,6 +16,7 @@ import { reconcile } from './reconcile.ts';
 import { reconcileSendResults, type NoticeBatchProducer } from './reconcile-send-results.ts';
 import { sendAlertEnvironment } from './send-alert-events.ts';
 import { sweepLinkObjects, type LinkDisposition } from './link-sweep.ts';
+import { sweepDriveSaves } from './drive-save-sweep.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { observeMailInvocation, type MailObservationEnv, type MailOutcome } from '../../../packages/mail-core/src/observability.ts';
 import { mailNamespace, staffInboxScope, type StaffInboxEnvironment } from './staff-inbox.ts';
@@ -165,11 +166,12 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
   const links = env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
     env, now(), (ws, mb, id) => env.MAILBOX.getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))
     .catch(() => recordFailure('link_sweep_failed'));
+  const driveSaves = sweepDriveSaves(env.DIRECTORY as unknown as LinkDatabase, now()).catch(() => recordFailure('drive_save_sweep_failed'));
   const alert = mailAlert(env.ALERTS);
   const [result] = await Promise.all([reconcile({
     outbox: new Outbox(env.DIRECTORY), mailAlerts: new MailAlerts(env.DIRECTORY), now,
     send: async id => { await env.DELIVER.send(id); }, alert, sendAlert: alert,
-  }), outbound, handoffs, links]);
+  }), outbound, handoffs, links, driveSaves]);
   if (result.enqueueErrors || result.alertErrors) {
     failed = true;
     console.error({ code: 'mail_reconcile_partial', ...result });

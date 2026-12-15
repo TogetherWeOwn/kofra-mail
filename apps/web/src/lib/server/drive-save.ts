@@ -25,7 +25,8 @@ export interface DriveSaveRequest {
 
 // A request that may have stored a file at Drive holds the key for this long before a retry may reconcile.
 const IN_PROGRESS_MS = 5 * 60 * 1000;
-type Slot = { until: number } | { file: DriveSave };
+// A finished save keeps only `done`: the file is Drive's to report. A record from before kept `file` and reads the same.
+type Slot = { until: number } | { done: true };
 
 // Drive problems a retry can clear. Every other problem is final for this request.
 const transient = new Set(['unavailable', 'readOnly', 'pendingUploadsFull']);
@@ -56,7 +57,7 @@ function driveFile(result: DriveFile): DriveSave | undefined {
  * Saves one attachment into the account user's Drive. The key is pinned to its request in
  * `directory_api_keys` before Drive is called, and Drive stores the file under an operation id
  * derived from the key and the request, so a retry after a lost reply or a crash returns the
- * first file instead of a second one.
+ * first file instead of a second one. Mail keeps no file details: a replay asks Drive.
  */
 export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{ body: DriveSave; replayed?: boolean }> {
   const { db, drive, workspaceId, accountId, mailboxId, idempotencyKey, now } = request;
@@ -72,7 +73,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     if (row.fingerprint !== fingerprint) fail('idempotency_key_reused');
     const slot = JSON.parse(row.result) as Slot;
     // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
-    if ('file' in slot) return { body: driveFile(await drive.find(accountId, operationId)) ?? fail('not_found'), replayed: true };
+    if (!('until' in slot)) return { body: driveFile(await drive.find(accountId, operationId)) ?? fail('not_found'), replayed: true };
     if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(claim, workspaceId, key, row.result).run();
@@ -94,7 +95,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
       file = driveFile(await drive.save(accountId, operationId, attachment.name, attachment.bytes)) ?? fail('not_found');
     }
     await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
-      .bind(JSON.stringify({ file } satisfies Slot), workspaceId, key, claim).run();
+      .bind(JSON.stringify({ done: true } satisfies Slot), workspaceId, key, claim).run();
     return { body: file };
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
