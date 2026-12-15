@@ -264,18 +264,22 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
         : await directory.run(op, params, input, idempotencyKey);
     } else if (linkOp && op !== 'createLinkUpload' && mailbox) {
       result = await runLinkUpload(op, { db: linkDb, env, ws: principal.workspaceId, mb: mailbox.id, now: Date.now(), input, idempotencyKey, request, params });
-    } else if (op === 'saveAttachmentToDrive' && mailbox && driveAccount && env.DRIVE) {
-      const { messageId, part } = parsePath(pattern, url.pathname);
+    } else if (op === 'saveAttachmentToDrive') {
+      // Every save takes this branch, so the attachment bytes never reach the generic response path.
+      if (!mailbox || !driveAccount || !env.DRIVE) return fail('not_found');
+      const { messageId, part } = params;
       const box = mailNamespace(env, principal.workspaceId, env.MAILBOX).getByName(mailboxName(principal.workspaceId, mailbox.id));
       result = await saveAttachmentToDrive({
         db: linkDb, drive: env.DRIVE, workspaceId: principal.workspaceId, mailboxId: mailbox.id, accountId: driveAccount,
         idempotencyKey: idempotencyKey!, messageId, part: Number(part), now: Date.now(),
+        // The mailbox half of the same operation returns the bytes to this Worker only. They go to Drive, never to the browser.
         async read() {
-          if (!/^[1-9]\d{0,8}$/.test(part) || !box.mailContent) fail('not_found');
-          const { body, error } = await box.mailContent(principal.workspaceId, mailbox.id, messageId, Number(part));
-          if (error) fail(error.code);
-          if (!body || !('stream' in body)) fail('not_found');
-          return { name: body.name, bytes: await new Response(body.stream).arrayBuffer() };
+          const { body, error } = await box.mailApi(principal.workspaceId, mailbox.id, op, params, {},
+            { canSendAs: [], cursorScope: principal.userId, userId: principal.userId });
+          if (error) fail(error.code, { retryAfterSeconds: error.retryAfterSeconds });
+          const attachment = body as { name?: string; stream?: ReadableStream } | undefined;
+          if (!attachment?.stream || typeof attachment.name !== 'string') return fail('not_found');
+          return { name: attachment.name, bytes: await new Response(attachment.stream).arrayBuffer() };
         },
       });
     } else if (op === 'listIdentities' && mailbox) {

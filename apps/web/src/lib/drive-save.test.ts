@@ -64,9 +64,10 @@ function fixture(t: TestContext) {
     return typeof value === 'function' ? value.bind(target) : value;
   } });
   const box = {
-    async mailApi() { return { body: { state: 'fixture' } }; },
-    async mailContent(_ws: string, _mb: string, messageId: string, part: number) {
-      const found = attachments.get(`${messageId}:${part}`);
+    // The mailbox answers the save's attachment read through its contract operation; it has no other read.
+    async mailApi(_ws: string, _mb: string, operation: string, params: Record<string, string>) {
+      if (operation !== 'saveAttachmentToDrive') return { body: { state: 'fixture' } };
+      const found = attachments.get(`${params.messageId}:${params.part}`);
       if (found === undefined) return { error: { code: 'not_found' as const } };
       const [name, text] = found;
       return { body: { stream: new Blob([text]).stream(), name, sizeBytes: text.length } };

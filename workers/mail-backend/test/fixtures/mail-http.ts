@@ -137,6 +137,8 @@ interface FixtureOptions {
   fixedSendId?: string;
   longIds?: boolean;
   fileLinks?: FileLinkOptions;
+  /** Turns on the Drive save with a stand-in for Drive's MailSave binding; every account has a Drive account. */
+  drive?: boolean;
 }
 
 export type FileLinkOptions = {
@@ -178,7 +180,7 @@ export default { async fetch(req) {
 } };`;
 
 export async function startMailHttpFixture({ demo = false, draftsUploads: uploads = false, startedAt = Date.now(), realContent: content, inlineCids = false,
-  send = false, configureWorkers, realQuota, fixedSendId, longIds = false, fileLinks }: FixtureOptions = {}) {
+  send = false, configureWorkers, realQuota, fixedSendId, longIds = false, fileLinks, drive = false }: FixtureOptions = {}) {
   const realContent = content ?? (fileLinks ? { appOrigin: 'https://mail.example', contentOrigin: 'https://content.example' } : undefined);
   const linkStores = fileLinks && {
     deployment: fakeS3({ host: 'links.example.test', bucket: DEPLOYMENT_LOCATION.bucket, objectHeaders: fileLinks.objectHeaders,
@@ -189,7 +191,10 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       keys: { [LINK_WS_READ.accessKeyId]: { secret: LINK_WS_READ.secretAccessKey, ops: new Set(['GetObject']) },
         [LINK_WS_WRITE.accessKeyId]: { secret: LINK_WS_WRITE.secretAccessKey, ops: new Set(['GetObject', 'CreateMultipart', 'UploadPart', 'ListParts', 'CompleteMultipart', 'AbortMultipart', 'ListMultipartUploads', 'DeleteObject', 'DeleteObjectVersion']) } } }),
   };
-  const principals = { ...accounts, ...(longIds ? longAccounts : {}) } as typeof accounts & Partial<typeof longAccounts>;
+  const listed = { ...accounts, ...(longIds ? longAccounts : {}) } as typeof accounts & Partial<typeof longAccounts>;
+  const principals = drive
+    ? Object.fromEntries(Object.entries(listed).map(([name, p]) => [name, { ...p, accountId: `account-${p.userId}` }])) as typeof listed
+    : listed;
   const draftsUploads = uploads || send;
   const { outputFiles } = await (bundle ??= compiled());
   let contents = outputFiles[0].text;
@@ -222,7 +227,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       SEND_CONSUMER: { className: 'SendConsumer', useSQLite: true } },
     r2Buckets: ['MAIL_STATE'], d1Databases: ['DIRECTORY'],
     bindings: { ACCOUNTS: principals, CONTROL_KEY: control, CSRF_KEY: crypto.randomUUID(), INITIAL_TIME: now, ...(demo && { DEFAULT_ACCOUNT: 'demo' }),
-      MAIL_BACKEND_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on', MAIL_LOCAL_API: 'on',
+      MAIL_BACKEND_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on', MAIL_LOCAL_API: 'on', ...(drive && { FIXTURE_DRIVE: 'on' }),
       ...(draftsUploads && { MAIL_DRAFT_UPLOADS_ENABLED: 'on' }),
       ...(send && { MAIL_SEND_ENABLED: 'on', MAIL_ENVIRONMENT: 'test', MANUAL_ALARMS: 'on' }),
       ...(realQuota && { MAIL_SEND_DAILY_QUOTA: realQuota.daily ?? '1000', MAIL_SEND_MONTHLY_CEILING: realQuota.monthly ?? '3000',
@@ -590,6 +595,11 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       resumeEnqueue: () => controlAction('resume-enqueue'),
       restoreAfter: async (ms: number) => { await controlAction('restore-after', String(ms)); now += ms; },
       m3: send, credentialEpoch: async () => 1,
+      ...(drive && { driveFaults: {
+        loseNextSaveReply: () => controlAction('drive-fault', 'lose'),
+        crashNextSaveAfterDrive: () => controlAction('drive-fault', 'crash'),
+        savedFiles: () => readControl<number>('drive-files', principals.member.accountId),
+      } }),
       worker: (name: string) => mf.getWorker(name),
       queue: (binding: string, name: string) => mf.getQueueProducer(binding, name),
       beginRestore: (principal: 'member' | 'other' = 'member') => controlAction('begin-restore', principal),

@@ -157,6 +157,7 @@ export class MailboxApi {
         return { body: { workspaceId: this.workspaceId, mailboxId: this.mailboxId, messageId: message.id, part,
           name: row.name, mediaType: row.mime_type, sizeBytes: row.size } satisfies MailSource };
       }
+      case 'saveAttachmentToDrive': return this.content(params.messageId, partNumber(params.part, '/part'));
       case 'listLabels': return { body: { items: labels(this.sql), state: this.state() } };
       case 'createLabel': return this.withKey(operation, params, input, options, async commit => {
         const label = this.label(object(input, ['name']).name);

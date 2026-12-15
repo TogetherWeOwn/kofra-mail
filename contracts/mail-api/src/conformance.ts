@@ -824,26 +824,29 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
         return;
       }
       const mailbox = requiredMailbox(session);
-      assert.ok(h.drivePick);
-      const { attachments } = await mail.importFromDrive({ pickId: await h.drivePick(), mode: 'copy' }, key('drive'));
-      assert.equal(attachments.length, 1);
-      const [attachment] = attachments;
-      assert.equal(attachment.kind, 'upload');
-      const draft = await mail.createDraft(draftInput(mailbox.primaryAddress, {
-        attachments: [{ kind: 'upload', uploadId: attachment.uploadId }],
-      }), key('draft'));
-      assert.deepEqual(draft.attachments, attachments);
+      // Saving into Drive needs no picker. Until a picker exists, importing from Drive is unavailable.
+      if (!h.drivePick) await rejects(mail.importFromDrive({ pickId: missing, mode: 'copy' }, key('drive')), 'feature_unavailable');
+      else {
+        const { attachments } = await mail.importFromDrive({ pickId: await h.drivePick(), mode: 'copy' }, key('drive'));
+        assert.equal(attachments.length, 1);
+        const [attachment] = attachments;
+        assert.equal(attachment.kind, 'upload');
+        const draft = await mail.createDraft(draftInput(mailbox.primaryAddress, {
+          attachments: [{ kind: 'upload', uploadId: attachment.uploadId }],
+        }), key('draft'));
+        assert.deepEqual(draft.attachments, attachments);
 
-      const pick = await h.drivePick();
-      const imported = await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import'));
-      const nextOwner = h.as('newAdmin');
-      await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: (await nextOwner.getSession()).user.id });
-      await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('fresh-import')), 'not_found');
-      await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), 'not_found');
-      await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: session.user.id });
-      await h.advance(5 * 60 * second + second);
-      assert.deepEqual(await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), imported);
-      await rejects(mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('expired-pick')), 'not_found');
+        const pick = await h.drivePick();
+        const imported = await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import'));
+        const nextOwner = h.as('newAdmin');
+        await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: (await nextOwner.getSession()).user.id });
+        await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('fresh-import')), 'not_found');
+        await rejects(nextOwner.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), 'not_found');
+        await h.as('admin').updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+        await h.advance(5 * 60 * second + second);
+        assert.deepEqual(await mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('chooser-import')), imported);
+        await rejects(mail.importFromDrive({ pickId: pick, mode: 'copy' }, key('expired-pick')), 'not_found');
+      }
 
       if (!h.driveFaults) return;
       const { messageId } = await h.deliver(message('Save me', { attachments: [file, { ...file, name: 'second.txt' }] }));
@@ -858,13 +861,13 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(await h.driveFaults.savedFiles(), filesBefore + 1);
       const newOwner = h.as('newAdmin');
       const admin = h.as('admin');
-      const memberPick = await h.drivePick!();
+      const memberPick = h.drivePick && await h.drivePick();
       await admin.updateMailbox(mailbox.id, { ownerUserId: (await newOwner.getSession()).user.id });
       const memberFiles = await h.driveFaults.savedFiles();
       const theirs = await newOwner.saveAttachmentToDrive(messageId, part, key('owner-save'));
       assert.notEqual(theirs.driveFileId, ownerSave.driveFileId);
       assert.equal(await h.driveFaults.savedFiles(), memberFiles, "the new owner's file is in their own Drive");
-      await rejects(newOwner.importFromDrive({ pickId: memberPick, mode: 'copy' }, key('stale-pick')), 'not_found');
+      if (memberPick) await rejects(newOwner.importFromDrive({ pickId: memberPick, mode: 'copy' }, key('stale-pick')), 'not_found');
       await admin.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
       assert.deepEqual(await mail.saveAttachmentToDrive(messageId, part, key('owner-save')), ownerSave);
 

@@ -236,6 +236,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 - `copy` returns uploads. `link` returns link attachments for workspace members.
 
 **`saveAttachmentToDrive`:** saves the attachment into the user's own Drive, at the top of their library.
+- Mail reads the attachment with this same operation over the mailbox's `mailApi` RPC, behind the gates every operation has. The bytes stay in the Mail Worker for the Drive call; the response carries only the Drive file's id and name.
 - Mail calls `MailSave.save(accountId, operationId, name, bytes)` over the private service binding. Drive trusts the account id because only Mail can bind it, adds the file only for an account a Drive session would admit, and never lists or reads the user's other files.
 - Drive derives the file's id from the account and the operation id of section 5 with a key only Drive holds, so a repeat of the same operation id returns the original file instead of a new one, and `MailSave.find` returns only a file Mail saved for that account.
 - If the name is taken, Drive saves the file as `name (2).ext`, then `(3)` and so on, within its name limit. It never replaces or renames an existing item.
