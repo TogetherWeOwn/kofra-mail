@@ -25,10 +25,12 @@ function fixture(t: TestContext) {
   const problems: { find?: string; save?: string } = {};
   let fault: 'lose' | 'crash' | undefined;
   let crashed = false;
+  let failDone = false;
   const drive: DriveBinding = {
     async find(accountId, operationId) {
       const injected = problems.find;
       delete problems.find;
+      if (injected === 'interrupted') throw new Error('the Drive call was interrupted');
       if (injected) return { ok: false, problem: injected };
       if (!eligible.has(accountId)) return { ok: false, problem: 'unauthorized' };
       const file = files.get(operationId);
@@ -56,6 +58,11 @@ function fixture(t: TestContext) {
   // A crash after Drive stored the file: no further write of this request reaches D1.
   const directory = new Proxy(db, { get(target, property) {
     if (property === 'prepare') return (sql: string) => {
+      if (failDone && sql.startsWith('UPDATE')) return { bind: (...args: (string | number | null)[]) => {
+        if (args[0] !== JSON.stringify({ done: true })) return target.prepare(sql).bind(...args);
+        failDone = false;
+        return { run: () => Promise.reject(new Error('D1 refused the completion write')) };
+      } };
       if (!crashed || sql.startsWith('SELECT')) return target.prepare(sql);
       const stopped = { bind: () => stopped, run: () => Promise.reject(new Error('the Worker stopped')) };
       return stopped;
@@ -97,6 +104,7 @@ function fixture(t: TestContext) {
     as(next: LocalPrincipal) { user = next; },
     advance(ms: number) { clock += ms; },
     fail(next: 'lose' | 'crash') { fault = next; },
+    failNextCompletion() { failDone = true; },
     ownerChange() { db.raw.exec("UPDATE mailboxes SET user_id = 'owner-user'"); },
   };
 }
@@ -235,3 +243,29 @@ test('Mail keeps only a completion marker, and a record that still holds the fil
   assert.deepEqual([replay.status, replay.body, replay.replayed, f.files.size], [201, saved.body, 'true', 1]);
 });
 
+test('an interrupted Drive lookup answers 503 with Retry-After on a fresh save and on a replay, and a retry returns the same file', async (t) => {
+  const f = fixture(t);
+  const outage = (r: Awaited<ReturnType<typeof f.save>>) => [r.status, r.body.code, r.body.retryAfterSeconds, r.retryAfter];
+  f.problems.find = 'interrupted';
+  assert.deepEqual(outage(await f.save('1', 'lookup')), [503, 'unavailable', 1, '1']);
+  assert.equal(f.files.size, 0);
+  const first = await f.save('1', 'lookup');
+  assert.equal(first.status, 201);
+  f.problems.find = 'interrupted';
+  assert.deepEqual(outage(await f.save('1', 'lookup')), [503, 'unavailable', 1, '1'], 'a completed save answers an outage like a fresh one');
+  const again = await f.save('1', 'lookup');
+  assert.deepEqual([again.status, again.body, again.replayed], [201, first.body, 'true']);
+  assert.equal(f.files.size, 1);
+});
+
+test('a save that finds its file in Drive keeps the key pinned when Mail cannot record completion', async (t) => {
+  const f = fixture(t);
+  const first = await f.save('1', 'expired');
+  f.advance(LIMITS.idempotencyRetentionSeconds * 1000 + minute);
+  f.failNextCompletion();
+  const failed = await f.save('1', 'expired');
+  assert.deepEqual([failed.status, failed.retryAfter], [503, '1']);
+  assert.equal((await f.save('2', 'expired')).body.code, 'idempotency_key_reused', 'Drive holds a file for this key');
+  assert.equal(f.files.size, 1);
+  assert.deepEqual((await f.save('1', 'expired')).body, first.body);
+});

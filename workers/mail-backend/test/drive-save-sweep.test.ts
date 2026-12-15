@@ -5,6 +5,7 @@ import { LIMITS } from '@riaklo/mail-contract';
 import { saveAttachmentToDrive, type DriveBinding } from '../../../apps/web/src/lib/server/drive-save.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { DRIVE_SAVE_SWEEP_LIMIT, sweepDriveSaves } from '../src/drive-save-sweep.ts';
+import { handleScheduled, type Env } from '../src/worker.ts';
 import { directoryMigrationBatches } from './fixtures/directory-db.ts';
 
 const minute = 60_000;
@@ -14,7 +15,7 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
   const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
   t.after(() => mf.dispose());
   const d1 = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  for (const statements of await directoryMigrationBatches({ localApi: true })) await d1.batch(statements.map((s) => d1.prepare(s)));
+  for (const statements of await directoryMigrationBatches()) await d1.batch(statements.map((s) => d1.prepare(s)));
   const db = d1 as unknown as LinkDatabase;
   // Like Drive: one file per operation id, and a reply that can be lost after the file is stored.
   const files = new Map<string, string>();
@@ -60,4 +61,24 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
   assert.equal(await save('active', 1, now), 'idempotency_key_reused');
   assert.deepEqual([await save('active', 2, now), files.size], [{ body: { driveFileId: 'file-2', name: 'agenda.md' } }, 2], 'the retry reconciles to its one file');
   assert.deepEqual([await save('expires', 1, now), files.size], [expired, 2], 'a swept key asks Drive first, so it finds the same file');
+});
+
+test('the cron runs the sweep on the full migration chain and reports only a real sweep failure', async (t) => {
+  const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  t.after(() => mf.dispose());
+  const d1 = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
+  for (const statements of await directoryMigrationBatches()) await d1.batch(statements.map((s) => d1.prepare(s)));
+  const errors: unknown[] = [];
+  t.mock.method(console, 'error', (entry: unknown) => { errors.push(entry); });
+  const env = { DIRECTORY: d1, DELIVERY_QUEUE_NAME: 'inbound', DEAD_LETTER_QUEUE_NAME: 'dlq', MAIL_BACKEND_ENABLED: 'on' } as unknown as Env;
+  const scheduled = (at: number) => handleScheduled({} as ScheduledController, env, () => at);
+  await d1.prepare("INSERT INTO directory_api_keys VALUES ('w1', 'drive:expired', 'f', '{\"done\":true}', 1)").run();
+
+  assert.equal(await scheduled(minute), 'ok');
+  assert.deepEqual(errors, []);
+  assert.equal((await d1.prepare('SELECT count(*) AS n FROM directory_api_keys').first<{ n: number }>())?.n, 0);
+
+  await d1.prepare('DROP TABLE directory_api_keys').run();
+  assert.equal(await scheduled(minute), 'failed');
+  assert.deepEqual(errors, [{ code: 'drive_save_sweep_failed' }]);
 });

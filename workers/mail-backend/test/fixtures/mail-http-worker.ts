@@ -68,7 +68,13 @@ function key(env: FixtureEnv) {
 }
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 const de64 = (value: string) => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0));
-function now(env: FixtureEnv) { return time ?? (env.DEFAULT_ACCOUNT ? Date.now() : env.INITIAL_TIME); }
+const wallClock = Date.now;
+function now(env: FixtureEnv) { return time ?? (env.DEFAULT_ACCOUNT ? wallClock() : env.INITIAL_TIME); }
+// While a Drive save runs, the web handler reads the fixture clock, as the mailbox does. Installed once, so
+// overlapping saves cannot restore each other's clock.
+let savesInFlight = 0;
+let saveClock = wallClock;
+Date.now = () => savesInFlight ? saveClock() : wallClock();
 
 export class HttpMailbox extends Mailbox {
   private pauseKind?: string;
@@ -1316,13 +1322,12 @@ export default {
       }, { highWaterMark: 0 }) });
     }
     if (port.DRIVE && url.pathname.endsWith('/save-to-drive')) {
-      // The save's in-progress window follows the fixture clock, as the mailbox does.
       mailStopped = false;
       port.DIRECTORY = stopsAfterDrive(env.DIRECTORY);
-      const actual = Date.now;
-      Date.now = () => now(env);
+      saveClock = () => now(env);
+      savesInFlight++;
       try { return await handleMailApi(req, port); }
-      finally { Date.now = actual; }
+      finally { savesInFlight--; }
     }
     return handleMailApi(req, port);
   },

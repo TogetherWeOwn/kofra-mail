@@ -384,7 +384,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
     };
     // Wait for native D1 setup in the fixture worker rather than going through
     // Miniflare's synchronous Node binding proxy for each prepared statement.
-    await controlAction('seed-directory', JSON.stringify(await directoryMigrationBatches({ localApi: true })));
+    await controlAction('seed-directory', JSON.stringify(await directoryMigrationBatches()));
     if (fileLinks && !fileLinks.deploymentOnly) {
       const kek = await linkKek(LINK_KEK);
       const db = await mf.getD1Database('DIRECTORY', 'mail-backend');

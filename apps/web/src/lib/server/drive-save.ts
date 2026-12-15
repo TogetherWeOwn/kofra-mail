@@ -73,7 +73,11 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     if (row.fingerprint !== fingerprint) fail('idempotency_key_reused');
     const slot = JSON.parse(row.result) as Slot;
     // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
-    if (!('until' in slot)) return { body: driveFile(await drive.find(accountId, operationId)) ?? fail('not_found'), replayed: true };
+    // A call that never answers is an outage, as it is on a fresh save.
+    if (!('until' in slot)) {
+      const found = await drive.find(accountId, operationId).catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
+      return { body: driveFile(found) ?? fail('not_found'), replayed: true };
+    }
     if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(claim, workspaceId, key, row.result).run();
@@ -86,9 +90,11 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   }
 
   const inherited = !!row;
+  // Drive may hold a file for this operation once find returns one or the save starts.
   let started = false;
   try {
     let file = driveFile(await drive.find(accountId, operationId));
+    started = !!file;
     if (!file) {
       const attachment = await request.read();
       started = true;
@@ -99,7 +105,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     return { body: file };
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
-    // reconciles at once. A fresh key is freed when nothing reached Drive or Drive refused the save outright.
+    // reconciles at once. A fresh key is freed when Drive holds nothing for it or refused the save outright.
     const refused = error instanceof MailApiError && error.problem.status < 500;
     const release = inherited || (started && !refused)
       ? db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0 }), workspaceId, key, claim)
