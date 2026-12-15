@@ -1,15 +1,13 @@
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { URL } from 'node:url';
 
-export async function directoryMigrationBatches({ localApi = false } = {}): Promise<string[][]> {
-  const names = ['0001_directory.sql', '0002_outbox.sql', '0003_delivery_claims.sql',
-    '0004_mailbox_replay.sql', '0005_delivery_fencing.sql', '0006_mail_alerts.sql',
-    '0007_backup_watermark.sql'];
-  if (localApi) names.push('0008_local_mail_api.sql');
-  names.push('0009_send_results.sql', '0010_link_storage.sql', '0011_internal_delivery.sql', '0012_file_links.sql',
-    '0013_link_objects.sql', '0014_delivery_reset_window.sql', '0015_link_object_etag.sql');
+const migrations = new URL('../../migrations/', import.meta.url);
+
+// Every migration in order, as production applies them before installing the Workers.
+export async function directoryMigrationBatches(): Promise<string[][]> {
+  const names = (await readdir(migrations)).filter(name => name.endsWith('.sql')).sort();
   return Promise.all(names.map(async name => {
-    const sql = await readFile(new URL(`../../migrations/${name}`, import.meta.url), 'utf8');
+    const sql = await readFile(new URL(name, migrations), 'utf8');
     // Keep the semicolons inside the SQLite trigger bodies.
     return sql.split(/;\s*\n(?=\s*(?:CREATE |ALTER |--|$))/).filter(s => s.trim());
   }));

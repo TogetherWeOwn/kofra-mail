@@ -37,7 +37,7 @@ import type { LinkExpiry } from '../../../../contracts/mail-api/src/wire.ts';
 
 export interface FixturePrincipal {
   userId: string; name: string; ws: string; role: 'member' | 'admin'; stale?: boolean;
-  mailboxId?: string; address: string; status?: Member['status'];
+  mailboxId?: string; address: string; status?: Member['status']; accountId?: string;
 }
 interface FixtureEnv extends Omit<BackendEnv, 'MAILBOX'> {
   MAILBOX: DurableObjectNamespace<HttpMailbox>;
@@ -56,6 +56,8 @@ interface FixtureEnv extends Omit<BackendEnv, 'MAILBOX'> {
   EMAIL?: { send(message: unknown): Promise<unknown> };
   SEND_QUOTA: DurableObjectNamespace<FakeSendQuota>;
   SEND_CONSUMER: DurableObjectNamespace;
+  DRIVE?: DriveBinding;
+  FIXTURE_DRIVE?: string;
 }
 
 const encoder = new TextEncoder();
@@ -66,7 +68,13 @@ function key(env: FixtureEnv) {
 }
 const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '');
 const de64 = (value: string) => Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0));
-function now(env: FixtureEnv) { return time ?? (env.DEFAULT_ACCOUNT ? Date.now() : env.INITIAL_TIME); }
+const wallClock = Date.now;
+function now(env: FixtureEnv) { return time ?? (env.DEFAULT_ACCOUNT ? wallClock() : env.INITIAL_TIME); }
+// While a Drive save runs, the web handler reads the fixture clock, as the mailbox does. Installed once, so
+// overlapping saves cannot restore each other's clock.
+let savesInFlight = 0;
+let saveClock = wallClock;
+Date.now = () => savesInFlight ? saveClock() : wallClock();
 
 export class HttpMailbox extends Mailbox {
   private pauseKind?: string;
@@ -782,6 +790,39 @@ const mailboxPort = (env: FixtureEnv): MailboxPort => ({
   },
 });
 
+type DriveBinding = NonNullable<MailApiEnvironment['DRIVE']>;
+// Stands in for Drive's MailSave binding. Drive keeps one file per account and operation id.
+const driveFiles = new Map<string, { id: string; name: string }>();
+let driveFault: 'lose' | 'crash' | undefined;
+let mailStopped = false;
+const fixtureDrive: DriveBinding = {
+  async find(accountId, operationId) {
+    const file = driveFiles.get(`${accountId}\n${operationId}`);
+    return file ? { ok: true, value: file } : { ok: false, problem: 'missing' };
+  },
+  async save(accountId, operationId, name) {
+    const id = `${accountId}\n${operationId}`;
+    const file = driveFiles.get(id) ?? { id: crypto.randomUUID(), name };
+    driveFiles.set(id, file);
+    const fault = driveFault;
+    driveFault = undefined;
+    if (fault === 'lose') throw new Error('fixture: Drive stored the file and its reply was lost');
+    if (fault === 'crash') mailStopped = true;
+    return { ok: true, value: file };
+  },
+};
+// After a crash-armed save reaches Drive, Mail stops: none of that request's later directory writes land.
+const stoppedStatement = { bind: () => stoppedStatement, run: () => Promise.reject(new Error('fixture: Mail stopped after Drive')) };
+function stopsAfterDrive<T extends object>(db: T): T {
+  return new Proxy(db, { get(target, prop) {
+    const value: unknown = Reflect.get(target, prop);
+    if (typeof value !== 'function') return value;
+    if (prop === 'withSession') return (...args: unknown[]) => stopsAfterDrive(value.apply(target, args) as object);
+    if (prop === 'prepare') return (sql: string) => mailStopped && !/^\s*SELECT\b/i.test(sql) ? stoppedStatement : value.call(target, sql);
+    return value.bind(target);
+  } });
+}
+
 const signedBytes = (purpose: string, payload: string) => encoder.encode(`kofra-mail-content/v1\n${purpose}\n${payload}`);
 function contentOrigin(url: URL, env: FixtureEnv) { return `http://localhost:${env.CONTENT_PORT || url.port}`; }
 async function mint(origin: string, purpose: 'body' | 'att', claims: ContentClaims, env: FixtureEnv) {
@@ -956,6 +997,14 @@ export default {
             } },
         }, () => now(env));
         return new Response(null, { status: 204 });
+      }
+      if (url.pathname === '/__fixture/drive-fault') {
+        driveFault = await req.text() === 'crash' ? 'crash' : 'lose';
+        return new Response(null, { status: 204 });
+      }
+      if (url.pathname === '/__fixture/drive-files') {
+        const prefix = `${await req.text()}\n`;
+        return Response.json([...driveFiles.keys()].filter((id) => id.startsWith(prefix)).length);
       }
       if (url.pathname === '/__fixture/rate-cap') {
         const { binding, cap } = await req.json<{ binding: string; cap: number }>();
@@ -1234,6 +1283,7 @@ export default {
       const principal = account && Object.hasOwn(env.ACCOUNTS, account) ? env.ACCOUNTS[account] : undefined;
       if (!principal) return null;
       return { userId: principal.userId, name: principal.name, workspaceId: principal.ws, role: principal.role, credentialEpoch: 1,
+        ...(principal.accountId && { accountId: principal.accountId }),
         authTime: (env.DEFAULT_ACCOUNT ? Date.now() : env.INITIAL_TIME) - (principal.stale ? 660_000 : 0),
         csrfToken: b64(new Uint8Array(await crypto.subtle.sign('HMAC', authKey, encoder.encode(account!)))), };
     };
@@ -1251,6 +1301,7 @@ export default {
       LINK_CRED_KEK: env.LINK_CRED_KEK, LINK_REFUSED_ZONES: env.LINK_REFUSED_ZONES, LINK_LOCATIONS: env.LINK_LOCATIONS,
       LINK_WRITE_CREDENTIALS: env.LINK_WRITE_CREDENTIALS, LINK_FILE_BYTES: env.LINK_FILE_BYTES,
       LINK_DAILY_BYTES: env.LINK_DAILY_BYTES, LINK_LIVE_BYTES: env.LINK_LIVE_BYTES, LINK_WORKSPACE_LIMITS: env.LINK_WORKSPACE_LIMITS,
+      DRIVE: env.DRIVE ?? (env.FIXTURE_DRIVE === 'on' ? fixtureDrive : undefined),
       MAIL_CONTENT_ENABLED: 'on', MAIL_CONTENT_ORIGIN: env.REAL_CONTENT_ORIGIN ?? contentOrigin(url, env),
       MAIL_CONTENT: env.MAIL_CONTENT ?? { mintForWeb: (purpose, claims) => mint(contentOrigin(url, env), purpose, claims, env) },
     };
@@ -1269,6 +1320,14 @@ export default {
         },
         cancel: reason => reader.cancel(reason),
       }, { highWaterMark: 0 }) });
+    }
+    if (port.DRIVE && url.pathname.endsWith('/save-to-drive')) {
+      mailStopped = false;
+      port.DIRECTORY = stopsAfterDrive(env.DIRECTORY);
+      saveClock = () => now(env);
+      savesInFlight++;
+      try { return await handleMailApi(req, port); }
+      finally { savesInFlight--; }
     }
     return handleMailApi(req, port);
   },

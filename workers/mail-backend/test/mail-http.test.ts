@@ -6,6 +6,7 @@ import { ATTACHMENT_SEARCH_BOUNDARY } from '../src/mailbox-schema.ts';
 import { startMailHttpFixture } from './fixtures/mail-http.ts';
 
 defineConformance('mail API over HTTP in local workerd (M2-W)', startMailHttpFixture);
+defineConformance('mail API over HTTP in local workerd, Drive save on', () => startMailHttpFixture({ drive: true }));
 
 test('an existing alias whose local part contains =? can still be deleted', async () => {
   const fixture = await startMailHttpFixture();

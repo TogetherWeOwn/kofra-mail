@@ -9,7 +9,7 @@ This package holds the wire contract between the Riaklo Mail web app and its bac
 3. **JMAP's data model, plain REST transport.** Ids are opaque. Mailbox listings, `getThread`, `getSession` and `updateThreads` carry the mailbox `state` (section 5 lists them); every change is pushed as the new `state` (section 9). Folders, labels and keywords follow Gmail and JMAP. A JMAP endpoint can be added later without changing the data.
 4. **Writes are retry-safe by construction.** Batch updates use set semantics, never toggles. Creates, sends and undo require an `Idempotency-Key`. Draft writes require `If-Match`, so two tabs cannot silently overwrite each other.
 5. **The app origin never renders message content.** Formatted bodies, inline images, remote images and attachment downloads come from signed, short-lived URLs on a separate content domain ([content-origin.md](../../docs/content-origin.md)). The API never returns message HTML.
-6. **Drive is reached only through per-action grants.** Mail never lists a user's Drive. "Attach from Drive" opens a Drive-hosted picker that returns a `pickId` for the chosen files only.
+6. **Drive is reached only per action.** Mail never lists a user's Drive. "Save to Drive" adds one file through Drive's private `MailSave` binding. "Attach from Drive" opens a Drive-hosted picker that returns a `pickId` for the chosen files only.
 
 ## 2. Transport
 
@@ -98,7 +98,7 @@ Errors are RFC 9457 `application/problem+json`, in the same shape as the Kofra A
 - **Limits:** `limit` carries the exceeded bound.
 - **Retries:** 429, 503 and 409 `idempotency_in_progress` carry `Retry-After` and `retryAfterSeconds`, a non-negative integer number of seconds. 409 `upload_in_use` is not retryable; create a new upload.
 - **During a restore:** while a mailbox is being restored, its routes answer 503 `mailbox_restoring`. Deliveries meanwhile wait in the queue.
-- **Not yet available:** a feature whose dependency is not live (for example Drive before its per-action tokens) answers 501 `feature_unavailable`, and `Session.features` reports it as off.
+- **Not yet available:** a feature whose dependency is not live (for example `importFromDrive` before the Drive picker) answers 501 `feature_unavailable`, and `Session.features` reports it as off.
 - **No content in errors:** `detail` never contains message content, other mailboxes' addresses or secrets.
 
 ## 7. Routes
@@ -227,7 +227,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 
 ### 8.5 Drive
 
-These routes need `features.drive`, which needs I1's per-action token exchange and Drive accepting those tokens. Until then they answer 501 `feature_unavailable`.
+`features.drive` is on when the Mail Worker has the `DRIVE` binding to Drive's `MailSave` entrypoint and the session names the user's core account (`accountId`, which Drive keys files on). Otherwise `saveAttachmentToDrive` answers 501 `feature_unavailable`. The staff inbox never has it. `importFromDrive` answers 501 `feature_unavailable` until the Drive picker and I1's per-action token exchange exist.
 
 **`importFromDrive`:**
 - Flow: the app opens the Drive picker → the picker returns `pickId` by `postMessage`, and the app checks the message origin → the app calls this route.
@@ -235,10 +235,16 @@ These routes need `features.drive`, which needs I1's per-action token exchange a
 - A `pickId` is bound to the account user who chose the files as well as the mailbox, and so are this route's idempotency keys. After the mailbox changes owner the pick answers `not_found` to the new owner, with a fresh key or the previous owner's committed key; the chooser's own replay still returns its result after the pick expired.
 - `copy` returns uploads. `link` returns link attachments for workspace members.
 
-**`saveAttachmentToDrive`:** uploads the attachment to the user's Drive with a `drive.upload` token for that one action.
-- The upload carries the operation id of section 5. Drive must store it with the file, durably, and answer a repeat of the same operation id with the original file instead of a new one.
-- **`features.drive` stays off until Drive offers that.** Without it, a lost reply after Drive stored the file would let a retry create a second file.
-- Mail writes its in-progress marker, **with the request's fingerprint**, before the Drive call. For this route the marker never simply expires: if no result is stored, it becomes the pin above when its 5 minutes run out, so a crash after Drive stored the file still binds the key to that fingerprint for `idempotencyRetentionSeconds`. A retry after a crash, a 5xx or a lost reply first asks Drive for the operation id's file, before reading the attachment again, so it succeeds even if the source message expired in between; only an unknown operation id reads the attachment and uploads it. Mail then stores the returned file as the result.
+**`saveAttachmentToDrive`:** saves the attachment into the user's own Drive, at the top of their library.
+- Mail reads the attachment with this same operation over the mailbox's `mailApi` RPC, behind the gates every operation has. The bytes stay in the Mail Worker for the Drive call; the response carries only the Drive file's id and name.
+- Mail calls `MailSave.save(accountId, operationId, name, bytes)` over the private service binding. Drive trusts the account id because only Mail can bind it, adds the file only for an account a Drive session would admit, and never lists or reads the user's other files.
+- Drive derives the file's id from the account and the operation id of section 5 with a key only Drive holds, so a repeat of the same operation id returns the original file instead of a new one, and `MailSave.find` returns only a file Mail saved for that account.
+- If the name is taken, Drive saves the file as `name (2).ext`, then `(3)` and so on, within its name limit. It never replaces or renames an existing item.
+- A final Drive refusal (too large, over quota, no free name, not admitted) answers its 4xx without `Retry-After`, and frees a key that no earlier request used. Only a Drive outage answers 503 with `Retry-After`.
+- A replay asks Drive for the file again, so it answers 403 once the account loses Drive and 404 once the file is gone, instead of repeating the stored result.
+- The key's record lives in `directory_api_keys`, under a key derived from the account user, the mailbox and the `Idempotency-Key`. It holds the request's fingerprint and either the in-progress marker or `done`, never the Drive file id or name: a replay gets those from Drive. A record written while Mail still stored the file reads as `done`.
+- **Deletion:** Mail's scheduled run, each minute while `MAIL_BACKEND_ENABLED` is on, deletes up to 100 of these records whose `idempotencyRetentionSeconds` have passed, oldest first. A record is therefore gone about a minute after its 24 hours; a burst of more than 100 a minute drains at 100 a minute. The run touches no other record in the table. Mail has no account, mailbox or workspace closure yet, so a closed owner's records also end this way.
+- Mail writes its in-progress marker, **with the request's fingerprint**, before the Drive call. For this route the marker never simply expires: if no result is stored, it becomes the pin above when its 5 minutes run out, so a crash after Drive stored the file still binds the key to that fingerprint for `idempotencyRetentionSeconds`. A 5xx or lost reply that the server saw ends the 5 minutes at once. A retry after a crash, a 5xx or a lost reply first asks Drive for the operation id's file (`MailSave.find`), before reading the attachment again, so it succeeds even if the source message expired in between; only an unknown operation id reads the attachment and uploads it. Mail then marks the key `done`.
 
 ### 8.6 Admin
 
