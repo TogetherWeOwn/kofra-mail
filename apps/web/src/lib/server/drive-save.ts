@@ -1,0 +1,102 @@
+import { LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
+import type { DriveSave, MailErrorCode } from '@riaklo/mail-contract';
+import type { LinkDatabase } from '@riaklo/mail-link-storage';
+
+type DriveFile = { ok: true; value: { id: string; name: string } } | { ok: false; problem: string };
+
+/** Riaklo Drive's `MailSave` entrypoint, reached through a private service binding. */
+export interface DriveBinding {
+  find(accountId: string, operationId: string): Promise<DriveFile>;
+  save(accountId: string, operationId: string, name: string, bytes: ArrayBuffer): Promise<DriveFile>;
+}
+
+export interface DriveSaveRequest {
+  db: LinkDatabase;
+  drive: DriveBinding;
+  workspaceId: string;
+  mailboxId: string;
+  accountId: string;
+  idempotencyKey: string;
+  messageId: string;
+  part: number;
+  now: number;
+  read(): Promise<{ name: string; bytes: ArrayBuffer }>;
+}
+
+// A request that may have stored a file at Drive holds the key for this long before a retry may reconcile.
+const IN_PROGRESS_MS = 5 * 60 * 1000;
+type Slot = { until: number } | { file: DriveSave };
+
+const driveErrors: Record<string, MailErrorCode> = {
+  missing: 'not_found', tooLarge: 'payload_too_large', quota: 'limit_reached', invalid: 'invalid_request',
+  unauthorized: 'forbidden', accountClosed: 'forbidden',
+};
+const fail = (code: MailErrorCode, extra: { retryAfterSeconds?: number } = {}): never => { throw new MailApiError(problem(code, extra)); };
+
+async function sha256(value: unknown): Promise<Uint8Array> {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(value))));
+}
+const hex = (bytes: Uint8Array) => Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+
+function uuid(bytes: Uint8Array): string {
+  const h = hex(bytes.slice(0, 16));
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
+}
+
+function driveFile(result: DriveFile): DriveSave | undefined {
+  if (result.ok) return { driveFileId: result.value.id, name: result.value.name };
+  if (result.problem !== 'missing') fail(driveErrors[result.problem] ?? 'unavailable', { retryAfterSeconds: 1 });
+}
+
+/**
+ * Saves one attachment into the account user's Drive. The key is pinned to its request in
+ * `directory_api_keys` before Drive is called, and Drive stores the file under an operation id
+ * derived from the key and the request, so a retry after a lost reply or a crash returns the
+ * first file instead of a second one.
+ */
+export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{ body: DriveSave; replayed?: boolean }> {
+  const { db, drive, workspaceId, accountId, mailboxId, idempotencyKey, now } = request;
+  const fingerprint = hex(await sha256(['saveAttachmentToDrive', request.messageId, request.part]));
+  const key = `drive:${hex(await sha256([accountId, mailboxId, idempotencyKey]))}`;
+  const operationId = uuid(await sha256([accountId, mailboxId, idempotencyKey, fingerprint]));
+  const claim = JSON.stringify({ until: now + IN_PROGRESS_MS } satisfies Slot);
+  const where = 'WHERE workspace_id = ? AND key = ?';
+
+  const row = await db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
+    .bind(workspaceId, key, now).first<{ fingerprint: string; result: string }>();
+  if (row) {
+    if (row.fingerprint !== fingerprint) fail('idempotency_key_reused');
+    const slot = JSON.parse(row.result) as Slot;
+    if ('file' in slot) return { body: slot.file, replayed: true };
+    if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
+    const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
+      .bind(claim, workspaceId, key, row.result).run();
+    if (!taken.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
+  } else {
+    await db.prepare(`DELETE FROM directory_api_keys ${where} AND expires_at <= ?`).bind(workspaceId, key, now).run();
+    const inserted = await db.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
+      .bind(workspaceId, key, fingerprint, claim, now + LIMITS.idempotencyRetentionSeconds * 1000).run();
+    if (!inserted.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
+  }
+
+  let started = false;
+  try {
+    let file = driveFile(await drive.find(accountId, operationId));
+    if (!file) {
+      const attachment = await request.read();
+      started = true;
+      file = driveFile(await drive.save(accountId, operationId, attachment.name, attachment.bytes)) ?? fail('not_found');
+    }
+    await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
+      .bind(JSON.stringify({ file } satisfies Slot), workspaceId, key, claim).run();
+    return { body: file };
+  } catch (error) {
+    // Once the save may have reached Drive the key stays bound to this request, and a retry reconciles at once.
+    const release = started
+      ? db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0 }), workspaceId, key, claim)
+      : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim);
+    await release.run().catch(() => {});
+    if (error instanceof MailApiError) throw error;
+    return fail('unavailable', { retryAfterSeconds: 1 });
+  }
+}

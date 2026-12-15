@@ -4,6 +4,7 @@ import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
 import { Directory, type DirectoryDatabase } from './mail-directory.ts';
 import { resolveStaffInbox } from './staff-inbox-access.ts';
+import { saveAttachmentToDrive, type DriveBinding } from './drive-save.ts';
 import { LINK_UPLOAD_OPS, linkUploadsAvailable, runLinkUpload, workspaceLinkLimits, type LinkUploadEnv } from '../../../../../workers/mail-backend/src/link-uploads.ts';
 import { mailNamespace, staffInboxOperation, type StaffInboxEnvironment } from '../../../../../workers/mail-backend/src/staff-inbox.ts';
 import { mailboxName } from '../../../../../workers/mail-backend/src/mailbox-name.ts';
@@ -12,6 +13,8 @@ import type { MailObservationEnv } from '../../../../../packages/mail-core/src/o
 
 export interface LocalPrincipal {
   userId: string;
+  /** The core account id, which Drive keys files on. */
+  accountId?: string;
   name: string;
   workspaceId: string;
   role: 'member' | 'admin';
@@ -72,12 +75,12 @@ export interface MailApiEnvironment extends RateLimitBindings, LinkStorageEnviro
   MAIL_CONTENT_ENABLED?: string;
   MAIL_CONTENT_ORIGIN?: string;
   MAIL_CONTENT?: { mintForWeb(purpose: 'body' | 'att', claims: ContentClaims): Promise<ContentUrl> };
+  DRIVE?: DriveBinding;
 }
 
 const loopback = new Set(['localhost', '127.0.0.1', '[::1]']);
 const m3 = new Set<Operation>(['sendDraft', 'listSends', 'getSend', 'undoSend']);
 const uploads = new Set<Operation>(['createUpload', 'deleteUpload']);
-const drive = new Set<Operation>(['saveAttachmentToDrive', 'importFromDrive']);
 const matchers = (Object.entries(ROUTES) as [Operation, RouteSpec][]).map(([op, route]) => ({
   op, route, pattern: new RegExp(`^${API_PREFIX}${route.path.replace(/\{([A-Za-z]+)\}/g, '(?<$1>[^/]+)')}$`),
 }));
@@ -212,7 +215,8 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const draftUploadsEnabled = !staff && env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && !draftUploadsEnabled)) fail('not_implemented');
     const linkOp = LINK_UPLOAD_OPS.has(op);
-    if (drive.has(op)) fail('feature_unavailable');
+    const driveAccount = !staff && env.DRIVE && 'accountId' in principal ? principal.accountId : undefined;
+    if (op === 'importFromDrive' || (op === 'saveAttachmentToDrive' && !driveAccount)) fail('feature_unavailable');
     const linkDb = (env.DIRECTORY.withSession?.('first-primary') ?? env.DIRECTORY) as unknown as LinkDatabase;
     const fileLinksAvailable = !staff && (linkOp || op === 'getSession') && !!mailbox && typeof env.MAIL_RATE_LINK_PARTS?.limit === 'function' &&
       await linkUploadsAvailable(linkDb, env, principal.workspaceId);
@@ -260,6 +264,20 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
         : await directory.run(op, params, input, idempotencyKey);
     } else if (linkOp && op !== 'createLinkUpload' && mailbox) {
       result = await runLinkUpload(op, { db: linkDb, env, ws: principal.workspaceId, mb: mailbox.id, now: Date.now(), input, idempotencyKey, request, params });
+    } else if (op === 'saveAttachmentToDrive' && mailbox && driveAccount && env.DRIVE) {
+      const { messageId, part } = parsePath(pattern, url.pathname);
+      const box = mailNamespace(env, principal.workspaceId, env.MAILBOX).getByName(mailboxName(principal.workspaceId, mailbox.id));
+      result = await saveAttachmentToDrive({
+        db: linkDb, drive: env.DRIVE, workspaceId: principal.workspaceId, mailboxId: mailbox.id, accountId: driveAccount,
+        idempotencyKey: idempotencyKey!, messageId, part: Number(part), now: Date.now(),
+        async read() {
+          if (!/^[1-9]\d{0,8}$/.test(part) || !box.mailContent) fail('not_found');
+          const { body, error } = await box.mailContent(principal.workspaceId, mailbox.id, messageId, Number(part));
+          if (error) fail(error.code);
+          if (!body || !('stream' in body)) fail('not_found');
+          return { name: body.name, bytes: await new Response(body.stream).arrayBuffer() };
+        },
+      });
     } else if (op === 'listIdentities' && mailbox) {
       result = { body: { items: await directory.identities(mailbox.id) } };
     } else {
@@ -281,7 +299,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
           user: { id: principal.userId, name: principal.name }, mailbox: mailbox ? { id: mailbox.id, primaryAddress: mailbox.primary_address } : undefined,
           workspace: { id: principal.workspaceId, role: principal.role }, csrfToken: principal.csrfToken,
           authTime: new Date(principal.authTime).toISOString(), limits: { ...LIMITS, linkFileBytes: workspaceLinkLimits(env, principal.workspaceId).file },
-          features: { drive: false, htmlContent: Boolean(content), m3: sendEnabled, draftUploads: draftUploadsEnabled, fileLinks: fileLinksAvailable,
+          features: { drive: !!driveAccount, htmlContent: Boolean(content), m3: sendEnabled, draftUploads: draftUploadsEnabled, fileLinks: fileLinksAvailable,
             ...(staff && { staffInbox: true }) },
           state: (result.body as { state: string }).state,
         };
