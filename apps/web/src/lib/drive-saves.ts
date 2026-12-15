@@ -1,32 +1,33 @@
 import { LIMITS } from '@riaklo/mail-contract';
 
-// A Drive save keeps its Idempotency-Key in this tab's session storage until Mail confirms it.
+// A Drive save keeps its Idempotency-Key in this tab's session storage until its outcome is settled.
 // A retry after a lost reply and a reload then replays that save instead of making a second file,
 // even when another member used the tab in between. Each key is filed under a hash of its member,
 // mailbox and attachment, so the tab names none of them and another member's lookup never finds it.
-// A key is kept no longer than Mail keeps its record of the save.
+// A key leaves when Mail's record of the save expires: at that moment while the page runs, and on the
+// next page load or return to the tab when the browser held the page frozen or closed.
 const ITEM = 'mail.drive-saves';
+const RETENTION_MS = LIMITS.idempotencyRetentionSeconds * 1000;
 type Pending = Record<string, { key: string; at: number }>;
-let pending: Pending | undefined;
+let memory: Pending = {};
+let expiry: ReturnType<typeof setTimeout> | undefined;
 
 function read(): Pending {
   try {
     const value: unknown = JSON.parse(sessionStorage.getItem(ITEM) ?? 'null');
-    if (value && typeof value === 'object') {
-      return Object.fromEntries(Object.entries(value).filter(([, entry]) =>
-        entry && typeof entry === 'object' && typeof entry.key === 'string' && typeof entry.at === 'number'));
-    }
-  } catch { /* Without storage, keys last as long as the page. */ }
-  return {};
+    if (!value || typeof value !== 'object') return {};
+    return Object.fromEntries(Object.entries(value).filter(([, entry]) =>
+      entry && typeof entry === 'object' && typeof entry.key === 'string' && typeof entry.at === 'number'));
+  } catch { return memory; }
 }
-function current() {
-  pending ??= read();
-  const oldest = Date.now() - LIMITS.idempotencyRetentionSeconds * 1000;
-  for (const [name, entry] of Object.entries(pending)) if (entry.at < oldest) delete pending[name];
-  return pending;
-}
-function store() {
-  try { sessionStorage.setItem(ITEM, JSON.stringify(pending)); } catch { /* Without storage, keys last as long as the page. */ }
+// Writes the keys that have not expired and wakes again when the next one does.
+function write(pending: Pending) {
+  const now = Date.now();
+  const live = Object.fromEntries(Object.entries(pending).filter(([, entry]) => entry.at + RETENTION_MS > now));
+  try { sessionStorage.setItem(ITEM, JSON.stringify(live)); } catch { memory = live; }
+  clearTimeout(expiry);
+  const next = Math.min(...Object.values(live).map(entry => entry.at + RETENTION_MS));
+  if (Number.isFinite(next)) expiry = setTimeout(() => write(read()), next - now);
 }
 async function nameOf(owner: string, attachment: string) {
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${owner}\n${attachment}`));
@@ -35,12 +36,26 @@ async function nameOf(owner: string, attachment: string) {
 
 export async function driveSaveKey(owner: string, attachment: string): Promise<string> {
   const name = await nameOf(owner, attachment);
-  const { key } = current()[name] ??= { key: crypto.randomUUID(), at: Date.now() };
-  store();
-  return key;
+  const pending = read();
+  const entry = pending[name] && pending[name].at + RETENTION_MS > Date.now() ? pending[name] : { key: crypto.randomUUID(), at: Date.now() };
+  write({ ...pending, [name]: entry });
+  return entry.key;
 }
-export async function driveSaved(owner: string, attachment: string) {
+
+// Mail settles a save with 2xx, or with a final 4xx such as 404 when Drive no longer holds the file.
+// Without an answer, or with an access check, a save in progress, a rate limit or a server error,
+// Drive may hold the file, so the key stays for the retry.
+const uncertain = (status: number) => status === 401 || status === 403 || status === 409 || status === 429 || status >= 500;
+export async function driveSaveAnswered(owner: string, attachment: string, status: number) {
+  if (uncertain(status)) return;
   const name = await nameOf(owner, attachment);
-  delete current()[name];
-  store();
+  const pending = read();
+  delete pending[name];
+  write(pending);
+}
+
+if (typeof sessionStorage !== 'undefined') {
+  write(read());
+  globalThis.addEventListener?.('pageshow', () => write(read()));
+  globalThis.document?.addEventListener('visibilitychange', () => write(read()));
 }

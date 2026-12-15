@@ -30,7 +30,7 @@
   import SuppressedRecipients from '#lib/SuppressedRecipients.svelte';
   import { contentFrameUrl } from '#lib/content-origin.ts';
   import { mailAction } from '#lib/mail-action.ts';
-  import { driveSaved, driveSaveKey } from '#lib/drive-saves.ts';
+  import { driveSaveAnswered, driveSaveKey } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
   import type { PageProps } from './$types';
 
@@ -605,10 +605,12 @@
     const scope = access;
     try {
       const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey: await driveSaveKey(owner, key) });
-      if (scope !== access) return;
-      await driveSaved(owner, key);
-      status = `Saved ${saved.name} to Drive.`;
-    } catch (cause) { if (scope === access) showError(cause); }
+      await driveSaveAnswered(owner, key, 201);
+      if (scope === access) status = `Saved ${saved.name} to Drive.`;
+    } catch (cause) {
+      if (isMailApiError(cause)) await driveSaveAnswered(owner, key, cause.status);
+      if (scope === access) showError(cause);
+    }
     finally { if (scope === access) savingToDrive.delete(key); }
   }
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
