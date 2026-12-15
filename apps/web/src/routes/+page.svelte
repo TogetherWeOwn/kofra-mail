@@ -30,6 +30,7 @@
   import SuppressedRecipients from '#lib/SuppressedRecipients.svelte';
   import { contentFrameUrl } from '#lib/content-origin.ts';
   import { mailAction } from '#lib/mail-action.ts';
+  import { driveSaved, driveSaveKey, keepDriveSaves } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
   import type { PageProps } from './$types';
 
@@ -64,7 +65,6 @@
   let labelError = $state('');
   let labelSaving = $state(false);
   const labelAction = mailAction();
-  const driveActions = new Map<string, ReturnType<typeof mailAction>>();
   const savingToDrive = new Set<string>();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
@@ -135,7 +135,8 @@
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       error = ''; status = ''; newLabel = ''; labelError = '';
-      labelAction.clear(); driveActions.clear(); savingToDrive.clear(); labelDialog?.close();
+      labelAction.clear(); savingToDrive.clear(); labelDialog?.close();
+      if (next?.mailbox) keepDriveSaves(driveOwner(next));
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -596,17 +597,17 @@
       a.href = url; a.download = file.name; a.rel = 'noreferrer noopener'; a.referrerPolicy = 'no-referrer'; a.click();
     } catch (cause) { if (scope === access) showError(cause); }
   }
+  const driveOwner = (current: Session) => `${current.user.id}\n${current.workspace.id}\n${current.mailbox?.id}`;
   async function saveToDrive(messageId: string, file: MessageAttachment) {
     const key = `${messageId}:${file.part}`;
-    if (!session?.features.drive || savingToDrive.has(key)) return;
+    if (!session?.mailbox || !session.features.drive || savingToDrive.has(key)) return;
     error = ''; savingToDrive.add(key);
-    const action = driveActions.get(key) ?? mailAction();
+    const owner = driveOwner(session);
     const scope = access;
-    driveActions.set(key, action);
     try {
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, action.options(key));
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey: driveSaveKey(owner, key) });
       if (scope !== access) return;
-      driveActions.delete(key);
+      driveSaved(owner, key);
       status = `Saved ${saved.name} to Drive.`;
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (scope === access) savingToDrive.delete(key); }

@@ -62,6 +62,35 @@ test('downloads a message attachment through a signed content-origin URL', async
   await expect(page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' })).toBeDisabled();
 });
 
+test.describe('with Drive', () => {
+  test.use({ drive: true });
+
+  test('a save whose reply was lost keeps its one Drive file after a reload', async ({ page }) => {
+    const thread = page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
+    const save = page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
+    const saved = () => page.waitForResponse(response => response.url().endsWith('/save-to-drive'));
+    await page.goto('/');
+    await thread.click();
+    let lost: { driveFileId: string } | undefined;
+    await page.route('**/save-to-drive', async route => {
+      lost = await (await route.fetch()).json();
+      await route.abort('connectionreset');
+    }, { times: 1 });
+    await save.click();
+    await expect.poll(() => lost).toBeDefined();
+    await page.reload();
+    await thread.click();
+    const retry = saved();
+    await save.click();
+    expect(await (await retry).json()).toEqual(lost);
+    await expect(page.getByText('Saved floor-plan-notes.txt to Drive.')).toBeVisible();
+    await accessible(page);
+    const again = saved();
+    await save.click();
+    expect((await (await again).json()).driveFileId).not.toBe(lost?.driveFileId);
+  });
+});
+
 test('searches and can star the result', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('searchbox', { name: 'Search mail' }).fill('from:mira@example.net has:attachment');
