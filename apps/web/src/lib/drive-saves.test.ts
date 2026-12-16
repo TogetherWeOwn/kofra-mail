@@ -2,10 +2,18 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LIMITS } from '@riaklo/mail-contract';
 
-// The browser's local storage, shared by every page load in every Mail tab.
+// The browser's local storage, shared by every page load in every Mail tab. `refuse` makes it full or denied.
 const tab = new Map<string, string>();
+let refuse: '' | 'writes' | 'access' = '';
+const storage = {
+  getItem: (name: string) => tab.get(name) ?? null,
+  setItem: (name: string, value: string) => { if (refuse === 'writes') throw new DOMException('full', 'QuotaExceededError'); tab.set(name, value); },
+  removeItem: (name: string) => { tab.delete(name); },
+  key: (index: number) => [...tab.keys()][index] ?? null,
+  get length() { return tab.size; },
+};
 Object.defineProperty(globalThis, 'localStorage', {
-  value: { getItem: (name: string) => tab.get(name) ?? null, setItem: (name: string, value: string) => { tab.set(name, value); } },
+  get() { if (refuse === 'access') throw new DOMException('denied', 'SecurityError'); return storage; },
 });
 let loads = 0;
 const pageLoad = (): Promise<typeof import('./drive-saves.ts')> => import(`./drive-saves.ts?load=${++loads}`);
@@ -14,7 +22,9 @@ const retention = LIMITS.idempotencyRetentionSeconds * 1000;
 
 test('a member who returns to the tab after another member retries a lost save with its key, and the tab names neither', async () => {
   const member = 'member\nw1\nmailbox-a', other = 'other\nw1\nmailbox-b';
-  const lost = await (await pageLoad()).driveSaveKey(member, 'message-a:1');
+  const first = await pageLoad();
+  assert.equal(tab.size, 0, 'a page load writes nothing');
+  const lost = await first.driveSaveKey(member, 'message-a:1');
 
   const otherPage = await pageLoad();
   assert.notEqual(await otherPage.driveSaveKey(other, 'message-a:1'), lost);
@@ -61,3 +71,29 @@ test('an expired key leaves the tab at its expiry while the page is idle, and be
   await pageLoad();
   assert.ok(!stored().includes(later), 'gone when the next page loads');
 });
+
+test('a tab retries its own lost save after another tab settled it, and only then saves a new file', async () => {
+  const owner = 'member\nw1\nmailbox-a', attachment = 'message-f:1';
+  const older = await pageLoad(), newer = await pageLoad();
+  const lost = await older.driveSaveKey(owner, attachment);
+  assert.ok(await older.driveSaveAnswered(owner, attachment, lost, 0));
+  assert.equal(await newer.driveSaveKey(owner, attachment), lost);
+  await newer.driveSaveAnswered(owner, attachment, lost, 201);
+  assert.equal(await older.driveSaveKey(owner, attachment), lost);
+  await older.driveSaveAnswered(owner, attachment, lost, 201);
+  assert.notEqual(await older.driveSaveKey(owner, attachment), lost);
+});
+
+for (const refused of ['writes', 'access'] as const) {
+  test(`when the browser refuses storage ${refused}, the page retries with its key and says a reload would lose it`, async (t) => {
+    t.after(() => { refuse = ''; });
+    refuse = refused;
+    const page = await pageLoad();
+    const owner = 'member\nw1\nmailbox-a', attachment = `message-${refused}:1`;
+    const key = await page.driveSaveKey(owner, attachment);
+    assert.equal(await page.driveSaveAnswered(owner, attachment, key, 503), false);
+    assert.equal(await page.driveSaveKey(owner, attachment), key);
+    assert.ok(await page.driveSaveAnswered(owner, attachment, key, 201));
+    assert.notEqual(await page.driveSaveKey(owner, attachment), key);
+  });
+}

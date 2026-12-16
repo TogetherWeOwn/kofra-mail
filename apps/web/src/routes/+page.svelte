@@ -610,8 +610,8 @@
       await driveSaveAnswered(owner, key, idempotencyKey, 201);
       if (scope === access) status = `Saved ${saved.name} to Drive.`;
     } catch (cause) {
-      if (isMailApiError(cause)) await driveSaveAnswered(owner, key, idempotencyKey, cause.status);
-      if (scope === access) showError(cause);
+      const kept = !idempotencyKey || await driveSaveAnswered(owner, key, idempotencyKey, isMailApiError(cause) ? cause.status : 0);
+      if (scope === access) { showError(cause); if (!kept) error += ' Retry from this tab. This browser did not let Mail remember the save, so a reload would lose it.'; }
     }
     finally { if (scope === access) savingToDrive.delete(key); }
   }
