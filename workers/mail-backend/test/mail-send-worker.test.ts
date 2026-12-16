@@ -355,6 +355,8 @@ async function claim(h: Fixture, id: string) {
 }
 
 test('five consecutive pre-Mark lease expiries raise send_stalled without using the crash cap; Mark clears the condition', () => run(async h => {
+  // Send alerts page once per code per UTC day, so the release starts a UTC day and the two stalls fall on different days.
+  await advanceTo(h, Math.ceil(await h.sends.now() / (24 * HOUR)) * 24 * HOUR);
   const id = await queued(h, 'stall-count');
   const releasedAt = await h.sends.now();
   let claimed = await claim(h, id);
