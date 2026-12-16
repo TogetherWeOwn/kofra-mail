@@ -601,7 +601,8 @@
   async function saveToDrive(messageId: string, file: MessageAttachment) {
     const ref = `${messageId}:${file.part}`;
     if (!session?.features.drive || savingToDrive.has(ref)) return;
-    error = ''; savingToDrive.add(ref);
+    // A new save replaces the last save's notice, so a failure never shows beside an earlier "already in Drive".
+    error = ''; status = ''; savingToDrive.add(ref);
     const scope = access;
     // Both keys are ready before the request leaves. Mail may answer with a later save of this attachment, and then the
     // next click follows that save.
