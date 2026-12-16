@@ -30,12 +30,12 @@
   import SuppressedRecipients from '#lib/SuppressedRecipients.svelte';
   import { contentFrameUrl } from '#lib/content-origin.ts';
   import { mailAction } from '#lib/mail-action.ts';
-  import { driveSaveAnswered, driveSaveKey } from '#lib/drive-saves.ts';
+  import { driveSaveKey, driveSaveSettled } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
-  const api = createHttpMailService({ onProblem: handleProblem });
+  const api = createHttpMailService({ onProblem: handleProblem, onReplay: (operation, key) => { if (operation === 'saveAttachmentToDrive') driveReplays.add(key); } });
   const links = [
     { key: 'inbox', text: 'Inbox', icon: Inbox }, { key: 'starred', text: 'Starred', icon: Star },
     { key: 'sent', text: 'Sent', icon: Send }, { key: 'drafts', text: 'Drafts', icon: File },
@@ -66,6 +66,9 @@
   let labelSaving = $state(false);
   const labelAction = mailAction();
   const savingToDrive = new Set<string>();
+  // The key each attachment's next save sends, once this page saw an earlier save of it answered, and the keys Mail replayed.
+  const driveKeys = new Map<string, string>();
+  const driveReplays = new Set<string>();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
   let recentSends = $state.raw<MailSend[]>([]);
@@ -135,7 +138,7 @@
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       error = ''; status = ''; newLabel = ''; labelError = '';
-      labelAction.clear(); savingToDrive.clear(); labelDialog?.close();
+      labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); driveReplays.clear(); labelDialog?.close();
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -596,24 +599,24 @@
       a.href = url; a.download = file.name; a.rel = 'noreferrer noopener'; a.referrerPolicy = 'no-referrer'; a.click();
     } catch (cause) { if (scope === access) showError(cause); }
   }
-  const driveOwner = (current: Session) => `${current.user.id}\n${current.workspace.id}\n${current.mailbox?.id}`;
   async function saveToDrive(messageId: string, file: MessageAttachment) {
-    const key = `${messageId}:${file.part}`;
-    if (!session?.mailbox || !session.features.drive || savingToDrive.has(key)) return;
-    error = ''; savingToDrive.add(key);
-    const owner = driveOwner(session);
+    const ref = `${messageId}:${file.part}`;
+    if (!session?.features.drive || savingToDrive.has(ref)) return;
+    error = ''; savingToDrive.add(ref);
     const scope = access;
     let idempotencyKey = '';
     try {
-      idempotencyKey = await driveSaveKey(owner, key);
+      idempotencyKey = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
       const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey });
-      await driveSaveAnswered(owner, key, idempotencyKey, 201);
-      if (scope === access) status = `Saved ${saved.name} to Drive.`;
+      if (scope !== access) return;
+      driveKeys.set(ref, await driveSaveKey(messageId, file.part, idempotencyKey));
+      status = driveReplays.delete(idempotencyKey) ? `${saved.name} is already in Drive. Save it again to add a copy.` : `Saved ${saved.name} to Drive.`;
     } catch (cause) {
-      const kept = !idempotencyKey || await driveSaveAnswered(owner, key, idempotencyKey, isMailApiError(cause) ? cause.status : 0);
-      if (scope === access) { showError(cause); if (!kept) error += ' Retry from this tab. This browser did not let Mail remember the save, so a reload would lose it.'; }
+      if (scope !== access) return;
+      if (isMailApiError(cause) && driveSaveSettled(cause.status)) driveKeys.set(ref, await driveSaveKey(messageId, file.part, idempotencyKey));
+      showError(cause);
     }
-    finally { if (scope === access) savingToDrive.delete(key); }
+    finally { if (scope === access) savingToDrive.delete(ref); }
   }
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
