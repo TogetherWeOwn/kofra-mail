@@ -1,11 +1,11 @@
 import { LIMITS } from '@riaklo/mail-contract';
 
-// A Drive save keeps its Idempotency-Key in this tab's session storage until its outcome is settled.
-// A retry after a lost reply and a reload then replays that save instead of making a second file,
-// even when another member used the tab in between. Each key is filed under a hash of its member,
-// mailbox and attachment, so the tab names none of them and another member's lookup never finds it.
-// A key leaves when Mail's record of the save expires: at that moment while the page runs, and on the
-// next page load or return to the tab when the browser held the page frozen or closed.
+// A Drive save keeps its Idempotency-Key in the browser's local storage until its outcome is settled.
+// A retry after a lost reply, from a reload or from another Mail tab, then replays that save instead of
+// making a second file, even when another member used the browser in between. Each key is filed under a
+// hash of its member, mailbox and attachment, so the browser names none of them and another member's
+// lookup never finds it. A key leaves when Mail's record of the save expires: at that moment while a Mail
+// page runs, and on the next page load or return to a Mail tab when no page ran at that moment.
 const ITEM = 'mail.drive-saves';
 const RETENTION_MS = LIMITS.idempotencyRetentionSeconds * 1000;
 type Pending = Record<string, { key: string; at: number }>;
@@ -14,7 +14,7 @@ let expiry: ReturnType<typeof setTimeout> | undefined;
 
 function read(): Pending {
   try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(ITEM) ?? 'null');
+    const value: unknown = JSON.parse(localStorage.getItem(ITEM) ?? 'null');
     if (!value || typeof value !== 'object') return {};
     return Object.fromEntries(Object.entries(value).filter(([, entry]) =>
       entry && typeof entry === 'object' && typeof entry.key === 'string' && typeof entry.at === 'number'));
@@ -24,7 +24,7 @@ function read(): Pending {
 function write(pending: Pending) {
   const now = Date.now();
   const live = Object.fromEntries(Object.entries(pending).filter(([, entry]) => entry.at + RETENTION_MS > now));
-  try { sessionStorage.setItem(ITEM, JSON.stringify(live)); } catch { memory = live; }
+  try { localStorage.setItem(ITEM, JSON.stringify(live)); } catch { memory = live; }
   clearTimeout(expiry);
   const next = Math.min(...Object.values(live).map(entry => entry.at + RETENTION_MS));
   if (Number.isFinite(next)) expiry = setTimeout(() => write(read()), next - now);
@@ -54,7 +54,7 @@ export async function driveSaveAnswered(owner: string, attachment: string, statu
   write(pending);
 }
 
-if (typeof sessionStorage !== 'undefined') {
+if (typeof localStorage !== 'undefined') {
   write(read());
   globalThis.addEventListener?.('pageshow', () => write(read()));
   globalThis.document?.addEventListener('visibilitychange', () => write(read()));

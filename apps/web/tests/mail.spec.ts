@@ -65,28 +65,29 @@ test('downloads a message attachment through a signed content-origin URL', async
 test.describe('with Drive', () => {
   test.use({ drive: true });
 
-  test('a save whose reply was lost keeps its one Drive file after a reload', async ({ page }) => {
-    const thread = page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
-    const save = page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
-    const saved = () => page.waitForResponse(response => response.url().endsWith('/save-to-drive'));
+  test('a save whose reply was lost keeps its one Drive file when retried in a new tab', async ({ page }) => {
+    const thread = (tab: Page) => tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
+    const save = (tab: Page) => tab.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
+    const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive'));
     await page.goto('/');
-    await thread.click();
+    await thread(page).click();
     let lost: { driveFileId: string } | undefined;
     await page.route('**/save-to-drive', async route => {
       lost = await (await route.fetch()).json();
       await route.abort('connectionreset');
     }, { times: 1 });
-    await save.click();
+    await save(page).click();
     await expect.poll(() => lost).toBeDefined();
-    await page.reload();
-    await thread.click();
-    const retry = saved();
-    await save.click();
+    const tab = await page.context().newPage();
+    await tab.goto('/');
+    await thread(tab).click();
+    const retry = saved(tab);
+    await save(tab).click();
     expect(await (await retry).json()).toEqual(lost);
-    await expect(page.getByText('Saved floor-plan-notes.txt to Drive.')).toBeVisible();
-    await accessible(page);
-    const again = saved();
-    await save.click();
+    await expect(tab.getByText('Saved floor-plan-notes.txt to Drive.')).toBeVisible();
+    await accessible(tab);
+    const again = saved(tab);
+    await save(tab).click();
     expect((await (await again).json()).driveFileId).not.toBe(lost?.driveFileId);
   });
 });

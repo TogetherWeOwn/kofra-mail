@@ -2,9 +2,9 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { LIMITS } from '@riaklo/mail-contract';
 
-// One tab's session storage, shared by every page load in that tab.
+// The browser's local storage, shared by every page load in every Mail tab.
 const tab = new Map<string, string>();
-Object.defineProperty(globalThis, 'sessionStorage', {
+Object.defineProperty(globalThis, 'localStorage', {
   value: { getItem: (name: string) => tab.get(name) ?? null, setItem: (name: string, value: string) => { tab.set(name, value); } },
 });
 let loads = 0;
