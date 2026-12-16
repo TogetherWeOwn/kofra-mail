@@ -9,7 +9,7 @@ import type {
 export interface Idempotent {
   idempotencyKey: string;
   /**
-   * HTTP client only: called with this request's success. `replayed` is `Idempotency-Replayed: true`, and
+   * HTTP client only: called once Mail answers this request, with a success or a problem. `replayed` is `Idempotency-Replayed: true`, and
    * `idempotencyKey` names the save that answered (the response's `Idempotency-Key`, else the key sent).
    */
   onAnswer?: (answer: { replayed: boolean; idempotencyKey: string }) => void;

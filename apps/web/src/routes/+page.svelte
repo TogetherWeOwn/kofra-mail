@@ -603,23 +603,28 @@
     if (!session?.features.drive || savingToDrive.has(ref)) return;
     error = ''; savingToDrive.add(ref);
     const scope = access;
-    // Both keys are ready before the request leaves, so nothing waits between its answer and this page's update.
-    let next = '';
+    // Both keys are ready before the request leaves. Mail may answer with a later save of this attachment, and then the
+    // next click follows that save.
+    let sent = '', next = '', answered = '';
+    const following = async () => !answered || answered === sent ? next : await driveSaveKey(messageId, file.part, answered);
     try {
-      const idempotencyKey = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
-      next = await driveSaveKey(messageId, file.part, idempotencyKey);
+      sent = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
+      next = await driveSaveKey(messageId, file.part, sent);
       if (scope !== access) return;
-      let answer = { replayed: false, idempotencyKey };
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey, onAnswer: (value) => { answer = value; } });
-      if (scope !== access) return;
-      // Mail may answer the first key with a later save of this attachment. The next click follows that save.
-      const after = answer.idempotencyKey === idempotencyKey ? next : await driveSaveKey(messageId, file.part, answer.idempotencyKey);
+      let replayed = false;
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, {
+        idempotencyKey: sent, onAnswer: (value) => { replayed = value.replayed; answered = value.idempotencyKey; } });
+      const after = await following();
       if (scope !== access) return;
       driveKeys.set(ref, after);
-      status = answer.replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
+      status = replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
     } catch (cause) {
       if (scope !== access) return;
-      if (next && isMailApiError(cause) && driveSaveSettled(cause.status)) driveKeys.set(ref, next);
+      if (next && isMailApiError(cause) && driveSaveSettled(cause.status)) {
+        const after = await following();
+        if (scope !== access) return;
+        driveKeys.set(ref, after);
+      }
       showError(cause);
     }
     finally { if (scope === access) savingToDrive.delete(ref); }

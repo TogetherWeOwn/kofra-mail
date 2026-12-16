@@ -1,5 +1,5 @@
 import { LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
-import type { DriveSave, MailErrorCode } from '@riaklo/mail-contract';
+import type { DriveSave, MailErrorCode, Problem } from '@riaklo/mail-contract';
 import type { LinkDatabase } from '@riaklo/mail-link-storage';
 import { driveSaveKey } from '../drive-saves.ts';
 
@@ -26,6 +26,8 @@ export interface DriveSaveRequest {
 
 // A request that may have stored a file at Drive holds the key for this long before a retry may reconcile.
 const IN_PROGRESS_MS = 5 * 60 * 1000;
+// How many saves of one attachment a page can fall behind and still be answered with the latest one.
+const CHAIN_REACH = 100;
 // A finished save keeps only `done`: the file is Drive's to report. A record from before kept `file` and reads the same.
 // `nonce` names this record's Drive operation, so a key used again after its record expired starts a new operation
 // instead of finding or recreating an earlier file. A record from before has none and keeps the earlier operation id.
@@ -61,10 +63,13 @@ function driveFile(result: DriveFile): DriveSave | undefined {
  * `directory_api_keys` before Drive is called, and Drive stores the file under an operation id
  * derived from the key, the request and the record's nonce, so a retry after a lost reply or a crash
  * returns the first file instead of a second one. Mail keeps no file details: a replay asks Drive.
- * `idempotencyKey` in the result names the save that answered, when it is not the key sent.
+ * `idempotencyKey` in the result names the save that answered, when it is not the key sent. Mail then answers
+ * that save's refusal as `error`, so the response still names it.
  */
-export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{ body: DriveSave; replayed?: boolean; idempotencyKey?: string }> {
-  const { db, drive, workspaceId, accountId, mailboxId, now } = request;
+export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{
+  body?: DriveSave; replayed?: boolean; idempotencyKey?: string; error?: Pick<Problem, 'code' | 'retryAfterSeconds' | 'limit' | 'errors'>;
+}> {
+  const { db, workspaceId, accountId, mailboxId, now } = request;
   const fingerprint = hex(await sha256(['saveAttachmentToDrive', request.messageId, request.part]));
   const where = 'WHERE workspace_id = ? AND key = ?';
   const recordOf = async (idempotencyKey: string) => `drive:${hex(await sha256([accountId, mailboxId, idempotencyKey]))}`;
@@ -76,16 +81,42 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   let idempotencyKey = request.idempotencyKey;
   let key = await recordOf(idempotencyKey);
   let row = await live(key);
-  // A page that saw no answer starts from the attachment's first key and steps through the saves Mail still keeps.
-  // Records expire in the order the saves were made, so once the first one has gone, the first key answers as the
-  // latest save while that save's record lasts: a reload still recovers it, and never makes another file.
-  if (!row && idempotencyKey === await driveSaveKey(request.messageId, request.part)) {
+  // A page steps through an attachment's saves by key, each derived from the one before. Records expire in the order
+  // the saves were made, so a page can hold a key whose record has gone while a later save's record lasts. That key
+  // answers as the latest save: a reload or a page left open recovers it, and never makes another file.
+  if (!row) {
     const pointer = await live(latest);
     const later = pointer ? (JSON.parse(pointer.result) as { key: string }).key : undefined;
-    const laterRow = later ? await live(await recordOf(later)) : undefined;
+    const laterRow = later && await leadsTo(request, idempotencyKey, later) ? await live(await recordOf(later)) : undefined;
     if (later && laterRow) { idempotencyKey = later; key = await recordOf(later); row = laterRow; }
   }
   const answered = idempotencyKey === request.idempotencyKey ? {} : { idempotencyKey };
+  try {
+    return { ...await save(request, idempotencyKey, key, row, fingerprint, latest), ...answered };
+  } catch (error) {
+    // A refusal of the save the page reached through a later key names that save, so the page's next key follows it.
+    if (answered.idempotencyKey && error instanceof MailApiError) {
+      const { code, retryAfterSeconds, limit, errors } = error.problem;
+      return { error: { code, retryAfterSeconds, limit, errors }, idempotencyKey };
+    }
+    throw error;
+  }
+}
+
+// Whether `later` follows `key` in the attachment's chain of save keys, within CHAIN_REACH saves.
+async function leadsTo(request: DriveSaveRequest, key: string, later: string): Promise<boolean> {
+  if (key === later) return false;
+  for (let i = 0, next = key; i < CHAIN_REACH; i++) {
+    next = await driveSaveKey(request.messageId, request.part, next);
+    if (next === later) return true;
+  }
+  return false;
+}
+
+async function save(request: DriveSaveRequest, idempotencyKey: string, key: string, row: { fingerprint: string; result: string } | null | undefined,
+  fingerprint: string, latest: string): Promise<{ body: DriveSave; replayed?: boolean }> {
+  const { db, drive, workspaceId, accountId, mailboxId, now } = request;
+  const where = 'WHERE workspace_id = ? AND key = ?';
   if (row && row.fingerprint !== fingerprint) fail('idempotency_key_reused');
   const slot = row ? JSON.parse(row.result) as Slot : undefined;
   const nonce = slot ? slot.nonce : crypto.randomUUID();
@@ -100,7 +131,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     // A call that never answers is an outage, as it is on a fresh save.
     if (!('until' in slot)) {
       const found = await drive.find(accountId, operationId).catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
-      return { body: driveFile(found) ?? fail('not_found'), replayed: true, ...answered };
+      return { body: driveFile(found) ?? fail('not_found'), replayed: true };
     }
     if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
@@ -135,7 +166,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     }
     await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(JSON.stringify({ done: true, nonce } satisfies Slot), workspaceId, key, claim).run();
-    return { body: file, replayed: !!found, ...answered };
+    return { body: file, replayed: !!found };
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
     // reconciles at once. A fresh key is freed when Drive holds nothing for it or refused the save outright.

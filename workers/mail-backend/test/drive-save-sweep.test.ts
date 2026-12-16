@@ -61,7 +61,7 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
   assert.equal(await save('active', 1, now), 'idempotency_key_reused');
   assert.deepEqual([await save('active', 2, now), files.size], [{ body: { driveFileId: 'file-2', name: 'agenda.md' }, replayed: true }, 2], 'the retry reconciles to its one file, as a replay');
   const again = await save('expires', 1, now);
-  assert.ok(typeof again === 'object' && again.body.driveFileId !== (expired as { body: { driveFileId: string } }).body.driveFileId && files.size === 3, 'a swept key starts a new Drive operation, never the earlier file');
+  assert.ok(typeof again === 'object' && again.body?.driveFileId !== (expired as { body: { driveFileId: string } }).body.driveFileId && files.size === 3, 'a swept key starts a new Drive operation, never the earlier file');
 });
 
 test('the cron runs the sweep on the full migration chain and reports only a real sweep failure', async (t) => {

@@ -312,3 +312,42 @@ test('a fresh page still finds the latest save after a later save was refused or
   const recovered = await f.save('1', first);
   assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
 });
+
+test('a page partway through the chain gets the latest save once its own key\'s record has expired', async (t) => {
+  const f = fixture(t);
+  const hour = 60 * minute;
+  const keys = [await driveSaveKey('m1', 1)];
+  for (let i = 0; i < 4; i++) keys.push(await driveSaveKey('m1', 1, keys[i]));
+  assert.equal((await f.save('1', keys[0])).status, 201);
+  f.advance(hour);
+  assert.equal((await f.save('1', keys[1])).status, 201);
+  f.advance(21 * hour);
+  f.fail('lose');
+  assert.equal((await f.save('1', keys[2])).status, 503, 'the third save\'s reply is lost after Drive stored it');
+  f.advance(1.5 * hour);
+  assert.equal((await f.save('1', keys[0])).body.driveFileId, 'file-1', 'a reload replays the first save');
+  f.advance(1.5 * hour);
+  const recovered = await f.save('1', keys[1]);
+  assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-3', 'true', keys[2], 3]);
+  const unrelated = await f.save('1', 'unrelated-client-key');
+  assert.deepEqual([unrelated.status, unrelated.replayed, unrelated.answeredBy, f.files.size], [201, null, null, 4], 'a key outside the chain is a new save');
+  const next = await f.save('1', keys[3]);
+  assert.deepEqual([next.status, next.replayed, f.files.size], [201, null, 5], 'the page\'s next click is a new save');
+});
+
+test('a 404 for a save the page reached through a later key names that save, so the next click is new', async (t) => {
+  const f = fixture(t);
+  const hour = 60 * minute;
+  const keys = [await driveSaveKey('m1', 1)];
+  for (let i = 0; i < 3; i++) keys.push(await driveSaveKey('m1', 1, keys[i]));
+  assert.equal((await f.save('1', keys[0])).status, 201);
+  assert.equal((await f.save('1', keys[1])).status, 201);
+  f.advance(25 * hour);
+  assert.equal((await f.save('1', keys[2])).status, 201);
+  const [, third] = [...f.files].find(([, file]) => file.name === 'part-1 (3).txt')!;
+  f.files.forEach((file, operation) => { if (file === third) f.files.delete(operation); });
+  const gone = await f.save('1', keys[1]);
+  assert.deepEqual([gone.status, gone.answeredBy], [404, keys[2]], 'the member deleted the latest file in Drive');
+  const next = await f.save('1', keys[3]);
+  assert.deepEqual([next.status, next.replayed], [201, null]);
+});
