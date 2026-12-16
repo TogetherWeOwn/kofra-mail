@@ -1,7 +1,7 @@
 import { LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
 import type { DriveSave, MailErrorCode, Problem } from '@riaklo/mail-contract';
 import type { LinkDatabase } from '@riaklo/mail-link-storage';
-import { driveSaveNumber } from '../drive-saves.ts';
+import { driveSaveKey, driveSaveNumber } from '../drive-saves.ts';
 
 type DriveFile = { ok: true; value: { id: string; name: string } } | { ok: false; problem: string };
 
@@ -74,7 +74,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   const live = (key: string) => db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
     .bind(workspaceId, key, now).first<{ fingerprint: string; result: string }>();
   // A page numbers its saves of an attachment in its keys. This account's latest page save of the attachment names its
-  // key and number, kept exactly as long as that save's own record. A key a client chose never reads or moves it.
+  // key, kept exactly as long as that save's own record. A key a client chose never reads or moves it.
   const number = await driveSaveNumber(request.messageId, request.part, request.idempotencyKey);
   const latest = number ? { key: `drive:latest:${hex(await sha256([accountId, mailboxId, fingerprint]))}`, number } : undefined;
 
@@ -83,12 +83,21 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   let row = await live(key);
   // Records expire in the order the saves were made, so a page can hold a key whose record has gone while a later
   // page save's record lasts: save 1 after a reload, or any later number on a page left open. That key answers as the
-  // latest page save, however far behind it is: the page recovers it, and never makes another file.
+  // latest page save, however far behind it is: the page recovers it, and never makes another file. The page continues
+  // from that save, so Mail answers with it only when the page's key after it is higher still and unused. Otherwise a
+  // client's page-shaped key at the last number, or with its next number already used, would send the page round to
+  // the same answer instead of letting it save.
   if (!row && latest) {
+    const numberOf = async (pageKey: string) => await driveSaveNumber(request.messageId, request.part, pageKey) ?? 0;
     const pointer = await live(latest.key);
-    const later = pointer ? JSON.parse(pointer.result) as { key: string; number: number } : undefined;
-    const laterRow = later && later.number > latest.number ? await live(await recordOf(later.key)) : undefined;
-    if (later && laterRow) { idempotencyKey = later.key; key = await recordOf(later.key); row = laterRow; }
+    const later = pointer ? (JSON.parse(pointer.result) as { key: string }).key : '';
+    const laterNumber = later ? await numberOf(later) : 0;
+    if (laterNumber > latest.number) {
+      const following = await driveSaveKey(request.messageId, request.part, later);
+      const free = await numberOf(following) > laterNumber && !await live(await recordOf(following));
+      const laterRow = free ? await live(await recordOf(later)) : null;
+      if (laterRow) { idempotencyKey = later; key = await recordOf(later); row = laterRow; }
+    }
   }
   const answered = idempotencyKey === request.idempotencyKey ? {} : { idempotencyKey };
   try {
@@ -114,7 +123,7 @@ async function save(request: DriveSaveRequest, idempotencyKey: string, key: stri
   const claim = JSON.stringify({ until: now + IN_PROGRESS_MS, nonce } satisfies Slot);
   // This request's claim is still the key's record. No other request writes the same claim text.
   const ours = `EXISTS (SELECT 1 FROM directory_api_keys WHERE workspace_id = ? AND key = ? AND result = ?)`;
-  const pointer = JSON.stringify({ key: idempotencyKey, number: latest?.number });
+  const pointer = JSON.stringify({ key: idempotencyKey });
   let previous: { result: string; expires_at: number } | undefined;
   if (row && slot) {
     // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
