@@ -46,15 +46,20 @@ export async function driveSaveKey(owner: string, attachment: string): Promise<s
 // Without an answer, or with an access check, a save in progress, a rate limit or a server error,
 // Drive may hold the file, so the key stays for the retry.
 const uncertain = (status: number) => status === 401 || status === 403 || status === 409 || status === 429 || status >= 500;
-export async function driveSaveAnswered(owner: string, attachment: string, status: number) {
+// Only the answer to a key settles it: another tab may have started a new save of the attachment since.
+export async function driveSaveAnswered(owner: string, attachment: string, key: string, status: number) {
   if (uncertain(status)) return;
   const name = await nameOf(owner, attachment);
   const pending = read();
+  if (pending[name]?.key !== key) return;
   delete pending[name];
   write(pending);
 }
 
-if (typeof localStorage !== 'undefined') {
+// A browser that denies storage throws on access. Its keys then live in page memory only.
+let stored = false;
+try { stored = typeof localStorage !== 'undefined'; } catch { /* storage denied */ }
+if (stored) {
   write(read());
   globalThis.addEventListener?.('pageshow', () => write(read()));
   globalThis.document?.addEventListener('visibilitychange', () => write(read()));

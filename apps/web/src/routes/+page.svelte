@@ -603,12 +603,14 @@
     error = ''; savingToDrive.add(key);
     const owner = driveOwner(session);
     const scope = access;
+    let idempotencyKey = '';
     try {
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey: await driveSaveKey(owner, key) });
-      await driveSaveAnswered(owner, key, 201);
+      idempotencyKey = await driveSaveKey(owner, key);
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey });
+      await driveSaveAnswered(owner, key, idempotencyKey, 201);
       if (scope === access) status = `Saved ${saved.name} to Drive.`;
     } catch (cause) {
-      if (isMailApiError(cause)) await driveSaveAnswered(owner, key, cause.status);
+      if (isMailApiError(cause)) await driveSaveAnswered(owner, key, idempotencyKey, cause.status);
       if (scope === access) showError(cause);
     }
     finally { if (scope === access) savingToDrive.delete(key); }

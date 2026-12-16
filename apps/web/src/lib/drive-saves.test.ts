@@ -18,13 +18,13 @@ test('a member who returns to the tab after another member retries a lost save w
 
   const otherPage = await pageLoad();
   assert.notEqual(await otherPage.driveSaveKey(other, 'message-a:1'), lost);
-  await otherPage.driveSaveKey(other, 'message-b:1');
+  const otherKey = await otherPage.driveSaveKey(other, 'message-b:1');
   for (const detail of ['member', 'mailbox-a', 'message-a', 'other', 'mailbox-b', 'message-b']) assert.ok(!stored().includes(detail), detail);
-  await otherPage.driveSaveAnswered(other, 'message-b:1', 201);
+  await otherPage.driveSaveAnswered(other, 'message-b:1', otherKey, 201);
 
   const returned = await pageLoad();
   assert.equal(await returned.driveSaveKey(member, 'message-a:1'), lost);
-  await returned.driveSaveAnswered(member, 'message-a:1', 201);
+  await returned.driveSaveAnswered(member, 'message-a:1', lost, 201);
   assert.notEqual(await returned.driveSaveKey(member, 'message-a:1'), lost);
 });
 
@@ -33,11 +33,15 @@ test('a key stays through uncertain answers and goes after a final one, so a fil
   const owner = 'member\nw1\nmailbox-a', attachment = 'message-c:1';
   const key = await page.driveSaveKey(owner, attachment);
   for (const status of [401, 403, 409, 429, 500, 503]) {
-    await page.driveSaveAnswered(owner, attachment, status);
+    await page.driveSaveAnswered(owner, attachment, key, status);
     assert.equal(await page.driveSaveKey(owner, attachment), key, String(status));
   }
-  await page.driveSaveAnswered(owner, attachment, 404);
-  assert.notEqual(await page.driveSaveKey(owner, attachment), key);
+  await page.driveSaveAnswered(owner, attachment, key, 404);
+  const next = await page.driveSaveKey(owner, attachment);
+  assert.notEqual(next, key);
+  // A late answer to the settled key, from another tab, leaves the new save's key alone.
+  await page.driveSaveAnswered(owner, attachment, key, 201);
+  assert.equal(await page.driveSaveKey(owner, attachment), next);
 });
 
 test('an expired key leaves the tab at its expiry while the page is idle, and before any save on the next page load', async (t) => {
