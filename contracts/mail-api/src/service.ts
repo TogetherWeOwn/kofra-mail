@@ -6,7 +6,11 @@ import type {
 } from './wire.ts';
 
 /** `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry. */
-export interface Idempotent { idempotencyKey: string }
+export interface Idempotent {
+  idempotencyKey: string;
+  /** HTTP client only: called when this request's success replays its key (`Idempotency-Replayed: true`). */
+  onReplay?: () => void;
+}
 /** `If-Match`: the `revision` the client last read. */
 export interface Conditional { ifMatch: string }
 

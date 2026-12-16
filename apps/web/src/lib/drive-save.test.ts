@@ -124,7 +124,7 @@ test('Drive save is offered only with a Drive binding and a core account', async
 test('an attachment is saved once into the account user\'s Drive and a retry returns the first file', async (t) => {
   const f = fixture(t);
   const first = await f.save('1', 'save-1');
-  assert.equal(first.status, 201);
+  assert.deepEqual([first.status, first.replayed], [201, null], 'a new save is not a replay');
   assert.equal(first.body.name, 'part-1.txt');
   assert.deepEqual([...f.files.values()], [{ id: 'file-1', account: 'account-member', name: 'part-1.txt', bytes: 'agenda bytes' }]);
   const again = await f.save('1', 'save-1');
@@ -145,7 +145,7 @@ test('a lost reply after Drive stored the file reconciles at once and pins the k
   assert.equal((await f.save('2', 'lost')).body.code, 'idempotency_key_reused');
   f.attachments.clear();
   const recovered = await f.save('1', 'lost');
-  assert.equal(recovered.status, 201, 'the retry asks Drive before reading the attachment again');
+  assert.deepEqual([recovered.status, recovered.replayed], [201, 'true'], 'the retry asks Drive before reading the attachment again, and says it replays');
   assert.equal(recovered.body.name, 'part-1.txt');
   assert.equal(f.files.size, 1);
 });
@@ -269,7 +269,7 @@ test('a save whose completion Mail cannot record keeps the key pinned, and the k
   assert.deepEqual([failed.status, failed.retryAfter], [503, '1']);
   assert.equal((await f.save('2', 'pinned')).body.code, 'idempotency_key_reused', 'Drive holds a file for this key');
   const retry = await f.save('1', 'pinned');
-  assert.deepEqual([retry.status, f.files.size], [201, 1]);
+  assert.deepEqual([retry.status, retry.replayed, f.files.size], [201, 'true', 1]);
   f.advance(LIMITS.idempotencyRetentionSeconds * 1000 + minute);
   const later = await f.save('1', 'pinned');
   assert.equal(later.status, 201);

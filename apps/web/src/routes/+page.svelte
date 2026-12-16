@@ -35,7 +35,7 @@
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
-  const api = createHttpMailService({ onProblem: handleProblem, onReplay: (operation, key) => { if (operation === 'saveAttachmentToDrive') driveReplays.add(key); } });
+  const api = createHttpMailService({ onProblem: handleProblem });
   const links = [
     { key: 'inbox', text: 'Inbox', icon: Inbox }, { key: 'starred', text: 'Starred', icon: Star },
     { key: 'sent', text: 'Sent', icon: Send }, { key: 'drafts', text: 'Drafts', icon: File },
@@ -66,9 +66,8 @@
   let labelSaving = $state(false);
   const labelAction = mailAction();
   const savingToDrive = new Set<string>();
-  // The key each attachment's next save sends, once this page saw an earlier save of it answered, and the keys Mail replayed.
+  // The key each attachment's next save sends, once this page saw an earlier save of it answered.
   const driveKeys = new Map<string, string>();
-  const driveReplays = new Set<string>();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
   let recentSends = $state.raw<MailSend[]>([]);
@@ -138,7 +137,7 @@
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       error = ''; status = ''; newLabel = ''; labelError = '';
-      labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); driveReplays.clear(); labelDialog?.close();
+      labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -604,16 +603,20 @@
     if (!session?.features.drive || savingToDrive.has(ref)) return;
     error = ''; savingToDrive.add(ref);
     const scope = access;
-    let idempotencyKey = '';
+    // Both keys are ready before the request leaves, so nothing waits between its answer and this page's update.
+    let next = '';
     try {
-      idempotencyKey = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey });
+      const idempotencyKey = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
+      next = await driveSaveKey(messageId, file.part, idempotencyKey);
       if (scope !== access) return;
-      driveKeys.set(ref, await driveSaveKey(messageId, file.part, idempotencyKey));
-      status = driveReplays.delete(idempotencyKey) ? `${saved.name} is already in Drive. Save it again to add a copy.` : `Saved ${saved.name} to Drive.`;
+      let replayed = false;
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey, onReplay: () => { replayed = true; } });
+      if (scope !== access) return;
+      driveKeys.set(ref, next);
+      status = replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
     } catch (cause) {
       if (scope !== access) return;
-      if (isMailApiError(cause) && driveSaveSettled(cause.status)) driveKeys.set(ref, await driveSaveKey(messageId, file.part, idempotencyKey));
+      if (next && isMailApiError(cause) && driveSaveSettled(cause.status)) driveKeys.set(ref, next);
       showError(cause);
     }
     finally { if (scope === access) savingToDrive.delete(ref); }

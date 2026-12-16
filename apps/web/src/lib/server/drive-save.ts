@@ -96,8 +96,9 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   // Drive may hold a file for this operation once find returns one or the save starts.
   let started = false;
   try {
-    let file = driveFile(await drive.find(accountId, operationId));
-    started = !!file;
+    const found = driveFile(await drive.find(accountId, operationId));
+    started = !!found;
+    let file = found;
     if (!file) {
       const attachment = await request.read();
       started = true;
@@ -105,7 +106,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     }
     await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(JSON.stringify({ done: true, nonce } satisfies Slot), workspaceId, key, claim).run();
-    return { body: file };
+    return { body: file, replayed: !!found };
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
     // reconciles at once. A fresh key is freed when Drive holds nothing for it or refused the save outright.

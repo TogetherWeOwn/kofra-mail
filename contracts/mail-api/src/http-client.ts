@@ -28,12 +28,10 @@ function unexpected(response: Response): MailApiError {
 }
 
 /** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
-export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, onProblem, onReplay }: {
+export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, onProblem }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   onProblem?: (error: MailApiError, operation: Operation) => void;
-  /** Called when a success is a replay of the `Idempotency-Key` (`Idempotency-Replayed: true`). */
-  onReplay?: (operation: Operation, idempotencyKey: string) => void;
 } = {}): MailService {
   let end = baseUrl.length;
   while (end > 0 && baseUrl[end - 1] === '/') end--;
@@ -98,7 +96,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       throw error;
     }
     if (!isObject(value)) throw unexpected(response);
-    if (response.headers.get('Idempotency-Replayed') === 'true' && call.options?.idempotencyKey !== undefined) onReplay?.(operation, call.options.idempotencyKey);
+    if (response.headers.get('Idempotency-Replayed') === 'true') call.options?.onReplay?.();
     return value as Awaited<ReturnType<MailService[K]>>;
   }
 

@@ -85,7 +85,7 @@ test.describe('with Drive', () => {
     const retry = saved(tab);
     await save(tab).click();
     expect(await (await retry).json()).toEqual(lost);
-    await expect(tab.getByText('floor-plan-notes.txt is already in Drive. Save it again to add a copy.')).toBeVisible();
+    await expect(tab.getByText('floor-plan-notes.txt is already in Drive.')).toBeVisible();
     await accessible(tab);
     const again = saved(tab);
     await save(tab).click();
