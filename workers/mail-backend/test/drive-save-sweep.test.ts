@@ -3,6 +3,7 @@ import test from 'node:test';
 import { Miniflare } from 'miniflare';
 import { LIMITS } from '@riaklo/mail-contract';
 import { saveAttachmentToDrive, type DriveBinding } from '../../../apps/web/src/lib/server/drive-save.ts';
+import { driveSaveKey } from '../../../apps/web/src/lib/drive-saves.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { DRIVE_SAVE_SWEEP_LIMIT, sweepDriveSaves } from '../src/drive-save-sweep.ts';
 import { handleScheduled, type Env } from '../src/worker.ts';
@@ -35,8 +36,10 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
     db, drive, workspaceId: 'workspace-a', mailboxId: 'mailbox-a', accountId: 'account-a', idempotencyKey, messageId: 'm1', part, now,
     async read() { return { name: 'agenda.md', bytes: new ArrayBuffer(1) }; },
   }).catch((error: { problem?: { code: string } }) => error.problem?.code);
+  // Both saves come from a page, so each also keeps its attachment's latest-save row.
+  const [expires, active] = [await driveSaveKey('m1', 1), await driveSaveKey('m1', 2)];
   const start = Date.now();
-  const expired = await save('expires', 1, start);
+  const expired = await save(expires, 1, start);
   // Other records share the table: an admin key, a link storage key, and another workspace's Drive saves.
   const row = (ws: string, key: string, result: string, expiresAt: number) => d1.prepare(
     'INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?)').bind(ws, key, 'f', result, expiresAt);
@@ -45,7 +48,7 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
     row('workspace-b', 'drive:live', '{"done":true}', start + 2 * retention)]);
   // An active retry: its reply was lost just before the others expire, so its key stays pinned.
   lose = true;
-  assert.equal(await save('active', 2, start + retention - 2 * minute), 'unavailable');
+  assert.equal(await save(active, 2, start + retention - 2 * minute), 'unavailable');
   const now = start + retention;
   const keys = async () => (await d1.prepare('SELECT workspace_id, key FROM directory_api_keys ORDER BY workspace_id, key')
     .all<{ workspace_id: string; key: string }>()).results.map((r) => `${r.workspace_id}/${r.key}`);
@@ -58,9 +61,9 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
   assert.deepEqual(after.filter((key) => !key.includes('/drive:')), ['workspace-a/admin-key', 'workspace-a/link-storage:key'], 'only Drive save records are swept');
   assert.equal(after.filter((key) => key.startsWith('workspace-b/')).join(), 'workspace-b/drive:live', 'another workspace keeps its live record');
   assert.equal(after.filter((key) => key.startsWith('workspace-a/drive:')).length, 2, 'the active retry keeps its pin and its latest-save row');
-  assert.equal(await save('active', 1, now), 'idempotency_key_reused');
-  assert.deepEqual([await save('active', 2, now), files.size], [{ body: { driveFileId: 'file-2', name: 'agenda.md' }, replayed: true }, 2], 'the retry reconciles to its one file, as a replay');
-  const again = await save('expires', 1, now);
+  assert.equal(await save(active, 1, now), 'idempotency_key_reused');
+  assert.deepEqual([await save(active, 2, now), files.size], [{ body: { driveFileId: 'file-2', name: 'agenda.md' }, replayed: true }, 2], 'the retry reconciles to its one file, as a replay');
+  const again = await save(expires, 1, now);
   assert.ok(typeof again === 'object' && again.body?.driveFileId !== (expired as { body: { driveFileId: string } }).body.driveFileId && files.size === 3, 'a swept key starts a new Drive operation, never the earlier file');
 });
 

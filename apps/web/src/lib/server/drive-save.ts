@@ -1,7 +1,7 @@
 import { LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
 import type { DriveSave, MailErrorCode, Problem } from '@riaklo/mail-contract';
 import type { LinkDatabase } from '@riaklo/mail-link-storage';
-import { driveSaveKey } from '../drive-saves.ts';
+import { driveSaveNumber } from '../drive-saves.ts';
 
 type DriveFile = { ok: true; value: { id: string; name: string } } | { ok: false; problem: string };
 
@@ -26,8 +26,6 @@ export interface DriveSaveRequest {
 
 // A request that may have stored a file at Drive holds the key for this long before a retry may reconcile.
 const IN_PROGRESS_MS = 5 * 60 * 1000;
-// How many saves of one attachment a page can fall behind and still be answered with the latest one.
-const CHAIN_REACH = 100;
 // A finished save keeps only `done`: the file is Drive's to report. A record from before kept `file` and reads the same.
 // `nonce` names this record's Drive operation, so a key used again after its record expired starts a new operation
 // instead of finding or recreating an earlier file. A record from before has none and keeps the earlier operation id.
@@ -75,20 +73,22 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   const recordOf = async (idempotencyKey: string) => `drive:${hex(await sha256([accountId, mailboxId, idempotencyKey]))}`;
   const live = (key: string) => db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
     .bind(workspaceId, key, now).first<{ fingerprint: string; result: string }>();
-  // The key of this account's latest save of this attachment, kept exactly as long as that save's own record.
-  const latest = `drive:latest:${hex(await sha256([accountId, mailboxId, fingerprint]))}`;
+  // A page numbers its saves of an attachment in its keys. This account's latest page save of the attachment names its
+  // key and number, kept exactly as long as that save's own record. A key a client chose never reads or moves it.
+  const number = await driveSaveNumber(request.messageId, request.part, request.idempotencyKey);
+  const latest = number ? { key: `drive:latest:${hex(await sha256([accountId, mailboxId, fingerprint]))}`, number } : undefined;
 
   let idempotencyKey = request.idempotencyKey;
   let key = await recordOf(idempotencyKey);
   let row = await live(key);
-  // A page steps through an attachment's saves by key, each derived from the one before. Records expire in the order
-  // the saves were made, so a page can hold a key whose record has gone while a later save's record lasts. That key
-  // answers as the latest save: a reload or a page left open recovers it, and never makes another file.
-  if (!row) {
-    const pointer = await live(latest);
-    const later = pointer ? (JSON.parse(pointer.result) as { key: string }).key : undefined;
-    const laterRow = later && await leadsTo(request, idempotencyKey, later) ? await live(await recordOf(later)) : undefined;
-    if (later && laterRow) { idempotencyKey = later; key = await recordOf(later); row = laterRow; }
+  // Records expire in the order the saves were made, so a page can hold a key whose record has gone while a later
+  // page save's record lasts: save 1 after a reload, or any later number on a page left open. That key answers as the
+  // latest page save, however far behind it is: the page recovers it, and never makes another file.
+  if (!row && latest) {
+    const pointer = await live(latest.key);
+    const later = pointer ? JSON.parse(pointer.result) as { key: string; number: number } : undefined;
+    const laterRow = later && later.number > latest.number ? await live(await recordOf(later.key)) : undefined;
+    if (later && laterRow) { idempotencyKey = later.key; key = await recordOf(later.key); row = laterRow; }
   }
   const answered = idempotencyKey === request.idempotencyKey ? {} : { idempotencyKey };
   try {
@@ -103,18 +103,8 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   }
 }
 
-// Whether `later` follows `key` in the attachment's chain of save keys, within CHAIN_REACH saves.
-async function leadsTo(request: DriveSaveRequest, key: string, later: string): Promise<boolean> {
-  if (key === later) return false;
-  for (let i = 0, next = key; i < CHAIN_REACH; i++) {
-    next = await driveSaveKey(request.messageId, request.part, next);
-    if (next === later) return true;
-  }
-  return false;
-}
-
 async function save(request: DriveSaveRequest, idempotencyKey: string, key: string, row: { fingerprint: string; result: string } | null | undefined,
-  fingerprint: string, latest: string): Promise<{ body: DriveSave; replayed?: boolean }> {
+  fingerprint: string, latest: { key: string; number: number } | undefined): Promise<{ body: DriveSave; replayed?: boolean }> {
   const { db, drive, workspaceId, accountId, mailboxId, now } = request;
   const where = 'WHERE workspace_id = ? AND key = ?';
   if (row && row.fingerprint !== fingerprint) fail('idempotency_key_reused');
@@ -124,7 +114,7 @@ async function save(request: DriveSaveRequest, idempotencyKey: string, key: stri
   const claim = JSON.stringify({ until: now + IN_PROGRESS_MS, nonce } satisfies Slot);
   // This request's claim is still the key's record. No other request writes the same claim text.
   const ours = `EXISTS (SELECT 1 FROM directory_api_keys WHERE workspace_id = ? AND key = ? AND result = ?)`;
-  const pointer = JSON.stringify({ key: idempotencyKey });
+  const pointer = JSON.stringify({ key: idempotencyKey, number: latest?.number });
   let previous: { result: string; expires_at: number } | undefined;
   if (row && slot) {
     // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
@@ -138,16 +128,16 @@ async function save(request: DriveSaveRequest, idempotencyKey: string, key: stri
       .bind(claim, workspaceId, key, row.result).run();
     if (!taken.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   } else {
-    // The claim and the latest-save row commit together. A fresh save that ends without a file puts back the row it replaced.
-    previous = await db.prepare(`SELECT result, expires_at FROM directory_api_keys ${where}`).bind(workspaceId, latest).first<{ result: string; expires_at: number }>() ?? undefined;
+    // A page save's claim and the latest-save row commit together. A fresh save that ends without a file puts back the row it replaced.
+    previous = latest && await db.prepare(`SELECT result, expires_at FROM directory_api_keys ${where}`).bind(workspaceId, latest.key).first<{ result: string; expires_at: number }>() || undefined;
     const expires = now + LIMITS.idempotencyRetentionSeconds * 1000;
     await db.batch([
       db.prepare(`DELETE FROM directory_api_keys ${where} AND expires_at <= ?`).bind(workspaceId, key, now),
       db.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
         .bind(workspaceId, key, fingerprint, claim, expires),
-      db.prepare(`INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) SELECT ?, ?, ?, ?, ? WHERE ${ours}
+      ...latest ? [db.prepare(`INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) SELECT ?, ?, ?, ?, ? WHERE ${ours}
         ON CONFLICT (workspace_id, key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at`)
-        .bind(workspaceId, latest, fingerprint, pointer, expires, workspaceId, key, claim),
+        .bind(workspaceId, latest.key, fingerprint, pointer, expires, workspaceId, key, claim)] : [],
     ]).catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
     if (!await db.prepare(`SELECT 1 FROM directory_api_keys WHERE ${ours}`).bind(workspaceId, key, claim).first()) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   }
@@ -174,10 +164,10 @@ async function save(request: DriveSaveRequest, idempotencyKey: string, key: stri
     const refused = error instanceof MailApiError && error.problem.status < 500 && error.problem.status !== 404;
     const release = inherited || (started && !refused)
       ? [db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0, nonce } satisfies Slot), workspaceId, key, claim)]
-      : [previous
+      : [...latest ? [previous
         ? db.prepare(`UPDATE directory_api_keys SET result = ?, expires_at = ? ${where} AND result = ? AND ${ours}`)
-          .bind(previous.result, previous.expires_at, workspaceId, latest, pointer, workspaceId, key, claim)
-        : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ? AND ${ours}`).bind(workspaceId, latest, pointer, workspaceId, key, claim),
+          .bind(previous.result, previous.expires_at, workspaceId, latest.key, pointer, workspaceId, key, claim)
+        : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ? AND ${ours}`).bind(workspaceId, latest.key, pointer, workspaceId, key, claim)] : [],
       db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim)];
     await db.batch(release).catch(() => {});
     if (error instanceof MailApiError) throw error;
