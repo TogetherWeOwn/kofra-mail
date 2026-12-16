@@ -2,13 +2,12 @@
 // page, tab and browser derives the same key for the same save and a retry after a lost reply replays it. Nothing is
 // kept in the browser, so refused or cleared storage changes nothing. A page that sees a save answered moves the
 // attachment on to the next key: its next click is a new save, and a late failure from another tab cannot bring the
-// old save back. A page that saw no answer starts from save 1, and so does a page past the last number, so every key
-// the page sends is one Mail accepts. Mail answers each key with its existing file, marked as a replay, while it keeps
-// that save's record (`idempotencyRetentionSeconds`). It answers a page's key whose record has gone with the
-// attachment's latest page save, when that save has a higher number, its record lasts and the page's key after it is
-// higher still and unused, and the page follows that save's key.
+// old save back. A page that saw no answer sends save 0, which Mail answers with the attachment's latest page save
+// while that save's record lasts, so a reload recovers a save whose reply was lost, and the page follows that save's
+// key. After the last number the page goes on from 1, so every key it sends is one Mail accepts. Mail answers every
+// other key with its own save while it keeps that save's record (`idempotencyRetentionSeconds`).
 export async function driveSaveKey(messageId: string, part: number, after?: string): Promise<string> {
-  const number = after && await driveSaveNumber(messageId, part, after) || 0;
+  const number = after === undefined ? -1 : await driveSaveNumber(messageId, part, after) ?? 0;
   return `${await stem(messageId, part)}-${number < LAST ? number + 1 : 1}`;
 }
 
@@ -17,7 +16,7 @@ const LAST = 999_999_999_999_999;
 
 // The save number in a page's key for this attachment. Any other key, such as one a client chose, has none.
 export async function driveSaveNumber(messageId: string, part: number, key: string): Promise<number | undefined> {
-  const match = /^([0-9a-f]{48})-([1-9][0-9]{0,14})$/.exec(key);
+  const match = /^([0-9a-f]{48})-(0|[1-9][0-9]{0,14})$/.exec(key);
   return match?.[1] === await stem(messageId, part) ? Number(match[2]) : undefined;
 }
 

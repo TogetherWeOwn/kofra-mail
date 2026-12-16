@@ -314,7 +314,7 @@ test('a fresh page still finds the latest save after a later save was refused or
   assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
 });
 
-test('a page left open gets its latest save once its own key\'s record has expired, even after a client saved the attachment', async (t) => {
+test('a reload after a lost reply gets that file back, even after a client saved the attachment with its own key', async (t) => {
   const f = fixture(t);
   const hour = 60 * minute;
   const keys = [await driveSaveKey('m1', 1)];
@@ -325,49 +325,56 @@ test('a page left open gets its latest save once its own key\'s record has expir
   f.advance(21 * hour);
   f.fail('lose');
   assert.equal((await f.save('1', keys[2])).status, 503, 'the third save\'s reply is lost after Drive stored it');
-  f.advance(1.5 * hour);
-  assert.equal((await f.save('1', keys[0])).body.driveFileId, 'file-1', 'a reload replays the first save');
   f.advance(0.25 * hour);
   const client = await f.save('1', 'client-chosen-key');
   assert.deepEqual([client.status, client.replayed, client.answeredBy, f.files.size], [201, null, null, 4], 'a client\'s own key is a new save');
-  f.advance(1.25 * hour);
-  const recovered = await f.save('1', keys[1]);
-  assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-3', 'true', keys[2], 4]);
+  f.advance(2.75 * hour);
+  const recovered = await f.save('1', keys[0]);
+  assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-3', 'true', keys[2], 4], 'a reload gets the lost save, not the client\'s');
   const again = await f.save('1', 'client-chosen-key');
   assert.deepEqual([again.body.driveFileId, again.replayed, again.answeredBy], [client.body.driveFileId, 'true', null], 'the client\'s retry gets its own file');
   const next = await f.save('1', keys[3]);
   assert.deepEqual([next.status, next.replayed, f.files.size], [201, null, 5], 'the page\'s next click is a new save');
 });
 
-test('a client save at or near the last page number never stops the page from saving, and the page never sends a key Mail refuses', async (t) => {
-  const f = fixture(t);
-  const first = await driveSaveKey('m1', 1), stem = first.slice(0, -2);
+test('a reload after a lost reply gets that file back when a client saved in the page\'s key format, at the last number or the next one', async (t) => {
+  const first = await driveSaveKey('m1', 1), stem = first.replace(/-0$/, '-');
   // The page's next key after an answered key, as the page derives it.
   const after = (key: string) => driveSaveKey('m1', 1, key);
-  const last = `${stem}-999999999999999`;
-  const top = await f.save('1', last);
-  assert.deepEqual([top.status, f.files.size], [201, 1], 'a client saves the attachment with the last page number');
-  assert.equal(await after(last), first, 'after the last number the page starts again at save 1');
-  const saved = await f.save('1', first);
-  assert.deepEqual([saved.status, saved.replayed, saved.answeredBy, f.files.size], [201, null, null, 2], 'the page saves a new file instead of following the client save');
-  const next = await f.save('1', await after(first));
-  assert.deepEqual([next.status, next.replayed, f.files.size], [201, null, 3], 'and its next click is one more new file');
-  assert.deepEqual([(await f.save('1', last)).body.driveFileId, f.files.size], [top.body.driveFileId, 3], 'the client still replays its own file');
+  const hour = 60 * minute;
 
+  // Top: a client save one below the last number. The page follows it, saves with the last number, and its reply is lost.
+  const f = fixture(t);
+  await f.save('1', `${stem}999999999999998`);
+  const reached = await f.save('1', first);
+  assert.deepEqual([reached.replayed, reached.answeredBy], ['true', `${stem}999999999999998`], 'the page gets the client save');
+  f.fail('lose');
+  assert.equal((await f.save('1', await after(reached.answeredBy!))).status, 503, 'the save with the last number stores a file and its reply is lost');
+  assert.equal(f.files.size, 2);
+  const top = await f.save('1', first);
+  assert.deepEqual([top.body.driveFileId, top.replayed, top.answeredBy, f.files.size], ['file-2', 'true', `${stem}999999999999999`, 2], 'a reload gets the lost file');
+  const wrapped = await f.save('1', await after(top.answeredBy!));
+  assert.deepEqual([wrapped.status, wrapped.replayed, f.files.size], [201, null, 3], 'the next click goes on from 1 with one new file');
+
+  // Next number taken: the page saves, clients save numbers 2 and the last, the page's next save is lost, and the first expires.
   const g = fixture(t);
-  const beforeLast = `${stem}-999999999999998`;
-  await g.save('1', beforeLast);
-  const reached = await g.save('1', first);
-  assert.deepEqual([reached.status, reached.replayed, reached.answeredBy, g.files.size], [201, 'true', beforeLast, 1], 'one below the top: the page gets the client save');
+  assert.equal((await g.save('1', first)).status, 201);
+  g.advance(2 * hour);
+  await g.save('1', `${stem}2`);
+  await g.save('1', `${stem}999999999999999`);
   g.fail('lose');
-  assert.equal((await g.save('1', await after(beforeLast))).status, 503, 'the page\'s save with the last number stores a file and its reply is lost');
-  const retry = await g.save('1', last);
-  assert.deepEqual([retry.status, retry.replayed, g.files.size], [201, 'true', 2], 'the same page\'s retry replays that file');
-  const wrapped = await g.save('1', await after(last));
-  assert.deepEqual([wrapped.status, wrapped.replayed, wrapped.answeredBy, g.files.size], [201, null, null, 3], 'its next click starts again at save 1 with one new file');
+  assert.equal((await g.save('1', await after(first))).status, 503, 'the page\'s second save stores a file and its reply is lost');
+  g.advance(23 * hour);
+  const lost = await g.save('1', first);
+  assert.deepEqual([lost.body.driveFileId, lost.replayed, lost.answeredBy, g.files.size], ['file-4', 'true', await after(first), 4], 'a reload gets the lost file');
+  const occupied = await g.save('1', await after(lost.answeredBy!));
+  assert.deepEqual([occupied.body.driveFileId, occupied.replayed, g.files.size], ['file-2', 'true', 4], 'the next number is the client\'s save, answered as already saved');
+  const saved = await g.save('1', await after(await after(lost.answeredBy!)));
+  assert.deepEqual([saved.status, saved.replayed, g.files.size], [201, null, 5], 'then a new save');
+  assert.deepEqual([(await g.save('1', `${stem}999999999999999`)).body.driveFileId, g.files.size], ['file-3', 5], 'the client still replays its own file');
 });
 
-test('a 404 for a save the page reached through a later key names that save, so the next click is new', async (t) => {
+test('a 404 for the latest save names it, so the page\'s next click is new', async (t) => {
   const f = fixture(t);
   const hour = 60 * minute;
   const keys = [await driveSaveKey('m1', 1)];
@@ -378,7 +385,7 @@ test('a 404 for a save the page reached through a later key names that save, so 
   assert.equal((await f.save('1', keys[2])).status, 201);
   const [, third] = [...f.files].find(([, file]) => file.name === 'part-1 (3).txt')!;
   f.files.forEach((file, operation) => { if (file === third) f.files.delete(operation); });
-  const gone = await f.save('1', keys[1]);
+  const gone = await f.save('1', keys[0]);
   assert.deepEqual([gone.status, gone.answeredBy], [404, keys[2]], 'the member deleted the latest file in Drive');
   const next = await f.save('1', keys[3]);
   assert.deepEqual([next.status, next.replayed], [201, null]);
