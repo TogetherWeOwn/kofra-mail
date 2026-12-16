@@ -51,6 +51,10 @@ function uuid(bytes: Uint8Array): string {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20, 32)}`;
 }
 
+// The Drive operation of a save (see `nonce` above).
+const operationOf = async ({ accountId, mailboxId }: DriveSaveRequest, idempotencyKey: string, fingerprint: string, nonce: string | undefined) =>
+  uuid(await sha256([accountId, mailboxId, idempotencyKey, fingerprint, ...(nonce ? [nonce] : [])]));
+
 function driveFile(result: DriveFile): DriveSave | undefined {
   if (result.ok) return { driveFileId: result.value.id, name: result.value.name };
   if (result.problem === 'missing') return undefined;
@@ -81,11 +85,22 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   let key = await recordOf(idempotencyKey);
   // A page that saw no answer sends save 0. It answers as the latest page save to start whose record lasts, so a reload
   // recovers a save whose reply was lost, and the page continues from it. Every other key is its own save.
-  const latest = number === 0 && of
-    ? await db.prepare(`SELECT key, fingerprint, result FROM directory_api_keys WHERE workspace_id = ? AND fingerprint = ? AND key GLOB 'drive:*'
-      AND expires_at > ? AND json_extract(result, '$.of') = ? ORDER BY expires_at DESC, rowid DESC LIMIT 1`).bind(workspaceId, fingerprint, now, of)
-      .first<{ key: string; fingerprint: string; result: string }>()
-    : null;
+  // A save that never finished, is no longer running and holds no file at Drive stored nothing, whether Drive refused it
+  // and Mail could not free its key or it stopped before Drive stored. An earlier save answers instead, when one is left.
+  let latest: { key: string; fingerprint: string; result: string } | undefined;
+  if (number === 0 && of) {
+    const { results } = await db.prepare(`SELECT key, fingerprint, result FROM directory_api_keys WHERE workspace_id = ? AND fingerprint = ?
+      AND key GLOB 'drive:*' AND expires_at > ? AND json_extract(result, '$.of') = ? ORDER BY expires_at DESC, rowid DESC`)
+      .bind(workspaceId, fingerprint, now, of).all<{ key: string; fingerprint: string; result: string }>();
+    for (const record of results) {
+      const slot = JSON.parse(record.result) as Slot;
+      latest ??= record;
+      if (!('until' in slot) || slot.until > now) { latest = record; break; }
+      const found = await request.drive.find(accountId, await operationOf(request, slot.page ?? '', fingerprint, slot.nonce))
+        .catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
+      if (driveFile(found)) { latest = record; break; }
+    }
+  }
   if (latest) { idempotencyKey = (JSON.parse(latest.result) as Slot).page ?? idempotencyKey; key = latest.key; }
   const row = latest ?? await db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
     .bind(workspaceId, key, now).first<{ fingerprint: string; result: string }>();
@@ -104,12 +119,12 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
 
 async function save(request: DriveSaveRequest, idempotencyKey: string, key: string, row: { fingerprint: string; result: string } | null | undefined,
   fingerprint: string, of: string | undefined): Promise<{ body: DriveSave; replayed?: boolean }> {
-  const { db, drive, workspaceId, accountId, mailboxId, now } = request;
+  const { db, drive, workspaceId, accountId, now } = request;
   const where = 'WHERE workspace_id = ? AND key = ?';
   if (row && row.fingerprint !== fingerprint) fail('idempotency_key_reused');
   const slot = row ? JSON.parse(row.result) as Slot : undefined;
   const nonce = slot ? slot.nonce : crypto.randomUUID();
-  const operationId = uuid(await sha256([accountId, mailboxId, idempotencyKey, fingerprint, ...(nonce ? [nonce] : [])]));
+  const operationId = await operationOf(request, idempotencyKey, fingerprint, nonce);
   const page = of ? { of, page: idempotencyKey } : {};
   const claim = JSON.stringify({ until: now + IN_PROGRESS_MS, nonce, ...page } satisfies Slot);
   if (row && slot) {

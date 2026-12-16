@@ -327,6 +327,28 @@ test('a fresh page still finds the latest save after a later save was refused or
   assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
 });
 
+test('a later save that stored nothing does not hide the lost save from a reload, even when Mail could not free its key', async (t) => {
+  for (const later of ['refused, key not freed', 'Drive unavailable'] as const) {
+    const f = fixture(t);
+    const first = await driveSaveKey('m1', 1), second = await driveSaveKey('m1', 1, first);
+    assert.equal((await f.save('1', first)).status, 201, 'Drive stores the file, and the page never sees the reply');
+    f.advance(60 * minute);
+    if (later === 'Drive unavailable') f.problems.save = 'unavailable';
+    else {
+      f.problems.save = 'quota';
+      f.db.raw.exec(`CREATE TRIGGER keep BEFORE DELETE ON directory_api_keys WHEN OLD.key GLOB 'drive:*' BEGIN SELECT RAISE(ABORT, 'delete failed'); END`);
+    }
+    const refused = await f.save('1', second);
+    assert.equal(refused.status, later === 'Drive unavailable' ? 503 : 422, `${later}: the other tab's save reports Drive's answer`);
+    f.db.raw.exec('DROP TRIGGER IF EXISTS keep');
+    f.advance(6 * minute);
+    const reload = await f.save('1', first);
+    assert.deepEqual([reload.body.driveFileId, reload.replayed, reload.answeredBy, f.files.size], ['file-1', 'true', null, 1], `${later}: the reload gets the lost file`);
+    const next = await f.save('1', second);
+    assert.deepEqual([next.status, next.body.driveFileId, f.files.size], [201, 'file-2', 2], `${later}: the next click is one new file`);
+  }
+});
+
 test('a refused save keeps nothing, so nothing of a page\'s saves outlives their 24 hours', async (t) => {
   const f = fixture(t);
   const hour = 60 * minute;
