@@ -6,6 +6,7 @@ import { testDatabase } from '../../../../packages/link-storage/test/d1.ts';
 import { handleMailApi, type LocalPrincipal, type MailApiEnvironment } from './server/mail-api.ts';
 import type { DriveBinding } from './server/drive-save.ts';
 import { driveSaveKey } from './drive-saves.ts';
+import { sweepDriveSaves } from '../../../../workers/mail-backend/src/drive-save-sweep.ts';
 
 const origin = 'http://127.0.0.1:4178';
 const member: LocalPrincipal = { userId: 'member-user', accountId: 'account-member', name: 'Member', workspaceId: 'workspace-a',
@@ -114,6 +115,7 @@ function fixture(t: TestContext) {
     db, env, files, save, call, attachments, eligible, problems,
     as(next: LocalPrincipal) { user = next; },
     advance(ms: number) { clock += ms; },
+    sweep: () => sweepDriveSaves(db, clock),
     fail(next: 'lose' | 'crash') { fault = next; },
     failNextCompletion() { failDone = true; },
     hold() {
@@ -252,13 +254,12 @@ test('a replay asks Drive again, so it shows nothing to an account that lost Dri
 test('Mail keeps only a completion marker, and a record that still holds the file replays through Drive', async (t) => {
   const f = fixture(t);
   const saved = await f.save('1', 'marker');
-  const all = f.db.dump('directory_api_keys') as { key: string; result: string }[];
-  const rows = all.filter((row) => !row.key.startsWith('drive:latest:'));
+  const rows = f.db.dump('directory_api_keys') as { key: string; result: string }[];
   const { nonce, ...marker } = JSON.parse(rows[0].result) as { done: true; nonce: string };
   assert.deepEqual([rows.length, marker, typeof nonce], [1, { done: true }, 'string']);
-  const stored = JSON.stringify(all);
+  const stored = JSON.stringify(rows);
   assert.ok(!stored.includes(saved.body.driveFileId) && !stored.includes(saved.body.name), 'no Drive file id or name stays in Mail');
-  f.db.raw.prepare("UPDATE directory_api_keys SET result = ? WHERE key NOT GLOB 'drive:latest:*'").run(JSON.stringify({ file: saved.body, nonce }));
+  f.db.raw.prepare('UPDATE directory_api_keys SET result = ?').run(JSON.stringify({ file: saved.body, nonce }));
   f.attachments.clear();
   const replay = await f.save('1', 'marker');
   assert.deepEqual([replay.status, replay.body, replay.replayed, f.files.size], [201, saved.body, 'true', 1]);
@@ -320,12 +321,32 @@ test('a fresh page still finds the latest save after a later save was refused or
   assert.equal((await f.save('1', second)).status, 201);
   f.problems.save = 'tooLarge';
   assert.equal((await f.save('1', third)).status, 413, 'Drive refuses the third save, which frees its key');
-  f.db.raw.exec(`CREATE TRIGGER no_pointer BEFORE INSERT ON directory_api_keys WHEN NEW.key GLOB 'drive:latest:*' BEGIN SELECT RAISE(ABORT, 'no pointer'); END`);
+  f.db.raw.exec(`CREATE TRIGGER no_record BEFORE INSERT ON directory_api_keys WHEN NEW.key GLOB 'drive:*' BEGIN SELECT RAISE(ABORT, 'no record'); END`);
   assert.equal((await f.save('1', third)).status, 503, 'Mail cannot record the third save, so it does not start it');
-  f.db.raw.exec('DROP TRIGGER no_pointer');
+  f.db.raw.exec('DROP TRIGGER no_record');
   f.advance(2 * hour);
   const recovered = await f.save('1', first);
   assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
+});
+
+test('a refused save keeps nothing, so a page\'s saves are gone once their 24 hours pass', async (t) => {
+  const f = fixture(t);
+  const hour = 60 * minute;
+  const stored = () => (f.db.dump('directory_api_keys') as { key: string; expires_at: number }[]).filter((row) => row.key.startsWith('drive:'));
+  let key = await driveSaveKey('m1', 1);
+  assert.equal((await f.save('1', key)).status, 201);
+  // Engineering's trace: the same page's next saves are refused at hours 23, 46 and 69, each just before a sweep.
+  for (const refusedAt of [23, 46, 69]) {
+    f.advance(refusedAt === 23 ? 23 * hour : 21 * hour);
+    const before = JSON.stringify(stored());
+    key = await driveSaveKey('m1', 1, key);
+    f.problems.save = 'tooLarge';
+    assert.equal((await f.save('1', key)).status, 413);
+    assert.equal(JSON.stringify(stored()), before, `the refused save at hour ${refusedAt} adds nothing and keeps nothing longer`);
+    f.advance(2 * hour);
+    while (await f.sweep());
+    assert.deepEqual(stored(), [], `after the sweep at hour ${refusedAt + 2} nothing of the page\'s saves is left`);
+  }
 });
 
 test('a reload gets a lost save back after older tabs\' saves fail, whichever fails first', async (t) => {
