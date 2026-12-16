@@ -27,8 +27,17 @@ function fixture(t: TestContext) {
   let fault: 'lose' | 'crash' | undefined;
   let crashed = false;
   let failDone = false;
+  // A held Drive call waits until the test releases it, optionally with a problem for that save.
+  const holds: { reached: PromiseWithResolvers<void>; released: PromiseWithResolvers<string | undefined> }[] = [];
   const drive: DriveBinding = {
     async find(accountId, operationId) {
+      const held = holds.shift();
+      if (held) {
+        held.reached.resolve();
+        const problem = await held.released.promise;
+        if (problem === 'interrupted') throw new Error('the Drive call was interrupted');
+        if (problem) problems.save = problem;
+      }
       const injected = problems.find;
       delete problems.find;
       if (injected === 'interrupted') throw new Error('the Drive call was interrupted');
@@ -107,6 +116,11 @@ function fixture(t: TestContext) {
     advance(ms: number) { clock += ms; },
     fail(next: 'lose' | 'crash') { fault = next; },
     failNextCompletion() { failDone = true; },
+    hold() {
+      const held = { reached: Promise.withResolvers<void>(), released: Promise.withResolvers<string | undefined>() };
+      holds.push(held);
+      return { reached: held.reached.promise, release: (problem?: string) => held.released.resolve(problem) };
+    },
     ownerChange() { db.raw.exec("UPDATE mailboxes SET user_id = 'owner-user'"); },
   };
 }
@@ -312,6 +326,45 @@ test('a fresh page still finds the latest save after a later save was refused or
   f.advance(2 * hour);
   const recovered = await f.save('1', first);
   assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
+});
+
+test('a reload gets a lost save back after older tabs\' saves fail, whichever fails first', async (t) => {
+  const hour = 60 * minute;
+  const keys = [await driveSaveKey('m1', 1)];
+  for (let i = 0; i < 4; i++) keys.push(await driveSaveKey('m1', 1, keys[i]));
+  for (const problem of ['interrupted', 'quota']) for (const order of [[0, 1], [1, 0]]) {
+    const f = fixture(t);
+    for (const key of keys.slice(0, 3)) assert.equal((await f.save('1', key)).status, 201);
+    f.advance(25 * hour);
+    f.fail('lose');
+    assert.equal((await f.save('1', keys[3])).status, 503, 'the newest page\'s save stores a file and its reply is lost');
+    // Two older tabs send their next keys. Both reach Drive, and neither stores a file.
+    const held = [f.hold(), f.hold()];
+    const first = f.save('1', keys[1]);
+    await held[0].reached;
+    const second = f.save('1', keys[2]);
+    await held[1].reached;
+    for (const i of order) { held[i].release(problem); assert.notEqual((await [first, second][i]).status, 201); }
+    const reload = await f.save('1', keys[0]);
+    assert.deepEqual([reload.body.driveFileId, reload.replayed, reload.answeredBy, f.files.size], ['file-4', 'true', keys[3], 4], `${problem} ${order}: a reload gets the lost file`);
+    const next = await f.save('1', await driveSaveKey('m1', 1, reload.answeredBy!));
+    assert.deepEqual([next.status, next.replayed, f.files.size], [201, null, 5], 'the next click is one new file');
+  }
+});
+
+test('a save that stopped after Drive stored its file stays recoverable after a later save fails', async (t) => {
+  const f = fixture(t);
+  const keys = [await driveSaveKey('m1', 1)];
+  for (let i = 0; i < 3; i++) keys.push(await driveSaveKey('m1', 1, keys[i]));
+  assert.equal((await f.save('1', keys[0])).status, 201);
+  f.fail('crash');
+  assert.equal((await f.save('1', keys[1])).status, 503, 'the Worker stops after Drive stored the second file');
+  f.problems.save = 'tooLarge';
+  assert.equal((await f.save('1', keys[2])).status, 413, 'an older tab\'s save is refused');
+  f.advance(6 * minute);
+  const reload = await f.save('1', keys[0]);
+  assert.deepEqual([reload.body.driveFileId, reload.replayed, reload.answeredBy, f.files.size], ['file-2', 'true', keys[1], 2]);
+  assert.deepEqual([(await f.save('1', keys[2])).status, f.files.size], [201, 3]);
 });
 
 test('a reload after a lost reply gets that file back, even after a client saved the attachment with its own key', async (t) => {
