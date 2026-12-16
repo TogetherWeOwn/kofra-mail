@@ -59,7 +59,7 @@ function fixture(t: TestContext) {
   const directory = new Proxy(db, { get(target, property) {
     if (property === 'prepare') return (sql: string) => {
       if (failDone && sql.startsWith('UPDATE')) return { bind: (...args: (string | number | null)[]) => {
-        if (args[0] !== JSON.stringify({ done: true })) return target.prepare(sql).bind(...args);
+        if (!String(args[0]).startsWith('{"done":true')) return target.prepare(sql).bind(...args);
         failDone = false;
         return { run: () => Promise.reject(new Error('D1 refused the completion write')) };
       } };
@@ -234,10 +234,11 @@ test('Mail keeps only a completion marker, and a record that still holds the fil
   const f = fixture(t);
   const saved = await f.save('1', 'marker');
   const rows = f.db.dump('directory_api_keys') as { result: string }[];
-  assert.deepEqual(rows.map(({ result }) => result), ['{"done":true}']);
+  const { nonce, ...marker } = JSON.parse(rows[0].result) as { done: true; nonce: string };
+  assert.deepEqual([rows.length, marker, typeof nonce], [1, { done: true }, 'string']);
   const stored = JSON.stringify(rows);
   assert.ok(!stored.includes(saved.body.driveFileId) && !stored.includes(saved.body.name), 'no Drive file id or name stays in Mail');
-  f.db.raw.prepare('UPDATE directory_api_keys SET result = ?').run(JSON.stringify({ file: saved.body }));
+  f.db.raw.prepare('UPDATE directory_api_keys SET result = ?').run(JSON.stringify({ file: saved.body, nonce }));
   f.attachments.clear();
   const replay = await f.save('1', 'marker');
   assert.deepEqual([replay.status, replay.body, replay.replayed, f.files.size], [201, saved.body, 'true', 1]);
@@ -258,14 +259,17 @@ test('an interrupted Drive lookup answers 503 with Retry-After on a fresh save a
   assert.equal(f.files.size, 1);
 });
 
-test('a save that finds its file in Drive keeps the key pinned when Mail cannot record completion', async (t) => {
+test('a save whose completion Mail cannot record keeps the key pinned, and the key starts a new save only after its record expires', async (t) => {
   const f = fixture(t);
-  const first = await f.save('1', 'expired');
-  f.advance(LIMITS.idempotencyRetentionSeconds * 1000 + minute);
   f.failNextCompletion();
-  const failed = await f.save('1', 'expired');
+  const failed = await f.save('1', 'pinned');
   assert.deepEqual([failed.status, failed.retryAfter], [503, '1']);
-  assert.equal((await f.save('2', 'expired')).body.code, 'idempotency_key_reused', 'Drive holds a file for this key');
-  assert.equal(f.files.size, 1);
-  assert.deepEqual((await f.save('1', 'expired')).body, first.body);
+  assert.equal((await f.save('2', 'pinned')).body.code, 'idempotency_key_reused', 'Drive holds a file for this key');
+  const retry = await f.save('1', 'pinned');
+  assert.deepEqual([retry.status, f.files.size], [201, 1]);
+  f.advance(LIMITS.idempotencyRetentionSeconds * 1000 + minute);
+  const later = await f.save('1', 'pinned');
+  assert.equal(later.status, 201);
+  assert.notEqual(later.body.driveFileId, retry.body.driveFileId, 'an expired key never returns or recreates the earlier file');
+  assert.equal(f.files.size, 2);
 });
