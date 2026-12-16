@@ -35,6 +35,7 @@ test('a member who returns to the tab after another member retries a lost save w
   const returned = await pageLoad();
   assert.equal(await returned.driveSaveKey(member, 'message-a:1'), lost);
   await returned.driveSaveAnswered(member, 'message-a:1', lost, 201);
+  assert.equal(tab.size, 1, "the member's settled saves leave nothing, and the other member's open save stays");
   assert.notEqual(await returned.driveSaveKey(member, 'message-a:1'), lost);
 });
 
