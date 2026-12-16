@@ -295,3 +295,20 @@ test('once the first save\'s record has expired, a page starting over gets the l
   const later = await f.save('1', first);
   assert.deepEqual([later.body.driveFileId, later.replayed, later.answeredBy], ['file-3', null, null], 'after the latest record expires, the first key is a new save');
 });
+
+test('a fresh page still finds the latest save after a later save was refused or its record could not be written', async (t) => {
+  const f = fixture(t);
+  const hour = 60 * minute;
+  const first = await driveSaveKey('m1', 1), second = await driveSaveKey('m1', 1, first), third = await driveSaveKey('m1', 1, second);
+  assert.equal((await f.save('1', first)).status, 201);
+  f.advance(23 * hour);
+  assert.equal((await f.save('1', second)).status, 201);
+  f.problems.save = 'tooLarge';
+  assert.equal((await f.save('1', third)).status, 413, 'Drive refuses the third save, which frees its key');
+  f.db.raw.exec(`CREATE TRIGGER no_pointer BEFORE INSERT ON directory_api_keys WHEN NEW.key GLOB 'drive:latest:*' BEGIN SELECT RAISE(ABORT, 'no pointer'); END`);
+  assert.equal((await f.save('1', third)).status, 503, 'Mail cannot record the third save, so it does not start it');
+  f.db.raw.exec('DROP TRIGGER no_pointer');
+  f.advance(2 * hour);
+  const recovered = await f.save('1', first);
+  assert.deepEqual([recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], ['file-2', 'true', second, 2]);
+});

@@ -91,6 +91,10 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   const nonce = slot ? slot.nonce : crypto.randomUUID();
   const operationId = uuid(await sha256([accountId, mailboxId, idempotencyKey, fingerprint, ...(nonce ? [nonce] : [])]));
   const claim = JSON.stringify({ until: now + IN_PROGRESS_MS, nonce } satisfies Slot);
+  // This request's claim is still the key's record. No other request writes the same claim text.
+  const ours = `EXISTS (SELECT 1 FROM directory_api_keys WHERE workspace_id = ? AND key = ? AND result = ?)`;
+  const pointer = JSON.stringify({ key: idempotencyKey });
+  let previous: { result: string; expires_at: number } | undefined;
   if (row && slot) {
     // A replay asks Drive again, so it returns only a file Drive still holds for an eligible account.
     // A call that never answers is an outage, as it is on a fresh save.
@@ -103,13 +107,18 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
       .bind(claim, workspaceId, key, row.result).run();
     if (!taken.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   } else {
-    await db.prepare(`DELETE FROM directory_api_keys ${where} AND expires_at <= ?`).bind(workspaceId, key, now).run();
-    const inserted = await db.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
-      .bind(workspaceId, key, fingerprint, claim, now + LIMITS.idempotencyRetentionSeconds * 1000).run();
-    if (!inserted.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
-    await db.prepare(`INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT (workspace_id, key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at`)
-      .bind(workspaceId, latest, fingerprint, JSON.stringify({ key: idempotencyKey }), now + LIMITS.idempotencyRetentionSeconds * 1000).run();
+    // The claim and the latest-save row commit together. A fresh save that ends without a file puts back the row it replaced.
+    previous = await db.prepare(`SELECT result, expires_at FROM directory_api_keys ${where}`).bind(workspaceId, latest).first<{ result: string; expires_at: number }>() ?? undefined;
+    const expires = now + LIMITS.idempotencyRetentionSeconds * 1000;
+    await db.batch([
+      db.prepare(`DELETE FROM directory_api_keys ${where} AND expires_at <= ?`).bind(workspaceId, key, now),
+      db.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
+        .bind(workspaceId, key, fingerprint, claim, expires),
+      db.prepare(`INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) SELECT ?, ?, ?, ?, ? WHERE ${ours}
+        ON CONFLICT (workspace_id, key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at`)
+        .bind(workspaceId, latest, fingerprint, pointer, expires, workspaceId, key, claim),
+    ]).catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
+    if (!await db.prepare(`SELECT 1 FROM directory_api_keys WHERE ${ours}`).bind(workspaceId, key, claim).first()) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
   }
 
   const inherited = !!row;
@@ -133,9 +142,13 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     // A 404 means the member discarded the operation in Drive, which stays gone, so the key keeps its nonce.
     const refused = error instanceof MailApiError && error.problem.status < 500 && error.problem.status !== 404;
     const release = inherited || (started && !refused)
-      ? db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0, nonce } satisfies Slot), workspaceId, key, claim)
-      : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim);
-    await release.run().catch(() => {});
+      ? [db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0, nonce } satisfies Slot), workspaceId, key, claim)]
+      : [previous
+        ? db.prepare(`UPDATE directory_api_keys SET result = ?, expires_at = ? ${where} AND result = ? AND ${ours}`)
+          .bind(previous.result, previous.expires_at, workspaceId, latest, pointer, workspaceId, key, claim)
+        : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ? AND ${ours}`).bind(workspaceId, latest, pointer, workspaceId, key, claim),
+      db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim)];
+    await db.batch(release).catch(() => {});
     if (error instanceof MailApiError) throw error;
     return fail('unavailable', { retryAfterSeconds: 1 });
   }
