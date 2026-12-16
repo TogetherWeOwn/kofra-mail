@@ -109,7 +109,8 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
     // reconciles at once. A fresh key is freed when Drive holds nothing for it or refused the save outright.
-    const refused = error instanceof MailApiError && error.problem.status < 500;
+    // A 404 means the member discarded the operation in Drive, which stays gone, so the key keeps its nonce.
+    const refused = error instanceof MailApiError && error.problem.status < 500 && error.problem.status !== 404;
     const release = inherited || (started && !refused)
       ? db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`).bind(JSON.stringify({ until: 0, nonce } satisfies Slot), workspaceId, key, claim)
       : db.prepare(`DELETE FROM directory_api_keys ${where} AND result = ?`).bind(workspaceId, key, claim);

@@ -191,7 +191,7 @@ test('two messages with the same attachment name each get their own file, and ea
     [['part-1.txt', 'agenda bytes'], ['part-1 (2).txt', 'other agenda bytes']]);
 });
 
-test('a final Drive refusal is not retried and frees a fresh key, while an outage keeps it pinned', async (t) => {
+test('a final Drive refusal is not retried and frees a fresh key, while a discard or an outage keeps it pinned', async (t) => {
   const f = fixture(t);
   for (const [problem, status, code] of [['tooLarge', 413, 'payload_too_large'], ['duplicate', 422, 'limit_reached'], ['partMismatch', 500, 'internal']] as const) {
     f.problems.save = problem;
@@ -199,6 +199,9 @@ test('a final Drive refusal is not retried and frees a fresh key, while an outag
     assert.deepEqual([refused.status, refused.body.code, refused.retryAfter], [status, code, null]);
   }
   assert.equal((await f.save('2', 'refused-tooLarge')).status, 201, 'a refused request leaves its key free');
+  f.problems.save = 'missing';
+  assert.equal((await f.save('1', 'discarded')).status, 404);
+  assert.equal((await f.save('2', 'discarded')).body.code, 'idempotency_key_reused', 'a save discarded in Drive keeps its key, so no retry starts a new operation');
   f.problems.save = 'unavailable';
   const outage = await f.save('1', 'outage');
   assert.deepEqual([outage.status, outage.retryAfter], [503, '1']);
