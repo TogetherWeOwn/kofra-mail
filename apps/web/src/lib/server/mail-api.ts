@@ -29,6 +29,7 @@ export type OperationResult = {
   body?: unknown;
   status?: number;
   replayed?: boolean;
+  idempotencyKey?: string;
   error?: { code: MailErrorCode } & Pick<Partial<Problem>, 'errors' | 'limit' | 'retryAfterSeconds'>;
 };
 const rateBindings = {
@@ -320,6 +321,8 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
         result = { body: { url: signedUrl, expiresAt: value.expiresAt } };
       }
     }
+    // The save that answered, also on its problem response.
+    if (result.idempotencyKey) headers.set('idempotency-key', result.idempotencyKey);
     if (result.error) {
       const { code, ...fields } = result.error;
       fail(code, fields);

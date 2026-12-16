@@ -30,6 +30,7 @@
   import SuppressedRecipients from '#lib/SuppressedRecipients.svelte';
   import { contentFrameUrl } from '#lib/content-origin.ts';
   import { mailAction } from '#lib/mail-action.ts';
+  import { driveSaveKey, driveSaveSettled } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
   import type { PageProps } from './$types';
 
@@ -64,8 +65,9 @@
   let labelError = $state('');
   let labelSaving = $state(false);
   const labelAction = mailAction();
-  const driveActions = new Map<string, ReturnType<typeof mailAction>>();
   const savingToDrive = new Set<string>();
+  // The key each attachment's next save sends, once this page saw an earlier save of it answered.
+  const driveKeys = new Map<string, string>();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
   let recentSends = $state.raw<MailSend[]>([]);
@@ -135,7 +137,7 @@
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       error = ''; status = ''; newLabel = ''; labelError = '';
-      labelAction.clear(); driveActions.clear(); savingToDrive.clear(); labelDialog?.close();
+      labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -597,19 +599,36 @@
     } catch (cause) { if (scope === access) showError(cause); }
   }
   async function saveToDrive(messageId: string, file: MessageAttachment) {
-    const key = `${messageId}:${file.part}`;
-    if (!session?.features.drive || savingToDrive.has(key)) return;
-    error = ''; savingToDrive.add(key);
-    const action = driveActions.get(key) ?? mailAction();
+    const ref = `${messageId}:${file.part}`;
+    if (!session?.features.drive || savingToDrive.has(ref)) return;
+    // A new save replaces the last save's notice, so a failure never shows beside an earlier "already in Drive".
+    error = ''; status = ''; savingToDrive.add(ref);
     const scope = access;
-    driveActions.set(key, action);
+    // Both keys are ready before the request leaves. Mail may answer with a later save of this attachment, and then the
+    // next click follows that save.
+    let sent = '', next = '', answered = '';
+    const following = async () => !answered || answered === sent ? next : await driveSaveKey(messageId, file.part, answered);
     try {
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, action.options(key));
+      sent = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
+      next = await driveSaveKey(messageId, file.part, sent);
       if (scope !== access) return;
-      driveActions.delete(key);
-      status = `Saved ${saved.name} to Drive.`;
-    } catch (cause) { if (scope === access) showError(cause); }
-    finally { if (scope === access) savingToDrive.delete(key); }
+      let replayed = false;
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, {
+        idempotencyKey: sent, onAnswer: (value) => { replayed = value.replayed; answered = value.idempotencyKey; } });
+      const after = await following();
+      if (scope !== access) return;
+      driveKeys.set(ref, after);
+      status = replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
+    } catch (cause) {
+      if (scope !== access) return;
+      if (next && isMailApiError(cause) && driveSaveSettled(cause.status)) {
+        const after = await following();
+        if (scope !== access) return;
+        driveKeys.set(ref, after);
+      }
+      showError(cause);
+    }
+    finally { if (scope === access) savingToDrive.delete(ref); }
   }
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>

@@ -89,6 +89,10 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
     if (response.status === 401 && csrfToken === token) csrfToken = undefined;
     const value: unknown = await response.json().catch(() => undefined);
+    const { onAnswer, idempotencyKey } = call.options ?? {};
+    if (onAnswer && idempotencyKey !== undefined) {
+      onAnswer({ replayed: response.headers.get('Idempotency-Replayed') === 'true', idempotencyKey: response.headers.get('Idempotency-Key') ?? idempotencyKey });
+    }
     if (response.status !== route.success) {
       const error = isProblem(value, response.status) ? new MailApiError(value) : unexpected(response);
       if (isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;

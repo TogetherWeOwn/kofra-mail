@@ -139,7 +139,7 @@ try {
   }
   const fileLinks = realContent && process.argv.includes('--file-links') ? { hosts: [new URL(realContent.contentOrigin).host], uploads: true } : undefined;
   backend = await startMailHttpFixture({ demo: true, realContent, inlineCids, send: sending || !!fileLinks,
-    draftsUploads: process.argv.includes('--draft-uploads'), fileLinks });
+    draftsUploads: process.argv.includes('--draft-uploads'), fileLinks, drive: process.argv.includes('--drive') });
   if (sending) {
     const { mailbox } = await backend.as('demo').getSession();
     await backend.activatePrimary(mailbox.primaryAddress);

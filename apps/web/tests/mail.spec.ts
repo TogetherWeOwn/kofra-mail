@@ -62,6 +62,37 @@ test('downloads a message attachment through a signed content-origin URL', async
   await expect(page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' })).toBeDisabled();
 });
 
+test.describe('with Drive', () => {
+  test.use({ drive: true });
+
+  test('a save whose reply was lost keeps its one Drive file when retried in a new tab after the browser cleared its storage', async ({ page }) => {
+    const thread = (tab: Page) => tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
+    const save = (tab: Page) => tab.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
+    const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive'));
+    await page.goto('/');
+    await thread(page).click();
+    let lost: { driveFileId: string } | undefined;
+    await page.route('**/save-to-drive', async route => {
+      lost = await (await route.fetch()).json();
+      await route.abort('connectionreset');
+    }, { times: 1 });
+    await save(page).click();
+    await expect.poll(() => lost).toBeDefined();
+    await page.evaluate(() => localStorage.clear());
+    const tab = await page.context().newPage();
+    await tab.goto('/');
+    await thread(tab).click();
+    const retry = saved(tab);
+    await save(tab).click();
+    expect(await (await retry).json()).toEqual(lost);
+    await expect(tab.getByText('floor-plan-notes.txt is already in Drive.')).toBeVisible();
+    await accessible(tab);
+    const again = saved(tab);
+    await save(tab).click();
+    expect((await (await again).json()).driveFileId).not.toBe(lost?.driveFileId);
+  });
+});
+
 test('searches and can star the result', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('searchbox', { name: 'Search mail' }).fill('from:mira@example.net has:attachment');
