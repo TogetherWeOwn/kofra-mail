@@ -1,6 +1,7 @@
 import { LIMITS, MailApiError, problem } from '@riaklo/mail-contract';
 import type { DriveSave, MailErrorCode } from '@riaklo/mail-contract';
 import type { LinkDatabase } from '@riaklo/mail-link-storage';
+import { driveSaveKey } from '../drive-saves.ts';
 
 type DriveFile = { ok: true; value: { id: string; name: string } } | { ok: false; problem: string };
 
@@ -60,15 +61,31 @@ function driveFile(result: DriveFile): DriveSave | undefined {
  * `directory_api_keys` before Drive is called, and Drive stores the file under an operation id
  * derived from the key, the request and the record's nonce, so a retry after a lost reply or a crash
  * returns the first file instead of a second one. Mail keeps no file details: a replay asks Drive.
+ * `idempotencyKey` in the result names the save that answered, when it is not the key sent.
  */
-export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{ body: DriveSave; replayed?: boolean }> {
-  const { db, drive, workspaceId, accountId, mailboxId, idempotencyKey, now } = request;
+export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<{ body: DriveSave; replayed?: boolean; idempotencyKey?: string }> {
+  const { db, drive, workspaceId, accountId, mailboxId, now } = request;
   const fingerprint = hex(await sha256(['saveAttachmentToDrive', request.messageId, request.part]));
-  const key = `drive:${hex(await sha256([accountId, mailboxId, idempotencyKey]))}`;
   const where = 'WHERE workspace_id = ? AND key = ?';
-
-  const row = await db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
+  const recordOf = async (idempotencyKey: string) => `drive:${hex(await sha256([accountId, mailboxId, idempotencyKey]))}`;
+  const live = (key: string) => db.prepare(`SELECT fingerprint, result FROM directory_api_keys ${where} AND expires_at > ?`)
     .bind(workspaceId, key, now).first<{ fingerprint: string; result: string }>();
+  // The key of this account's latest save of this attachment, kept exactly as long as that save's own record.
+  const latest = `drive:latest:${hex(await sha256([accountId, mailboxId, fingerprint]))}`;
+
+  let idempotencyKey = request.idempotencyKey;
+  let key = await recordOf(idempotencyKey);
+  let row = await live(key);
+  // A page that saw no answer starts from the attachment's first key and steps through the saves Mail still keeps.
+  // Records expire in the order the saves were made, so once the first one has gone, the first key answers as the
+  // latest save while that save's record lasts: a reload still recovers it, and never makes another file.
+  if (!row && idempotencyKey === await driveSaveKey(request.messageId, request.part)) {
+    const pointer = await live(latest);
+    const later = pointer ? (JSON.parse(pointer.result) as { key: string }).key : undefined;
+    const laterRow = later ? await live(await recordOf(later)) : undefined;
+    if (later && laterRow) { idempotencyKey = later; key = await recordOf(later); row = laterRow; }
+  }
+  const answered = idempotencyKey === request.idempotencyKey ? {} : { idempotencyKey };
   if (row && row.fingerprint !== fingerprint) fail('idempotency_key_reused');
   const slot = row ? JSON.parse(row.result) as Slot : undefined;
   const nonce = slot ? slot.nonce : crypto.randomUUID();
@@ -79,7 +96,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     // A call that never answers is an outage, as it is on a fresh save.
     if (!('until' in slot)) {
       const found = await drive.find(accountId, operationId).catch(() => fail('unavailable', { retryAfterSeconds: 1 }));
-      return { body: driveFile(found) ?? fail('not_found'), replayed: true };
+      return { body: driveFile(found) ?? fail('not_found'), replayed: true, ...answered };
     }
     if (slot.until > now) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
     const taken = await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
@@ -90,6 +107,9 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     const inserted = await db.prepare('INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?) ON CONFLICT DO NOTHING')
       .bind(workspaceId, key, fingerprint, claim, now + LIMITS.idempotencyRetentionSeconds * 1000).run();
     if (!inserted.meta.changes) fail('idempotency_in_progress', { retryAfterSeconds: 1 });
+    await db.prepare(`INSERT INTO directory_api_keys (workspace_id, key, fingerprint, result, expires_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT (workspace_id, key) DO UPDATE SET result = excluded.result, expires_at = excluded.expires_at`)
+      .bind(workspaceId, latest, fingerprint, JSON.stringify({ key: idempotencyKey }), now + LIMITS.idempotencyRetentionSeconds * 1000).run();
   }
 
   const inherited = !!row;
@@ -106,7 +126,7 @@ export async function saveAttachmentToDrive(request: DriveSaveRequest): Promise<
     }
     await db.prepare(`UPDATE directory_api_keys SET result = ? ${where} AND result = ?`)
       .bind(JSON.stringify({ done: true, nonce } satisfies Slot), workspaceId, key, claim).run();
-    return { body: file, replayed: !!found };
+    return { body: file, replayed: !!found, ...answered };
   } catch (error) {
     // A key that an earlier request or this save may have used stays bound to this request, and a retry
     // reconciles at once. A fresh key is freed when Drive holds nothing for it or refused the save outright.

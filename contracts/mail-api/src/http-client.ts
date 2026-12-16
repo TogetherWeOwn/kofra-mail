@@ -96,7 +96,10 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       throw error;
     }
     if (!isObject(value)) throw unexpected(response);
-    if (response.headers.get('Idempotency-Replayed') === 'true') call.options?.onReplay?.();
+    const { onAnswer, idempotencyKey } = call.options ?? {};
+    if (onAnswer && idempotencyKey !== undefined) {
+      onAnswer({ replayed: response.headers.get('Idempotency-Replayed') === 'true', idempotencyKey: response.headers.get('Idempotency-Key') ?? idempotencyKey });
+    }
     return value as Awaited<ReturnType<MailService[K]>>;
   }
 

@@ -5,6 +5,7 @@ import type { Operation } from '@riaklo/mail-contract';
 import { testDatabase } from '../../../../packages/link-storage/test/d1.ts';
 import { handleMailApi, type LocalPrincipal, type MailApiEnvironment } from './server/mail-api.ts';
 import type { DriveBinding } from './server/drive-save.ts';
+import { driveSaveKey } from './drive-saves.ts';
 
 const origin = 'http://127.0.0.1:4178';
 const member: LocalPrincipal = { userId: 'member-user', accountId: 'account-member', name: 'Member', workspaceId: 'workspace-a',
@@ -96,6 +97,7 @@ function fixture(t: TestContext) {
     crashed = false;
     const text = await response.text();
     return { status: response.status, body: text ? JSON.parse(text) : undefined, replayed: response.headers.get('idempotency-replayed'),
+      answeredBy: response.headers.get('idempotency-key'),
       retryAfter: response.headers.get('retry-after') };
   }
   const save = (part: string, key: string, messageId = 'm1') => call('saveAttachmentToDrive', { messageId, part }, key);
@@ -236,12 +238,13 @@ test('a replay asks Drive again, so it shows nothing to an account that lost Dri
 test('Mail keeps only a completion marker, and a record that still holds the file replays through Drive', async (t) => {
   const f = fixture(t);
   const saved = await f.save('1', 'marker');
-  const rows = f.db.dump('directory_api_keys') as { result: string }[];
+  const all = f.db.dump('directory_api_keys') as { key: string; result: string }[];
+  const rows = all.filter((row) => !row.key.startsWith('drive:latest:'));
   const { nonce, ...marker } = JSON.parse(rows[0].result) as { done: true; nonce: string };
   assert.deepEqual([rows.length, marker, typeof nonce], [1, { done: true }, 'string']);
-  const stored = JSON.stringify(rows);
+  const stored = JSON.stringify(all);
   assert.ok(!stored.includes(saved.body.driveFileId) && !stored.includes(saved.body.name), 'no Drive file id or name stays in Mail');
-  f.db.raw.prepare('UPDATE directory_api_keys SET result = ?').run(JSON.stringify({ file: saved.body, nonce }));
+  f.db.raw.prepare("UPDATE directory_api_keys SET result = ? WHERE key NOT GLOB 'drive:latest:*'").run(JSON.stringify({ file: saved.body, nonce }));
   f.attachments.clear();
   const replay = await f.save('1', 'marker');
   assert.deepEqual([replay.status, replay.body, replay.replayed, f.files.size], [201, saved.body, 'true', 1]);
@@ -275,4 +278,20 @@ test('a save whose completion Mail cannot record keeps the key pinned, and the k
   assert.equal(later.status, 201);
   assert.notEqual(later.body.driveFileId, retry.body.driveFileId, 'an expired key never returns or recreates the earlier file');
   assert.equal(f.files.size, 2);
+});
+
+test('once the first save\'s record has expired, a page starting over gets the latest save until its own record expires', async (t) => {
+  const f = fixture(t);
+  const hour = 60 * minute;
+  const first = await driveSaveKey('m1', 1), second = await driveSaveKey('m1', 1, first);
+  assert.equal((await f.save('1', first)).status, 201);
+  f.advance(23 * hour);
+  f.fail('lose');
+  assert.equal((await f.save('1', second)).status, 503, 'the second save\'s reply is lost after Drive stored it');
+  f.advance(2 * hour);
+  const recovered = await f.save('1', first);
+  assert.deepEqual([recovered.status, recovered.body.driveFileId, recovered.replayed, recovered.answeredBy, f.files.size], [201, 'file-2', 'true', second, 2]);
+  f.advance(22 * hour);
+  const later = await f.save('1', first);
+  assert.deepEqual([later.body.driveFileId, later.replayed, later.answeredBy], ['file-3', null, null], 'after the latest record expires, the first key is a new save');
 });

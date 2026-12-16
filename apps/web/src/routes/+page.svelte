@@ -609,11 +609,14 @@
       const idempotencyKey = driveKeys.get(ref) ?? await driveSaveKey(messageId, file.part);
       next = await driveSaveKey(messageId, file.part, idempotencyKey);
       if (scope !== access) return;
-      let replayed = false;
-      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey, onReplay: () => { replayed = true; } });
+      let answer = { replayed: false, idempotencyKey };
+      const saved = await api.saveAttachmentToDrive(messageId, file.part, { idempotencyKey, onAnswer: (value) => { answer = value; } });
       if (scope !== access) return;
-      driveKeys.set(ref, next);
-      status = replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
+      // Mail may answer the first key with a later save of this attachment. The next click follows that save.
+      const after = answer.idempotencyKey === idempotencyKey ? next : await driveSaveKey(messageId, file.part, answer.idempotencyKey);
+      if (scope !== access) return;
+      driveKeys.set(ref, after);
+      status = answer.replayed ? `${saved.name} is already in Drive.` : `Saved ${saved.name} to Drive.`;
     } catch (cause) {
       if (scope !== access) return;
       if (next && isMailApiError(cause) && driveSaveSettled(cause.status)) driveKeys.set(ref, next);

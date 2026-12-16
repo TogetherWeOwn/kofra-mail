@@ -51,13 +51,13 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
     .all<{ workspace_id: string; key: string }>()).results.map((r) => `${r.workspace_id}/${r.key}`);
   const before = await keys();
   assert.equal(await sweepDriveSaves(db, now), DRIVE_SAVE_SWEEP_LIMIT, 'one run deletes at most one batch');
-  assert.equal(await sweepDriveSaves(db, now), 21);
+  assert.equal(await sweepDriveSaves(db, now), 22, 'the rest, with the expired save\'s latest-save row');
   assert.equal(await sweepDriveSaves(db, now), 0);
   const after = await keys();
   assert.deepEqual(after, before.filter((key) => after.includes(key)), 'nothing is added or rewritten');
   assert.deepEqual(after.filter((key) => !key.includes('/drive:')), ['workspace-a/admin-key', 'workspace-a/link-storage:key'], 'only Drive save records are swept');
   assert.equal(after.filter((key) => key.startsWith('workspace-b/')).join(), 'workspace-b/drive:live', 'another workspace keeps its live record');
-  assert.equal(after.filter((key) => key.startsWith('workspace-a/drive:')).length, 1, 'the active retry keeps its pin');
+  assert.equal(after.filter((key) => key.startsWith('workspace-a/drive:')).length, 2, 'the active retry keeps its pin and its latest-save row');
   assert.equal(await save('active', 1, now), 'idempotency_key_reused');
   assert.deepEqual([await save('active', 2, now), files.size], [{ body: { driveFileId: 'file-2', name: 'agenda.md' }, replayed: true }, 2], 'the retry reconciles to its one file, as a replay');
   const again = await save('expires', 1, now);

@@ -29,6 +29,7 @@ export type OperationResult = {
   body?: unknown;
   status?: number;
   replayed?: boolean;
+  idempotencyKey?: string;
   error?: { code: MailErrorCode } & Pick<Partial<Problem>, 'errors' | 'limit' | 'retryAfterSeconds'>;
 };
 const rateBindings = {
@@ -325,6 +326,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
       fail(code, fields);
     }
     if (result.replayed) headers.set('idempotency-replayed', 'true');
+    if (result.idempotencyKey) headers.set('idempotency-key', result.idempotencyKey);
     if (result.status !== undefined && result.status !== route.success) fail('unavailable');
     return respond(result.body, result.status ?? route.success);
   } catch (error) {
