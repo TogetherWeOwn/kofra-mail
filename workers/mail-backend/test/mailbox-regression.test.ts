@@ -107,9 +107,7 @@ test('mail API reads an M1 delivery and applies whole-thread set mutations', wor
   assert.deepEqual((m1.body as { items: { id: string; unread: boolean }[] }).items.map(x => [x.id, x.unread]), [[id, true]], 'M1 flag bits are not folder or read state');
 });
 
-test('a populated mailbox repairs clipped filename searches in place across failure and eviction', workerdTest, async t => {
-  const prefix = Array.from({ length: 32 }, (_, i) => String(i).padStart(255, 'x'));
-  const names = [...prefix, 'blueprint.txt', 'floor plan.pdf'];
+async function filenameMailbox(t: TestContext) {
   const objects = new Map<string, Uint8Array<ArrayBuffer>>();
   let reads = 0;
   const { stub, db } = await setup(t, path => {
@@ -118,10 +116,8 @@ test('a populated mailbox repairs clipped filename searches in place across fail
     reads++;
     return new Response(raw, { headers: { 'content-length': String(raw.byteLength) } });
   });
-  let box = stub();
-  const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
   const outbox = new Outbox(db as unknown as D1Database);
-  const deliver = async (id: string, files = names) => {
+  const deliver = async (id: string, files: string[]) => {
     const raw = new TextEncoder().encode([
       'From: sender@example.test', `Subject: Pack ${id}`, 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=pack', '',
       '--pack', 'Content-Type: text/plain', '', 'Fixture body',
@@ -132,19 +128,83 @@ test('a populated mailbox repairs clipped filename searches in place across fail
     objects.set(id, raw);
     await outbox.insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: `raw/${sha256(raw)}/${id}`,
       envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
-    assert.equal(await box.deliver(id), 'indexed');
+    assert.equal(await stub().deliver(id), 'indexed');
   };
   const search = async (q: string) => {
-    const result = await box.mailApi(...scope, 'listThreads', { view: 'all', q }, undefined, { canSendAs: [] });
+    const result = await stub().mailApi(...scope, 'listThreads', { view: 'all', q }, undefined, { canSendAs: [] });
     assert.equal(result.error, undefined);
     const { items, state } = result.body as { items: { id: string }[]; state: string };
     return { ids: items.map(item => item.id).sort(), state };
   };
+  return { stub, deliver, search, reads: () => reads };
+}
+
+test('filename search uses the displayed legacy names before and after opening a thread', workerdTest, async t => {
+  const { stub, deliver, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const prefix = Array.from({ length: 33 }, () => 'x'.repeat(250));
+  await deliver(id, [...prefix, 'floor/plan.pdf', 'y'.repeat(255) + ' hiddenmarker.txt']);
+  await box.setMailApiEnabled(true);
+  await box.run();
+  await box.seedClippedFilenames(prefix.join(' ').slice(0, 8192));
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  const check = async () => {
+    assert.deepEqual((await search('floorplan')).ids, [id]);
+    assert.deepEqual((await search('"floorplan.pdf"')).ids, [id]);
+    assert.deepEqual((await search('hiddenmarker')).ids, []);
+    assert.deepEqual((await search('"pdf y"')).ids, []);
+  };
+  await check();
+  const before = await search('floorplan');
+  const opened = await box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: [] });
+  assert.equal(opened.error, undefined);
+  const files = (opened.body as { messages: { attachments: { name: string }[] }[] }).messages[0].attachments;
+  assert.deepEqual(files.slice(-2).map(file => file.name), ['floorplan.pdf', 'y'.repeat(255)]);
+  await check();
+  assert.deepEqual(await search('floorplan'), before);
+});
+
+test('only a real attachment can match the overflow summary', workerdTest, async t => {
+  const { stub, deliver, search } = await filenameMailbox(t);
+  const real = id.slice(0, -1) + '1';
+  const files = Array.from({ length: 511 }, () => 'ordinary-part.txt');
+  let box = stub();
+  await box.prepare();
+  await deliver(id, [...files, 'unlisted.txt', 'hidden.txt']);
+  await deliver(real, [...files, '(2 more attachments)']);
+  const check = async () => {
+    assert.deepEqual((await search('"more attachments"')).ids, [real]);
+    assert.deepEqual((await search('unlisted')).ids, []);
+    assert.deepEqual((await search('hidden')).ids, []);
+  };
+  await check();
+  await box.run();
+  await box.seedClippedFilenames(files.join(' ').slice(0, 8192));
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  await check();
+  const part = await box.mailContent(...scope, real, 512);
+  assert.ok(part.body && 'stream' in part.body);
+  assert.equal(await new globalThis.Response(part.body.stream).text(), 'part-512');
+  assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
+});
+
+test('a populated mailbox repairs clipped filename searches in place across failure and eviction', workerdTest, async t => {
+  const prefix = Array.from({ length: 32 }, (_, i) => String(i).padStart(255, 'x'));
+  const names = [...prefix, 'blueprint.txt', 'floor plan.pdf'];
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
+  let box = stub();
+  const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
   const keys = Array.from({ length: 19 }, (_, i) => id.slice(0, -2) + String(i + 1).padStart(2, '0'));
   const ids = keys.slice(16);
   await box.prepare();
   for (const key of keys.slice(0, 16)) await deliver(key, ['ordinary.txt']);
-  for (const key of ids) await deliver(key);
+  for (const key of ids) await deliver(key, names);
   await box.run();
   const clipped = prefix.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `);
   await box.seedClippedFilenames(clipped);
@@ -167,7 +227,7 @@ test('a populated mailbox repairs clipped filename searches in place across fail
   assert.deepEqual(session.body, { state: partial.state });
   await restart();
   assert.deepEqual(await search('blueprint'), partial);
-  await Promise.all([box.expediteFilenameRetry(), deliver(id)]);
+  await Promise.all([box.expediteFilenameRetry(), deliver(id, names)]);
   await restart();
   await box.run();
   for (const q of queries) assert.deepEqual((await search(q)).ids, [id, ...ids]);
@@ -185,7 +245,7 @@ test('a populated mailbox repairs clipped filename searches in place across fail
   assert.deepEqual(await search('blueprint'), repaired, 'revisiting healthy rows leaves the state unchanged');
   assert.deepEqual(await box.searchRowIds(), [id, ...keys]);
   assert.deepEqual(await box.deliveredIds(), [id, ...keys]);
-  assert.equal(reads, keys.length + 1, 'only deliveries read raw objects');
+  assert.equal(reads(), keys.length + 1, 'only deliveries read raw objects');
   for (const part of [33, 34]) {
     const { body } = await box.mailContent(...scope, ids[0], part);
     assert.ok(body && 'stream' in body);
