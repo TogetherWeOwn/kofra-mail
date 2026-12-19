@@ -105,3 +105,31 @@ test('searches and can star the result', async ({ page }) => {
   await expect(page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).first()).toBeVisible();
   await accessible(page);
 });
+
+test('search waits for filename recovery and cancels superseded retries', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const attempts: string[] = [];
+  await page.route('**/api/v1/threads?*', async route => {
+    const query = new URL(route.request().url()).searchParams.get('q');
+    if (!query) return route.continue();
+    attempts.push(query);
+    if (attempts.length > 3) return route.continue();
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 1,
+    } });
+  });
+  await search.fill('superseded');
+  await search.press('Enter');
+  await expect.poll(() => attempts.length).toBe(1);
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect.poll(() => attempts.length).toBe(3);
+  await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: /Floor plan revisions/ }).first()).toBeVisible();
+  expect(attempts).toEqual(['superseded', 'floor', 'floor', 'floor']);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await accessible(page);
+});

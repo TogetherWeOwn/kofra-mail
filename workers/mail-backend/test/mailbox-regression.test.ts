@@ -214,6 +214,53 @@ for (const legacy of [false, true]) test(`only a real attachment can match the o
   assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
 });
 
+test('filename search waits for the full index before paging matches', workerdTest, async t => {
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const keys = Array.from({ length: 16 }, (_, n) => id.slice(0, -2) + String(n + 1).padStart(2, '0'));
+  const legacy = async () => {
+    await box.seedUnmarkedNames();
+    await assert.rejects(box.evict());
+    box = stub();
+  };
+  const page = (q: string, limit: string, cursor?: string) => box.mailApi(...scope, 'listThreads',
+    { view: 'all', q, limit, ...(cursor && { cursor }) }, undefined, { canSendAs: [] });
+  for (const key of keys) {
+    await deliver(key, [key === keys[9] ? 'in/voice.pdf' : 'order.pdf', 'x'.repeat(255) + ' hidden', ...Array(14).fill('plain.txt')]);
+    if (key === keys[9]) {
+      await legacy();
+      assert.deepEqual((await search('invoice', '50')).ids, [key]);
+      await box.setMailApiEnabled(false);
+    }
+  }
+  for (const query of ['plain', 'hidden', 'absent']) {
+    await legacy();
+    const first = await page(query, '1');
+    assert.deepEqual(first.error, { code: 'mailbox_restoring', retryAfterSeconds: 1 });
+    assert.equal(first.body, undefined);
+    if (query !== 'plain') {
+      assert.deepEqual((await search(query, '100')).ids, []);
+      continue;
+    }
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const result = await page(query, '1', cursor ?? undefined);
+      assert.equal(result.error, undefined);
+      const body = result.body as { items: { id: string }[]; nextCursor: string | null };
+      assert.equal(body.items.length, 1);
+      ids.push(body.items[0].id);
+      assert.ok(ids.length <= keys.length);
+      cursor = body.nextCursor;
+      if (ids.length === 1) await box.run();
+    } while (cursor);
+    assert.deepEqual(ids, keys.toReversed());
+  }
+  assert.equal(reads(), keys.length);
+});
+
 test('unmarked filenames never expose hidden terms while repair is pending', workerdTest, async t => {
   const { stub, deliver, search } = await filenameMailbox(t);
   let box = stub();
@@ -624,6 +671,9 @@ test('mail API backup restores draft revisions, expired messages, and committed 
   for (let slice = 0; slice < 10 && (await lifecycle()).state !== 'ready'; slice++) await box.run();
   assert.equal((await lifecycle()).state, 'ready');
   await box.run();
+  const restored = await call('listThreads', { view: 'trash', q: 'fixture' });
+  assert.equal(restored.error, undefined);
+  assert.deepEqual((restored.body as { items: { id: string }[] }).items.map(item => item.id), [id]);
   assert.deepEqual((await call('getDraft', params)).body, replacement.body);
   assert.equal(((await call('getSettings', {})).body as { signature: string }).signature, 'Original');
   const replay = await call('createDraft', {}, draftInput, { idempotencyKey: 'persist-draft' });
@@ -1357,7 +1407,7 @@ test('a failed cleanup scan after a snapshot switch wakes within a minute and re
 });
 
 const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at'],
-  ['mailbox_filename_reindex', 'check_visibility']];
+  ['mailbox_filename_reindex', 'check_visibility'], ['mailbox_filename_reindex', 'checked_through']];
 
 function columnsAfterUpgrade(written: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(':memory:');
