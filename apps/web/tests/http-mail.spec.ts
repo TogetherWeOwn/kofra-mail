@@ -411,3 +411,60 @@ test('outbound, upload and undo routes return typed 501 without removing a draft
   }
   expect(await api.getDraft(draft.id)).toMatchObject({ id: draft.id, revision: draft.revision });
 });
+
+for (const countsFirst of [false, true]) test(`search cannot archive a hit moved to Trash during refresh (counts first: ${countsFirst})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const hits = async (view: 'all' | 'trash') => service.listThreads({ view, q: 'floor' });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  const results = page.locator('button.open-mail');
+  await expect(results).toHaveCount(1);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  await search.fill('unsent edits');
+
+  const before = await hits('all');
+  const [hit] = before.items;
+  const labels = await service.listLabels();
+  const writes: string[] = [];
+  page.on('request', request => {
+    if (request.url().endsWith('/threads/update')) writes.push(request.method());
+  });
+  const first = Promise.withResolvers<void>();
+  let replay = true;
+  let pageRead = false;
+  let countsRead = false;
+  await page.route('**/api/v1/labels', route => route.fulfill({ json: labels }), { times: 1 });
+  await page.route('**/api/v1/threads?*', async route => {
+    if (pageRead) return route.continue();
+    pageRead = true;
+    if (countsFirst) await first.promise;
+    await route.fulfill({ json: before });
+    if (!countsFirst) first.resolve();
+    else replay = false;
+  });
+  await page.route('**/api/v1/views', async route => {
+    if (countsRead) return route.continue();
+    countsRead = true;
+    if (!countsFirst) await first.promise;
+    await service.updateThreads({ ids: [hit.id], set: { folder: 'trash' } });
+    await route.fulfill({ json: await service.listViews() });
+    if (countsFirst) first.resolve();
+    else replay = false;
+  });
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  await refresh.click();
+  await expect.poll(() => replay).toBe(false);
+  await expect(refresh).toBeEnabled();
+  const archive = page.getByRole('button', { name: 'Archive selected' });
+  if (await archive.isVisible()) {
+    await archive.click();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  }
+  expect(writes).toEqual([]);
+  expect((await hits('trash')).items.map(item => item.id)).toEqual([hit.id]);
+  expect((await hits('all')).items).toEqual([]);
+  await expect(results).toHaveCount(0);
+  await expect(page.getByText('No conversations match your search.')).toBeVisible();
+});
