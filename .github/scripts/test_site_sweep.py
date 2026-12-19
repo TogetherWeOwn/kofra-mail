@@ -45,13 +45,26 @@ def unique_object(pairs):
 def invalid_constant(value):
     raise ValueError("invalid JSON number")
 
-def cf_success(body):
-    if not isinstance(body, dict) or body.get("success") is not True or body.get("errors", []) != []:
+def cf_success(body, path):
+    if not isinstance(body, dict) or body.get("success") is not True:
         return False
-    messages = body.get("messages", [])
-    return isinstance(messages, list) and all(
-        isinstance(m, str) or (isinstance(m, dict) and type(m.get("code")) is int and isinstance(m.get("message"), str))
-        for m in messages)
+    # Only Queues makes the errors and messages arrays optional.
+    default = [] if path == "queues" else None
+    messages = body.get("messages", default)
+    if body.get("errors", default) != [] or not isinstance(messages, list):
+        return False
+    if path in ("r2/buckets", "queues"):
+        return all(isinstance(message, str) for message in messages)
+    for message in messages:
+        if (not isinstance(message, dict) or type(message.get("code")) is not int
+                or message["code"] < 1000 or not isinstance(message.get("message"), str)):
+            return False
+        if path.startswith("workers/"):
+            source = message.get("source", {})
+            if (not isinstance(message.get("documentation_url", ""), str)
+                    or not isinstance(source, dict) or not isinstance(source.get("pointer", ""), str)):
+                return False
+    return True
 
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
@@ -129,7 +142,7 @@ class Cloudflare:
                 params = {"per_page": 100, **({"cursor": cursor} if cursor else {})}
             query = f"?{urllib.parse.urlencode(params)}" if params else ""
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{query}", self.t)
-            if code != 200 or not cf_success(body):
+            if code != 200 or not cf_success(body, path):
                 raise listing_error(path, code, body)
             result = body.get("result")
             if path == "r2/buckets":
@@ -239,6 +252,10 @@ def inventory(cf, prefix):
             continue
         for row in cf.get_all(path):
             if row[spec["name"]].startswith(prefix):
+                if spec["kind"] == "queue" and not (
+                        re.fullmatch(r"[a-f0-9]{32}", row["queue_id"])
+                        and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", row["queue_name"][len(prefix):])):
+                    raise SweepError("GET queues returned an invalid test queue identity")
                 items.append({"kind": spec["kind"], "name": row[spec["name"]], "id": row[spec["id"]],
                               "created": timestamp(row, spec["created"], path),
                               "modified": timestamp(row, spec.get("modified"), path)})
@@ -283,14 +300,13 @@ def detach_queue_consumers(cf, items):
     paths = []
     for queue in queues:
         queue_id = queue["id"]
-        if not re.fullmatch(r"[a-f0-9]{32}", queue_id):
-            return False
         path = f"queues/{queue_id}"
         status, body = cf.http("GET", f"{CF}/accounts/{cf.a}/{path}", cf.t)
-        if status != 200 or not cf_success(body):
+        if status != 200 or not cf_success(body, "queues"):
             return False
         value = body.get("result")
-        if not isinstance(value, dict) or value.get("queue_name") != queue["name"]:
+        if (not isinstance(value, dict) or value.get("queue_id") != queue_id
+                or value.get("queue_name") != queue["name"]):
             return False
         count = value.get("consumers_total_count")
         consumers = value.get("consumers", [] if count == 0 else None)
