@@ -471,3 +471,39 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
   await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
   await accessible(page);
 });
+
+test('a session change during search pagination clears the selection before any query is resent', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const results = page.locator('button.open-mail');
+  const session = await (await page.request.get('/api/v1/session')).json();
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const queries: string[] = [];
+  await page.route('**/api/v1/threads?*', route => {
+    const url = new URL(route.request().url());
+    const query = url.searchParams.get('q');
+    if (query) queries.push(query);
+    url.searchParams.set('limit', '1');
+    return route.continue({ url: url.href });
+  });
+  const query = 'from:mira@example.net';
+  await search.fill(query);
+  await search.press('Enter');
+  await expect(results).toHaveCount(1);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  await page.route('**/api/v1/session', async route => {
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'different' }, state: 'another' } });
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await started.promise;
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(results).toHaveCount(2);
+  release.resolve();
+  await expect(search).toHaveValue('');
+  await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
+  expect(queries).toEqual([query, query]);
+});
