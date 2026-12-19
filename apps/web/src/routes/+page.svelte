@@ -176,42 +176,63 @@
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
   }
-  function invalidateSearchPages() {
-    // A cursor can only extend the results it was issued with. Retire any
-    // pending page or open request before dropping those results.
-    request++;
+  function clearSearchResults() {
     if (!thread) threadRequest++;
-    rows = []; selected = []; cursor = null; loadedPages = 1; listState = undefined;
-    busy = false; moreBusy = false;
+    rows = []; selected = []; cursor = null; listState = undefined;
+  }
+  function invalidateSearchPages() {
+    request++;
+    clearSearchResults();
+    loadedPages = 1; busy = false; moreBusy = false;
     if (pausedSearch) pausedSearch = 'refresh';
   }
-  async function sameMailbox(ticket: number) {
+  // Cursors mark positions. Only pages from the same revision can be combined.
+  const searchChanged = Symbol();
+  function checkSearchState(state: string, firstState?: string) {
+    if (view !== 'search') return;
+    if (firstState !== undefined && state !== firstState) throw searchChanged;
+    if (listState !== undefined && state !== listState) clearSearchResults();
+  }
+  async function sameMailbox(ticket: number, firstState?: string) {
     const next = await api.getSession();
     if (ticket !== request || (!busy && !moreBusy)) return false;
-    if (!applySession(next)) return true;
+    if (!applySession(next)) {
+      checkSearchState(next.state, firstState);
+      return true;
+    }
     if (next.mailbox) void refresh();
     return false;
   }
-  async function threadPage(filter: ThreadQuery, ticket: number) {
+  async function threadPage(filter: ThreadQuery, ticket: number, firstState?: string) {
     // Recovery can stall. Bound both the retries and the time spent waiting for them.
     let remainingSeconds = 4;
     for (;;) {
-      try { return await api.listThreads(filter); }
-      catch (cause) {
+      try {
+        const page = await api.listThreads(filter);
+        if (ticket === request && (busy || moreBusy)) checkSearchState(page.state, firstState);
+        return page;
+      } catch (cause) {
         if (!filter.q || !isMailApiError(cause, 'mailbox_restoring') || request !== ticket) throw cause;
         const seconds = Math.max(1, cause.problem.retryAfterSeconds ?? 1);
         if (!Number.isFinite(seconds) || seconds > remainingSeconds) throw cause;
         remainingSeconds -= seconds;
         await new Promise(resolve => setTimeout(resolve, seconds * 1000));
-        if (request !== ticket || (!busy && !moreBusy) || !await sameMailbox(ticket)) throw cause;
+        if (request !== ticket || (!busy && !moreBusy) || !await sameMailbox(ticket, firstState)) throw cause;
       }
     }
   }
   function listFailed(cause: unknown, page: 'refresh' | 'more') {
+    if (cause === searchChanged) {
+      // Recheck identity and fetch only page one. Even a constantly changing
+      // mailbox cannot trigger a second continuation during this rebuild.
+      invalidateSearchPages();
+      pausedSearch = 'refresh';
+      return refresh(false, true);
+    }
     if (view === 'search' && isMailApiError(cause, 'mailbox_restoring')) pausedSearch = page;
     else showError(cause);
   }
-  async function refresh(preservePages = false, manual = false) {
+  async function refresh(preservePages = false, manual = false): Promise<void> {
     if (!session?.mailbox || (pausedSearch && !manual)) return;
     const ticket = ++request;
     if (view === 'search') error = '';
@@ -220,12 +241,12 @@
     const isDrafts = view === 'drafts';
     const pageCount = preservePages ? loadedPages : 1;
     const filter = currentFilter();
-    async function readPages<T extends { id: string }>(read: (cursor?: string) => Promise<MailboxPage<T>>) {
+    async function readPages<T extends { id: string }>(read: (cursor?: string, firstState?: string) => Promise<MailboxPage<T>>) {
       let next = await read();
       const firstState = next.state;
       let pages = 1;
       while (ticket === request && pages < pageCount && next.nextCursor) {
-        const page = await read(next.nextCursor);
+        const page = await read(next.nextCursor, firstState);
         next = { ...page, items: appendUnique(next.items, page.items) };
         pages++;
       }
@@ -234,7 +255,7 @@
     try {
       if (pausedSearch && !await sameMailbox(ticket)) return;
       const [threadResult, draftResult, nextLabels, nextViews] = await Promise.all([
-        isDrafts ? undefined : readPages((cursor) => threadPage({ ...filter, cursor }, ticket)),
+        isDrafts ? undefined : readPages((cursor, firstState) => threadPage({ ...filter, cursor }, ticket, firstState)),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
         api.listLabels(), api.listViews(),
         view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
@@ -251,7 +272,7 @@
       labels = nextLabels.items;
       views = nextViews;
       cursor = result?.next.nextCursor ?? null;
-    } catch (cause) { if (ticket === request) listFailed(cause, 'refresh'); }
+    } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh'); }
     finally { if (ticket === request) busy = false; }
   }
   async function refreshSends(ticket: number) {
@@ -288,19 +309,9 @@
         if (added) focusId = `draft-${added.id}`;
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
-        if (pausedSearch) {
-          if (!await sameMailbox(ticket)) return;
-          if (session?.state !== listState) {
-            invalidateSearchPages();
-            return refresh(false, true);
-          }
-        }
-        const next = await threadPage({ ...currentFilter(), cursor }, ticket);
+        if (pausedSearch && !await sameMailbox(ticket, listState)) return;
+        const next = await threadPage({ ...currentFilter(), cursor }, ticket, listState);
         if (ticket !== request) return;
-        if (pausedSearch && next.state !== listState) {
-          invalidateSearchPages();
-          return refresh(false, true);
-        }
         pausedSearch = undefined;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
@@ -315,7 +326,7 @@
           (target || headingHost).focus();
         }
       }
-    } catch (cause) { if (ticket === request) listFailed(cause, 'more'); }
+    } catch (cause) { if (ticket === request) return listFailed(cause, 'more'); }
     finally { if (ticket === request) moreBusy = false; }
   }
   async function initialize() {
@@ -352,13 +363,15 @@
         if (thread && thread.state !== next.state) await refreshOpenThread();
         return;
       }
-      const latest = await api.listViews();
+      const latest = view === 'search' && next.state !== listState ? undefined : await api.listViews();
       if (ticket !== request) return;
-      if (listState === latest.state) views = latest;
+      const state = latest?.state ?? next.state;
+      checkSearchState(state);
+      if (latest && listState === state) views = latest;
       await Promise.all([
-        listState !== latest.state ? refresh(true) : undefined,
-        listState === latest.state && (sendsFailed || sendEnabled) && view === 'sent' && next.features.m3 ? refreshSends(ticket) : undefined,
-        thread && thread.state !== latest.state ? refreshOpenThread() : undefined,
+        listState !== state ? refresh(true) : undefined,
+        listState === state && (sendsFailed || sendEnabled) && view === 'sent' && next.features.m3 ? refreshSends(ticket) : undefined,
+        thread && thread.state !== state ? refreshOpenThread() : undefined,
       ]);
     } catch (cause) { if (ticket === request) showError(cause); }
     finally { checkingForChanges = false; }
@@ -561,7 +574,7 @@
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
-    rows = []; drafts = []; cursor = null; loadedPages = 1; pausedSearch = undefined;
+    rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; pausedSearch = undefined;
     recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
   }
