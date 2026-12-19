@@ -210,9 +210,9 @@ class SyntheticAccount:
         if len(kept) == len(rows):
             return 500, {"success": False}
         rows[:] = kept
-        if kind == "r2/buckets":
-            return 200, success({})
-        return 200, {"success": True, "result": None}
+        if kind == "queues":
+            return 200, {"success": True}
+        return 200, success({} if kind == "r2/buckets" else None)
     def mutations(self):
         return [call for call in self.calls if call[0] != "GET"]
     def requests(self, path):
@@ -863,8 +863,8 @@ class Inventory(unittest.TestCase):
             detail = {k: v for k, v in {**other, **change}.items() if v is not None}
             detail["consumers_total_count"] = 0
             account = SyntheticAccount(override={
-                f"queues/{QUEUE_ONE}": success(first, messages=["notice"]),
-                f"queues/{QUEUE_SIX}": success(detail),
+                f"queues/{QUEUE_ONE}": [success(first, messages=["notice"]), {"success": True}],
+                f"queues/{QUEUE_SIX}": [success(detail), {"success": True}],
                 f"queues/{QUEUE_ONE}/consumers/{CONSUMER}": success({}),
             })
             account.lists["queues"] = [RECOVERY_QUEUE, other]
@@ -934,8 +934,8 @@ class QueueConsumers(unittest.TestCase):
     def account(self, *consumers):
         first = dict(worker_consumer(RECOVERY_QUEUE["queue_name"], self.worker), script=self.worker)
         account = SyntheticAccount(override={
-            f"queues/{QUEUE_ONE}": success(dict(RECOVERY_QUEUE, consumers=[first], consumers_total_count=1)),
-            f"queues/{QUEUE_SIX}": success(dict(self.other, consumers=list(consumers), consumers_total_count=len(consumers))),
+            f"queues/{QUEUE_ONE}": [success(dict(RECOVERY_QUEUE, consumers=[first], consumers_total_count=1)), {"success": True}],
+            f"queues/{QUEUE_SIX}": [success(dict(self.other, consumers=list(consumers), consumers_total_count=len(consumers))), {"success": True}],
             self.first_path: {"success": True},
             self.second_path: success({}),
         })
@@ -996,9 +996,57 @@ class QueueConsumers(unittest.TestCase):
     def test_failed_detachment_stops_before_other_deletes(self):
         for reply in [(403, {"success": False}), (404, {}), (200, {"success": False}),
                       success({}, errors=[{"code": 10000}]), success(False), TimeoutError("private-value")]:
-            account = self.account(dict(self.second, script=self.worker))
-            account.override[self.first_path] = [reply]
-            self.assertEqual(self.sweep(account, "--apply"), (1, [("DELETE", self.first_path)]))
+            for paths in ([self.first_path], [self.first_path, self.second_path]):
+                account = self.account(self.second)
+                account.override[paths[-1]] = [reply]
+                self.assertEqual(self.sweep(account, "--apply"), (1, [("DELETE", p) for p in paths]))
+
+class ResourceDeletion(unittest.TestCase):
+    site = "ts-kofra-mail-recovery"
+    paths = {"worker": f"workers/scripts/{site}-api", "d1": "d1/database/u-recovery", "queue": f"queues/{QUEUE_ONE}"}
+
+    def check_reply(self, kind, reply, confirmed=False):
+        detail = success(dict(RECOVERY_QUEUE, consumers_total_count=0))
+        account = SyntheticAccount(override={self.paths["queue"]: [detail, {"success": True}]})
+        account.override[self.paths[kind]] = [detail, reply] if kind == "queue" else [reply]
+        rc, out, err = account_run(account, "--only", self.site, "--max-hours", "1", "--apply")
+        self.assertNotIn("private-value", out + err)
+        self.assertEqual(rc, 0 if confirmed else 1)
+        self.assertIn("4 resources deleted, 0 failed" if confirmed else "3 resources deleted, 1 failed", out)
+        self.assertEqual(f"deleted {kind} " in out, confirmed)
+        if not confirmed:
+            self.assertIn(f"FAILED {kind} ", out)
+
+    def test_refused_or_unclear_delete_never_counts_as_deleted(self):
+        error = {"code": 10000, "message": "private-value"}
+        for kind in self.paths:
+            valid = {"success": True} if kind == "queue" else success(None)
+            for reply in [
+                (200, dict(valid, success=False)), (200, dict(valid, errors=None)),
+                (200, dict(valid, success=False, errors=[error])), (200, dict(valid, errors=[error])),
+                (200, dict(valid, success=1)), (200, dict(valid, messages=[42])),
+                (200, dict(valid, result={"deleted": False})), (200, {}), (200, None),
+                (202, valid), (204, valid), (403, valid), (404, valid), (503, valid),
+                raw_reply(204, b""), raw_reply(404, b'{"success":false}'),
+                raw_reply(200, b"private-value"), raw_reply(200, b"null"), raw_reply(200, b" "),
+                raw_reply(200, br'{"success":true,"errors":[{}],"erro\u0072s":[],"messages":[],"result":null}'),
+            ]:
+                with self.subTest(kind=kind, reply=reply):
+                    self.check_reply(kind, reply)
+
+    def test_delete_requires_endpoint_specific_success(self):
+        for kind in ("worker", "d1"):
+            self.check_reply(kind, (200, success(None)), confirmed=True)
+            self.check_reply(kind, (200, {"success": True, "result": None}))
+            self.check_reply(kind, (200, success({})))
+        no_result = {"success": True, "errors": [], "messages": []}
+        self.check_reply("worker", (200, no_result), confirmed=True)
+        self.check_reply("d1", (200, no_result))
+        self.check_reply("queue", (200, {"success": True}), confirmed=True)
+        self.check_reply("queue", (200, success({}, messages=["notice"])), confirmed=True)
+        self.check_reply("queue", (200, success(None)))
+        for kind in self.paths:
+            self.check_reply(kind, raw_reply(200, b""), confirmed=kind == "worker")
 
 class BucketDeletion(unittest.TestCase):
     path = "r2/buckets/ts-kofra-mail-pr5-files"
