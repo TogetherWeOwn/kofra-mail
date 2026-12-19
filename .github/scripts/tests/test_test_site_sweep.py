@@ -1,4 +1,6 @@
 import datetime as dt, io, contextlib, itertools, json, unittest
+from unittest.mock import patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs
 import test_site_sweep as S
 
@@ -17,7 +19,7 @@ class FakeCF:
         if method == "GET" and "/queues/" in url:
             queue = next(item for item in self.data["queues"] if item["queue_id"] == url.rsplit("/", 1)[-1])
             consumers = queue.get("consumers", [])
-            return 200, {"result": {**queue, "consumers": consumers, "consumers_total_count": len(consumers)}}
+            return 200, {"success": True, "result": {**queue, "consumers": consumers, "consumers_total_count": len(consumers)}}
         return 200, {}
     def get_all(self, path): return self.data[path]
     def delete(self, path):
@@ -210,6 +212,13 @@ class SyntheticAccount:
         return [call for call in self.calls if call[0] != "GET"]
     def requests(self, path):
         return [url for _, url in self.calls if f"/accounts/acct/{path}" in url]
+
+def raw_reply(status, data):
+    response = io.BytesIO(data)
+    response.status = status
+    error = HTTPError("https://example.test/", status, "fixture", {}, response) if status >= 400 else None
+    with patch("urllib.request.urlopen", return_value=response, side_effect=error):
+        return S.http("GET", "https://example.test/", "fixture")
 
 def account_run(account, *args, prs=None, pr_lookup=None):
     out, err = io.StringIO(), io.StringIO()
@@ -477,6 +486,52 @@ class Completion(unittest.TestCase):
                     S.Cloudflare("t", "acct", http=http).get_all("r2/buckets")
 
 class Inventory(unittest.TestCase):
+    def test_ambiguous_raw_listing_stops_before_counts_or_changes(self):
+        cases = [
+            b'{"errors":[{"code":10000}],"success":true,"errors":[],"result":[]}',
+            br'{"success":false,"succe\u0073s":true,"result":[]}',
+            br'{"success":true,"result":[{"id":"private-value","\u0069d":"other"}]}',
+            b'{"success":true,"result":[],"result_info":{"total_count":1,"total_count":0}}',
+            b'{"success":true,"result":[],"messages":[42]}',
+            b'{"success":true,"result":[],"messages":[{"code":true,"message":"private-value"}]}',
+            b'{"success":true,"result":[],"messages":null}',
+            b'{"success":true,"result":[],"extra":NaN}',
+            b'{"success":true,"result":[],"extra":Infinity}',
+            b'{"success":true,"result":[],"extra":-Infinity}',
+            b'{"success":true,"result":[],"private-value":',
+            b'\xffprivate-value',
+        ]
+        for data in cases:
+            reply = raw_reply(200, data)
+            for args in ((), ("--only", "ts-kofra-mail-pr90"), ("--apply",), ("--apply", "--only", "ts-kofra-mail-pr90")):
+                with self.subTest(data=data, args=args):
+                    account = SyntheticAccount(override={"workers/scripts": reply})
+                    account.lists["r2/buckets"].append(BUCKET)
+                    rc, out, err = account_run(account, *args, prs={90: "closed"})
+                    self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                    self.assertIn("GET workers/scripts failed", err)
+                    self.assertNotIn("private-value", err)
+
+    def test_http_error_only_reports_an_unambiguous_code(self):
+        for data, expected in [
+            (b'{"errors":[{"code":10000,"message":"private-value"}]}', "HTTP 403, code 10000"),
+            (br'{"errors":[{"code":10000,"co\u0064e":10008}]}', "HTTP 403"),
+            (b'{"errors":[{"code":10000}],"errors":[{"code":10008}]}', "HTTP 403"),
+            (b'private-value', "HTTP 403"),
+        ]:
+            account = SyntheticAccount(override={"queues": raw_reply(403, data)})
+            rc, out, err = account_run(account, "--apply", prs={90: "closed"})
+            self.assertEqual((rc, out, account.mutations()), (1, "", []))
+            self.assertEqual(err, f"Sweep stopped before any change: GET queues failed ({expected})\n")
+
+    def test_valid_raw_listing_accepts_distinct_objects_and_provider_messages(self):
+        reply = raw_reply(200, br'{"success":true,"errors":[],"messages":["notice",{"code":1000,"message":"info"}],'
+                               br'"result":[{"\u0069d":"ts-kofra-mail-pr90-web"},{"id":"other"}]}')
+        account = SyntheticAccount(override={"workers/scripts": reply})
+        rc, out, err = account_run(account, "--only", "ts-kofra-mail-pr90")
+        self.assertEqual((rc, err, account.mutations()), (0, "", []))
+        self.assertIn("1 resources (worker 1", out)
+
     def test_omitted_worker_and_removed_worker_give_the_same_inventory(self):
         account = SyntheticAccount()
         site = "ts-kofra-mail-pr90"
@@ -611,6 +666,8 @@ class Inventory(unittest.TestCase):
             "r2 another page after its last cursor": ("r2/buckets", [page({"buckets": [BUCKET]}, total_count=1, total_pages=2, cursor="c1"),
                                                                      page({"buckets": []}, total_count=1, total_pages=2)],
                                                       "2 pages for 1 rows"),
+            "null row count": ("workers/scripts", page([], total_count=None), "unreadable total_count"),
+            "null page": ("d1/database", page([], page=None), "unreadable page"),
             "domain next cursor": ("workers/domains", page([], cursor="next"), "cursor it cannot follow"),
             "script next cursor": ("workers/scripts", page([], cursor="next"), "cursor it cannot follow"),
             "d1 stray cursor": ("d1/database", page([], page=1, total_count=0, cursor="next"), "cursor it cannot follow"),
@@ -757,6 +814,34 @@ class Inventory(unittest.TestCase):
         rc, out, err = account_run(account, "--only", "ts-kofra-mail-recovery-api")
         self.assertEqual((rc, err, account.mutations()), (0, "", []))
         self.assertIn("ts-kofra-mail-recovery: 4 resources", out)
+
+    def test_unclear_queue_details_block_detachment_and_deletion(self):
+        path = f"queues/{QUEUE_ONE}"
+        result = {"queue_name": "ts-kofra-mail-recovery-jobs", "consumers_total_count": 0}
+        for reply in [raw_reply(404, b'{"errors":[{"code":10000}],"errors":[]}'),
+                      raw_reply(200, b'{"success":true,"success":true}'),
+                      {"success": True, "errors": [{"code": 10000}], "result": result},
+                      {"success": True, "result": dict(result, consumers_total_count=False)}]:
+            account = SyntheticAccount(override={path: reply})
+            rc, _, _ = account_run(account, "--only", "ts-kofra-mail-recovery", "--apply", "--idle-hours", "0")
+            self.assertEqual((rc, account.mutations()), (1, []))
+
+    def test_pull_request_state_must_agree_with_merge_fields(self):
+        for state, merged_at, expected in [("open", None, "open"), ("closed", None, "closed"),
+                                           ("closed", "2026-03-01T10:00:00Z", "merged")]:
+            body = {"state": state, "merged_at": merged_at, "merged": merged_at is not None}
+            self.assertEqual(S.pr_state("owner/repo", 90, "fixture", http=lambda *args: (200, body)), expected)
+
+        for data in [br'{"state":"open","st\u0061te":"closed"}',
+                     b'{"state":"open","merged_at":"2026-03-01T10:00:00Z"}',
+                     b'{"state":"open","merged_at":true}',
+                     b'{"state":"closed","merged":true,"merged_at":null}']:
+            reply = raw_reply(200, data)
+            account = SyntheticAccount()
+            def lookup(n):
+                return S.pr_state("owner/repo", n, "fixture", http=lambda *args: reply)
+            rc, out, _ = account_run(account, "--apply", pr_lookup=lookup)
+            self.assertEqual((rc, out, account.mutations()), (1, "", []))
 
     def test_failed_pr_check_stops_before_any_change(self):
         lookups = {
