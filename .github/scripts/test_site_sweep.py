@@ -35,6 +35,24 @@ def listing_error(path, code, body):
     provider = errors[0].get("code") if isinstance(errors, list) and errors and isinstance(errors[0], dict) else None
     return SweepError(f"GET {path} failed (HTTP {code}" + (f", code {provider})" if type(provider) is int else ")"))
 
+def unique_object(pairs):
+    # JSON decoding has already resolved escapes in the names at this point.
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON name")
+    return obj
+
+def invalid_constant(value):
+    raise ValueError("invalid JSON number")
+
+def cf_success(body):
+    if not isinstance(body, dict) or body.get("success") is not True or body.get("errors", []) != []:
+        return False
+    messages = body.get("messages", [])
+    return isinstance(messages, list) and all(
+        isinstance(m, str) or (isinstance(m, dict) and type(m.get("code")) is int and isinstance(m.get("message"), str))
+        for m in messages)
+
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     req = urllib.request.Request(url, data=data, method=method)
@@ -43,17 +61,15 @@ def http(method, url, token, body=None, ctype="application/json"):
         req.add_header("Content-Type", ctype)
     try:
         with urllib.request.urlopen(req, timeout=60) as r:
-            raw = r.read()
-            try:
-                return r.status, (json.loads(raw) if raw else {})
-            except ValueError:
-                return r.status, {"raw": raw[:300].decode(errors="replace")}
+            status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
-        raw = e.read()
-        try:
-            return e.code, json.loads(raw)
-        except Exception:
-            return e.code, {"raw": raw[:300].decode(errors="replace")}
+        status, raw = e.code, e.read()
+    if status == 204:
+        return status, {} if not raw else None
+    try:
+        return status, json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
+    except (ValueError, RecursionError):
+        return status, None
 
 def ts(s):
     if not s:
@@ -86,7 +102,7 @@ def metadata(info, path):
         raise SweepError(f"GET {path} returned unreadable result_info")
     meta = {key: info.get(key) for key in MINIMUM}
     for key, low in MINIMUM.items():
-        if meta[key] is not None and (type(meta[key]) is not int or meta[key] < low):
+        if key in info and (type(meta[key]) is not int or meta[key] < low):
             raise SweepError(f"GET {path} returned unreadable {key}")
     meta["cursor"] = info.get("cursor")
     if meta["cursor"] is not None and not isinstance(meta["cursor"], str):
@@ -113,8 +129,7 @@ class Cloudflare:
                 params = {"per_page": 100, **({"cursor": cursor} if cursor else {})}
             query = f"?{urllib.parse.urlencode(params)}" if params else ""
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{query}", self.t)
-            if (code != 200 or not isinstance(body, dict) or body.get("success") is not True
-                    or body.get("errors", []) != []):
+            if code != 200 or not cf_success(body):
                 raise listing_error(path, code, body)
             result = body.get("result")
             if path == "r2/buckets":
@@ -236,7 +251,10 @@ def pr_state(repo, number, token, http=http):
     code, body = http("GET", f"https://api.github.com/repos/{repo}/pulls/{number}", token)
     if code != 200 or not isinstance(body, dict) or body.get("state") not in ("open", "closed"):
         raise SweepError(f"GitHub PR lookup failed (HTTP {code})")
-    return "merged" if body.get("merged_at") else body.get("state")
+    merged = timestamp(body, "merged_at", "GitHub PR") is not None
+    if body.get("merged", merged) is not merged or (merged and body["state"] != "closed"):
+        raise SweepError("GitHub PR lookup returned conflicting merge information")
+    return "merged" if merged else body["state"]
 
 def decide(groups, now, idle_h, max_h, pr_lookup):
     """groups: key -> items. Returns key -> reason for keys to delete."""
@@ -269,14 +287,14 @@ def detach_queue_consumers(cf, items):
             return False
         path = f"queues/{queue_id}"
         status, body = cf.http("GET", f"{CF}/accounts/{cf.a}/{path}", cf.t)
-        if status == 404:
-            continue
+        if status != 200 or not cf_success(body):
+            return False
         value = body.get("result")
-        if status != 200 or not isinstance(value, dict) or value.get("queue_name") != queue["name"]:
+        if not isinstance(value, dict) or value.get("queue_name") != queue["name"]:
             return False
         count = value.get("consumers_total_count")
         consumers = value.get("consumers", [] if count == 0 else None)
-        if not isinstance(consumers, list) or len(consumers) != count:
+        if type(count) is not int or not isinstance(consumers, list) or len(consumers) != count:
             return False
         for consumer in consumers:
             if not isinstance(consumer, dict):
