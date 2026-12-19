@@ -1,5 +1,7 @@
 // FTS5's unicode61 tokenizer drops punctuation but indexes private-use tokens.
 export const ATTACHMENT_SEARCH_BOUNDARY = String.fromCodePoint(0xE000);
+// The old index could clip the 16th name (512 characters per legacy name plus separators).
+export const FIRST_CLIPPABLE_PART = 16;
 
 export const TIMERS_SCHEMA = `
 -- claim: the token of the alarm call that claimed the row; every other write clears it.
@@ -194,6 +196,21 @@ CREATE TABLE IF NOT EXISTS mailbox_case_purge_checkpoint (id INTEGER PRIMARY KEY
 CREATE TABLE IF NOT EXISTS mailbox_api_display (
   id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, data TEXT NOT NULL, body_override TEXT
 );
+-- Capture the old index once. On rollback an older writer can clip a new
+-- delivery or hydrate a legacy message without touching its existing parts.
+-- Only the full-name writer clears the flag in the same transaction.
+CREATE TABLE IF NOT EXISTS mailbox_filename_reindex AS
+  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan FROM attachments;
+CREATE TRIGGER IF NOT EXISTS mailbox_filename_delivery AFTER INSERT ON attachments
+WHEN NEW.part = ${FIRST_CLIPPABLE_PART}
+BEGIN
+  UPDATE mailbox_filename_reindex SET rescan = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS mailbox_filename_hydration AFTER INSERT ON mailbox_api_display
+WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id AND part = ${FIRST_CLIPPABLE_PART})
+BEGIN
+  UPDATE mailbox_filename_reindex SET rescan = 1;
+END;
 CREATE TABLE IF NOT EXISTS bayes (token TEXT PRIMARY KEY, ham INTEGER NOT NULL, spam INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (kind TEXT NOT NULL, id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (kind, id));
 CREATE TABLE IF NOT EXISTS backup_capture (row_no INTEGER PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL);
@@ -219,5 +236,7 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
     const present = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some(row => row.name === column);
     if (!present) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
   }
+  sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
+    rescan = 0 WHERE rescan = 1`);
   upgraded.add(sql);
 }

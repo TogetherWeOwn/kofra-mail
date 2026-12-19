@@ -15,7 +15,7 @@ import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
 import { mailObjects } from './mail-objects.ts';
-import { MailboxIndex, PermanentMailError, storedLifecycle } from './mailbox-index.ts';
+import { MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
 import {
   BackupConflict, FLAGS_FLUSH_MS, MailboxRecovery, PUBLISH_BUDGET_MS, readyLife, restoringLife, SETTINGS_FLUSH_MS, SNAPSHOT_INTERVAL_MS,
   type CleanupCursor, type Lifecycle, type ReadyLife, type RestoringLife, type Scope,
@@ -53,6 +53,7 @@ import { enableRustContract } from './rust-contract.ts';
 export type MailboxDeliveryResult = 'indexed' | 'deferred' | 'rejected';
 
 const HELD_RECHECK_MS = 15 * 60_000;
+const FILENAME_REINDEX = 'filename_reindex';
 type TimerClaim = TimerRow & { token: string; until: number; retained?: boolean };
 const thenable = (value: unknown): value is PromiseLike<unknown> => typeof (value as { then?: unknown } | null)?.then === 'function';
 const ALERT_COOLDOWN_MS = 24 * 60 * 60_000;
@@ -107,6 +108,12 @@ export class Mailbox extends DurableObject<Env> {
     register(UPLOAD_EXPIRY, uploadExpiry(ports));
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
     this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
+    this.registerTimerKind(FILENAME_REINDEX, {
+      run: timer => timer.local(timers => {
+        if (reindexAttachmentNames(ctx.storage.sql)) timers.set(FILENAME_REINDEX, timer.ref, timer.now + 1000);
+        else timers.delete(FILENAME_REINDEX, timer.ref);
+      }),
+    });
     const sending = env.MAIL_SEND_ENABLED === 'on';
     const drive = sendDrive(this.sendPorts());
     this.registerTimerKind(SEND_DRIVE, {
@@ -131,6 +138,10 @@ export class Mailbox extends DurableObject<Env> {
       timers.lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, armed);
     }
     if (!enabled(this.env)) return;
+    if (state === 'ready' && timers.due(FILENAME_REINDEX, 'attachments') === null &&
+        this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length) {
+      timers.set(FILENAME_REINDEX, 'attachments', this.timerNow());
+    }
     const due = timers.earliest();
     if (due !== null && (armed === null || armed > due)) await this.ctx.storage.setAlarm(due);
   }

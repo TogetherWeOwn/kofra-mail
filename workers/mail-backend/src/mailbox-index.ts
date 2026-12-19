@@ -9,12 +9,13 @@ import {
   checkDispatch, checkFence, checkKinds, checkMark, checkReleaseEntry, checkSendRecord, epochMs, LEDGER_STATES, SEND_FAILURES, sendRow, sentCopyId,
   TERMINAL, validReason, validSendId,
 } from './mailbox-send-store.ts';
-import { ATTACHMENT_SEARCH_BOUNDARY, MAILBOX_SCHEMA, upgradeMailboxSchema } from './mailbox-schema.ts';
+import { ATTACHMENT_SEARCH_BOUNDARY, FIRST_CLIPPABLE_PART, MAILBOX_SCHEMA, upgradeMailboxSchema } from './mailbox-schema.ts';
 import { FOLDER_MASK, SENT } from './mailbox-api-messages.ts';
 import { JOURNAL_FLUSH } from './mailbox-timers.ts';
 import { IDEM_EXPIRY } from './mailbox-upload.ts';
 import type { ConfirmAnswer, ConfirmEntry, HoldTarget } from './sweep-ledger.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
 import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
@@ -71,6 +72,47 @@ export function storedLifecycle<T>(storage: DurableObjectStorage): T | null {
   upgradeMailboxSchema(storage.sql);
   const row = storage.sql.exec<{ value: string }>('SELECT value FROM lifecycle WHERE id = 1').toArray()[0];
   return row ? JSON.parse(row.value) as T : null;
+}
+
+function searchNames(names: string[], display: boolean) {
+  return display ? normalizeSearch(names.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `)) : names.join(' ');
+}
+
+// Called inside the timer transaction. Page by the attachments primary key so
+// even a mailbox with no clipped names only visits a bounded number of parts.
+export function reindexAttachmentNames(sql: SqlStorage) {
+  const { after_id, through_id } = sql.exec<{ after_id: string; through_id: string | null }>(
+    'SELECT after_id, through_id FROM mailbox_filename_reindex').one();
+  if (!through_id) return false;
+  const legacyLimit = 8192;
+  const pageSize = 16;
+  const page = sql.exec<{ message_id: string; parts: number }>(
+    `SELECT message_id, count(*) AS parts FROM attachments WHERE message_id > ? AND message_id <= ?
+      GROUP BY message_id ORDER BY message_id LIMIT ?`, after_id, through_id, pageSize).toArray();
+  let after = after_id;
+  let candidates = 0;
+  let changed = 0;
+  for (const { message_id: id, parts } of page) {
+    const candidate = parts >= FIRST_CLIPPABLE_PART;
+    if (candidate && candidates === 2) break;
+    after = id;
+    if (!candidate) continue;
+    candidates++;
+    const names = sql.exec<{ name: string }>('SELECT name FROM attachments WHERE message_id = ? ORDER BY part', id)
+      .toArray().map(row => row.name);
+    const display = sql.exec('SELECT 1 FROM mailbox_api_display WHERE id = ?', id).toArray().length > 0;
+    const files = display ? names.map(indexedAttachmentName) : names;
+    // The old writer counted UTF-16 code units and one space per separator.
+    if (files.join(' ').length <= legacyLimit) continue;
+    const update = sql.exec(`UPDATE fts SET attachment_names = ?1
+      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2 AND indexed = 1)
+        AND id = ?2 AND attachment_names <> ?1`, searchNames(files, display), id);
+    if (update.rowsWritten) changed++;
+  }
+  const more = page.length > 0 && after !== through_id;
+  sql.exec('UPDATE mailbox_filename_reindex SET after_id = ?, through_id = ?, revision = revision + ?',
+    more ? after : '', more ? through_id : null, changed);
+  return more;
 }
 
 export class MailboxIndex {
@@ -226,8 +268,7 @@ export class MailboxIndex {
     const display = parsed.display;
     const searchBody = display ? normalizeSearch(parsed.body) : parsed.body;
     // Parsing already bounds the number of attachments and each filename.
-    const filenames = parsed.attachments.map(a => a.name);
-    const names = display ? normalizeSearch(filenames.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `)) : filenames.join(' ');
+    const names = searchNames(parsed.attachments.map(a => a.name), !!display);
     this.sql.exec('INSERT INTO fts(rowid, id, subject, addresses, body, attachment_names) VALUES (?, ?, ?, ?, ?, ?)',
       rowid, id, display?.searchSubject ?? parsed.subject,
       display ? `${display.searchFrom} ${display.searchTo}`.slice(0, 16_384) : `${parsed.sender} ${parsed.to} ${parsed.cc}`,
@@ -242,6 +283,7 @@ export class MailboxIndex {
       this.sql.exec('INSERT OR REPLACE INTO attachments VALUES (?, ?, ?, ?, ?, ?)', id, attachment.part, attachment.name,
         attachment.mimeType, attachment.size, attachment.key);
     }
+    if (parsed.attachments.length >= FIRST_CLIPPABLE_PART) this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0');
   }
 
   private insertRestoredMessage(m: MessageEvent, flags = 0, gmailId: string | null = null) {
@@ -339,6 +381,7 @@ export class MailboxIndex {
       if (!row) return;
       this.sql.exec('DELETE FROM fts WHERE rowid = ?', row.rowid);
       this.insertSearchDisplay(id, row.rowid, parsed);
+      if (parsed.attachments.length >= FIRST_CLIPPABLE_PART) this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0');
     });
   }
 

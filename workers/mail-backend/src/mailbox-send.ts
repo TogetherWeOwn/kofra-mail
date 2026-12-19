@@ -305,7 +305,7 @@ export class SendApi {
     return {
       items: rows.map(row => wireSend(row, ledger(this.sql, row.id), through, now, dispatchRow(this.sql, row.id).delayedUntil)),
       nextCursor: more && last ? makeCursor(scope, [last.createdAt, last.id]) : null,
-      state: mailboxState(this.incarnation, revision(this.sql), through),
+      state: mailboxState(this.sql, this.incarnation),
     };
   }
 }
