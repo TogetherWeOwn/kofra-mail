@@ -260,9 +260,14 @@ def inventory(cf, prefix):
                         re.fullmatch(r"[a-f0-9]{32}", row["queue_id"])
                         and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", row["queue_name"][len(prefix):])):
                     raise SweepError("GET queues returned an invalid test queue identity")
-                items.append({"kind": spec["kind"], "name": row[spec["name"]], "id": row[spec["id"]],
-                              "created": timestamp(row, spec["created"], path),
-                              "modified": timestamp(row, spec.get("modified"), path)})
+                if spec["kind"] == "worker" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", row["id"][len(prefix):]):
+                    raise SweepError("GET workers/scripts returned an invalid test Worker name")
+                item = {"kind": spec["kind"], "name": row[spec["name"]], "id": row[spec["id"]],
+                        "created": timestamp(row, spec["created"], path),
+                        "modified": timestamp(row, spec.get("modified"), path)}
+                if spec["kind"] == "queue":
+                    item.update({k: row[k] for k in ("consumers_total_count", "consumers") if k in row})
+                items.append(item)
     return items
 
 def site_key(name, prefix):
@@ -297,11 +302,31 @@ def decide(groups, now, idle_h, max_h, pr_lookup):
 
 ORDER = {"worker": 0, "queue": 1, "d1": 2, "r2": 3}
 
+def consumer_identity(consumer, queue, workers):
+    if not isinstance(consumer, dict) or consumer.get("type") != "worker":
+        return None
+    if consumer.get("queue_name") != queue["name"] or consumer.get("queue_id", queue["id"]) != queue["id"]:
+        return None
+    ident, owner = consumer.get("consumer_id"), consumer.get("script_name")
+    if not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+        return None
+    if not isinstance(owner, str) or owner not in workers:
+        return None
+    # Legacy aliases can corroborate the documented Worker identity, never supply it.
+    if consumer.get("script", owner) != owner:
+        return None
+    if "service" in consumer or "environment" in consumer:
+        if consumer.get("service") != owner or consumer.get("environment") != "production":
+            return None
+    return ident, owner
+
 def detach_queue_consumers(cf, items):
-    """Unlink only push consumers owned by this site, before deleting its Workers."""
+    """Verify every queue for this site before detaching its first consumer."""
     workers = {item["id"] for item in items if item["kind"] == "worker"}
     queues = [item for item in items if item["kind"] == "queue"]
-    paths = []
+    if len({q["name"] for q in queues}) != len(queues):
+        return False
+    paths = {}
     for queue in queues:
         queue_id = queue["id"]
         path = f"queues/{queue_id}"
@@ -313,18 +338,26 @@ def detach_queue_consumers(cf, items):
                 or value.get("queue_name") != queue["name"]):
             return False
         count = value.get("consumers_total_count")
-        consumers = value.get("consumers", [] if count == 0 else None)
-        if type(count) is not int or not isinstance(consumers, list) or len(consumers) != count:
+        listed_count = queue.get("consumers_total_count", count)
+        if type(count) is not int or count not in (0, 1) or type(listed_count) is not int or listed_count != count:
             return False
-        for consumer in consumers:
-            if not isinstance(consumer, dict):
+        consumers = value.get("consumers", [] if count == 0 else None)
+        listed = queue.get("consumers", consumers)
+        if not all(isinstance(rows, list) and len(rows) == count for rows in (consumers, listed)):
+            return False
+        if count:
+            identity = consumer_identity(consumers[0], queue, workers)
+            if identity is None or consumer_identity(listed[0], queue, workers) != identity:
                 return False
-            ident = consumer.get("consumer_id")
-            owner = consumer.get("script") or consumer.get("service")
-            if not isinstance(owner, str) or owner not in workers or not isinstance(ident, str) or not re.fullmatch(r"[a-f0-9]{32}", ident):
+            ident, _ = identity
+            if ident in paths:
                 return False
-            paths.append(f"{path}/consumers/{ident}")
-    return all(cf.delete(path)[0] for path in paths)
+            paths[ident] = f"{path}/consumers/{ident}"
+    for path in paths.values():
+        _, status, body = cf.delete(path)
+        if status != 200 or not cf_success(body, "queues") or body.get("result", {}) != {}:
+            return False
+    return True
 
 def remove(cf, item):
     k = item["kind"]
@@ -390,10 +423,14 @@ def sweep(argv, cf, now, pr_lookup):
         print(f"{key}: {len(groups[key])} resources ({kinds}), " + (f"DELETE ({doomed[key]})" if key in doomed else "keep"))
     deleted = failed = 0
     for key, reason in doomed.items():
-        if a.apply and not detach_queue_consumers(cf, groups[key]):
-            print(f"{key}: FAILED to verify and detach this site's queue consumers")
-            failed += 1
-            continue
+        try:
+            if a.apply and not detach_queue_consumers(cf, groups[key]):
+                print(f"{key}: FAILED to verify and detach this site's queue consumers")
+                failed += 1
+                continue
+        except (OSError, HTTPException):
+            print("  FAILED queue consumer request, outcome unknown", file=sys.stderr)
+            return 1
         for it in sorted(groups[key], key=lambda i: ORDER[i["kind"]]):
             if not a.apply:
                 print(f"  would delete {it['kind']} {it['name']}")
