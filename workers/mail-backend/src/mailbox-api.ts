@@ -2,7 +2,7 @@ import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Operation } from '../../../contracts/mail-api/src/service.ts';
 import type { Label, Settings } from '../../../contracts/mail-api/src/wire.ts';
 import { sha256 } from './bytes.ts';
-import { draftInput, draftLinkUploadIds, draftObjectKeys, draftRef, draftRefs, draftUploadIds, encodeDraftObject, readDraft, readDraftObject, readDraftPage, sender, wireDraft, type ResolveLinkUpload } from './mailbox-api-drafts.ts';
+import { draftCount, draftInput, draftLinkUploadIds, draftObjectKeys, draftRef, draftRefs, draftUploadIds, encodeDraftObject, readDraft, readDraftObject, readDraftPage, sender, wireDraft, type ResolveLinkUpload } from './mailbox-api-drafts.ts';
 import { apiKey, clearApiKey, fingerprintOf, ownsApiKey, replayApiKey, reserveApiKey, resultEvent, scheduleResult, type Committed } from './mailbox-api-idempotency.ts';
 import type { HttpMailboxWrite } from './mailbox-http-write.ts';
 import { unusableSource, uploadReferenced, uploadRow, UPLOAD_EXPIRY } from './mailbox-upload.ts';
@@ -114,7 +114,7 @@ export class MailboxApi {
     const { canSendAs } = options;
     switch (operation) {
       case 'getSession': return { body: { state: this.state() } };
-      case 'listViews': return { body: listViews(this.sql, this.now, this.state()) };
+      case 'listViews': return { body: listViews(this.sql, this.now, this.state(), draftCount(this.sql)) };
       case 'listThreads': {
         const limit = pageLimit(params.limit);
         const scope = await this.listScope(operation, params, options.cursorScope);

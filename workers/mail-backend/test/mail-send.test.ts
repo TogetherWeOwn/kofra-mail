@@ -48,6 +48,42 @@ async function post(h: Fixture, mail: MailService, path: string, idempotencyKey:
 const driveRows = async (h: Fixture) => (await h.timers()).filter(({ kind }) => kind === 'send_drive');
 const sha256 = (bytes: ArrayBuffer) => createHash('sha256').update(new Uint8Array(bytes)).digest('hex');
 
+for (const links of [false, true]) for (const action of ['send', 'undo']) {
+  test(`an upload reserves its key against ${action} with file links ${links ? 'on' : 'off'}`, async t => {
+    const h = await startMailHttpFixture({ send: true, fileLinks: links ? { uploads: true } : undefined });
+    t.after(() => h.close());
+    const mail = h.as('member');
+    const { mailbox } = await mail.getSession();
+    assert.ok(mailbox);
+    const draft = await mail.createDraft(draftInput(mailbox.primaryAddress), key('draft'));
+    const pending = action === 'undo' ? await mail.sendDraft(draft.id, { ...key('initial'), ifMatch: draft.revision }) : undefined;
+    const attempt = (token: string) => pending ? post(h, mail, `/sends/${pending.id}/undo`, token)
+      : post(h, mail, `/drafts/${draft.id}/send`, token, draft.revision);
+    const gate = h.pauseNextPut();
+    const upload = mail.createUpload({ name: 'file.txt', type: 'text/plain', bytes: new Blob(['file']) }, key('reserved'));
+    try {
+      await Promise.race([gate.started, upload.then(() => assert.fail('upload did not pause'))]);
+      const active = await attempt('reserved');
+      assert.equal(active.status, 409);
+      assert.equal(active.headers.get('retry-after'), '1');
+      assert.equal((await active.json() as { code: string }).code, 'idempotency_in_progress');
+    } finally { gate.release(); await upload; }
+    const completed = await attempt('reserved');
+    assert.equal(completed.status, 422);
+    assert.equal((await completed.json() as { code: string }).code, 'idempotency_key_reused');
+    assert.deepEqual((await mail.listSends({})).items.map(item => item.state), pending ? ['pending'] : []);
+    if (!pending) assert.deepEqual(await mail.getDraft(draft.id), draft);
+    const fresh = await attempt('fresh');
+    assert.equal(fresh.status, pending ? 200 : 202);
+    const retry = await attempt('fresh');
+    assert.equal(retry.headers.get('idempotency-replayed'), 'true');
+    assert.deepEqual(await retry.json(), await fresh.json());
+    assert.deepEqual((await mail.listSends({})).items.map(item => item.state), [pending ? 'cancelled' : 'pending']);
+    assert.deepEqual((await mail.listDrafts({})).items.map(item => item.id), pending ? [draft.id] : []);
+    assert.equal(await h.sends.emailCalls(), 0);
+  });
+}
+
 test('release waits for the send to be published: no registration, PUT or enqueue, and a restore leaves no registration', () => withSend(async (h, mail, from) => {
   const draft = await mail.createDraft(draftInput(from), key('draft'));
   await h.advance(minute);

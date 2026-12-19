@@ -44,14 +44,18 @@ export function encodeDraftObject(draft: DraftObject): Uint8Array<ArrayBuffer> {
 }
 const select = `SELECT d.id, d.raw_key AS rawKey, d.holder, a.updated_at AS updatedAt, a.revision
   FROM mailbox_api_drafts a JOIN drafts d ON d.id = a.id`;
+const visibleDrafts = `${select} WHERE NOT EXISTS (SELECT 1 FROM mailbox_unusable_sources u WHERE u.kind = 'draft' AND u.id = a.id)`;
+
+export function draftCount(sql: SqlStorage) {
+  return sql.exec<{ n: number }>(`SELECT count(*) AS n FROM (${visibleDrafts})`).one().n;
+}
 
 export function draftRef(sql: SqlStorage, id: string | undefined): ApiDraftRef | undefined {
   if (isId(id)) return sql.exec<ApiDraftRef>(`${select} WHERE a.id = ?`, id).toArray()[0];
 }
 export function draftRefs(sql: SqlStorage, limit: number, position?: [number, string]): ApiDraftRef[] {
   const range = (where: string, values: SqlStorageValue[], count: number) => sql.exec<ApiDraftRef>(
-    `${select} WHERE NOT EXISTS (SELECT 1 FROM mailbox_unusable_sources u WHERE u.kind = 'draft' AND u.id = a.id)
-      ${where} ORDER BY a.updated_at DESC, a.id ASC LIMIT ?`, ...values, count).toArray();
+    `${visibleDrafts} ${where} ORDER BY a.updated_at DESC, a.id ASC LIMIT ?`, ...values, count).toArray();
   if (!position) return range('', [], limit);
   const ties = range('AND a.updated_at = ? AND a.id > ?', position, limit);
   return ties.length === limit ? ties : [...ties, ...range('AND a.updated_at < ?', [position[0]], limit - ties.length)];
