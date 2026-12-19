@@ -108,6 +108,9 @@ export class Mailbox extends DurableObject<Env> {
     register(UPLOAD_EXPIRY, uploadExpiry(ports));
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
     this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
+    // Keep only the last batch's part counts (at most two) while its checkpoint
+    // is failing. Raw keys identify immutable originals. Eviction just rechecks them.
+    let pendingParts: { incarnation: string; counts: Map<string, number> } | undefined;
     this.registerTimerKind(FILENAME_REINDEX, {
       run: async timer => {
         const plan = await timer.local(() => {
@@ -115,9 +118,14 @@ export class Mailbox extends DurableObject<Env> {
           if (ready) return { ...ready, batch: filenameBatch(ctx.storage.sql) };
         });
         if (!plan) return;
+        const previous = pendingParts?.incarnation === plan.incarnation ? pendingParts.counts : undefined;
+        const counts = new Map<string, number>();
         for (const row of plan.batch.rows) {
-          if (row.kept === null) row.kept = await plan.index.visibleParts(row.raw_key);
+          if (row.kept !== null) continue;
+          row.kept = previous?.get(row.raw_key) ?? await plan.index.visibleParts(row.raw_key);
+          if (row.kept !== null) counts.set(row.raw_key, row.kept);
         }
+        pendingParts = { incarnation: plan.incarnation, counts };
         await timer.local(timers => {
           if (ports.ready()?.incarnation !== plan.incarnation) return;
           const more = reindexAttachmentNames(ctx.storage.sql, plan.batch, timer.now);
@@ -125,6 +133,7 @@ export class Mailbox extends DurableObject<Env> {
           if (more) timers.set(FILENAME_REINDEX, timer.ref, timer.now + (more === 'retry' ? this.timerRetryMs : 1000));
           else timers.delete(FILENAME_REINDEX, timer.ref);
         });
+        pendingParts = undefined;
       },
     });
     const sending = env.MAIL_SEND_ENABLED === 'on';

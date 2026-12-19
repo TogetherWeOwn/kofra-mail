@@ -55,6 +55,7 @@
   let initializing = $state(true);
   let busy = $state(false);
   let moreBusy = $state(false);
+  let pausedSearch = $state<'refresh' | 'more'>();
   let mutating = $state(false);
   let searchText = $state('');
   let query = $state('');
@@ -131,6 +132,7 @@
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
     if (changed) {
       access++; request++; threadRequest++;
+      pausedSearch = undefined;
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
@@ -174,24 +176,34 @@
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
   }
+  async function sameMailbox(ticket: number) {
+    const next = await api.getSession();
+    if (ticket !== request || (!busy && !moreBusy)) return false;
+    if (!applySession(next)) return true;
+    if (next.mailbox) void refresh();
+    return false;
+  }
   async function threadPage(filter: ThreadQuery, ticket: number) {
+    // Recovery can stall. Bound both the retries and the time spent waiting for them.
+    let remainingSeconds = 4;
     for (;;) {
       try { return await api.listThreads(filter); }
       catch (cause) {
         if (!filter.q || !isMailApiError(cause, 'mailbox_restoring') || request !== ticket) throw cause;
-        await new Promise(resolve => setTimeout(resolve, Math.max(1, cause.problem.retryAfterSeconds ?? 1) * 1000));
-        if (request !== ticket || (!busy && !moreBusy)) throw cause;
-        const next = await api.getSession();
-        if (request !== ticket) throw cause;
-        if (applySession(next)) {
-          if (next.mailbox) void refresh();
-          throw cause;
-        }
+        const seconds = Math.max(1, cause.problem.retryAfterSeconds ?? 1);
+        if (!Number.isFinite(seconds) || seconds > remainingSeconds) throw cause;
+        remainingSeconds -= seconds;
+        await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+        if (request !== ticket || (!busy && !moreBusy) || !await sameMailbox(ticket)) throw cause;
       }
     }
   }
-  async function refresh(preservePages = false) {
-    if (!session?.mailbox) return;
+  function listFailed(cause: unknown, page: 'refresh' | 'more') {
+    if (view === 'search' && isMailApiError(cause, 'mailbox_restoring')) pausedSearch = page;
+    else showError(cause);
+  }
+  async function refresh(preservePages = false, manual = false) {
+    if (!session?.mailbox || (pausedSearch && !manual)) return;
     const ticket = ++request;
     if (view === 'search') error = '';
     busy = true;
@@ -211,6 +223,7 @@
       return { next, pages, firstState };
     }
     try {
+      if (pausedSearch && !await sameMailbox(ticket)) return;
       const [threadResult, draftResult, nextLabels, nextViews] = await Promise.all([
         isDrafts ? undefined : readPages((cursor) => threadPage({ ...filter, cursor }, ticket)),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
@@ -218,6 +231,7 @@
         view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
       ]);
       if (ticket !== request) return;
+      pausedSearch = undefined;
       const result = threadResult ?? draftResult;
       loadedPages = result?.pages ?? 1;
       listState = result?.firstState;
@@ -228,7 +242,7 @@
       labels = nextLabels.items;
       views = nextViews;
       cursor = result?.next.nextCursor ?? null;
-    } catch (cause) { if (ticket === request) showError(cause); }
+    } catch (cause) { if (ticket === request) listFailed(cause, 'refresh'); }
     finally { if (ticket === request) busy = false; }
   }
   async function refreshSends(ticket: number) {
@@ -250,7 +264,7 @@
   }
   async function loadMore(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
     if (!cursor || busy || moreBusy) return;
-    const ticket = request;
+    const ticket = ++request;
     const button = event.currentTarget;
     const hadFocus = document.activeElement === button;
     const isDrafts = view === 'drafts';
@@ -265,8 +279,10 @@
         if (added) focusId = `draft-${added.id}`;
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
+        if (pausedSearch && !await sameMailbox(ticket)) return;
         const next = await threadPage({ ...currentFilter(), cursor }, ticket);
         if (ticket !== request) return;
+        pausedSearch = undefined;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
         rows = appendUnique(rows, next.items); cursor = next.nextCursor;
@@ -280,7 +296,7 @@
           (target || headingHost).focus();
         }
       }
-    } catch (cause) { if (ticket === request) showError(cause); }
+    } catch (cause) { if (ticket === request) listFailed(cause, 'more'); }
     finally { if (ticket === request) moreBusy = false; }
   }
   async function initialize() {
@@ -303,7 +319,7 @@
     const ticket = request;
     try {
       const next = await api.getSession();
-      if (scope !== access) return;
+      if (scope !== access || ticket !== request) return;
       const sendEnabled = !session?.features.m3 && next.features.m3;
       const changed = applySession(next);
       if (!next.mailbox) return;
@@ -312,7 +328,7 @@
         await restoreRetainedDraft();
         return;
       }
-      if (ticket !== request) return;
+      if (pausedSearch && !thread) return;
       const latest = await api.listViews();
       if (ticket !== request) return;
       if (listState === latest.state) views = latest;
@@ -321,7 +337,7 @@
         listState === latest.state && (sendsFailed || sendEnabled) && view === 'sent' && next.features.m3 ? refreshSends(ticket) : undefined,
         thread && thread.state !== latest.state ? refreshOpenThread() : undefined,
       ]);
-    } catch (cause) { showError(cause); }
+    } catch (cause) { if (ticket === request) showError(cause); }
     finally { checkingForChanges = false; }
   }
   onMount(() => {
@@ -522,7 +538,7 @@
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
-    rows = []; drafts = []; cursor = null;
+    rows = []; drafts = []; cursor = null; loadedPages = 1; pausedSearch = undefined;
     recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
   }
@@ -704,7 +720,7 @@
     {:else}
       <div class="toolbar listbar">
         <input type="checkbox" aria-label="Select all conversations" checked={!!rows.length && rows.every((row) => selected.includes(row.id))} disabled={!rows.length || busy || mutating} onchange={(event) => selected = event.currentTarget.checked ? rows.map((row) => row.id) : []} />
-        <button class="icon" aria-label="Refresh mail" disabled={busy} onclick={() => refresh()}><RefreshCw size={19} /></button>
+        <button class="icon" aria-label="Refresh mail" disabled={busy || moreBusy} onclick={() => refresh(false, true)}><RefreshCw size={19} /></button>
         {#if selected.length}
           {#if view === 'trash' || view === 'spam'}<button class="icon" aria-label="Move selected to Inbox" disabled={mutating} onclick={() => update(selected, { folder: 'inbox' })}><Inbox size={19} /></button>
           {:else}<button class="icon" aria-label="Archive selected" disabled={mutating} onclick={() => update(selected, { folder: 'archive' })}><Archive size={19} /></button>{#if !staffInbox}<button class="icon" aria-label="Delete selected" disabled={mutating} onclick={() => update(selected, { folder: 'trash' })}><Trash2 size={19} /></button>{/if}{/if}
@@ -739,9 +755,10 @@
         </div>
       {:else if view === 'spam' || view === 'trash'}<p class="expiry muted">Messages in {heading} are automatically removed after {session.limits.spamTrashRetentionDays} days.</p>{/if}
       {#if busy && !rows.length}<p class="empty">Loading conversations…</p>
-      {:else if !rows.length && view === 'search' && error}<p class="empty">Refresh mail to try the search again.</p>
-      {:else if !rows.length}<p class="empty">{view === 'search' ? 'No conversations match your search.' : 'No conversations here.'}</p>
-      {:else}
+      {:else if !rows.length && !pausedSearch}
+        {#if view === 'search' && error}<p class="empty">Refresh mail to try the search again.</p>
+        {:else}<p class="empty">{view === 'search' ? 'No conversations match your search.' : 'No conversations here.'}</p>{/if}
+      {:else if rows.length}
         <span hidden id="unread-conversation">Unread conversation.</span>
         <span hidden id="has-attachments">Has attachments.</span>
         <ul class="mail-list" aria-label={heading} tabindex="-1" data-paged-list>
@@ -760,7 +777,16 @@
         </ul>
       {/if}
     {/if}
-    {#if canUseMail && !thread && !settings && !admin && cursor}<div class="toolbar"><button class="pill" disabled={busy || moreBusy} onclick={loadMore}>{moreBusy ? 'Loading…' : 'Load more'}</button></div>{/if}
+    {#if canUseMail && !thread && !settings && !admin}
+      {#if pausedSearch && !busy && !moreBusy}
+        <p class="empty" role="status">Mailbox recovery is taking longer than expected. Try again shortly.</p>
+      {/if}
+      {#if pausedSearch === 'refresh'}
+        <div class="toolbar"><button class="pill" disabled={busy} onclick={() => refresh(true, true)}>Retry search</button></div>
+      {:else if cursor}
+        <div class="toolbar"><button class="pill" disabled={busy || moreBusy} onclick={loadMore}>{moreBusy ? 'Loading…' : pausedSearch === 'more' ? 'Retry loading more' : 'Load more'}</button></div>
+      {/if}
+    {/if}
   </main>
 </div>
 <div class="status" class:sr-only={!status}><span role="status">{status}</span>{#if status}<button class="icon" aria-label="Dismiss notification" onclick={() => status = ''}>×</button>{/if}</div>
