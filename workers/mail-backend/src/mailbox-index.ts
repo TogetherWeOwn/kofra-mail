@@ -429,14 +429,16 @@ export class MailboxIndex {
     // Keep the previous maximum request budget regardless of the page size.
     if (!this.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE checked_through < through_id').toArray().length) return true;
     for (let remaining = LIMITS.pageSizeMax; remaining >= 0; remaining -= FILENAME_BATCH) {
-      const more = this.storage.transactionSync(() => {
-        const page = filenameBatch(this.sql, true);
+      const page = filenameBatch(this.sql, true);
+      // Only the alarm can distinguish a real last file from an overflow
+      // summary. Leave this page unchecked until it has examined the original.
+      if (page.rows.some(row => row.verify)) return false;
+      this.storage.transactionSync(() => {
         const changed = writeFilenames(this.sql, page.rows);
         this.sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?, revision = revision + ?',
           page.more ? page.after : page.through_id, changed);
-        return page.more;
       });
-      if (!more) return true;
+      if (!page.more) return true;
     }
     return false;
   }
