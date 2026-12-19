@@ -108,6 +108,9 @@ class T(unittest.TestCase):
         run(cf, "--apply", "--only", "ts-kofra-mail-pr1", prs={1: "closed", 2: "closed"})
         self.assertEqual(cf.deleted, ["workers/scripts/ts-kofra-mail-pr1-api?force=true"])
 
+def success(result, **fields):
+    return {"success": True, "errors": [], "messages": [], "result": result, **fields}
+
 class P(unittest.TestCase):
     def test_paging_follows_pages_and_cursor(self):
         calls = []
@@ -115,11 +118,11 @@ class P(unittest.TestCase):
             calls.append(url)
             if "r2/buckets" in url:
                 if "cursor=c1" in url:
-                    return 200, {"success": True, "result": {"buckets": [{"name": "b2"}]}, "result_info": {"total_count": 2}}
-                return 200, {"success": True, "result": {"buckets": [{"name": "b1"}]}, "result_info": {"cursor": "c1", "total_count": 2}}
+                    return 200, page({"buckets": [{"name": "b2"}]}, total_count=2)
+                return 200, page({"buckets": [{"name": "b1"}]}, cursor="c1", total_count=2)
             n = int(url.split("page=")[1].split("&")[0])
-            return 200, {"success": True, "result": [{"name": f"d{i}", "uuid": f"u{i}"} for i in range((n-1)*100, min(n*100, 150))],
-                         "result_info": {"page": n, "total_count": 150}}
+            return 200, page([{"name": f"d{i}", "uuid": f"u{i}"} for i in range((n-1)*100, min(n*100, 150))],
+                             page=n, total_count=150)
         cf = S.Cloudflare("t", "a", http=http)
         self.assertEqual(len(cf.get_all("d1/database")), 150)
         self.assertEqual([b["name"] for b in cf.get_all("r2/buckets")], ["b1", "b2"])
@@ -181,24 +184,23 @@ class SyntheticAccount:
             return 500, {"success": False}
         rows, size = self.lists[path], min(int(params.get("per_page", 100)), self.page_size)
         if path == "workers/scripts":
-            return 200, {"success": True, "result": rows}
+            return 200, success(rows)
         if path == "workers/domains":
-            return 200, {"success": True, "result": rows, "result_info": {"page": 1, "per_page": 20, "count": len(rows),
-                                                                         "total_count": len(rows), "total_pages": 1}}
+            return 200, page(rows, page=1, per_page=20, count=len(rows), total_count=len(rows), total_pages=1)
         if path == "r2/buckets":
             start = int(params.get("cursor", "0"))
             info = {"per_page": size, "total_count": len(rows)}
             if start + size < len(rows):
                 info["cursor"] = str(start + size)
-            return 200, {"success": True, "result": {"buckets": rows[start:start + size]}, "result_info": info}
-        page = int(params["page"])
-        chunk = rows[(page - 1) * size:page * size]
-        info = {"page": page, "per_page": size, "count": len(chunk), "total_count": len(rows)}
+            return 200, page({"buckets": rows[start:start + size]}, **info)
+        number = int(params["page"])
+        chunk = rows[(number - 1) * size:number * size]
+        info = {"page": number, "per_page": size, "count": len(chunk), "total_count": len(rows)}
         if path == "queues":
             info["total_pages"] = -(-len(rows) // size)
-            if self.queue_ending == "totals zeroed" and page > max(info["total_pages"], 1):
+            if self.queue_ending == "totals zeroed" and number > max(info["total_pages"], 1):
                 info.update(total_count=0, total_pages=0)
-        return 200, {"success": True, "result": chunk, "result_info": info}
+        return 200, page(chunk, **info)
     def delete(self, path):
         kind, _, ident = path.rpartition("/")
         ids = {"workers/scripts": "id", "d1/database": "uuid", "r2/buckets": "name", "queues": "queue_id"}
@@ -228,7 +230,7 @@ def account_run(account, *args, prs=None, pr_lookup=None):
     return rc, out.getvalue(), err.getvalue()
 
 def page(rows, **info):
-    return {"success": True, "result": rows, "result_info": info}
+    return success(rows, result_info=info)
 
 D1_ROW = {"name": "ts-kofra-mail-pr90-db", "uuid": "u-pr90", "created_at": iso(1)}
 BUCKET = {"name": "ts-kofra-mail-pr90-files", "creation_date": iso(1)}
@@ -263,7 +265,7 @@ def listing_server(path, n, size, keys, empty_pages=1, mutate=None, rows=None):
             info["total_count"] = n
             if start + size < n:
                 info["cursor"] = str(start + size)
-        reply = {"success": True, "result": {"buckets": chunk} if path == "r2/buckets" else chunk}
+        reply = success({"buckets": chunk} if path == "r2/buckets" else chunk)
         if info or spec["paging"] == "cursor":
             reply["result_info"] = info
         if mutate:
@@ -488,17 +490,17 @@ class Completion(unittest.TestCase):
 class Inventory(unittest.TestCase):
     def test_ambiguous_raw_listing_stops_before_counts_or_changes(self):
         cases = [
-            b'{"errors":[{"code":10000}],"success":true,"errors":[],"result":[]}',
-            br'{"success":false,"succe\u0073s":true,"result":[]}',
-            br'{"success":true,"result":[{"id":"private-value","\u0069d":"other"}]}',
-            b'{"success":true,"result":[],"result_info":{"total_count":1,"total_count":0}}',
-            b'{"success":true,"result":[],"messages":[42]}',
-            b'{"success":true,"result":[],"messages":[{"code":true,"message":"private-value"}]}',
-            b'{"success":true,"result":[],"messages":null}',
-            b'{"success":true,"result":[],"extra":NaN}',
-            b'{"success":true,"result":[],"extra":Infinity}',
-            b'{"success":true,"result":[],"extra":-Infinity}',
-            b'{"success":true,"result":[],"private-value":',
+            b'{"messages":[],"errors":[{"code":10000}],"success":true,"errors":[],"result":[]}',
+            br'{"errors":[],"messages":[],"success":false,"succe\u0073s":true,"result":[]}',
+            br'{"errors":[],"messages":[],"success":true,"result":[{"id":"private-value","\u0069d":"other"}]}',
+            b'{"errors":[],"messages":[],"success":true,"result":[],"result_info":{"total_count":1,"total_count":0}}',
+            b'{"errors":[],"success":true,"result":[],"messages":[42]}',
+            b'{"errors":[],"success":true,"result":[],"messages":[{"code":true,"message":"private-value"}]}',
+            b'{"errors":[],"success":true,"result":[],"messages":null}',
+            b'{"errors":[],"messages":[],"success":true,"result":[],"extra":NaN}',
+            b'{"errors":[],"messages":[],"success":true,"result":[],"extra":Infinity}',
+            b'{"errors":[],"messages":[],"success":true,"result":[],"extra":-Infinity}',
+            b'{"errors":[],"messages":[],"success":true,"result":[],"private-value":',
             b'\xffprivate-value',
         ]
         for data in cases:
@@ -525,19 +527,46 @@ class Inventory(unittest.TestCase):
             self.assertEqual(err, f"Sweep stopped before any change: GET queues failed ({expected})\n")
 
     def test_valid_raw_listing_accepts_distinct_objects_and_provider_messages(self):
-        reply = raw_reply(200, br'{"success":true,"errors":[],"messages":["notice",{"code":1000,"message":"info"}],'
+        reply = raw_reply(200, br'{"success":true,"errors":[],"messages":[{"code":1000,"message":"info","source":{"pointer":"/id"}}],'
                                br'"result":[{"\u0069d":"ts-kofra-mail-pr90-web"},{"id":"other"}]}')
         account = SyntheticAccount(override={"workers/scripts": reply})
         rc, out, err = account_run(account, "--only", "ts-kofra-mail-pr90")
         self.assertEqual((rc, err, account.mutations()), (0, "", []))
         self.assertIn("1 resources (worker 1", out)
 
+    def test_each_listing_checks_its_own_messages(self):
+        notice = {"code": 1000, "message": "notice"}
+        error = {"code": 10000, "message": "private-value"}
+        for path in NAMES:
+            strings = path in ("r2/buckets", "queues")
+            body = page({"buckets": []} if path == "r2/buckets" else [], total_count=0)
+            body["messages"] = ["notice"] if strings else [notice]
+            account = SyntheticAccount(override={path: body})
+            rc, _, err = account_run(account)
+            self.assertEqual((rc, err, account.mutations()), (0, "", []), path)
+
+            bad = [[error], ["notice", error]] if strings else [["notice"], [dict(notice, code=999)]]
+            if path.startswith("workers/"):
+                bad.extend([[dict(notice, documentation_url=False)], [dict(notice, source={"pointer": 42})]])
+            cases = [dict(body, messages=messages) for messages in bad]
+            if path != "queues":
+                cases.extend({k: v for k, v in body.items() if k != field} for field in ("errors", "messages"))
+            for reply in cases:
+                for args in (("--only", "ts-kofra-mail-pr90"), ("--apply",)):
+                    with self.subTest(path=path, reply=reply, args=args):
+                        account = SyntheticAccount(override={path: raw_reply(200, json.dumps(reply).encode())})
+                        account.lists["r2/buckets"].append(BUCKET)
+                        rc, out, err = account_run(account, *args, prs={90: "closed"})
+                        self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                        self.assertIn(f"GET {path} failed", err)
+                        self.assertNotIn("private-value", err)
+
     def test_omitted_worker_and_removed_worker_give_the_same_inventory(self):
         account = SyntheticAccount()
         site = "ts-kofra-mail-pr90"
         worker = site + "-web"
         scripts = account.lists["workers/scripts"]
-        account.override["workers/scripts"] = [{"success": True, "result": []}]
+        account.override["workers/scripts"] = [success([])]
         rc, missing, err = account_run(account, "--only", site)
         self.assertEqual((rc, err), (0, ""))
         self.assertIn(worker, [row["id"] for row in scripts])
@@ -600,11 +629,11 @@ class Inventory(unittest.TestCase):
             "domain row without a service": ("workers/domains", page([{}]), "without its name"),
             "domain service not text": ("workers/domains", page([{"id": "d", "service": 7}]), "without its name"),
             "domain listing has more pages": ("workers/domains", page([], page=1, total_count=30, total_pages=2), "total_pages says more"),
-            "script row without an id": ("workers/scripts", {"success": True, "result": [{"created_on": iso(1)}]}, "without its name"),
-            "script listed twice": ("workers/scripts", {"success": True, "result": [{"id": "a"}, {"id": "a"}]}, "overlapping"),
-            "unreadable script timestamp": ("workers/scripts", {"success": True, "result": [{"id": "ts-kofra-mail-pr90-web",
-                                                                                            "created_on": "yesterday"}]}, "timestamp"),
-            "no script result": ("workers/scripts", {"success": True, "result": None}, "unreadable listing"),
+            "script row without an id": ("workers/scripts", success([{"created_on": iso(1)}]), "without its name"),
+            "script listed twice": ("workers/scripts", success([{"id": "a"}, {"id": "a"}]), "overlapping"),
+            "unreadable script timestamp": ("workers/scripts", success([{"id": "ts-kofra-mail-pr90-web",
+                                                                         "created_on": "yesterday"}]), "timestamp"),
+            "no script result": ("workers/scripts", success(None), "unreadable listing"),
             "bucket count conflicts": ("r2/buckets", page({"buckets": []}, total_count=1), "total_count says more"),
             "bucket count not a number": ("r2/buckets", page({"buckets": [BUCKET]}, total_count="1"), "unreadable total_count"),
             "bucket count conflicts after a cursor": ("r2/buckets", [page({"buckets": [BUCKET]}, total_count=3, cursor="c1"),
@@ -635,7 +664,7 @@ class Inventory(unittest.TestCase):
                                                                      page({"buckets": [{"name": "two"}]}, total_count=2)], "changed its totals"),
             "r2 total disappears": ("r2/buckets", [page({"buckets": [{"name": "one"}]}, total_count=2, cursor="next"),
                                                    page({"buckets": [{"name": "two"}]})], "changed its totals"),
-            "r2 without result_info": ("r2/buckets", {"success": True, "result": {"buckets": []}}, "no result_info"),
+            "r2 without result_info": ("r2/buckets", success({"buckets": []}), "no result_info"),
             "r2 without total_count": ("r2/buckets", page({"buckets": []}, per_page=100), "no total_count"),
             "r2 page larger than its size": ("r2/buckets", page({"buckets": [BUCKET, {"name": "b2"}]}, per_page=1, total_count=2),
                                              "more rows than its page size"),
@@ -655,7 +684,7 @@ class Inventory(unittest.TestCase):
             "d1 page size zero": ("d1/database", page([], page=1, per_page=0, total_count=0), "unreadable per_page"),
             "d1 negative count": ("d1/database", page([], page=1, count=-1), "unreadable count"),
             "d1 boolean total": ("d1/database", page([D1_ROW], page=1, total_count=True), "unreadable total_count"),
-            "d1 result_info not an object": ("d1/database", {"success": True, "result": [], "result_info": []}, "unreadable result_info"),
+            "d1 result_info not an object": ("d1/database", success([], result_info=[]), "unreadable result_info"),
             "domain page two of one": ("workers/domains", page([], page=2, total_pages=1, total_count=0), "page 2 for page 1"),
             "domain total exceeds rows": ("workers/domains", page([], total_count=1), "total_count says more"),
             "d1 zero rows with two pages": ("d1/database", page([], page=1, total_count=0, total_pages=2), "2 pages for 0 rows"),
@@ -738,13 +767,13 @@ class Inventory(unittest.TestCase):
         recovery_db = {"name": "ts-kofra-mail-recovery-db", "uuid": "u-recovery", "created_at": iso(3)}
         recovery_queue = {"queue_name": "ts-kofra-mail-recovery-jobs", "queue_id": QUEUE_ONE, "created_on": iso(3)}
         listings = {
-            "d1 ends on an empty page": {"d1/database": [{"success": True, "result": [recovery_db]},
-                                                         {"success": True, "result": [{"name": "example-directory", "uuid": "u-example"}]},
-                                                         {"success": True, "result": []}]},
+            "d1 ends on an empty page": {"d1/database": [success([recovery_db]),
+                                                         success([{"name": "example-directory", "uuid": "u-example"}]),
+                                                         success([])]},
             "queues end on their last page": {"queues": [page([recovery_queue], page=1, count=1, total_pages=2),
                                                          page([{"queue_name": "example-jobs", "queue_id": QUEUE_SIX}], page=2, count=1, total_pages=2),
                                                          page([], page=3, count=0, total_pages=2)]},
-            "domains without result_info": {"workers/domains": {"success": True, "result": []}},
+            "domains without result_info": {"workers/domains": success([])},
         }
         for name, override in listings.items():
             with self.subTest(name):
@@ -752,7 +781,7 @@ class Inventory(unittest.TestCase):
                 rc, out, err = account_run(account, "--only", "ts-kofra-mail-recovery")
                 self.assertEqual((rc, err), (0, ""))
                 self.assertTrue(out.startswith("ts-kofra-mail-recovery: 4 resources (worker 1, queue 1, d1 1, r2 1), keep\n"), out)
-        empty = SyntheticAccount(override={"workers/scripts": {"success": True, "result": []},
+        empty = SyntheticAccount(override={"workers/scripts": success([]),
                                            "d1/database": [page([], page=number, count=0, total_count=0) for number in (1, 2)],
                                            "r2/buckets": page({"buckets": []}, total_count=0),
                                            "queues": [page([], page=number, total_count=0, total_pages=0) for number in (1, 2)],
@@ -815,11 +844,41 @@ class Inventory(unittest.TestCase):
         self.assertEqual((rc, err, account.mutations()), (0, "", []))
         self.assertIn("ts-kofra-mail-recovery: 4 resources", out)
 
+    def test_invalid_test_queue_identity_stops_inventory(self):
+        for change in ({"queue_id": "short"}, {"queue_name": "ts-kofra-mail-recovery-bad/path"}):
+            account = SyntheticAccount()
+            account.lists["queues"][-1].update(change)
+            rc, out, _ = account_run(account, "--apply", prs={90: "closed"})
+            self.assertEqual((rc, out, account.mutations()), (1, "", []))
+
+    def test_all_queue_identities_must_match_before_the_first_detachment(self):
+        first = dict(RECOVERY_QUEUE, consumers_total_count=1,
+                     consumers=[{"script": "ts-kofra-mail-recovery-api", "consumer_id": CONSUMER}])
+        other = {"queue_id": QUEUE_SIX, "queue_name": "ts-kofra-mail-recovery-other"}
+        for change in ({"queue_id": QUEUE_ONE}, {"queue_id": None}, {"queue_id": "short"},
+                       {"queue_name": first["queue_name"]}, {"queue_name": None}, {}):
+            detail = {k: v for k, v in {**other, **change}.items() if v is not None}
+            detail["consumers_total_count"] = 0
+            account = SyntheticAccount(override={
+                f"queues/{QUEUE_ONE}": success(first, messages=["notice"]),
+                f"queues/{QUEUE_SIX}": success(detail),
+                f"queues/{QUEUE_ONE}/consumers/{CONSUMER}": success({}),
+            })
+            account.lists["queues"] = [RECOVERY_QUEUE, other]
+            rc, _, _ = account_run(account, "--only", "ts-kofra-mail-recovery", "--apply", "--idle-hours", "0")
+            if change:
+                self.assertEqual((rc, account.mutations()), (1, []), change)
+            else:
+                self.assertEqual(rc, 0)
+                self.assertEqual(len(account.mutations()), 6)
+                self.assertTrue(account.mutations()[0][1].endswith(f"queues/{QUEUE_ONE}/consumers/{CONSUMER}"))
+
     def test_unclear_queue_details_block_detachment_and_deletion(self):
         path = f"queues/{QUEUE_ONE}"
-        result = {"queue_name": "ts-kofra-mail-recovery-jobs", "consumers_total_count": 0}
+        result = dict(RECOVERY_QUEUE, consumers_total_count=0)
         for reply in [raw_reply(404, b'{"errors":[{"code":10000}],"errors":[]}'),
                       raw_reply(200, b'{"success":true,"success":true}'),
+                      success(result, messages=[{"code": 10000, "message": "denied"}]),
                       {"success": True, "errors": [{"code": 10000}], "result": result},
                       {"success": True, "result": dict(result, consumers_total_count=False)}]:
             account = SyntheticAccount(override={path: reply})
