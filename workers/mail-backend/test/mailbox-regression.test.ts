@@ -110,7 +110,10 @@ test('mail API reads an M1 delivery and applies whole-thread set mutations', wor
 async function filenameMailbox(t: TestContext) {
   const objects = new Map<string, Uint8Array<ArrayBuffer>>();
   let reads = 0;
+  const unavailable = new Map<string, number>();
   const { stub, db } = await setup(t, path => {
+    const status = unavailable.get(path.split('/').at(-1)!);
+    if (status) return new Response(status === 404 ? '<Error><Code>NoSuchKey</Code></Error>' : null, { status });
     const raw = objects.get(path.split('/').at(-1)!);
     assert.ok(raw);
     reads++;
@@ -136,7 +139,7 @@ async function filenameMailbox(t: TestContext) {
     const { items, state } = result.body as { items: { id: string }[]; state: string };
     return { ids: items.map(item => item.id).sort(), state };
   };
-  return { stub, deliver, search, reads: () => reads };
+  return { stub, deliver, search, unavailable, reads: () => reads };
 }
 
 test('filename search uses the displayed legacy names before and after opening a thread', workerdTest, async t => {
@@ -205,6 +208,89 @@ for (const legacy of [false, true]) test(`only a real attachment can match the o
   assert.ok(body && 'stream' in body);
   assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
   assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
+});
+
+test('unmarked filenames never expose hidden terms while repair is pending', workerdTest, async t => {
+  const { stub, deliver, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  const keys = Array.from({ length: 18 }, (_, i) => id.slice(0, -2) + String(i).padStart(2, '0'));
+  for (const key of keys) await deliver(key, ['floor/plan.pdf', 'x'.repeat(255) + ' invisible !!! tag:private', 'normal.txt']);
+  await box.seedUnmarkedNames();
+  const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
+  await restart();
+  for (const stage of ['cold', 'partial', 'restarted', 'complete']) {
+    if (stage === 'restarted') await restart();
+    if (stage === 'partial' || stage === 'complete') await box.run();
+    for (const query of ['invisible', '"invisible"', '!!!', '"!!!"', 'tag:private', 'body invisible']) {
+      assert.deepEqual((await search(query)).ids, [], stage + ' ' + query);
+    }
+    for (const query of ['floorplan', '"floorplan.pdf"', 'body normal', 'fixture']) {
+      assert.deepEqual((await search(query)).ids, keys, stage + ' ' + query);
+    }
+  }
+});
+
+for (const status of [404, 503]) test(`an unreadable original hides only uncertain parts and retries after ${status}`, workerdTest, async t => {
+  const { stub, deliver, search, unavailable } = await filenameMailbox(t);
+  const real = id.slice(0, -1) + '1';
+  const next = id.slice(0, -1) + '2';
+  const prefix = Array.from({ length: 511 }, () => 'ordinary.txt');
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  await deliver(id, [...prefix, 'unlisted.txt', 'hidden.txt']);
+  await deliver(real, [...prefix, '(2 more attachments)']);
+  await deliver(next, [...prefix.slice(0, 20), 'blueprint.txt', '(budget more attachments)']);
+  await box.seedClippedFilenames('ordinary');
+  unavailable.set(id, status);
+  unavailable.set(real, status);
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('blueprint')).ids, [next]);
+  assert.deepEqual((await search('attachments')).ids, [next]);
+  assert.deepEqual((await search('ordinary')).ids, [id, real, next]);
+  for (const messageId of [id, real]) {
+    const meta = await box.mailApi(...scope, 'getAttachmentUrl', { messageId, part: 512 }, undefined, { canSendAs: [] });
+    assert.equal(meta.error?.code, 'not_found');
+    assert.equal((await box.mailContent(...scope, messageId, 512)).error?.code, 'not_found');
+    if (status === 404) {
+      const thread = await box.mailApi(...scope, 'getThread', { threadId: messageId }, undefined, { canSendAs: [] });
+      assert.equal((thread.body as { messages: { attachments: unknown[] }[] }).messages[0].attachments.length, 511);
+    }
+  }
+  unavailable.clear();
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('"more attachments"')).ids, [real, next]);
+  const { body } = await box.mailContent(...scope, real, 512);
+  assert.ok(body && 'stream' in body);
+  assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
+  assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
+  assert.equal(await box.filenameTimer(), undefined);
+});
+
+test('filename retries stop for a persistently unavailable original', workerdTest, async t => {
+  const { stub, deliver, unavailable, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  await deliver(id, [...Array.from({ length: 511 }, () => 'ordinary.txt'), '(2 more attachments)']);
+  await box.seedClippedFilenames('ordinary');
+  unavailable.set(id, 503);
+  await assert.rejects(box.evict());
+  box = stub();
+  for (let i = 0; i < 6; i++) await box.expediteFilenameRetry();
+  assert.equal(await box.filenameTimer(), undefined);
+  assert.deepEqual((await search('ordinary')).ids, [id]);
+  assert.deepEqual((await search('attachments')).ids, []);
 });
 
 test('a populated mailbox repairs clipped filename searches in place across failure and eviction', workerdTest, async t => {

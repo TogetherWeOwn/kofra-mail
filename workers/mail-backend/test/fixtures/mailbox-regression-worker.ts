@@ -152,6 +152,17 @@ export class RegressionMailbox extends Mailbox {
     }
   }
 
+  async seedUnmarkedNames() {
+    const sql = this.ctx.storage.sql;
+    sql.exec('DROP TRIGGER legacy_names');
+    sql.exec(`UPDATE fts SET attachment_names = (SELECT group_concat(name, ' ') FROM attachments WHERE message_id = fts.id)`);
+    sql.exec('INSERT OR REPLACE INTO attachments SELECT * FROM attachments WHERE part = 1');
+  }
+
+  async filenameTimer() {
+    return this.ctx.storage.sql.exec("SELECT due_at FROM timers WHERE kind = 'filename_reindex'").toArray()[0]?.due_at;
+  }
+
   async evict() {
     await this.ctx.storage.sync();
     this.ctx.abort('Fixture eviction');
