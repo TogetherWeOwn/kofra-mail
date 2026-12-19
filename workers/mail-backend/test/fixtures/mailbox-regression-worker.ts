@@ -152,11 +152,15 @@ export class RegressionMailbox extends Mailbox {
     }
   }
 
+  async seedUnverifiedLastPart(id: string) {
+    this.ctx.storage.sql.exec('INSERT OR REPLACE INTO mailbox_filename_parts VALUES (?, 511)', id);
+  }
+
   async seedUnmarkedNames() {
     const sql = this.ctx.storage.sql;
-    sql.exec('DROP TRIGGER legacy_names');
+    sql.exec('DROP TRIGGER IF EXISTS legacy_names');
     sql.exec(`UPDATE fts SET attachment_names = (SELECT group_concat(name, ' ') FROM attachments WHERE message_id = fts.id)`);
-    sql.exec('INSERT OR REPLACE INTO attachments SELECT * FROM attachments WHERE part = 1');
+    sql.exec("UPDATE mailbox_filename_reindex SET after_id = '', through_id = NULL");
   }
 
   async filenameTimer() {

@@ -133,8 +133,8 @@ async function filenameMailbox(t: TestContext) {
       envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
     assert.equal(await stub().deliver(id), 'indexed');
   };
-  const search = async (q: string) => {
-    const result = await stub().mailApi(...scope, 'listThreads', { view: 'all', q }, undefined, { canSendAs: [] });
+  const search = async (q: string, limit = '50') => {
+    const result = await stub().mailApi(...scope, 'listThreads', { view: 'all', q, limit }, undefined, { canSendAs: [] });
     assert.equal(result.error, undefined);
     const { items, state } = result.body as { items: { id: string }[]; state: string };
     return { ids: items.map(item => item.id).sort(), state };
@@ -204,6 +204,10 @@ for (const legacy of [false, true]) test(`only a real attachment can match the o
     assert.equal((opened.body as { messages: { attachments: unknown[] }[] }).messages[0].attachments.length, count);
   }
   await check();
+  await box.seedClippedFilenames('ordinary (2 more attachments)', id);
+  await assert.rejects(box.evict());
+  box = stub();
+  await check();
   const { body } = await box.mailContent(...scope, real, 512);
   assert.ok(body && 'stream' in body);
   assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
@@ -221,6 +225,12 @@ test('unmarked filenames never expose hidden terms while repair is pending', wor
   await box.seedUnmarkedNames();
   const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
   await restart();
+  assert.deepEqual((await search('floorplan')).ids, keys, 'the first result page spans repair batches');
+  for (const query of ['invisible', '!!!']) {
+    await box.seedUnmarkedNames();
+    await restart();
+    assert.deepEqual((await search(query, '1')).ids, [], 'an older writer replaced text beyond the first batch');
+  }
   for (const stage of ['cold', 'partial', 'restarted', 'complete']) {
     if (stage === 'restarted') await restart();
     if (stage === 'partial' || stage === 'complete') await box.run();
@@ -244,8 +254,9 @@ for (const status of [404, 503]) test(`an unreadable original hides only uncerta
   await box.simulateUnmarkedFilenames();
   await deliver(id, [...prefix, 'unlisted.txt', 'hidden.txt']);
   await deliver(real, [...prefix, '(2 more attachments)']);
-  await deliver(next, [...prefix.slice(0, 20), 'blueprint.txt', '(budget more attachments)']);
+  await deliver(next, [...prefix.slice(0, 510), 'blueprint.txt', '(budget more attachments)']);
   await box.seedClippedFilenames('ordinary');
+  await box.seedUnverifiedLastPart(next);
   unavailable.set(id, status);
   unavailable.set(real, status);
   await assert.rejects(box.evict());
@@ -256,7 +267,7 @@ for (const status of [404, 503]) test(`an unreadable original hides only uncerta
   assert.deepEqual((await search('attachments')).ids, [next]);
   assert.deepEqual((await search('ordinary')).ids, [id, real, next]);
   for (const messageId of [id, real]) {
-    const meta = await box.mailApi(...scope, 'getAttachmentUrl', { messageId, part: 512 }, undefined, { canSendAs: [] });
+    const meta = await box.mailApi(...scope, 'getAttachmentUrl', { messageId, part: '512' }, undefined, { canSendAs: [] });
     assert.equal(meta.error?.code, 'not_found');
     assert.equal((await box.mailContent(...scope, messageId, 512)).error?.code, 'not_found');
     if (status === 404) {
@@ -291,6 +302,13 @@ test('filename retries stop for a persistently unavailable original', workerdTes
   assert.equal(await box.filenameTimer(), undefined);
   assert.deepEqual((await search('ordinary')).ids, [id]);
   assert.deepEqual((await search('attachments')).ids, []);
+  assert.equal(await box.filenameTimer(), undefined);
+  unavailable.clear();
+  await box.setMailApiClock(Date.now() + 2 * 60 * 60_000);
+  await search('ordinary');
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('attachments')).ids, [id]);
+  assert.equal(await box.filenameTimer(), undefined);
 });
 
 test('a populated mailbox repairs clipped filename searches in place across failure and eviction', workerdTest, async t => {

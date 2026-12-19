@@ -206,6 +206,11 @@ CREATE TABLE IF NOT EXISTS mailbox_filename_reindex AS
 CREATE TABLE IF NOT EXISTS mailbox_filename_parts (
   id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kept INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS mailbox_filename_retry (
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, attempts INTEGER NOT NULL, retry_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS mailbox_filename_attempts ON mailbox_filename_retry(attempts, id);
+CREATE INDEX IF NOT EXISTS mailbox_filename_dormant ON mailbox_filename_retry(retry_at) WHERE retry_at IS NOT NULL;
 CREATE TRIGGER IF NOT EXISTS mailbox_filename_delivery AFTER INSERT ON attachments
 WHEN NEW.part = ${FIRST_CLIPPABLE_PART}
 BEGIN
@@ -233,6 +238,7 @@ const ADDED_COLUMNS = [
   ['mailbox_sends', 'released_at', 'released_at INTEGER'],
   ['mailbox_send_links', 'expired_at', 'expired_at INTEGER'],
   ['mailbox_filename_reindex', 'check_visibility', 'check_visibility INTEGER NOT NULL DEFAULT 1'],
+  ['mailbox_filename_reindex', 'checked_through', 'checked_through TEXT'],
 ] as const;
 const upgraded = new WeakSet<SqlStorage>();
 
@@ -244,7 +250,11 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
   }
   // A rollback writer may acknowledge the clipping repair while still indexing
   // hidden text. Keep its acknowledgement separate from the visibility repair.
-  sql.exec(`CREATE TRIGGER IF NOT EXISTS mailbox_filename_visibility AFTER INSERT ON attachments
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS mailbox_filename_checkpoint AFTER UPDATE OF after_id ON mailbox_filename_reindex
+    BEGIN
+      UPDATE mailbox_filename_reindex SET checked_through = NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mailbox_filename_visibility AFTER INSERT ON attachments
     WHEN NEW.part = ${FIRST_CLIPPABLE_PART} OR
       (NEW.part = 1 AND NOT EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = NEW.message_id))
     BEGIN
@@ -256,6 +266,7 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
       UPDATE mailbox_filename_reindex SET check_visibility = 1;
     END;`);
   sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
-    rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1`);
+    rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1 OR checked_through IS NULL`);
+  sql.exec("UPDATE mailbox_filename_reindex SET checked_through = '' WHERE checked_through IS NULL");
   upgraded.add(sql);
 }

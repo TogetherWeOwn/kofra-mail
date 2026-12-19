@@ -14,6 +14,10 @@ export class LookupMailbox extends Mailbox {
       internal_date, dedupe_key) VALUES ('m', 'raw-key', 10, '', '', '', '', '', 't', 131072, 1, 'dedupe')`);
     sql.exec(`INSERT INTO attachments VALUES ('m', 1, '', 'image/png', 3, NULL), ('m', 2, '', 'image/png', 3, 'att-key')`);
     sql.exec(`INSERT INTO mailbox_api_display VALUES ('m', '{"inline":[],"replyTo":[],"syntheticPart":2}', NULL)`);
+    sql.exec(`INSERT INTO messages (id, raw_key, size, sender, recipients, cc, subject, snippet, thread_id, flags,
+      internal_date, dedupe_key) VALUES ('legacy', 'legacy-key', 10, '', '', '', '', '', 'other', 131072, 1, 'legacy')`);
+    sql.exec(`INSERT INTO attachments VALUES ('legacy', 511, 'notes.txt', 'text/plain', 3, NULL),
+      ('legacy', 512, '(2 more attachments)', 'application/octet-stream', 6, NULL)`);
     sql.exec(`INSERT INTO timers (due_at, kind, ref) VALUES (?, 'journal_flush', '')`, alarm);
     return this.ctx.storage.setAlarm(alarm);
   }
@@ -27,6 +31,7 @@ export class LookupMailbox extends Mailbox {
       lifecycle: sql.exec('SELECT * FROM lifecycle').toArray(),
       messages: sql.exec('SELECT * FROM messages').toArray(),
       attachments: sql.exec('SELECT * FROM attachments').toArray(),
+      repair: sql.exec('SELECT * FROM mailbox_filename_reindex').toArray(),
       timers: sql.exec('SELECT * FROM timers').toArray(),
       alarm: await this.ctx.storage.getAlarm(),
     };

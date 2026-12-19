@@ -122,6 +122,7 @@ export class MailboxApi {
       case 'listThreads': {
         const limit = pageLimit(params.limit);
         const scope = await this.listScope(operation, params, options.cursorScope);
+        if (params.q) this.index.prepareFilenameSearch(limit);
         const items = threadPage(this.sql, params, this.now, limit + 1, cursorPosition(params.cursor, scope));
         const more = items.length > limit;
         if (more) items.pop();

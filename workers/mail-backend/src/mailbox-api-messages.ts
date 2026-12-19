@@ -6,7 +6,7 @@ import type { JournalEvent } from './mail-journal.ts';
 import { fail, invalid, iso, isId, need, object, requireId, text } from './mailbox-api-input.ts';
 import { caseClosure } from './mailbox-cases.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY } from './mailbox-schema.ts';
-import { normalizeSearch, type MessageDisplay } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, type MessageDisplay } from './parse-mail.ts';
 import { sendByMessage, summaryState, unpublishedProgress, UnpublishedSend } from './mailbox-send-store.ts';
 
 const FOLDERS = ['inbox', 'archive', 'spam', 'trash'] as const;
@@ -30,7 +30,7 @@ export type MessageRow = {
   expires_at: number | null; display: string | null; labels: string; attachment: number;
 };
 export type AttachmentRow = { part: number; name: string; mime_type: string; size: number; object_key: string | null };
-export function displayOf(row: MessageRow): MessageDisplay | undefined {
+export function displayOf(row: Pick<MessageRow, 'display'>): MessageDisplay | undefined {
   return row.display ? JSON.parse(row.display) as MessageDisplay : undefined;
 }
 
@@ -67,8 +67,26 @@ function threadRows(sql: SqlStorage, threadId: string, now: number): MessageRow[
   return sql.exec<MessageRow>(`SELECT ${projection} ${sources} WHERE m.thread_id = ? AND ${active('m')}
     ORDER BY m.internal_date, m.id LIMIT ?`, threadId, now, LIMITS.threadMessages).toArray();
 }
+// A legacy summary shares its part number, name and media type with a possible
+// real file. An exact lookalike needs proof from the original MIME.
+export function uncertainLastPart(sql: SqlStorage, id: string) {
+  const last = sql.exec<{ name: string }>(`SELECT name FROM attachments
+    WHERE message_id = ? AND part = ? AND mime_type = 'application/octet-stream' AND object_key IS NULL`,
+    id, MAX_INDEXED_ATTACHMENTS).toArray()[0];
+  return !!last && /^\((?:[2-9]|[1-9]\d+) more attachments\)$/.test(last.name);
+}
+
+function hiddenPart(sql: SqlStorage, id: string, display: MessageDisplay | undefined) {
+  if (display) return display.syntheticPart;
+  if (!uncertainLastPart(sql, id)) return;
+  // ContentLookup can run before the first schema upgrade.
+  if (sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_filename_parts'").toArray().length &&
+      sql.exec('SELECT 1 FROM mailbox_filename_parts WHERE id = ? AND kept = ?', id, MAX_INDEXED_ATTACHMENTS).toArray().length) return;
+  return MAX_INDEXED_ATTACHMENTS;
+}
+
 export function attachmentRow(sql: SqlStorage, message: MessageRow, part: number): AttachmentRow {
-  if (part === displayOf(message)?.syntheticPart) return fail('not_found');
+  if (part === hiddenPart(sql, message.id, displayOf(message))) return fail('not_found');
   const row = need(sql.exec<AttachmentRow>(`SELECT part, name, mime_type, size, object_key FROM attachments WHERE message_id = ? AND part = ?`,
     message.id, part).toArray()[0]);
   return { ...row, name: indexedAttachmentName(row.name) };
@@ -80,13 +98,13 @@ export interface MailboxContentRecord {
 }
 
 export function contentRecord(sql: SqlStorage, id: string, now: number): MailboxContentRecord | null {
-  const row = sql.exec<{ rawKey: string; flags: number; syntheticPart: number | null }>(`
-    SELECT m.raw_key AS rawKey, m.flags, json_extract(d.data, '$.syntheticPart') AS syntheticPart
+  const row = sql.exec<{ rawKey: string; flags: number; display: string | null }>(`
+    SELECT m.raw_key AS rawKey, m.flags, d.data AS display
       FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id WHERE m.id = ? AND ${active('m')}`, id, now).toArray()[0];
   if (!row) return null;
   const attachments = sql.exec<{ part: number; objectKey: string | null }>(`
     SELECT part, object_key AS objectKey FROM attachments WHERE message_id = ? AND part IS NOT ? ORDER BY part`,
-    id, row.syntheticPart).toArray().map(({ part, objectKey }) => ({ part, objectKey }));
+    id, hiddenPart(sql, id, displayOf(row)) ?? null).toArray().map(({ part, objectKey }) => ({ part, objectKey }));
   return { rawKey: row.rawKey, attachments, verdict: verdictOf(row.flags).level };
 }
 
@@ -138,8 +156,9 @@ export function getThread(sql: SqlStorage, id: string, now: number, state: strin
     const display = displayOf(row);
     const body = sql.exec<{ body: string }>(`SELECT coalesce(d.body_override, f.body, '') AS body FROM messages m
       LEFT JOIN fts f ON m.rowid = f.rowid LEFT JOIN mailbox_api_display d ON m.id = d.id WHERE m.id = ?`, row.id).one().body;
+    const hidden = hiddenPart(sql, row.id, display);
     const attachments = sql.exec<AttachmentRow>(`SELECT part, name, mime_type, size, object_key FROM attachments
-      WHERE message_id = ? ORDER BY part`, row.id).toArray().filter(a => a.part !== display?.syntheticPart).map((a): MessageAttachment => ({
+      WHERE message_id = ? ORDER BY part`, row.id).toArray().filter(a => a.part !== hidden).map((a): MessageAttachment => ({
       part: a.part, name: indexedAttachmentName(a.name), type: a.mime_type, size: a.size, inline: display?.inline.includes(a.part) ?? false,
     }));
     const date = Date.parse(row.sent_date ?? '');
@@ -195,10 +214,15 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   const clauses: string[] = [];
   const values: SqlStorageValue[] = [];
   const fts: string[] = [];
-  const legacyPhrases: string[] = [];
+  const withoutNames: string[] = [];
+  const pending = sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length > 0;
   const literals = new Set<string>();
   const literalPhrases = new Set<string>();
-  const boundedNames = `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
+  const boundedNames = pending ? `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id
+      AND json_extract(data, '$.syntheticPart') IS NULL)
+    OR EXISTS (SELECT 1 FROM mailbox_filename_reindex
+      WHERE s.id <= max(after_id, checked_through) OR s.id > through_id))` :
+    `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
     OR EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = s.id))`;
   const add = (condition: string, ...params: SqlStorageValue[]) => { clauses.push(condition); values.push(...params); };
   const terms = normalizeSearch(query).matchAll(/(before|after|larger):(?=\s|$)|(?:([a-z]+):)?(?:"([^"]*)"|([^\s"]+))/g);
@@ -241,20 +265,20 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
             const columns = literal.includes(ATTACHMENT_SEARCH_BOUNDARY) ? '-attachment_names : ' : '';
             const expression = `"${literal.replaceAll('"', '""')}"`;
             fts.push(`${columns}${expression}`);
-            if (quoted !== undefined && !columns) legacyPhrases.push(`-attachment_names : ${expression}`);
+            if ((pending || quoted !== undefined) && !columns) withoutNames.push(`-attachment_names : ${expression}`);
           } else (quoted === undefined ? literals : literalPhrases).add(literal);
         }
       }
     }
   }
   if (fts.length) add('s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)', fts.join(' AND '));
-  if (legacyPhrases.length) add(`(${boundedNames} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, legacyPhrases.join(' AND '));
+  if (withoutNames.length) add(`(${boundedNames} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, withoutNames.join(' AND '));
   for (const [terms, quoted] of [[literals, false], [literalPhrases, true]] as const) {
     if (!terms.size) continue;
     add(`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
       SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
         instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
-        CASE WHEN instr(terms.value, ?) = 0 ${quoted ? `AND ${boundedNames}` : ''}
+        CASE WHEN instr(terms.value, ?) = 0 ${pending || quoted ? `AND ${boundedNames}` : ''}
           THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0))`,
     JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY);
   }

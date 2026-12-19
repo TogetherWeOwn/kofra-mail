@@ -120,9 +120,9 @@ export class Mailbox extends DurableObject<Env> {
         }
         await timer.local(timers => {
           if (ports.ready()?.incarnation !== plan.incarnation) return;
-          const more = reindexAttachmentNames(ctx.storage.sql, plan.batch);
+          const more = reindexAttachmentNames(ctx.storage.sql, plan.batch, timer.now);
           if (more === undefined) return;
-          if (more) timers.set(FILENAME_REINDEX, timer.ref, timer.now + 1000);
+          if (more) timers.set(FILENAME_REINDEX, timer.ref, timer.now + (more === 'retry' ? this.timerRetryMs : 1000));
           else timers.delete(FILENAME_REINDEX, timer.ref);
         });
       },
@@ -143,7 +143,11 @@ export class Mailbox extends DurableObject<Env> {
   }
 
   private async adoptArmedAlarm(): Promise<void> {
-    const state = storedLifecycle<Lifecycle>(this.ctx.storage)?.state;
+    // Existing timers must still be adopted on startup. A cold content lookup
+    // must not install a new schema or schedule filename work.
+    const { sql } = this.ctx.storage;
+    const existing = sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'lifecycle'").toArray().length;
+    const state = existing ? this.lifecycleState() : storedLifecycle<Lifecycle>(this.ctx.storage)?.state;
     const armed = await this.ctx.storage.getAlarm();
     const timers = this.timerTable();
     const earliest = timers.earliest();
@@ -151,10 +155,6 @@ export class Mailbox extends DurableObject<Env> {
       timers.lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, armed);
     }
     if (!enabled(this.env)) return;
-    if (state === 'ready' && timers.due(FILENAME_REINDEX, 'attachments') === null &&
-        this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length) {
-      timers.set(FILENAME_REINDEX, 'attachments', this.timerNow());
-    }
     const due = timers.earliest();
     if (due !== null && (armed === null || armed > due)) await this.ctx.storage.setAlarm(due);
   }
@@ -986,9 +986,20 @@ export class Mailbox extends DurableObject<Env> {
     await this.lowerLane(now);
   }
 
+  private scheduleFilenameRepair(timers: TimerTable, now: number, index?: MailboxIndex) {
+    if (timers.due(FILENAME_REINDEX, 'attachments') !== null) return false;
+    if (!this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length &&
+        !index?.resumeFilenameRetries(this.mailApiNow())) return false;
+    timers.set(FILENAME_REINDEX, 'attachments', now);
+    return true;
+  }
+
   private async ready(index: MailboxIndex, scope: Scope): Promise<boolean> {
     let life = index.lifecycle<Lifecycle>();
-    if (life?.state === 'ready') return true;
+    if (life?.state === 'ready') {
+      if (this.scheduleFilenameRepair(this.timerTable(), this.timerNow(), index)) await this.rearm();
+      return true;
+    }
     if (life && life.state !== 'init') {
       if (this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF) === null || await this.ctx.storage.getAlarm() === null) {
         await this.lowerLane(Date.now());
@@ -1128,6 +1139,7 @@ export class Mailbox extends DurableObject<Env> {
       const claims = await this.work.run(async () => {
         const timers = this.timerTable();
         const now = this.timerNow();
+        if (life?.state === 'ready') this.scheduleFilenameRepair(timers, now);
         const lane = timers.due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
         const laneDue = lane !== null && lane <= now;
         const due: TimerRow[] = timers.dueRows(now, TIMER_BATCH - (laneDue ? 1 : 0), JOURNAL_FLUSH);

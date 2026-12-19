@@ -10,7 +10,7 @@ import {
   TERMINAL, validReason, validSendId,
 } from './mailbox-send-store.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY, FIRST_CLIPPABLE_PART, MAILBOX_SCHEMA, upgradeMailboxSchema } from './mailbox-schema.ts';
-import { FOLDER_MASK, SENT } from './mailbox-api-messages.ts';
+import { FOLDER_MASK, SENT, uncertainLastPart } from './mailbox-api-messages.ts';
 import { JOURNAL_FLUSH } from './mailbox-timers.ts';
 import { IDEM_EXPIRY } from './mailbox-upload.ts';
 import type { ConfirmAnswer, ConfirmEntry, HoldTarget } from './sweep-ledger.ts';
@@ -84,55 +84,87 @@ function storedNames(sql: SqlStorage, id: string, kept: number) {
     'SELECT part, name FROM attachments WHERE message_id = ? ORDER BY part', id).toArray(), kept);
 }
 
-export function filenameBatch(sql: SqlStorage) {
-  const { after_id, through_id } = sql.exec<{ after_id: string; through_id: string | null }>(
-    'SELECT after_id, through_id FROM mailbox_filename_reindex').one();
-  // Walk the attachment primary key. Only load display metadata and filenames
-  // for this slice, including at most two potentially large lists.
-  const page = sql.exec<{ id: string; parts: number }>(
+const FILENAME_BATCH = 16;
+const MAX_FILENAME_ATTEMPTS = 4;
+const FILENAME_RECHECK_MS = 60 * 60_000;
+const retryable = `attempts BETWEEN 1 AND ${MAX_FILENAME_ATTEMPTS - 1}`;
+
+export function filenameBatch(sql: SqlStorage, forSearch = false) {
+  const { after_id, through_id, checked_through } = sql.exec<{ after_id: string; through_id: string | null; checked_through: string }>(
+    'SELECT after_id, through_id, checked_through FROM mailbox_filename_reindex').one();
+  // Search can repair unsafe rows from stored metadata without moving the
+  // alarm cursor. Only the alarm verifies ambiguous parts against raw MIME.
+  const groups = forSearch ? `SELECT a.message_id AS id,
+      (SELECT max(part) FROM attachments WHERE message_id = a.message_id) AS parts FROM attachments a
+    LEFT JOIN mailbox_api_display d ON d.id = a.message_id
+    WHERE a.message_id > ? AND a.message_id <= ? AND a.part = 1
+      AND (d.id IS NULL OR json_extract(d.data, '$.syntheticPart') IS NOT NULL)
+    ORDER BY a.message_id LIMIT ${FILENAME_BATCH}` :
     `SELECT message_id AS id, count(*) AS parts FROM attachments WHERE message_id > ? AND message_id <= ?
-      GROUP BY message_id ORDER BY message_id LIMIT 16`, after_id, through_id).toArray();
-  let after = after_id;
+      GROUP BY message_id ORDER BY message_id LIMIT ${FILENAME_BATCH}`;
+  const start = forSearch && checked_through > after_id ? checked_through : after_id;
+  const page = through_id ? sql.exec<{ id: string; parts: number }>(groups, start, through_id).toArray()
+    : sql.exec<{ id: string; parts: number }>(`SELECT id, ? AS parts FROM mailbox_filename_retry
+      WHERE ${retryable} ORDER BY attempts, id LIMIT 2`, MAX_INDEXED_ATTACHMENTS).toArray();
+  let after = start;
   let large = 0;
   const rows = [];
   for (const { id, parts } of page) {
     if (parts >= FIRST_CLIPPABLE_PART && ++large > 2) break;
     after = id;
-    const row = sql.exec<{ raw_key: string; display: number; kept: number | null }>(
-      `SELECT m.raw_key, d.id IS NOT NULL AS display,
+    const row = sql.exec<{ raw_key: string; display: number; kept: number | null; attempts: number | null }>(
+      `SELECT m.raw_key, d.id IS NOT NULL AS display, r.attempts,
         CASE WHEN d.id IS NULL THEN v.kept ELSE coalesce(json_extract(d.data, '$.syntheticPart') - 1, ?) END AS kept
         FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id
-        LEFT JOIN mailbox_filename_parts v ON v.id = m.id WHERE m.id = ? AND m.indexed = 1`, parts, id).toArray()[0];
+        LEFT JOIN mailbox_filename_parts v ON v.id = m.id
+        LEFT JOIN mailbox_filename_retry r ON r.id = m.id WHERE m.id = ? AND m.indexed = 1`, parts, id).toArray()[0];
     if (!row) continue;
-    if (row.kept === null) {
-      const ambiguous = parts === MAX_INDEXED_ATTACHMENTS && sql.exec(`SELECT 1 FROM attachments
-        WHERE message_id = ? AND part = ? AND object_key IS NULL AND mime_type = 'application/octet-stream'
-          AND name GLOB '(* more attachments)'`, id, parts).toArray().length;
-      if (!ambiguous) row.kept = parts;
-    }
-    rows.push({ id, ...row });
+    // A previous writer persisted 511 even when verification failed.
+    const ambiguous = !row.display && parts === MAX_INDEXED_ATTACHMENTS && uncertainLastPart(sql, id);
+    const verify = ambiguous && row.kept !== parts && row.attempts !== 0;
+    const kept = row.display || ambiguous ? row.kept : parts;
+    rows.push({ id, ...row, verify, kept: verify ? null : kept ?? parts });
   }
-  return { after_id, through_id, after, rows, more: page.length > 0 && after !== through_id };
+  return { after_id, through_id, after, rows, more: !!through_id && page.length > 0 && after !== through_id };
 }
 
-export function reindexAttachmentNames(sql: SqlStorage, batch: ReturnType<typeof filenameBatch>) {
-  const { after_id, through_id, after, rows, more } = batch;
-  if (!sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE after_id = ? AND through_id IS ?',
-    after_id, through_id).toArray().length) return;
+function writeFilenames(sql: SqlStorage, rows: ReturnType<typeof filenameBatch>['rows'], alarmTime?: number) {
   let changed = 0;
-  for (const { id, raw_key, display, kept } of rows) {
-    if (kept === null) throw new Error('Unresolved attachment count');
-    if (!display && sql.exec('SELECT 1 FROM mailbox_api_display WHERE id = ?', id).toArray().length) continue;
+  for (const row of rows) {
+    const { id, raw_key, display } = row;
+    if (!sql.exec(`SELECT 1 FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id
+      WHERE m.id = ? AND m.raw_key = ? AND m.indexed = 1 AND (d.id IS NOT NULL) = ?`, id, raw_key, display).toArray().length) continue;
+    const kept = row.kept ?? MAX_INDEXED_ATTACHMENTS - 1;
     const update = sql.exec(`UPDATE fts SET attachment_names = ?1
-      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2 AND raw_key = ?3 AND indexed = 1)
-        AND id = ?2 AND attachment_names <> ?1`, storedNames(sql, id, kept), id, raw_key);
-    const marked = !display && sql.exec(`INSERT OR IGNORE INTO mailbox_filename_parts
-      SELECT id, ? FROM messages WHERE id = ? AND raw_key = ? AND indexed = 1`, kept, id, raw_key).rowsWritten;
+      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2) AND id = ?2 AND attachment_names <> ?1`,
+      storedNames(sql, id, kept), id);
+    const marked = !display && sql.exec(`INSERT INTO mailbox_filename_parts VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET kept = excluded.kept WHERE kept <> excluded.kept`, id, kept).rowsWritten;
     if (update.rowsWritten || marked) changed++;
+    if (alarmTime !== undefined && (row.verify || row.attempts)) {
+      const attempts = row.kept === null ? (row.attempts ?? 0) + 1 : 0;
+      sql.exec('INSERT OR REPLACE INTO mailbox_filename_retry VALUES (?, ?, ?)', id, attempts,
+        attempts >= MAX_FILENAME_ATTEMPTS ? alarmTime + FILENAME_RECHECK_MS : null);
+    }
   }
+  return changed;
+}
+
+export function reindexAttachmentNames(sql: SqlStorage, batch: ReturnType<typeof filenameBatch>, now: number) {
+  const { after_id, through_id, after, rows, more } = batch;
+  const cursor = sql.exec<{ checked_through: string }>(
+    'SELECT checked_through FROM mailbox_filename_reindex WHERE after_id = ? AND through_id IS ?',
+    after_id, through_id).toArray()[0];
+  if (!cursor) return;
+  const changed = writeFilenames(sql, rows, now);
   sql.exec('UPDATE mailbox_filename_reindex SET after_id = ?, through_id = ?, revision = revision + ?',
     more ? after : '', more ? through_id : null, changed);
-  return more;
+  // A rollback writer can replace already repaired FTS rows. Its checkpoint
+  // invalidates read-ahead. Only this writer restores it in the same commit.
+  sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?', more ? cursor.checked_through : '');
+  if (more) return 'next';
+  if (sql.exec(`SELECT 1 FROM mailbox_filename_retry WHERE ${retryable} LIMIT 1`).toArray().length) return 'retry';
+  return false;
 }
 
 export class MailboxIndex {
@@ -390,13 +422,31 @@ export class MailboxIndex {
 
   async readObject(key: string): Promise<Uint8Array<ArrayBuffer>> { return this.objects.get(key); }
 
+  resumeFilenameRetries(now: number) {
+    // When the alarm budget is exhausted only later mailbox activity can
+    // request another attempt. A permanently missing object cannot spin.
+    return this.sql.exec(`UPDATE mailbox_filename_retry SET attempts = ?, retry_at = NULL
+      WHERE id IN (SELECT id FROM mailbox_filename_retry WHERE retry_at <= ? ORDER BY retry_at LIMIT 2)`,
+      MAX_FILENAME_ATTEMPTS - 1, now).rowsWritten > 0;
+  }
+
+  prepareFilenameSearch(limit: number) {
+    for (let remaining = limit + 1; remaining > 0; remaining -= FILENAME_BATCH) {
+      if (!this.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE checked_through < through_id').toArray().length) return;
+      this.storage.transactionSync(() => {
+        const page = filenameBatch(this.sql, true);
+        const changed = writeFilenames(this.sql, page.rows);
+        this.sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?, revision = revision + ?',
+          page.more ? page.after : page.through_id, changed);
+      });
+    }
+  }
+
   async visibleParts(rawKey: string) {
-    // A full legacy list can end with either a file or a summary. The name
-    // alone cannot distinguish them. Only include the last row with proof.
     try { return (await this.parse(rawKey)).visibleParts; }
-    catch (error) {
-      if (!(error instanceof PermanentMailError)) throw error;
-      return MAX_INDEXED_ATTACHMENTS - 1;
+    catch {
+      // Neither missing nor temporarily unavailable MIME proves an overflow.
+      return null;
     }
   }
 
