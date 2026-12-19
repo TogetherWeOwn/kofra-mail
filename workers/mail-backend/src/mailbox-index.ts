@@ -225,17 +225,9 @@ export class MailboxIndex {
   private insertSearchDisplay(id: string, rowid: number, parsed: ParsedMail | Prepared) {
     const display = parsed.display;
     const searchBody = display ? normalizeSearch(parsed.body) : parsed.body;
-    let names: string;
-    if (display) {
-      let remaining = 8192;
-      const bounded = parsed.attachments.flatMap(({ name }) => {
-        if (remaining <= 0) return [];
-        const clipped = name.slice(0, remaining);
-        remaining -= clipped.length + 1;
-        return [clipped];
-      });
-      names = normalizeSearch(bounded.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `));
-    } else names = parsed.attachments.map(a => a.name).join(' ').slice(0, 8192);
+    // Parsing already bounds the number of attachments and each filename.
+    const filenames = parsed.attachments.map(a => a.name);
+    const names = display ? normalizeSearch(filenames.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `)) : filenames.join(' ');
     this.sql.exec('INSERT INTO fts(rowid, id, subject, addresses, body, attachment_names) VALUES (?, ?, ?, ?, ?, ?)',
       rowid, id, display?.searchSubject ?? parsed.subject,
       display ? `${display.searchFrom} ${display.searchTo}`.slice(0, 16_384) : `${parsed.sender} ${parsed.to} ${parsed.cc}`,
