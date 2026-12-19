@@ -26,11 +26,25 @@ Drive saves roll back in a fixed order. A Mail release from before derived Drive
 
 ### Previews
 
-Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry); the hourly test-site sweep is the backstop. Previews never touch a production domain, route, database or queue. The preview job runs the pull request's own code with account credentials, so the `preview` environment's `PREVIEW_CLOUDFLARE_API_TOKEN` must be scoped to test sites only, never the production token.
+Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry). The hourly test-site sweep reads the `CLOUDFLARE_ACCOUNT_ID` account, so it backstops previews only if `PREVIEW_CLOUDFLARE_ACCOUNT_ID` names that same account. Previews never touch a production domain, route, database or queue. The preview job runs the pull request's own code with account credentials, so the `preview` environment's `PREVIEW_CLOUDFLARE_API_TOKEN` must be scoped to test sites only, never the production token.
 
 `mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
 
-The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) inventories only resources in the repository's test-site namespace. Enable deletion with `TEST_SITE_SWEEP_APPLY=on` after the protected inventory succeeds.
+### Check a test site
+
+The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Inventory requires Workers Scripts Read and metadata read access for D1, Workers R2 Storage and Queues on the selected account.
+
+For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
+
+A count alone cannot verify teardown. A provider can omit a Worker from a successful listing even while that Worker still exists. To verify a hosted site, keep the following evidence private.
+
+1. Record the account and every expected resource type and ID from provisioning. Confirm the inventory and direct checks use that same account.
+2. Before teardown, reconcile each expected ID with the listing and a direct read by ID. Investigate missing, unexpected or mismatched resources even if the counts agree.
+3. After teardown, repeat the inventory and check every recorded ID directly, including IDs missing from the listing. Require a confirmed absence for each resource. A denied or ambiguous lookup leaves teardown unverified.
+
+The deletion count includes only confirmed successes. A 404 can mean the resource was already absent. It leaves the deletion unconfirmed, as does an unexpected status or an ambiguous reply. A failed run can leave a site partly changed. Reconcile each ID before retrying.
+
+A denied inventory request, inconsistent listing or unverifiable pull request state stops the sweep before cleanup. It reads one page beyond each D1 and queue listing. That page must be empty and agree with earlier replies. Queues can reset both totals to zero there if the previous pages already accounted for every row and page. Without evidence of a gap, a missing row can look like a shorter listing, including on a single reply, a final page or a first page with no reported page size.
 
 ## Merging
 
