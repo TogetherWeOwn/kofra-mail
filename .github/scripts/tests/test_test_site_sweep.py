@@ -477,6 +477,24 @@ class Completion(unittest.TestCase):
                     S.Cloudflare("t", "acct", http=http).get_all("r2/buckets")
 
 class Inventory(unittest.TestCase):
+    def test_omitted_worker_and_removed_worker_give_the_same_inventory(self):
+        account = SyntheticAccount()
+        site = "ts-kofra-mail-pr90"
+        worker = site + "-web"
+        scripts = account.lists["workers/scripts"]
+        account.override["workers/scripts"] = [{"success": True, "result": []}]
+        rc, missing, err = account_run(account, "--only", site)
+        self.assertEqual((rc, err), (0, ""))
+        self.assertIn(worker, [row["id"] for row in scripts])
+        self.assertIn("0 resources", missing)
+        self.assertIn("Verify teardown separately", missing)
+
+        account.override.clear()
+        account.teardown(site)
+        self.assertNotIn(worker, [row["id"] for row in scripts])
+        self.assertEqual(account_run(account, "--only", site), (0, missing, ""))
+        self.assertEqual(account.mutations(), [])
+
     def test_scoped_dry_run_counts_one_site_before_and_after_teardown(self):
         for queue_ending in ("totals repeated", "totals zeroed"):
             with self.subTest(queue_ending=queue_ending):
@@ -494,6 +512,7 @@ class Inventory(unittest.TestCase):
                     rc, out, err = account_run(account, "--only", "ts-kofra-mail-recovery", *args)
                     self.assertEqual((rc, err), (0, ""))
                     self.assertEqual(out, "ts-kofra-mail-recovery: 0 resources (worker 0, queue 0, d1 0, r2 0), keep\n"
+                                          "No matches returned. Verify teardown separately using the account and each provisioned ID.\n"
                                           "summary: 0 test sites, 0 due, 0 resources deleted, 0 failed\n")
                 self.assertEqual(account.mutations(), [])
 
@@ -684,6 +703,7 @@ class Inventory(unittest.TestCase):
         rc, out, err = account_run(empty, "--only", "ts-kofra-mail-recovery")
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(out, "ts-kofra-mail-recovery: 0 resources (worker 0, queue 0, d1 0, r2 0), keep\n"
+                              "No matches returned. Verify teardown separately using the account and each provisioned ID.\n"
                               "summary: 0 test sites, 0 due, 0 resources deleted, 0 failed\n")
 
     def test_single_and_multiple_queue_pages_with_both_endings(self):
@@ -720,6 +740,7 @@ class Inventory(unittest.TestCase):
                                       "summary: 1 test sites, 1 due, 1 resources deleted, 0 failed\n")
                 rc, out, err = account_run(account, "--only", "ts-kofra-mail-pr90", prs={90: "closed"})
                 self.assertEqual(out, "ts-kofra-mail-pr90: 0 resources (worker 0, queue 0, d1 0, r2 0), keep\n"
+                                      "No matches returned. Verify teardown separately using the account and each provisioned ID.\n"
                                       "summary: 0 test sites, 0 due, 0 resources deleted, 0 failed\n")
 
     def test_missing_resource_selector_cannot_select_an_entire_site(self):

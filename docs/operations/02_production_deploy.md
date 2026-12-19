@@ -34,11 +34,15 @@ Instead of a staging environment, add the `preview` label to a same-repository p
 
 The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Inventory requires Workers Scripts Read and metadata read access for D1, Workers R2 Storage and Queues on the selected account.
 
-Before and after teardown, run `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>` with the site key substituted. Use the site key alone to check for zero resources. A selector that includes a role must match an existing resource. Keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
+For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
 
-A denied request, inconsistent listing or unverifiable pull request state stops the sweep before cleanup. The sweep reads one page beyond the end of each D1 and queue listing. That page must be empty and agree with earlier replies. Queues can reset both totals to zero there if the previous pages already accounted for every row and page.
+A count alone cannot verify teardown. A provider can omit a Worker from a successful listing even while that Worker still exists. To verify a hosted site, keep the following evidence private.
 
-A zero count covers only the account checked and the rows the provider returned. Without totals or other evidence of a gap, a missing row can look like a shorter listing. This includes single replies, final pages and a shortened first page with no reported page size.
+1. Record the account and every expected resource type and ID from provisioning. Confirm the inventory and direct checks use that same account.
+2. Before teardown, reconcile each expected ID with the listing and a direct read by ID. Investigate missing, unexpected or mismatched resources even if the counts agree.
+3. After teardown, repeat the inventory and check every recorded ID directly, including IDs missing from the listing. Require a confirmed absence for each resource. A denied or ambiguous lookup leaves teardown unverified.
+
+The sweep stops before cleanup on a denied request, inconsistent listing or unverifiable pull request state. It reads one page beyond each D1 and queue listing. That page must be empty and agree with earlier replies. Queues can reset both totals to zero there if the previous pages already accounted for every row and page. Without evidence of a gap, a missing row can look like a shorter listing, including on a single reply, a final page or a first page with no reported page size.
 
 ## Merging
 

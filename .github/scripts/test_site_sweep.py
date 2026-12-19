@@ -18,7 +18,7 @@ A key is deleted when ANY of:
   * it is older than --max-hours (default 72), counted from first creation;
     a longer-lived site is deleted and recreated, never kept.
 A test site with a custom domain stops the sweep before any resource changes.
-A denied, malformed or incomplete listing stops it too, before any change.
+A denied listing or a detectable gap or contradiction stops the sweep too.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply.
@@ -97,7 +97,10 @@ class Cloudflare:
     def __init__(self, token, account, http=http):
         self.t, self.a, self.http = token, account, http
     def get_all(self, path):
-        """Every row, or SweepError when the listing is denied, malformed or not provably complete."""
+        """Return the rows the provider lists. Reject errors and inconsistent pagination.
+
+        A silently omitted row can still leave every reported count and page consistent.
+        """
         spec = LISTINGS[path]
         rows, ids, cursors, fixed, page, cursor, inferred_size = [], set(), set(), None, 1, None, None
         count_means, ended = {"page rows", "total"}, False
@@ -214,7 +217,7 @@ def timestamp(row, key, path):
     raise SweepError(f"GET {path} returned an unreadable timestamp")
 
 def inventory(cf, prefix):
-    """Every resource in the test-site namespace: dicts of kind/name/id/created/modified."""
+    """Listed resources in the test-site namespace, grouped by the caller."""
     items = []
     for path, spec in LISTINGS.items():
         if "kind" not in spec:
@@ -367,6 +370,8 @@ def sweep(argv, cf, now, pr_lookup):
                 continue
             print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code})")
             deleted += ok; failed += (not ok)
+    if not any(groups.values()):
+        print("No matches returned. Verify teardown separately using the account and each provisioned ID.")
     print(f"summary: {sum(1 for g in groups.values() if g)} test sites, {len(doomed)} due, {deleted} resources deleted, {failed} failed")
     if failed:
         rc = rc or 1
