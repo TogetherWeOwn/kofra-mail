@@ -15,7 +15,7 @@ import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
 import { mailObjects } from './mail-objects.ts';
-import { MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
+import { filenameBatch, MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
 import {
   BackupConflict, FLAGS_FLUSH_MS, MailboxRecovery, PUBLISH_BUDGET_MS, readyLife, restoringLife, SETTINGS_FLUSH_MS, SNAPSHOT_INTERVAL_MS,
   type CleanupCursor, type Lifecycle, type ReadyLife, type RestoringLife, type Scope,
@@ -109,10 +109,23 @@ export class Mailbox extends DurableObject<Env> {
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
     this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
     this.registerTimerKind(FILENAME_REINDEX, {
-      run: timer => timer.local(timers => {
-        if (reindexAttachmentNames(ctx.storage.sql)) timers.set(FILENAME_REINDEX, timer.ref, timer.now + 1000);
-        else timers.delete(FILENAME_REINDEX, timer.ref);
-      }),
+      run: async timer => {
+        const plan = await timer.local(() => {
+          const ready = ports.ready();
+          if (ready) return { ...ready, batch: filenameBatch(ctx.storage.sql) };
+        });
+        if (!plan) return;
+        for (const row of plan.batch.rows) {
+          if (row.kept === null) row.kept = await plan.index.visibleParts(row.raw_key);
+        }
+        await timer.local(timers => {
+          if (ports.ready()?.incarnation !== plan.incarnation) return;
+          const more = reindexAttachmentNames(ctx.storage.sql, plan.batch);
+          if (more === undefined) return;
+          if (more) timers.set(FILENAME_REINDEX, timer.ref, timer.now + 1000);
+          else timers.delete(FILENAME_REINDEX, timer.ref);
+        });
+      },
     });
     const sending = env.MAIL_SEND_ENABLED === 'on';
     const drive = sendDrive(this.sendPorts());

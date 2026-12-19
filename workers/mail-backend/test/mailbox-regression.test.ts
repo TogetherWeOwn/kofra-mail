@@ -121,7 +121,7 @@ async function filenameMailbox(t: TestContext) {
     const raw = new TextEncoder().encode([
       'From: sender@example.test', `Subject: Pack ${id}`, 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=pack', '',
       '--pack', 'Content-Type: text/plain', '', 'Fixture body',
-      ...files.flatMap((name, i) => ['--pack', 'Content-Type: text/plain', `Content-Disposition: attachment; filename="${name}"`,
+      ...files.flatMap((name, i) => ['--pack', 'Content-Type: application/octet-stream', `Content-Disposition: attachment; filename="${name}"`,
         'Content-Transfer-Encoding: base64', '', Buffer.from(`part-${i + 1}`).toString('base64')]),
       '--pack--', '',
     ].join('\r\n'));
@@ -145,8 +145,10 @@ test('filename search uses the displayed legacy names before and after opening a
   await box.prepare();
   await box.setMailApiEnabled(false);
   const prefix = Array.from({ length: 33 }, () => 'x'.repeat(250));
-  await deliver(id, [...prefix, 'floor/plan.pdf', 'y'.repeat(255) + ' hiddenmarker.txt']);
+  await deliver(id, [...prefix, 'floor/plan.pdf', 'next' + 'y'.repeat(251) + ' hiddenmarker.txt']);
   await box.setMailApiEnabled(true);
+  assert.deepEqual((await search('floorplan')).ids, [id]);
+  assert.deepEqual((await search('hiddenmarker')).ids, []);
   await box.run();
   await box.seedClippedFilenames(prefix.join(' ').slice(0, 8192));
   await assert.rejects(box.evict());
@@ -156,24 +158,28 @@ test('filename search uses the displayed legacy names before and after opening a
     assert.deepEqual((await search('floorplan')).ids, [id]);
     assert.deepEqual((await search('"floorplan.pdf"')).ids, [id]);
     assert.deepEqual((await search('hiddenmarker')).ids, []);
-    assert.deepEqual((await search('"pdf y"')).ids, []);
+    assert.deepEqual((await search('"pdf next"')).ids, []);
   };
   await check();
   const before = await search('floorplan');
   const opened = await box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: [] });
   assert.equal(opened.error, undefined);
   const files = (opened.body as { messages: { attachments: { name: string }[] }[] }).messages[0].attachments;
-  assert.deepEqual(files.slice(-2).map(file => file.name), ['floorplan.pdf', 'y'.repeat(255)]);
+  assert.deepEqual(files.slice(-2).map(file => file.name), ['floorplan.pdf', 'next' + 'y'.repeat(251)]);
   await check();
   assert.deepEqual(await search('floorplan'), before);
 });
 
-test('only a real attachment can match the overflow summary', workerdTest, async t => {
-  const { stub, deliver, search } = await filenameMailbox(t);
+for (const legacy of [false, true]) test(`only a real attachment can match the overflow summary (legacy: ${legacy})`, workerdTest, async t => {
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
   const real = id.slice(0, -1) + '1';
   const files = Array.from({ length: 511 }, () => 'ordinary-part.txt');
   let box = stub();
   await box.prepare();
+  if (legacy) {
+    await box.setMailApiEnabled(false);
+    await box.simulateUnmarkedFilenames();
+  }
   await deliver(id, [...files, 'unlisted.txt', 'hidden.txt']);
   await deliver(real, [...files, '(2 more attachments)']);
   const check = async () => {
@@ -181,16 +187,23 @@ test('only a real attachment can match the overflow summary', workerdTest, async
     assert.deepEqual((await search('unlisted')).ids, []);
     assert.deepEqual((await search('hidden')).ids, []);
   };
-  await check();
+  if (legacy) await box.setMailApiEnabled(true);
+  else await check();
   await box.run();
   await box.seedClippedFilenames(files.join(' ').slice(0, 8192));
   await assert.rejects(box.evict());
   box = stub();
   await box.run();
   await check();
-  const part = await box.mailContent(...scope, real, 512);
-  assert.ok(part.body && 'stream' in part.body);
-  assert.equal(await new globalThis.Response(part.body.stream).text(), 'part-512');
+  assert.equal(reads(), legacy ? 4 : 2, 'only ambiguous unmarked parts need another MIME read');
+  for (const [threadId, count] of [[id, 511], [real, 512]] as const) {
+    const opened = await box.mailApi(...scope, 'getThread', { threadId }, undefined, { canSendAs: [] });
+    assert.equal((opened.body as { messages: { attachments: unknown[] }[] }).messages[0].attachments.length, count);
+  }
+  await check();
+  const { body } = await box.mailContent(...scope, real, 512);
+  assert.ok(body && 'stream' in body);
+  assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
   assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
 });
 
@@ -272,6 +285,7 @@ test('mail API hydrates legacy indexed M1 messages from verified MIME once', wor
   });
   await box.prepare();
   await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
   await new Outbox(db as unknown as D1Database).insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: key,
     envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
   assert.equal(await box.deliver(id), 'indexed');
@@ -1238,7 +1252,8 @@ test('a failed cleanup scan after a snapshot switch wakes within a minute and re
   });
 });
 
-const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at']];
+const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at'],
+  ['mailbox_filename_reindex', 'check_visibility']];
 
 function columnsAfterUpgrade(written: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(':memory:');

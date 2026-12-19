@@ -200,7 +200,12 @@ CREATE TABLE IF NOT EXISTS mailbox_api_display (
 -- delivery or hydrate a legacy message without touching its existing parts.
 -- Only the full-name writer clears the flag in the same transaction.
 CREATE TABLE IF NOT EXISTS mailbox_filename_reindex AS
-  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan FROM attachments;
+  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan, 1 AS check_visibility FROM attachments;
+-- Legacy messages have no display record until opened. Record the verified
+-- filename range independently so phrase searches can trust its boundaries.
+CREATE TABLE IF NOT EXISTS mailbox_filename_parts (
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kept INTEGER NOT NULL
+);
 CREATE TRIGGER IF NOT EXISTS mailbox_filename_delivery AFTER INSERT ON attachments
 WHEN NEW.part = ${FIRST_CLIPPABLE_PART}
 BEGIN
@@ -227,6 +232,7 @@ const ADDED_COLUMNS = [
   ['mailbox_sends', 'raw_key', 'raw_key TEXT'],
   ['mailbox_sends', 'released_at', 'released_at INTEGER'],
   ['mailbox_send_links', 'expired_at', 'expired_at INTEGER'],
+  ['mailbox_filename_reindex', 'check_visibility', 'check_visibility INTEGER NOT NULL DEFAULT 1'],
 ] as const;
 const upgraded = new WeakSet<SqlStorage>();
 
@@ -236,7 +242,20 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
     const present = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some(row => row.name === column);
     if (!present) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
   }
+  // A rollback writer may acknowledge the clipping repair while still indexing
+  // hidden text. Keep its acknowledgement separate from the visibility repair.
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS mailbox_filename_visibility AFTER INSERT ON attachments
+    WHEN NEW.part = ${FIRST_CLIPPABLE_PART} OR
+      (NEW.part = 1 AND NOT EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = NEW.message_id))
+    BEGIN
+      UPDATE mailbox_filename_reindex SET check_visibility = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mailbox_filename_open AFTER INSERT ON mailbox_api_display
+    WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id)
+    BEGIN
+      UPDATE mailbox_filename_reindex SET check_visibility = 1;
+    END;`);
   sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
-    rescan = 0 WHERE rescan = 1`);
+    rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1`);
   upgraded.add(sql);
 }

@@ -20,7 +20,7 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
-import { normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -74,42 +74,62 @@ export function storedLifecycle<T>(storage: DurableObjectStorage): T | null {
   return row ? JSON.parse(row.value) as T : null;
 }
 
-function searchNames(names: string[], display: boolean) {
-  return display ? normalizeSearch(names.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `)) : names.join(' ');
+function searchNames(parts: { part: number; name: string }[], kept: number) {
+  return normalizeSearch(parts.filter(a => a.part <= kept).map(a => indexedAttachmentName(a.name))
+    .join(` ${ATTACHMENT_SEARCH_BOUNDARY} `));
 }
 
-// Called inside the timer transaction. Page by the attachments primary key so
-// even a mailbox with no clipped names only visits a bounded number of parts.
-export function reindexAttachmentNames(sql: SqlStorage) {
+function storedNames(sql: SqlStorage, id: string, kept: number) {
+  return searchNames(sql.exec<{ part: number; name: string }>(
+    'SELECT part, name FROM attachments WHERE message_id = ? ORDER BY part', id).toArray(), kept);
+}
+
+export function filenameBatch(sql: SqlStorage) {
   const { after_id, through_id } = sql.exec<{ after_id: string; through_id: string | null }>(
     'SELECT after_id, through_id FROM mailbox_filename_reindex').one();
-  if (!through_id) return false;
-  const legacyLimit = 8192;
-  const pageSize = 16;
-  const page = sql.exec<{ message_id: string; parts: number }>(
-    `SELECT message_id, count(*) AS parts FROM attachments WHERE message_id > ? AND message_id <= ?
-      GROUP BY message_id ORDER BY message_id LIMIT ?`, after_id, through_id, pageSize).toArray();
+  // Walk the attachment primary key. Only load display metadata and filenames
+  // for this slice, including at most two potentially large lists.
+  const page = sql.exec<{ id: string; parts: number }>(
+    `SELECT message_id AS id, count(*) AS parts FROM attachments WHERE message_id > ? AND message_id <= ?
+      GROUP BY message_id ORDER BY message_id LIMIT 16`, after_id, through_id).toArray();
   let after = after_id;
-  let candidates = 0;
-  let changed = 0;
-  for (const { message_id: id, parts } of page) {
-    const candidate = parts >= FIRST_CLIPPABLE_PART;
-    if (candidate && candidates === 2) break;
+  let large = 0;
+  const rows = [];
+  for (const { id, parts } of page) {
+    if (parts >= FIRST_CLIPPABLE_PART && ++large > 2) break;
     after = id;
-    if (!candidate) continue;
-    candidates++;
-    const names = sql.exec<{ name: string }>('SELECT name FROM attachments WHERE message_id = ? ORDER BY part', id)
-      .toArray().map(row => row.name);
-    const display = sql.exec('SELECT 1 FROM mailbox_api_display WHERE id = ?', id).toArray().length > 0;
-    const files = display ? names.map(indexedAttachmentName) : names;
-    // The old writer counted UTF-16 code units and one space per separator.
-    if (files.join(' ').length <= legacyLimit) continue;
-    const update = sql.exec(`UPDATE fts SET attachment_names = ?1
-      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2 AND indexed = 1)
-        AND id = ?2 AND attachment_names <> ?1`, searchNames(files, display), id);
-    if (update.rowsWritten) changed++;
+    const row = sql.exec<{ raw_key: string; display: number; kept: number | null }>(
+      `SELECT m.raw_key, d.id IS NOT NULL AS display,
+        CASE WHEN d.id IS NULL THEN v.kept ELSE coalesce(json_extract(d.data, '$.syntheticPart') - 1, ?) END AS kept
+        FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id
+        LEFT JOIN mailbox_filename_parts v ON v.id = m.id WHERE m.id = ? AND m.indexed = 1`, parts, id).toArray()[0];
+    if (!row) continue;
+    if (row.kept === null) {
+      const ambiguous = parts === MAX_INDEXED_ATTACHMENTS && sql.exec(`SELECT 1 FROM attachments
+        WHERE message_id = ? AND part = ? AND object_key IS NULL AND mime_type = 'application/octet-stream'
+          AND name GLOB '(* more attachments)'`, id, parts).toArray().length;
+      if (!ambiguous) row.kept = parts;
+    }
+    rows.push({ id, ...row });
   }
-  const more = page.length > 0 && after !== through_id;
+  return { after_id, through_id, after, rows, more: page.length > 0 && after !== through_id };
+}
+
+export function reindexAttachmentNames(sql: SqlStorage, batch: ReturnType<typeof filenameBatch>) {
+  const { after_id, through_id, after, rows, more } = batch;
+  if (!sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE after_id = ? AND through_id IS ?',
+    after_id, through_id).toArray().length) return;
+  let changed = 0;
+  for (const { id, raw_key, display, kept } of rows) {
+    if (kept === null) throw new Error('Unresolved attachment count');
+    if (!display && sql.exec('SELECT 1 FROM mailbox_api_display WHERE id = ?', id).toArray().length) continue;
+    const update = sql.exec(`UPDATE fts SET attachment_names = ?1
+      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2 AND raw_key = ?3 AND indexed = 1)
+        AND id = ?2 AND attachment_names <> ?1`, storedNames(sql, id, kept), id, raw_key);
+    const marked = !display && sql.exec(`INSERT OR IGNORE INTO mailbox_filename_parts
+      SELECT id, ? FROM messages WHERE id = ? AND raw_key = ? AND indexed = 1`, kept, id, raw_key).rowsWritten;
+    if (update.rowsWritten || marked) changed++;
+  }
   sql.exec('UPDATE mailbox_filename_reindex SET after_id = ?, through_id = ?, revision = revision + ?',
     more ? after : '', more ? through_id : null, changed);
   return more;
@@ -264,11 +284,9 @@ export class MailboxIndex {
       subject_key = CASE WHEN subject_key = '' THEN excluded.subject_key ELSE subject_key END`, id, subjectNorm, createdAt, subjectKey);
   }
 
-  private insertSearchDisplay(id: string, rowid: number, parsed: ParsedMail | Prepared) {
+  private insertSearchDisplay(id: string, rowid: number, parsed: ParsedMail | Prepared, names: string) {
     const display = parsed.display;
     const searchBody = display ? normalizeSearch(parsed.body) : parsed.body;
-    // Parsing already bounds the number of attachments and each filename.
-    const names = searchNames(parsed.attachments.map(a => a.name), !!display);
     this.sql.exec('INSERT INTO fts(rowid, id, subject, addresses, body, attachment_names) VALUES (?, ?, ?, ?, ?, ?)',
       rowid, id, display?.searchSubject ?? parsed.subject,
       display ? `${display.searchFrom} ${display.searchTo}`.slice(0, 16_384) : `${parsed.sender} ${parsed.to} ${parsed.cc}`,
@@ -278,12 +296,17 @@ export class MailboxIndex {
   }
 
   private insertDerived(id: string, rowid: number, parsed: Prepared) {
-    this.insertSearchDisplay(id, rowid, parsed);
+    this.insertSearchDisplay(id, rowid, parsed, searchNames(parsed.attachments, parsed.visibleParts));
     for (const attachment of parsed.attachments) {
       this.sql.exec('INSERT OR REPLACE INTO attachments VALUES (?, ?, ?, ?, ?, ?)', id, attachment.part, attachment.name,
         attachment.mimeType, attachment.size, attachment.key);
     }
-    if (parsed.attachments.length >= FIRST_CLIPPABLE_PART) this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0');
+    if (!parsed.display && parsed.attachments.length) {
+      this.sql.exec('INSERT OR REPLACE INTO mailbox_filename_parts VALUES (?, ?)', id, parsed.visibleParts);
+    }
+    if (parsed.attachments.length >= FIRST_CLIPPABLE_PART || (!parsed.display && parsed.attachments.length)) {
+      this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0');
+    }
   }
 
   private insertRestoredMessage(m: MessageEvent, flags = 0, gmailId: string | null = null) {
@@ -367,6 +390,16 @@ export class MailboxIndex {
 
   async readObject(key: string): Promise<Uint8Array<ArrayBuffer>> { return this.objects.get(key); }
 
+  async visibleParts(rawKey: string) {
+    // A full legacy list can end with either a file or a summary. The name
+    // alone cannot distinguish them. Only include the last row with proof.
+    try { return (await this.parse(rawKey)).visibleParts; }
+    catch (error) {
+      if (!(error instanceof PermanentMailError)) throw error;
+      return MAX_INDEXED_ATTACHMENTS - 1;
+    }
+  }
+
   async hydrateApiDisplay(id: string, rawKey: string): Promise<void> {
     let parsed: ParsedMail;
     try { parsed = await this.parse(rawKey); }
@@ -379,9 +412,15 @@ export class MailboxIndex {
       const row = this.sql.exec<{ rowid: number }>(`SELECT m.rowid FROM messages m WHERE m.id = ? AND m.raw_key = ? AND m.indexed = 1
         AND NOT EXISTS (SELECT 1 FROM mailbox_api_display d WHERE d.id = m.id)`, id, rawKey).toArray()[0];
       if (!row) return;
+      const names = storedNames(this.sql, id, parsed.visibleParts);
+      const changed = parsed.attachments.length && !this.sql.exec(`SELECT 1 FROM fts
+        WHERE rowid = ? AND attachment_names = ? AND EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = ?)`,
+        row.rowid, names, id).toArray().length;
       this.sql.exec('DELETE FROM fts WHERE rowid = ?', row.rowid);
-      this.insertSearchDisplay(id, row.rowid, parsed);
-      if (parsed.attachments.length >= FIRST_CLIPPABLE_PART) this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0');
+      this.insertSearchDisplay(id, row.rowid, parsed, names);
+      if (parsed.attachments.length) {
+        this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0, revision = revision + ?', changed ? 1 : 0);
+      }
     });
   }
 

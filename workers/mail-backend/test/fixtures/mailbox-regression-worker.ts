@@ -134,8 +134,14 @@ export class RegressionMailbox extends Mailbox {
     return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM messages ORDER BY id').toArray().map(row => row.id);
   }
 
+  async simulateUnmarkedFilenames() {
+    this.ctx.storage.sql.exec(`CREATE TRIGGER legacy_names BEFORE INSERT ON mailbox_filename_parts
+      BEGIN SELECT raise(IGNORE); END`);
+  }
+
   async seedClippedFilenames(prefix: string, hydratedId?: string) {
     const sql = this.ctx.storage.sql;
+    sql.exec('DROP TRIGGER IF EXISTS legacy_names');
     // Replay the old writer's inserts without the new writer's acknowledgement.
     if (hydratedId) {
       sql.exec('UPDATE fts SET attachment_names = ? WHERE id = ?', prefix, hydratedId);
