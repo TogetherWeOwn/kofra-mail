@@ -214,6 +214,37 @@ for (const legacy of [false, true]) test(`only a real attachment can match the o
   assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
 });
 
+for (const kind of ['file', 'summary', 'both']) test(`first search waits for legacy part 512 verification: ${kind}`, workerdTest, async t => {
+  const { stub, deliver, reads, search } = await filenameMailbox(t);
+  const summary = id.slice(0, -1) + '1';
+  const prefix = Array.from({ length: 511 }, () => 'ordinary.txt');
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  if (kind !== 'summary') await deliver(id, [...prefix, '(2 more attachments)']);
+  if (kind !== 'file') await deliver(summary, [...prefix, 'first.txt', 'second.txt']);
+  await box.seedUnmarkedNames();
+  await assert.rejects(box.evict());
+  box = stub();
+  const before = reads();
+  for (const [q, limit] of [['attachments', '1'], ['"more attachments"', '50'], ['(', '100']]) {
+    const page = await box.mailApi(...scope, 'listThreads', { view: 'all', q, limit }, undefined, { canSendAs: [] });
+    assert.deepEqual(page.error, { code: 'mailbox_restoring', retryAfterSeconds: 1 });
+    assert.equal(page.body, undefined);
+  }
+  assert.equal(reads(), before, 'repeated searches leave MIME verification to the alarm');
+  assert.ok(await box.filenameTimer());
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.expediteFilenameRetry();
+  for (const q of ['attachments', '"more attachments"', '(']) {
+    assert.deepEqual((await search(q)).ids, kind === 'summary' ? [] : [id]);
+  }
+  assert.equal(reads() - before, kind === 'both' ? 2 : 1);
+  assert.equal(await box.filenameTimer(), undefined);
+});
+
 test('filename search waits for the full index before paging matches', workerdTest, async t => {
   const { stub, deliver, search, reads } = await filenameMailbox(t);
   let box = stub();
