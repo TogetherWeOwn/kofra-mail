@@ -10,6 +10,9 @@ QUEUE_SIX = "6" * 32
 CONSUMER = "c" * 32
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
+def worker_consumer(queue, worker, ident=CONSUMER):
+    return {"type": "worker", "script_name": worker, "queue_name": queue, "consumer_id": ident}
+
 class FakeCF:
     def __init__(self, scripts=(), d1=(), r2=(), domains=(), queues=()):
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
@@ -24,7 +27,7 @@ class FakeCF:
     def get_all(self, path): return self.data[path]
     def delete(self, path):
         self.deleted.append(path)
-        if path.startswith("r2/buckets/"):
+        if path.startswith("r2/buckets/") or "/consumers/" in path:
             return True, 200, success({})
         return True, 200, {}
 
@@ -60,7 +63,7 @@ class T(unittest.TestCase):
         worker = "ts-kofra-mail-pr1-api"
         cf = FakeCF(scripts=[{"id": worker, "created_on": iso(2)}],
                     queues=[{"queue_name": "ts-kofra-mail-pr1-jobs", "queue_id": QUEUE_ONE,
-                             "consumers": [{"script": worker, "consumer_id": CONSUMER}]}])
+                             "consumers": [worker_consumer("ts-kofra-mail-pr1-jobs", worker)]}])
         rc, _ = run(cf, "--apply", prs={1: "closed"})
         self.assertEqual(rc, 0)
         self.assertEqual(cf.deleted, [f"queues/{QUEUE_ONE}/consumers/{CONSUMER}",
@@ -69,9 +72,9 @@ class T(unittest.TestCase):
         worker = "ts-kofra-mail-pr1-api"
         cf = FakeCF(scripts=[{"id": worker, "created_on": iso(2)}],
                     queues=[{"queue_name": "ts-kofra-mail-pr1-jobs", "queue_id": QUEUE_ONE,
-                             "consumers": [{"script": worker, "consumer_id": CONSUMER}]},
+                             "consumers": [worker_consumer("ts-kofra-mail-pr1-jobs", worker)]},
                             {"queue_name": "ts-kofra-mail-pr1-other", "queue_id": QUEUE_SIX,
-                             "consumers": [{"script": "ts-kofra-mail-pr2-api", "consumer_id": CONSUMER}]}])
+                             "consumers": [worker_consumer("ts-kofra-mail-pr1-other", "ts-kofra-mail-pr2-api", "d" * 32)]}])
         rc, _ = run(cf, "--apply", prs={1: "closed"})
         self.assertEqual(rc, 1)
         self.assertEqual(cf.deleted, [])
@@ -853,7 +856,7 @@ class Inventory(unittest.TestCase):
 
     def test_all_queue_identities_must_match_before_the_first_detachment(self):
         first = dict(RECOVERY_QUEUE, consumers_total_count=1,
-                     consumers=[{"script": "ts-kofra-mail-recovery-api", "consumer_id": CONSUMER}])
+                     consumers=[worker_consumer(RECOVERY_QUEUE["queue_name"], "ts-kofra-mail-recovery-api")])
         other = {"queue_id": QUEUE_SIX, "queue_name": "ts-kofra-mail-recovery-other"}
         for change in ({"queue_id": QUEUE_ONE}, {"queue_id": None}, {"queue_id": "short"},
                        {"queue_name": first["queue_name"]}, {"queue_name": None}, {}):
@@ -919,6 +922,83 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(err, f"Sweep stopped before any change: {message}\n")
                     self.assertEqual(out, "")
                     self.assertEqual(account.mutations(), [])
+
+class QueueConsumers(unittest.TestCase):
+    site = "ts-kofra-mail-recovery"
+    worker = site + "-api"
+    other = {"queue_id": QUEUE_SIX, "queue_name": site + "-other"}
+    second = worker_consumer(other["queue_name"], worker, "d" * 32)
+    first_path = f"queues/{QUEUE_ONE}/consumers/{CONSUMER}"
+    second_path = f"queues/{QUEUE_SIX}/consumers/{second['consumer_id']}"
+
+    def account(self, *consumers):
+        first = dict(worker_consumer(RECOVERY_QUEUE["queue_name"], self.worker), script=self.worker)
+        account = SyntheticAccount(override={
+            f"queues/{QUEUE_ONE}": success(dict(RECOVERY_QUEUE, consumers=[first], consumers_total_count=1)),
+            f"queues/{QUEUE_SIX}": success(dict(self.other, consumers=list(consumers), consumers_total_count=len(consumers))),
+            self.first_path: {"success": True},
+            self.second_path: success({}),
+        })
+        account.lists["queues"] = [RECOVERY_QUEUE, self.other]
+        return account
+
+    def sweep(self, account, *args):
+        rc, out, err = account_run(account, "--only", self.site, "--max-hours", "1", *args)
+        self.assertNotIn("private-value", out + err)
+        return rc, [(method, url.split("/accounts/acct/")[1]) for method, url in account.mutations()]
+
+    def test_scoped_cleanup_checks_both_queues_before_detaching(self):
+        for aliases in ({}, {"script": self.worker}, {"service": self.worker, "environment": "production"}):
+            second = dict(self.second, queue_id=QUEUE_SIX, **aliases)
+            account = self.account(second)
+            account.lists["queues"][1] = dict(self.other, consumers=[self.second], consumers_total_count=1)
+            self.assertEqual(self.sweep(account), (0, []))
+            self.assertEqual(self.sweep(account, "--apply"), (0, [("DELETE", path) for path in [
+                self.first_path, self.second_path, f"workers/scripts/{self.worker}?force=true",
+                f"queues/{QUEUE_ONE}", f"queues/{QUEUE_SIX}", "d1/database/u-recovery", f"r2/buckets/{self.site}-state"]]))
+
+    def test_unsafe_last_consumer_blocks_every_site_write(self):
+        base = dict(self.second, script=self.worker)
+        cases = [None, [], *({k: v for k, v in base.items() if k != field} for field in self.second)]
+        cases.extend(dict(base, **change) for change in [
+            {"type": "http_pull"}, {"type": "unknown"}, {"type": None},
+            {"script_name": "ts-kofra-mail-pr90-web"}, {"script_name": []}, {"script_name": None},
+            {"script": "private-value"}, {"script": None}, {"service": self.worker},
+            {"service": "private-value", "environment": "production"}, {"environment": "production"},
+            {"service": self.worker, "environment": "preview"},
+            {"queue_name": RECOVERY_QUEUE["queue_name"]}, {"queue_name": None}, {"queue_id": QUEUE_ONE},
+            {"consumer_id": CONSUMER}, {"consumer_id": "bad/path"}, {"consumer_id": "z" * 32}, {"consumer_id": []},
+        ])
+        for consumer in cases:
+            with self.subTest(consumer=consumer):
+                self.assertEqual(self.sweep(self.account(consumer), "--apply"), (1, []))
+        for extra in (base, dict(base, consumer_id="e" * 32)):
+            self.assertEqual(self.sweep(self.account(base, extra), "--apply"), (1, []))
+
+    def test_listing_cannot_contradict_queue_details(self):
+        for change in ({"consumers_total_count": 0}, {"consumers": []},
+                       {"consumers": [dict(self.second, type="http_pull")]},
+                       {"consumers": [dict(self.second, consumer_id="e" * 32)]}):
+            account = self.account(dict(self.second, script=self.worker))
+            account.lists["queues"][1] = dict(self.other, **change)
+            self.assertEqual(self.sweep(account, "--apply"), (1, []))
+
+    def test_duplicate_queue_name_and_malformed_worker_are_not_site_identities(self):
+        account = self.account(self.second)
+        account.lists["queues"][1] = dict(self.other, queue_name=RECOVERY_QUEUE["queue_name"])
+        account.override[f"queues/{QUEUE_SIX}"] = [success(dict(account.lists["queues"][1], consumers_total_count=0))]
+        self.assertEqual(self.sweep(account, "--apply"), (1, []))
+
+        account = self.account(self.second)
+        account.lists["workers/scripts"].append({"id": self.worker + "/invalid"})
+        self.assertEqual(self.sweep(account, "--apply"), (1, []))
+
+    def test_failed_detachment_stops_before_other_deletes(self):
+        for reply in [(403, {"success": False}), (404, {}), (200, {"success": False}),
+                      success({}, errors=[{"code": 10000}]), success(False), TimeoutError("private-value")]:
+            account = self.account(dict(self.second, script=self.worker))
+            account.override[self.first_path] = [reply]
+            self.assertEqual(self.sweep(account, "--apply"), (1, [("DELETE", self.first_path)]))
 
 class BucketDeletion(unittest.TestCase):
     path = "r2/buckets/ts-kofra-mail-pr5-files"
