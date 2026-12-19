@@ -39,6 +39,11 @@ test('search phrases match within a filename, not across filenames', async () =>
     assert.deepEqual(await search('"packing list" "blue pdf train"'), [contiguous.threadId]);
     assert.deepEqual(await search(`"pdf ${ATTACHMENT_SEARCH_BOUNDARY} train"`), []);
     assert.deepEqual(await search(ATTACHMENT_SEARCH_BOUNDARY), []);
+    const long = await deliver(...Array.from({ length: 33 }, (_, i) => i + 'x'.repeat(248)), 'blueprint.txt', 'floor plan.pdf');
+    for (const q of ['blueprint', '"blueprint.txt"', 'floor', '"floor plan.pdf"']) {
+      assert.deepEqual(await search(q), [long.threadId], q);
+    }
+    assert.deepEqual(await search('"txt floor"'), []);
   } finally { await fixture.close(); }
 });
 
