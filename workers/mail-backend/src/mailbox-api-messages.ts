@@ -158,7 +158,7 @@ export function getThread(sql: SqlStorage, id: string, now: number, state: strin
   return { thread: summarize(sql, rows, rows), messages, state };
 }
 
-export function listViews(sql: SqlStorage, now: number, state: string): ViewList {
+export function listViews(sql: SqlStorage, now: number, state: string, drafts: number): ViewList {
   const items = VIEWS.map(view => {
     const values: SqlStorageValue[] = [now];
     const condition = viewWhere('m', view, values, now);
@@ -166,7 +166,7 @@ export function listViews(sql: SqlStorage, now: number, state: string): ViewList
       WHERE ${active('m')} AND (m.flags & ${READ}) = 0 AND ${condition}`, ...values).one().n;
     return { view, unreadThreads };
   });
-  return { items, drafts: sql.exec<{ n: number }>('SELECT count(*) AS n FROM mailbox_api_drafts').one().n, state };
+  return { items, drafts, state };
 }
 
 function midnight(value: string, zone: Intl.DateTimeFormat | undefined): number {
