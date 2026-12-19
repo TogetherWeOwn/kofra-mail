@@ -176,6 +176,15 @@
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
   }
+  function invalidateSearchPages() {
+    // A cursor can only extend the results it was issued with. Retire any
+    // pending page or open request before dropping those results.
+    request++;
+    if (!thread) threadRequest++;
+    rows = []; selected = []; cursor = null; loadedPages = 1; listState = undefined;
+    busy = false; moreBusy = false;
+    if (pausedSearch) pausedSearch = 'refresh';
+  }
   async function sameMailbox(ticket: number) {
     const next = await api.getSession();
     if (ticket !== request || (!busy && !moreBusy)) return false;
@@ -279,9 +288,19 @@
         if (added) focusId = `draft-${added.id}`;
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
-        if (pausedSearch && !await sameMailbox(ticket)) return;
+        if (pausedSearch) {
+          if (!await sameMailbox(ticket)) return;
+          if (session?.state !== listState) {
+            invalidateSearchPages();
+            return refresh(false, true);
+          }
+        }
         const next = await threadPage({ ...currentFilter(), cursor }, ticket);
         if (ticket !== request) return;
+        if (pausedSearch && next.state !== listState) {
+          invalidateSearchPages();
+          return refresh(false, true);
+        }
         pausedSearch = undefined;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
@@ -328,7 +347,11 @@
         await restoreRetainedDraft();
         return;
       }
-      if (pausedSearch && !thread) return;
+      if (pausedSearch) {
+        if (listState !== undefined && next.state !== listState) invalidateSearchPages();
+        if (thread && thread.state !== next.state) await refreshOpenThread();
+        return;
+      }
       const latest = await api.listViews();
       if (ticket !== request) return;
       if (listState === latest.state) views = latest;
@@ -553,6 +576,7 @@
   async function open(id: string, button: HTMLButtonElement) {
     const ticket = ++threadRequest;
     const listTicket = request;
+    const scope = access;
     lastOpen = button; error = '';
     try {
       const latest = await api.getThread(id);
@@ -561,11 +585,13 @@
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
       if (ticket !== threadRequest || !latest.thread.unread) return;
       await api.updateThreads({ ids: [id], set: { unread: false } });
-      if (listTicket !== request) return;
-      rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
+      if (scope !== access) return;
       if (ticket === threadRequest && thread?.thread.id === id) {
         thread = { ...thread, thread: { ...thread.thread, unread: false } };
       }
+      if (pausedSearch) invalidateSearchPages();
+      if (listTicket !== request) return;
+      rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
       if (view === 'search') void refresh(true);
       else void refreshViewCounts(listTicket);
     } catch (cause) { if (ticket === threadRequest) showError(cause); }
@@ -595,11 +621,14 @@
     try {
       await api.updateThreads({ ids, set: change });
       if (scope !== access) return;
+      if (view === 'search' && (pausedSearch || change.folder || moreBusy)) invalidateSearchPages();
       if (change.folder) {
         selected = [];
         status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+        // The moved result may have opened while the write was in flight.
+        const closeTicket = view === 'search' ? threadRequest : ticket;
         await refresh();
-        if (ticket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
+        if (closeTicket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
