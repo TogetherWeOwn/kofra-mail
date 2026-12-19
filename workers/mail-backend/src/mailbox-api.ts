@@ -26,7 +26,11 @@ export type MailSource = { workspaceId: string; mailboxId: string; messageId: st
   ({ remoteImages: boolean } | { part: number; name: string; mediaType: string; sizeBytes: number });
 
 type Event = Exclude<JournalEvent, { type: 'message' }>;
-export const mailboxState = (incarnation: string, revision: number, flushed: number) => `${incarnation}-${revision}-${Math.min(flushed, revision)}`;
+export function mailboxState(sql: SqlStorage, incarnation: string) {
+  const { modseq, flushed, revision } = sql.exec<{ modseq: number; flushed: number; revision: number }>(
+    'SELECT modseq, flushed, (SELECT revision FROM mailbox_filename_reindex) AS revision FROM state WHERE id = 1').one();
+  return `${incarnation}-${modseq}-${Math.min(flushed, modseq)}${revision ? '-' + revision : ''}`;
+}
 export const isIdempotentCreate = (operation: Operation) => operation === 'createLabel' || operation === 'createDraft' || operation === 'createUpload';
 export const mailApiMutation = (operation: Operation) => isIdempotentCreate(operation) ||
   operation === 'replaceDraft' || operation === 'deleteDraft' || operation === 'updateThreads' ||
@@ -40,7 +44,7 @@ export class MailboxApi {
     private readonly resolveLink?: ResolveLinkUpload, private readonly rescheduleLinks?: (ids: string[]) => Promise<void>,
     private readonly caseRetention = false) {}
 
-  private state() { return mailboxState(this.incarnation, this.index.journal.revision(), this.index.journal.flushed()); }
+  private state() { return mailboxState(this.sql, this.incarnation); }
 
   private label(name: unknown, id?: string): Label {
     if (typeof name !== 'string' || name.length > LIMITS.labelNameChars * 2 + 1024) return invalid('/name');
@@ -118,7 +122,7 @@ export class MailboxApi {
       case 'listThreads': {
         const limit = pageLimit(params.limit);
         const scope = await this.listScope(operation, params, options.cursorScope);
-        const items = threadPage(this.sql, params, this.now, limit + 1, cursorPosition(params.cursor, scope));
+        const items = threadPage(this.sql, this.index, params, this.now, limit + 1, cursorPosition(params.cursor, scope));
         const more = items.length > limit;
         if (more) items.pop();
         const last = items.at(-1);

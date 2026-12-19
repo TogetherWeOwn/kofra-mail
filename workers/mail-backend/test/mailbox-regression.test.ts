@@ -10,7 +10,7 @@ import type { JournalEvent, JournalRow } from '../src/mail-journal.ts';
 import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
-import { MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
+import { ATTACHMENT_SEARCH_BOUNDARY, MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 
@@ -61,7 +61,8 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
   await seedDirectory(db, scope[0], [scope[1]]);
   const boxes = await runtime.getDurableObjectNamespace('MAILBOX');
   const objectId = boxes.idFromName(mailboxName(...scope));
-  const box = boxes.get(objectId) as unknown as RegressionMailbox;
+  const stub = () => boxes.get(objectId) as unknown as RegressionMailbox;
+  const box = stub();
   const journal = await runtime.getR2Bucket('MAIL_STATE');
   const manifestKey = `journal/${objectId}/manifest.json`;
   const manifest = async () => {
@@ -72,7 +73,7 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
   };
   const lifecycle = async () => JSON.parse(await box.lifecycle()) as Lifecycle;
   const pending = async () => JSON.parse(await box.journal()) as { modseq: number; flushed: number };
-  return { box, db, journal, manifest, manifestKey, alerts, lifecycle, pending };
+  return { box, stub, db, journal, manifest, manifestKey, alerts, lifecycle, pending };
 }
 
 test('mail API reads an M1 delivery and applies whole-thread set mutations', workerdTest, async t => {
@@ -106,6 +107,354 @@ test('mail API reads an M1 delivery and applies whole-thread set mutations', wor
   assert.deepEqual((m1.body as { items: { id: string; unread: boolean }[] }).items.map(x => [x.id, x.unread]), [[id, true]], 'M1 flag bits are not folder or read state');
 });
 
+async function filenameMailbox(t: TestContext) {
+  const objects = new Map<string, Uint8Array<ArrayBuffer>>();
+  let reads = 0;
+  const unavailable = new Map<string, number>();
+  const { stub, db } = await setup(t, path => {
+    const status = unavailable.get(path.split('/').at(-1)!);
+    if (status) return new Response(status === 404 ? '<Error><Code>NoSuchKey</Code></Error>' : null, { status });
+    const raw = objects.get(path.split('/').at(-1)!);
+    assert.ok(raw);
+    reads++;
+    return new Response(raw, { headers: { 'content-length': String(raw.byteLength) } });
+  });
+  const outbox = new Outbox(db as unknown as D1Database);
+  const deliver = async (id: string, files: string[]) => {
+    const raw = new TextEncoder().encode([
+      'From: sender@example.test', `Subject: Pack ${id}`, 'MIME-Version: 1.0', 'Content-Type: multipart/mixed; boundary=pack', '',
+      '--pack', 'Content-Type: text/plain', '', 'Fixture body',
+      ...files.flatMap((name, i) => ['--pack', 'Content-Type: application/octet-stream', `Content-Disposition: attachment; filename="${name}"`,
+        'Content-Transfer-Encoding: base64', '', Buffer.from(`part-${i + 1}`).toString('base64')]),
+      '--pack--', '',
+    ].join('\r\n'));
+    objects.set(id, raw);
+    await outbox.insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: `raw/${sha256(raw)}/${id}`,
+      envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
+    assert.equal(await stub().deliver(id), 'indexed');
+  };
+  const search = async (q: string, limit = '50') => {
+    const result = await stub().mailApi(...scope, 'listThreads', { view: 'all', q, limit }, undefined, { canSendAs: [] });
+    assert.equal(result.error, undefined);
+    const { items, state } = result.body as { items: { id: string }[]; state: string };
+    return { ids: items.map(item => item.id).sort(), state };
+  };
+  return { stub, deliver, search, unavailable, reads: () => reads };
+}
+
+test('filename search uses the displayed legacy names before and after opening a thread', workerdTest, async t => {
+  const { stub, deliver, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const prefix = Array.from({ length: 33 }, () => 'x'.repeat(250));
+  await deliver(id, [...prefix, 'floor/plan.pdf', 'next' + 'y'.repeat(251) + ' hiddenmarker.txt']);
+  await box.setMailApiEnabled(true);
+  assert.deepEqual((await search('floorplan')).ids, [id]);
+  assert.deepEqual((await search('hiddenmarker')).ids, []);
+  await box.run();
+  await box.seedClippedFilenames(prefix.join(' ').slice(0, 8192));
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  const check = async () => {
+    assert.deepEqual((await search('floorplan')).ids, [id]);
+    assert.deepEqual((await search('"floorplan.pdf"')).ids, [id]);
+    assert.deepEqual((await search('hiddenmarker')).ids, []);
+    assert.deepEqual((await search('"pdf next"')).ids, []);
+  };
+  await check();
+  const before = await search('floorplan');
+  const opened = await box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: [] });
+  assert.equal(opened.error, undefined);
+  const files = (opened.body as { messages: { attachments: { name: string }[] }[] }).messages[0].attachments;
+  assert.deepEqual(files.slice(-2).map(file => file.name), ['floorplan.pdf', 'next' + 'y'.repeat(251)]);
+  await check();
+  assert.deepEqual(await search('floorplan'), before);
+});
+
+for (const legacy of [false, true]) test(`only a real attachment can match the overflow summary (legacy: ${legacy})`, workerdTest, async t => {
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
+  const real = id.slice(0, -1) + '1';
+  const files = Array.from({ length: 511 }, () => 'ordinary-part.txt');
+  let box = stub();
+  await box.prepare();
+  if (legacy) {
+    await box.setMailApiEnabled(false);
+    await box.simulateUnmarkedFilenames();
+  }
+  await deliver(id, [...files, 'unlisted.txt', 'hidden.txt']);
+  await deliver(real, [...files, '(2 more attachments)']);
+  const check = async () => {
+    assert.deepEqual((await search('"more attachments"')).ids, [real]);
+    assert.deepEqual((await search('unlisted')).ids, []);
+    assert.deepEqual((await search('hidden')).ids, []);
+  };
+  if (legacy) await box.setMailApiEnabled(true);
+  else await check();
+  await box.run();
+  await box.seedClippedFilenames(files.join(' ').slice(0, 8192));
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  await check();
+  assert.equal(reads(), legacy ? 4 : 2, 'only ambiguous unmarked parts need another MIME read');
+  for (const [threadId, count] of [[id, 511], [real, 512]] as const) {
+    const opened = await box.mailApi(...scope, 'getThread', { threadId }, undefined, { canSendAs: [] });
+    assert.equal((opened.body as { messages: { attachments: unknown[] }[] }).messages[0].attachments.length, count);
+  }
+  await check();
+  await box.seedClippedFilenames('ordinary (2 more attachments)', id);
+  await assert.rejects(box.evict());
+  box = stub();
+  await check();
+  const { body } = await box.mailContent(...scope, real, 512);
+  assert.ok(body && 'stream' in body);
+  assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
+  assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
+});
+
+for (const kind of ['file', 'summary', 'both']) test(`first search waits for legacy part 512 verification: ${kind}`, workerdTest, async t => {
+  const { stub, deliver, reads, search } = await filenameMailbox(t);
+  const summary = id.slice(0, -1) + '1';
+  const prefix = Array.from({ length: 511 }, () => 'ordinary.txt');
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  if (kind !== 'summary') await deliver(id, [...prefix, '(2 more attachments)']);
+  if (kind !== 'file') await deliver(summary, [...prefix, 'first.txt', 'second.txt']);
+  await box.seedUnmarkedNames();
+  await assert.rejects(box.evict());
+  box = stub();
+  const before = reads();
+  for (const [q, limit] of [['attachments', '1'], ['"more attachments"', '50'], ['(', '100']]) {
+    const page = await box.mailApi(...scope, 'listThreads', { view: 'all', q, limit }, undefined, { canSendAs: [] });
+    assert.deepEqual(page.error, { code: 'mailbox_restoring', retryAfterSeconds: 1 });
+    assert.equal(page.body, undefined);
+  }
+  assert.equal(reads(), before, 'repeated searches leave MIME verification to the alarm');
+  assert.ok(await box.filenameTimer());
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.expediteFilenameRetry();
+  for (const q of ['attachments', '"more attachments"', '(']) {
+    assert.deepEqual((await search(q)).ids, kind === 'summary' ? [] : [id]);
+  }
+  assert.equal(reads() - before, kind === 'both' ? 2 : 1);
+  assert.equal(await box.filenameTimer(), undefined);
+});
+
+test('filename search waits for the full index before paging matches', workerdTest, async t => {
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  const keys = Array.from({ length: 16 }, (_, n) => id.slice(0, -2) + String(n + 1).padStart(2, '0'));
+  const legacy = async () => {
+    await box.seedUnmarkedNames();
+    await assert.rejects(box.evict());
+    box = stub();
+  };
+  const page = (q: string, limit: string, cursor?: string) => box.mailApi(...scope, 'listThreads',
+    { view: 'all', q, limit, ...(cursor && { cursor }) }, undefined, { canSendAs: [] });
+  for (const key of keys) {
+    await deliver(key, [key === keys[9] ? 'in/voice.pdf' : 'order.pdf', 'x'.repeat(255) + ' hidden', ...Array(14).fill('plain.txt')]);
+    if (key === keys[9]) {
+      await legacy();
+      assert.deepEqual((await search('invoice', '50')).ids, [key]);
+      await box.setMailApiEnabled(false);
+    }
+  }
+  for (const query of ['plain', 'hidden', 'absent']) {
+    await legacy();
+    assert.equal((await page('has:attachment', '1')).error, undefined);
+    const first = await page(query, query === 'absent' ? '100' : '1');
+    assert.deepEqual(first.error, { code: 'mailbox_restoring', retryAfterSeconds: 1 });
+    assert.equal(first.body, undefined);
+    if (query !== 'plain') {
+      assert.deepEqual((await search(query, '100')).ids, []);
+      continue;
+    }
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    do {
+      const result = await page(query, '1', cursor ?? undefined);
+      assert.equal(result.error, undefined);
+      const body = result.body as { items: { id: string }[]; nextCursor: string | null };
+      assert.equal(body.items.length, 1);
+      ids.push(body.items[0].id);
+      assert.ok(ids.length <= keys.length);
+      cursor = body.nextCursor;
+      if (ids.length === 1) await box.run();
+    } while (cursor);
+    assert.deepEqual(ids, keys.toReversed());
+  }
+  assert.equal(reads(), keys.length);
+});
+
+test('unmarked filenames never expose hidden terms while repair is pending', workerdTest, async t => {
+  const { stub, deliver, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  const keys = Array.from({ length: 18 }, (_, i) => id.slice(0, -2) + String(i).padStart(2, '0'));
+  for (const key of keys) await deliver(key, ['floor/plan.pdf', 'x'.repeat(255) + ' invisible !!! tag:private', 'normal.txt']);
+  await box.seedUnmarkedNames();
+  const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
+  await restart();
+  assert.deepEqual((await search('floorplan')).ids, keys, 'the first result page spans repair batches');
+  for (const query of ['invisible', '!!!']) {
+    await box.seedUnmarkedNames();
+    await restart();
+    assert.deepEqual((await search(query, '1')).ids, [], 'an older writer replaced text beyond the first batch');
+  }
+  for (const stage of ['cold', 'partial', 'restarted', 'complete']) {
+    if (stage === 'restarted') await restart();
+    if (stage === 'partial' || stage === 'complete') await box.run();
+    for (const query of ['invisible', '"invisible"', '!!!', '"!!!"', 'tag:private', 'body invisible']) {
+      assert.deepEqual((await search(query)).ids, [], stage + ' ' + query);
+    }
+    for (const query of ['floorplan', '"floorplan.pdf"', 'body normal', 'fixture']) {
+      assert.deepEqual((await search(query)).ids, keys, stage + ' ' + query);
+    }
+  }
+});
+
+for (const status of [404, 503]) test(`an unreadable original hides only uncertain parts and retries after ${status}`, workerdTest, async t => {
+  const { stub, deliver, search, unavailable } = await filenameMailbox(t);
+  const real = id.slice(0, -1) + '1';
+  const next = id.slice(0, -1) + '2';
+  const prefix = Array.from({ length: 511 }, () => 'ordinary.txt');
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  await deliver(id, [...prefix, 'unlisted.txt', 'hidden.txt']);
+  await deliver(real, [...prefix, '(2 more attachments)']);
+  await deliver(next, [...prefix.slice(0, 510), 'blueprint.txt', '(budget more attachments)']);
+  await box.seedClippedFilenames('ordinary');
+  await box.seedUnverifiedLastPart(next);
+  unavailable.set(id, status);
+  unavailable.set(real, status);
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.run();
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('blueprint')).ids, [next]);
+  assert.deepEqual((await search('attachments')).ids, [next]);
+  assert.deepEqual((await search('ordinary')).ids, [id, real, next]);
+  for (const messageId of [id, real]) {
+    const meta = await box.mailApi(...scope, 'getAttachmentUrl', { messageId, part: '512' }, undefined, { canSendAs: [] });
+    assert.equal(meta.error?.code, 'not_found');
+    assert.equal((await box.mailContent(...scope, messageId, 512)).error?.code, 'not_found');
+    if (status === 404) {
+      const thread = await box.mailApi(...scope, 'getThread', { threadId: messageId }, undefined, { canSendAs: [] });
+      assert.equal((thread.body as { messages: { attachments: unknown[] }[] }).messages[0].attachments.length, 511);
+    }
+  }
+  unavailable.clear();
+  await assert.rejects(box.evict());
+  box = stub();
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('"more attachments"')).ids, [real, next]);
+  const { body } = await box.mailContent(...scope, real, 512);
+  assert.ok(body && 'stream' in body);
+  assert.equal(await new globalThis.Response(body.stream).text(), 'part-512');
+  assert.equal((await box.mailContent(...scope, id, 512)).error?.code, 'not_found');
+  assert.equal(await box.filenameTimer(), undefined);
+});
+
+test('filename retries stop for a persistently unavailable original', workerdTest, async t => {
+  const { stub, deliver, unavailable, search } = await filenameMailbox(t);
+  let box = stub();
+  await box.prepare();
+  await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
+  await deliver(id, [...Array.from({ length: 511 }, () => 'ordinary.txt'), '(2 more attachments)']);
+  await box.seedClippedFilenames('ordinary');
+  unavailable.set(id, 503);
+  await assert.rejects(box.evict());
+  box = stub();
+  for (let i = 0; i < 6; i++) await box.expediteFilenameRetry();
+  assert.equal(await box.filenameTimer(), undefined);
+  assert.deepEqual((await search('ordinary')).ids, [id]);
+  assert.deepEqual((await search('attachments')).ids, []);
+  assert.equal(await box.filenameTimer(), undefined);
+  unavailable.clear();
+  await box.setMailApiClock(Date.now() + 2 * 60 * 60_000);
+  await search('ordinary');
+  await box.expediteFilenameRetry();
+  assert.deepEqual((await search('attachments')).ids, [id]);
+  assert.equal(await box.filenameTimer(), undefined);
+});
+
+test('a populated mailbox repairs clipped filename searches in place across failure and eviction', workerdTest, async t => {
+  const prefix = Array.from({ length: 32 }, (_, i) => String(i).padStart(255, 'x'));
+  const names = [...prefix, 'blueprint.txt', 'floor plan.pdf'];
+  const { stub, deliver, search, reads } = await filenameMailbox(t);
+  let box = stub();
+  const restart = async () => { await assert.rejects(box.evict()); box = stub(); };
+  const keys = Array.from({ length: 19 }, (_, i) => id.slice(0, -2) + String(i + 1).padStart(2, '0'));
+  const ids = keys.slice(16);
+  await box.prepare();
+  for (const key of keys.slice(0, 16)) await deliver(key, ['ordinary.txt']);
+  for (const key of ids) await deliver(key, names);
+  await box.run();
+  const clipped = prefix.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `);
+  await box.seedClippedFilenames(clipped);
+  await restart();
+  // Inspect the alarm's work directly. A user search must finish checking
+  // the remaining rows before it can return a page.
+  const checkpoint = async () => {
+    const session = await box.mailApi(...scope, 'getSession', {}, undefined, { canSendAs: [] });
+    return { ids: await box.indexedFilenames('blueprint'), state: (session.body as { state: string }).state };
+  };
+  const before = await checkpoint();
+  const queries = ['blueprint', '"blueprint.txt"', 'floor', '"floor plan.pdf"'];
+  for (const q of queries) assert.deepEqual(await box.indexedFilenames(q), []);
+  await box.run();
+  assert.deepEqual(await checkpoint(), before, 'first batch stops at 16 short lists');
+  await box.failFilenameCheckpoint(true);
+  await box.expediteFilenameRetry();
+  assert.deepEqual(await checkpoint(), before, 'failed checkpoint rolls back the search rows too');
+  await box.failFilenameCheckpoint(false);
+  await restart();
+  await box.expediteFilenameRetry();
+  const partial = await checkpoint();
+  assert.deepEqual(partial.ids, ids.slice(0, 2));
+  assert.notEqual(partial.state, before.state);
+  await restart();
+  assert.deepEqual(await checkpoint(), partial);
+  await Promise.all([box.expediteFilenameRetry(), deliver(id, names)]);
+  await restart();
+  await box.run();
+  for (const q of queries) assert.deepEqual((await search(q)).ids, [id, ...ids]);
+  assert.deepEqual((await search('"fixture body"')).ids, [id, ...keys]);
+  assert.deepEqual((await search('"txt floor"')).ids, []);
+  await box.seedClippedFilenames(clipped, id);
+  await restart();
+  assert.deepEqual(await box.indexedFilenames('blueprint'), ids, 'an older writer clipped the hydrated message during rollback');
+  assert.deepEqual((await search('blueprint')).ids, [id, ...ids], 'the first search repairs displayed names too');
+  await box.run();
+  for (const q of queries) assert.deepEqual((await search(q)).ids, [id, ...ids]);
+  const repaired = await search('blueprint');
+  await box.expediteFilenameRetry();
+  await restart();
+  await box.run();
+  assert.deepEqual(await search('blueprint'), repaired, 'revisiting healthy rows leaves the state unchanged');
+  assert.deepEqual(await box.searchRowIds(), [id, ...keys]);
+  assert.deepEqual(await box.deliveredIds(), [id, ...keys]);
+  assert.equal(reads(), keys.length + 1, 'only deliveries read raw objects');
+  for (const part of [33, 34]) {
+    const { body } = await box.mailContent(...scope, ids[0], part);
+    assert.ok(body && 'stream' in body);
+    assert.equal(body.name, names[part - 1]);
+    assert.equal(await new globalThis.Response(body.stream).text(), `part-${part}`);
+  }
+});
+
 test('mail API hydrates legacy indexed M1 messages from verified MIME once', workerdTest, async t => {
   const wire = new TextEncoder().encode([
     'From: Legacy Sender <sender@example.test>', 'Subject: M1 message', 'MIME-Version: 1.0',
@@ -124,6 +473,7 @@ test('mail API hydrates legacy indexed M1 messages from verified MIME once', wor
   });
   await box.prepare();
   await box.setMailApiEnabled(false);
+  await box.simulateUnmarkedFilenames();
   await new Outbox(db as unknown as D1Database).insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: key,
     envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
   assert.equal(await box.deliver(id), 'indexed');
@@ -352,12 +702,18 @@ test('mail API backup restores draft revisions, expired messages, and committed 
   await box.run();
   const published = (await manifest()).value;
   assert.ok(published.delta_keys.length, 'Replacement is in a delta beyond the snapshot');
+  const triggers = await box.filenameTriggers();
+  assert.ok(triggers.includes('mailbox_filename_checkpoint'));
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   assert.equal((await call('getDraft', params)).error?.code, 'mailbox_restoring');
   for (let slice = 0; slice < 10 && (await lifecycle()).state !== 'ready'; slice++) await box.run();
   assert.equal((await lifecycle()).state, 'ready');
   await box.run();
+  assert.deepEqual(await box.filenameTriggers(), triggers);
+  const restored = await call('listThreads', { view: 'trash', q: 'fixture' });
+  assert.equal(restored.error, undefined);
+  assert.deepEqual((restored.body as { items: { id: string }[] }).items.map(item => item.id), [id]);
   assert.deepEqual((await call('getDraft', params)).body, replacement.body);
   assert.equal(((await call('getSettings', {})).body as { signature: string }).signature, 'Original');
   const replay = await call('createDraft', {}, draftInput, { idempotencyKey: 'persist-draft' });
@@ -1090,7 +1446,8 @@ test('a failed cleanup scan after a snapshot switch wakes within a minute and re
   });
 });
 
-const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at']];
+const ADDED = [['messages', 'folder_rev'], ['mailbox_sends', 'raw_key'], ['mailbox_sends', 'released_at'], ['mailbox_send_links', 'expired_at'],
+  ['mailbox_filename_reindex', 'check_visibility'], ['mailbox_filename_reindex', 'checked_through']];
 
 function columnsAfterUpgrade(written: (db: DatabaseSync) => void) {
   const db = new DatabaseSync(':memory:');

@@ -174,9 +174,26 @@
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
   }
+  async function threadPage(filter: ThreadQuery, ticket: number) {
+    for (;;) {
+      try { return await api.listThreads(filter); }
+      catch (cause) {
+        if (!filter.q || !isMailApiError(cause, 'mailbox_restoring') || request !== ticket) throw cause;
+        await new Promise(resolve => setTimeout(resolve, Math.max(1, cause.problem.retryAfterSeconds ?? 1) * 1000));
+        if (request !== ticket || (!busy && !moreBusy)) throw cause;
+        const next = await api.getSession();
+        if (request !== ticket) throw cause;
+        if (applySession(next)) {
+          if (next.mailbox) void refresh();
+          throw cause;
+        }
+      }
+    }
+  }
   async function refresh(preservePages = false) {
     if (!session?.mailbox) return;
     const ticket = ++request;
+    if (view === 'search') error = '';
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
@@ -195,7 +212,7 @@
     }
     try {
       const [threadResult, draftResult, nextLabels, nextViews] = await Promise.all([
-        isDrafts ? undefined : readPages((cursor) => api.listThreads({ ...filter, cursor })),
+        isDrafts ? undefined : readPages((cursor) => threadPage({ ...filter, cursor }, ticket)),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
         api.listLabels(), api.listViews(),
         view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
@@ -248,7 +265,7 @@
         if (added) focusId = `draft-${added.id}`;
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
-        const next = await api.listThreads({ ...currentFilter(), cursor });
+        const next = await threadPage({ ...currentFilter(), cursor }, ticket);
         if (ticket !== request) return;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
@@ -722,6 +739,7 @@
         </div>
       {:else if view === 'spam' || view === 'trash'}<p class="expiry muted">Messages in {heading} are automatically removed after {session.limits.spamTrashRetentionDays} days.</p>{/if}
       {#if busy && !rows.length}<p class="empty">Loading conversations…</p>
+      {:else if !rows.length && view === 'search' && error}<p class="empty">Refresh mail to try the search again.</p>
       {:else if !rows.length}<p class="empty">{view === 'search' ? 'No conversations match your search.' : 'No conversations here.'}</p>
       {:else}
         <span hidden id="unread-conversation">Unread conversation.</span>

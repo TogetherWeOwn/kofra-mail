@@ -134,6 +134,69 @@ export class RegressionMailbox extends Mailbox {
     return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM messages ORDER BY id').toArray().map(row => row.id);
   }
 
+  async simulateUnmarkedFilenames() {
+    this.ctx.storage.sql.exec(`CREATE TRIGGER legacy_names BEFORE INSERT ON mailbox_filename_parts
+      BEGIN SELECT raise(IGNORE); END`);
+  }
+
+  async seedClippedFilenames(prefix: string, hydratedId?: string) {
+    const sql = this.ctx.storage.sql;
+    sql.exec('DROP TRIGGER IF EXISTS legacy_names');
+    // Replay the old writer's inserts without the new writer's acknowledgement.
+    if (hydratedId) {
+      sql.exec('UPDATE fts SET attachment_names = ? WHERE id = ?', prefix, hydratedId);
+      sql.exec('INSERT OR REPLACE INTO mailbox_api_display SELECT * FROM mailbox_api_display WHERE id = ?', hydratedId);
+    } else {
+      sql.exec('UPDATE fts SET attachment_names = ? WHERE id IN (SELECT message_id FROM attachments WHERE part = 16)', prefix);
+      sql.exec('INSERT OR REPLACE INTO attachments SELECT * FROM attachments WHERE part = 16');
+    }
+  }
+
+  async seedUnverifiedLastPart(id: string) {
+    this.ctx.storage.sql.exec('INSERT OR REPLACE INTO mailbox_filename_parts VALUES (?, 511)', id);
+  }
+
+  async seedUnmarkedNames() {
+    const sql = this.ctx.storage.sql;
+    sql.exec('DROP TRIGGER IF EXISTS legacy_names');
+    sql.exec(`UPDATE fts SET attachment_names = (SELECT group_concat(name, ' ') FROM attachments WHERE message_id = fts.id)`);
+    sql.exec("UPDATE mailbox_filename_reindex SET after_id = '', through_id = NULL");
+  }
+
+  async filenameTimer() {
+    return this.ctx.storage.sql.exec("SELECT due_at FROM timers WHERE kind = 'filename_reindex'").toArray()[0]?.due_at;
+  }
+
+  async evict() {
+    await this.ctx.storage.sync();
+    this.ctx.abort('Fixture eviction');
+  }
+
+  async failFilenameCheckpoint(on: boolean) {
+    this.ctx.storage.sql.exec(on ? `CREATE TRIGGER fail_checkpoint BEFORE UPDATE ON mailbox_filename_reindex
+      BEGIN SELECT raise(ABORT, 'Interrupted filename reindex'); END` : 'DROP TRIGGER fail_checkpoint');
+  }
+
+  async expediteFilenameRetry() {
+    this.ctx.storage.sql.exec("UPDATE timers SET due_at = 1 WHERE kind = 'filename_reindex'");
+    await super.alarm();
+  }
+
+  async filenameTriggers() {
+    return this.ctx.storage.sql.exec<{ name: string }>(
+      "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'mailbox_filename_*' ORDER BY name"
+    ).toArray().map(row => row.name);
+  }
+
+  async indexedFilenames(term: string) {
+    return this.ctx.storage.sql.exec<{ id: string }>(
+      'SELECT id FROM fts WHERE attachment_names MATCH ? ORDER BY id', term).toArray().map(row => row.id);
+  }
+
+  async searchRowIds() {
+    return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM fts ORDER BY id').toArray().map(row => row.id);
+  }
+
   async seedUnindexed(id: string, rawKey: string) {
     this.localIndex().restoreSnapshotRow({ row_no: 1, kind: 'message', value: JSON.stringify({
       id, rawKey, threadId: id, createdAt: 1, dedupeKey: 'fixture', flags: 0, gmailId: null, labels: [], auth: 'none', attKeys: [],
