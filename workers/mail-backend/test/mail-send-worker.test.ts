@@ -348,6 +348,28 @@ test('a rejected operator alert is retried with the same daily key and accepted 
   assert.equal(h.alerts[0].key, h.alerts[1].key);
 }));
 
+test('an event in the last millisecond of a UTC day keeps its day and key when its writes and posts succeed only after midnight', () => run(async h => {
+  const midnight = (Math.floor(await h.sends.now() / (24 * HOUR)) + 1) * 24 * HOUR;
+  await advanceTo(h, midnight - 1);
+  await h.directoryChange(`CREATE TRIGGER fixture_no_send_alert BEFORE INSERT ON mail_alerts
+    WHEN NEW.source = 'mail:send_outage' BEGIN SELECT RAISE(ABORT, 'fixture refused send alert'); END`);
+  await h.sendEvent('send_outage');
+  assert.deepEqual(await h.directoryRows('SELECT key FROM mail_alerts'), []);
+  await h.directoryChange('DROP TRIGGER fixture_no_send_alert');
+  await advanceTo(h, midnight);
+  await h.sendEvent('send_outage', 'other');
+  await h.advance(16 * MINUTE);
+  h.alertStatuses.push(503, 503);
+  await h.backendCron();
+  await h.advance(MINUTE);
+  await h.backendCron();
+  await h.backendCron();
+  const [before, after, ...retries] = h.alerts.map(({ body, key }) => ({ key, time: (JSON.parse(body) as { time: number }).time }));
+  assert.deepEqual([before.time, after.time], [midnight - 24 * HOUR, midnight]);
+  assert.notEqual(before.key, after.key);
+  assert.deepEqual(retries, [before, after], 'each day is retried once under its own key');
+}));
+
 async function claim(h: Fixture, id: string) {
   const answer = await h.sendRpc<ClaimAnswer>('claimSend', id);
   assert.equal(answer.status, 'claimed');
