@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Delete finished parallel test sites on Cloudflare. No AI, stdlib only.
 
-Test sites live on *.workers.dev only and are cleaned up automatically.
+Test sites live on *.workers.dev only. Failed deletions, including nonempty
+buckets, need operator review. The sweep never changes bucket lifecycle rules.
 
 Owner tag = name prefix. Every test-site resource is named
     ts-<project>-<key>[-<role>]
@@ -24,6 +25,7 @@ Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
 GITHUB_REPOSITORY. Dry run unless --apply.
 """
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
+from http.client import HTTPException
 
 CF = "https://api.cloudflare.com/client/v4"
 
@@ -252,6 +254,8 @@ def inventory(cf, prefix):
             continue
         for row in cf.get_all(path):
             if row[spec["name"]].startswith(prefix):
+                if spec["kind"] == "r2" and not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", row["name"][len(prefix):]):
+                    raise SweepError("GET r2/buckets returned an invalid test bucket name")
                 if spec["kind"] == "queue" and not (
                         re.fullmatch(r"[a-f0-9]{32}", row["queue_id"])
                         and re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", row["queue_name"][len(prefix):])):
@@ -331,12 +335,8 @@ def remove(cf, item):
     if k == "queue":
         return cf.delete(f"queues/{item['id']}")
     if k == "r2":
-        ok, code, body = cf.delete(f"r2/buckets/{item['id']}")
-        if not ok:  # not empty: expire everything so the next sweep can delete it
-            cf.http("PUT", f"{CF}/accounts/{cf.a}/r2/buckets/{item['id']}/lifecycle", cf.t,
-                    {"rules": [{"id": "ts-sweep-expire", "enabled": True, "conditions": {"prefix": ""},
-                                "deleteObjectsTransition": {"condition": {"type": "Age", "maxAge": 86400}},
-                                "abortMultipartUploadsTransition": {"condition": {"type": "Age", "maxAge": 86400}}}]})
+        _, code, body = cf.delete(f"r2/buckets/{item['id']}")
+        ok = code == 200 and cf_success(body, "r2/buckets") and body.get("result") == {}
         return ok, code, body
     raise ValueError(k)
 
@@ -398,10 +398,11 @@ def sweep(argv, cf, now, pr_lookup):
             if not a.apply:
                 print(f"  would delete {it['kind']} {it['name']}")
                 continue
-            ok, code, body = remove(cf, it)
-            if not ok and it["kind"] == "r2" and code == 409:
-                print(f"  pending r2 {it['name']}: not empty, set to expire in 1 day; next sweep deletes it")
-                continue
+            try:
+                ok, code, _ = remove(cf, it)
+            except (OSError, HTTPException):
+                print(f"  FAILED {it['kind']} request, outcome unknown", file=sys.stderr)
+                return 1
             print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code})")
             deleted += ok; failed += (not ok)
     if not any(groups.values()):

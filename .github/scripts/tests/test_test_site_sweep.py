@@ -11,10 +11,10 @@ CONSUMER = "c" * 32
 def iso(h): return (NOW - dt.timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 class FakeCF:
-    def __init__(self, scripts=(), d1=(), r2=(), domains=(), r2_full=(), queues=()):
+    def __init__(self, scripts=(), d1=(), r2=(), domains=(), queues=()):
         self.data = {"workers/scripts": list(scripts), "d1/database": list(d1), "r2/buckets": list(r2),
                      "queues": list(queues), "workers/domains": list(domains)}
-        self.deleted, self.r2_full, self.a, self.t = [], set(r2_full), "acct", "tok"
+        self.deleted, self.a, self.t = [], "acct", "tok"
     def http(self, method, url, token, body=None, ctype=None):
         if method == "GET" and "/queues/" in url:
             queue = next(item for item in self.data["queues"] if item["queue_id"] == url.rsplit("/", 1)[-1])
@@ -24,8 +24,8 @@ class FakeCF:
     def get_all(self, path): return self.data[path]
     def delete(self, path):
         self.deleted.append(path)
-        if path.startswith("r2/buckets/") and path.split("/")[-1] in self.r2_full:
-            return False, 409, {}
+        if path.startswith("r2/buckets/"):
+            return True, 200, success({})
         return True, 200, {}
 
 def run(cf, *args, prs=None):
@@ -98,10 +98,6 @@ class T(unittest.TestCase):
         rc, out = run(cf, "--apply")
         self.assertEqual(rc, 2); self.assertEqual(cf.deleted, [])
         self.assertNotIn("x.example.test", out)
-    def test_full_bucket_is_pending_not_failure(self):
-        cf = FakeCF(r2=[{"name": "ts-kofra-mail-pr5-files", "creation_date": iso(1)}], r2_full={"ts-kofra-mail-pr5-files"})
-        rc, out = run(cf, "--apply", prs={5: "merged"})
-        self.assertEqual(rc, 0); self.assertIn("pending r2", out)
     def test_only_limits_scope(self):
         cf = FakeCF(scripts=[{"id": "ts-kofra-mail-pr1-api", "created_on": iso(1), "modified_on": iso(1)},
                              {"id": "ts-kofra-mail-pr2-api", "created_on": iso(1), "modified_on": iso(1)}])
@@ -177,6 +173,8 @@ class SyntheticAccount:
         if self.override.get(path):
             replies = self.override[path]
             reply = replies.pop(0) if len(replies) > 1 else replies[0]
+            if isinstance(reply, OSError):
+                raise reply
             return reply if isinstance(reply, tuple) else (200, reply)
         if method == "DELETE":
             return self.delete(path)
@@ -209,6 +207,8 @@ class SyntheticAccount:
         if len(kept) == len(rows):
             return 500, {"success": False}
         rows[:] = kept
+        if kind == "r2/buckets":
+            return 200, success({})
         return 200, {"success": True, "result": None}
     def mutations(self):
         return [call for call in self.calls if call[0] != "GET"]
@@ -919,6 +919,87 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(err, f"Sweep stopped before any change: {message}\n")
                     self.assertEqual(out, "")
                     self.assertEqual(account.mutations(), [])
+
+class BucketDeletion(unittest.TestCase):
+    path = "r2/buckets/ts-kofra-mail-pr5-files"
+    url = f"{S.CF}/accounts/acct/{path}"
+
+    def sweep(self, reply, *, apply=True):
+        account = SyntheticAccount(override={self.path: reply})
+        account.lists["r2/buckets"].extend([
+            {"name": "ts-kofra-mail-pr5-files", "creation_date": iso(80)},
+            {"name": "ts-kofra-mail-pr50-files", "creation_date": iso(80)},
+            {"name": "ts-kofra-mailbox-pr5-files", "creation_date": iso(80)},
+        ])
+        args = ["--apply"] if apply else []
+        rc, out, err = account_run(account, "--only", "ts-kofra-mail-pr5", *args)
+        self.assertEqual(account.mutations(), [("DELETE", self.url)] if apply else [])
+        self.assertNotRegex(out + err, "secret-value|pending|expir|rule accepted")
+        return rc, out + err
+
+    def test_invalid_bucket_path_stops_before_writes(self):
+        account = SyntheticAccount()
+        account.lists["r2/buckets"].append({"name": "ts-kofra-mail-pr5-files/other", "creation_date": iso(80)})
+        rc, out, err = account_run(account, "--only", "ts-kofra-mail-pr5", "--apply")
+        self.assertEqual((rc, out, account.mutations()), (1, "", []))
+
+    def test_nonempty_bucket_stays_unresolved_without_a_lifecycle_write(self):
+        reply = (409, {"success": False, "errors": [{"code": 10008, "message": "Bucket not empty"}],
+                       "messages": [], "result": None})
+        rc, out = self.sweep(reply, apply=False)
+        self.assertEqual(rc, 0)
+        self.assertIn("would delete r2", out)
+        rc, out = self.sweep(reply)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED r2 ts-kofra-mail-pr5-files (409)", out)
+        self.assertIn("0 resources deleted, 1 failed", out)
+
+    def test_failed_or_unclear_delete_never_writes_rules(self):
+        valid = success({})
+        denied = {"success": False, "errors": [{"code": 10000, "message": "secret-value"}], "messages": [], "result": None}
+        nonempty = {"code": 10008, "message": "Bucket not empty"}
+        for status, body in [
+            (403, denied), (404, denied), (409, denied), (500, denied), (200, denied),
+            (202, valid), (204, valid), (409, valid), (200, None), (200, {}),
+            *((200, {k: v for k, v in valid.items() if k != missing}) for missing in valid),
+            (200, dict(valid, success=False)), (200, dict(valid, success=1)),
+            (200, dict(valid, errors=denied["errors"])), (200, dict(valid, errors=None)),
+            (200, dict(valid, messages=[nonempty])), (200, dict(valid, messages=["notice", nonempty])),
+            (200, dict(valid, messages=[42])), (200, dict(valid, messages="notice")),
+            (200, dict(valid, result=None)), (200, dict(valid, result=False)),
+            (200, dict(valid, result={"deleted": False})),
+        ]:
+            with self.subTest(status=status, body=body):
+                rc, out = self.sweep((status, body))
+                self.assertEqual(rc, 1)
+                self.assertNotIn("deleted r2", out)
+                self.assertIn("0 resources deleted, 1 failed", out)
+
+    def test_ambiguous_raw_delete_replies(self):
+        for status, data in [
+            (409, b'{"success":false,"errors":[{"code":10000}],"errors":[{"code":10008}]}'),
+            (409, b'{"success":false,"errors":[{"code":10008}],"messages":[42]}'),
+            (200, br'{"success":true,"result":{},"messages":[],"errors":[{"code":10000}],"erro\u0072s":[]}'),
+            (200, b'{"success":true,"result":{"deleted":false,"deleted":true}}'),
+            (204, b''), (204, b'{}'), (200, b'secret-value'),
+        ]:
+            with self.subTest(status=status, data=data):
+                rc, out = self.sweep(raw_reply(status, data))
+                self.assertEqual(rc, 1)
+                self.assertIn("0 resources deleted, 1 failed", out)
+
+    def test_transport_failure_is_redacted_and_unresolved(self):
+        rc, out = self.sweep(TimeoutError("secret-value"))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAILED r2", out)
+        self.assertNotIn("before any change", out)
+
+    def test_scoped_successful_delete(self):
+        for data in [b'{"success":true,"errors":[],"messages":[],"result":{}}',
+                     b'{"success":true,"errors":[],"messages":["notice"],"result":{}}']:
+            rc, out = self.sweep(raw_reply(200, data))
+            self.assertEqual(rc, 0)
+            self.assertIn("1 resources deleted, 0 failed", out)
 
 if __name__ == "__main__":
     unittest.main()
