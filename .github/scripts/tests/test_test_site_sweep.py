@@ -28,8 +28,10 @@ class FakeCF:
     def delete(self, path):
         self.deleted.append(path)
         if path.startswith("r2/buckets/") or "/consumers/" in path:
-            return True, 200, success({})
-        return True, 200, {}
+            return 200, success({})
+        if path.startswith("queues/"):
+            return 200, {"success": True}
+        return 200, success(None)
 
 def run(cf, *args, prs=None):
     out = io.StringIO()
@@ -1016,6 +1018,8 @@ class ResourceDeletion(unittest.TestCase):
         self.assertEqual(f"deleted {kind} " in out, confirmed)
         if not confirmed:
             self.assertIn(f"FAILED {kind} ", out)
+            if reply[0] == 404:
+                self.assertIn("deletion unconfirmed", out)
 
     def test_refused_or_unclear_delete_never_counts_as_deleted(self):
         error = {"code": 10000, "message": "private-value"}

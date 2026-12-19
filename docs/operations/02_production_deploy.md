@@ -42,7 +42,9 @@ A count alone cannot verify teardown. A provider can omit a Worker from a succes
 2. Before teardown, reconcile each expected ID with the listing and a direct read by ID. Investigate missing, unexpected or mismatched resources even if the counts agree.
 3. After teardown, repeat the inventory and check every recorded ID directly, including IDs missing from the listing. Require a confirmed absence for each resource. A denied or ambiguous lookup leaves teardown unverified.
 
-The sweep stops before cleanup on a denied request, inconsistent listing or unverifiable pull request state. It reads one page beyond each D1 and queue listing. That page must be empty and agree with earlier replies. Queues can reset both totals to zero there if the previous pages already accounted for every row and page. Without evidence of a gap, a missing row can look like a shorter listing, including on a single reply, a final page or a first page with no reported page size.
+The deletion count includes only confirmed successes. A 404 can mean the resource was already absent. It leaves the deletion unconfirmed, as does an unexpected status or an ambiguous reply. A failed run can leave a site partly changed. Reconcile each ID before retrying.
+
+A denied inventory request, inconsistent listing or unverifiable pull request state stops the sweep before cleanup. It reads one page beyond each D1 and queue listing. That page must be empty and agree with earlier replies. Queues can reset both totals to zero there if the previous pages already accounted for every row and page. Without evidence of a gap, a missing row can look like a shorter listing, including on a single reply, a final page or a first page with no reported page size.
 
 ## Merging
 

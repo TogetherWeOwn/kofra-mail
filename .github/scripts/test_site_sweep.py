@@ -9,11 +9,11 @@ Owner tag = name prefix. Every test-site resource is named
 where <key> is `pr<N>` for a pull request or a row slug of lower-case
 letters and digits only (no hyphens: the first hyphen after the key starts
 the role). A site's Workers, D1 databases, R2 buckets and queues, the
-only resource types Mail binds, share the `ts-<project>-<key>` prefix, so
-deleting a key deletes all of it (Worker secrets and Durable Objects go with
-the Worker).
+only resource types Mail binds, share the `ts-<project>-<key>` prefix.
+The sweep can only attempt deletion of listed resources. Verify teardown
+separately against the IDs recorded at provisioning.
 
-A key is deleted when ANY of:
+A site is due for cleanup when ANY of:
   * its PR is merged or closed;
   * nothing under it changed for --idle-hours (default 24);
   * it is older than --max-hours (default 72), counted from first creation;
@@ -79,8 +79,9 @@ def http(method, url, token, body=None, ctype="application/json"):
             status, raw = r.status, r.read()
     except urllib.error.HTTPError as e:
         status, raw = e.code, e.read()
-    if status == 204:
-        return status, {} if not raw else None
+    # Only an empty byte stream can represent a bodyless Worker deletion.
+    if raw == b"":
+        return status, raw
     try:
         return status, json.loads(raw, object_pairs_hook=unique_object, parse_constant=invalid_constant)
     except (ValueError, RecursionError):
@@ -232,8 +233,7 @@ class Cloudflare:
             page += 1
         raise SweepError(f"GET {path} did not finish within {MAX_PAGES} pages")
     def delete(self, path):
-        code, body = self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
-        return code in (200, 204, 404), code, body
+        return self.http("DELETE", f"{CF}/accounts/{self.a}/{path}", self.t)
 
 def timestamp(row, key, path):
     value = row.get(key) if key else None
@@ -354,7 +354,7 @@ def detach_queue_consumers(cf, items):
                 return False
             paths[ident] = f"{path}/consumers/{ident}"
     for path in paths.values():
-        _, status, body = cf.delete(path)
+        status, body = cf.delete(path)
         if status != 200 or not cf_success(body, "queues") or body.get("result", {}) != {}:
             return False
     return True
@@ -362,16 +362,20 @@ def detach_queue_consumers(cf, items):
 def remove(cf, item):
     k = item["kind"]
     if k == "worker":
-        return cf.delete(f"workers/scripts/{item['id']}?force=true")
-    if k == "d1":
-        return cf.delete(f"d1/database/{item['id']}")
-    if k == "queue":
-        return cf.delete(f"queues/{item['id']}")
-    if k == "r2":
-        _, code, body = cf.delete(f"r2/buckets/{item['id']}")
-        ok = code == 200 and cf_success(body, "r2/buckets") and body.get("result") == {}
-        return ok, code, body
-    raise ValueError(k)
+        code, body = cf.delete(f"workers/scripts/{item['id']}?force=true")
+        ok = body == b"" or (cf_success(body, "workers/scripts") and body.get("result") is None)
+    elif k == "d1":
+        code, body = cf.delete(f"d1/database/{item['id']}")
+        ok = cf_success(body, "d1/database") and "result" in body and body["result"] is None
+    elif k == "queue":
+        code, body = cf.delete(f"queues/{item['id']}")
+        ok = cf_success(body, "queues") and body.get("result", {}) == {}
+    elif k == "r2":
+        code, body = cf.delete(f"r2/buckets/{item['id']}")
+        ok = cf_success(body, "r2/buckets") and body.get("result") == {}
+    else:
+        raise ValueError(k)
+    return code == 200 and ok, code
 
 def custom_domain_breaches(cf, prefix):
     return [d for d in cf.get_all("workers/domains") if d["service"].startswith(prefix)]
@@ -436,11 +440,12 @@ def sweep(argv, cf, now, pr_lookup):
                 print(f"  would delete {it['kind']} {it['name']}")
                 continue
             try:
-                ok, code, _ = remove(cf, it)
+                ok, code = remove(cf, it)
             except (OSError, HTTPException):
                 print(f"  FAILED {it['kind']} request, outcome unknown", file=sys.stderr)
                 return 1
-            print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code})")
+            detail = " not found, deletion unconfirmed" if code == 404 else ""
+            print(f"  {'deleted' if ok else 'FAILED'} {it['kind']} {it['name']} ({code}){detail}")
             deleted += ok; failed += (not ok)
     if not any(groups.values()):
         print("No matches returned. Verify teardown separately using the account and each provisioned ID.")
