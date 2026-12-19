@@ -318,3 +318,99 @@ test('moving a search result invalidates a paused page and its in-flight retry',
   expect(ids).not.toContain(moved);
   expect(new Set(ids).size).toBe(2);
 });
+
+test('search only extends a selection with pages from the same mailbox state', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const selected = page.getByRole('button', { name: 'Delete selected' });
+  const session = await (await page.request.get('/api/v1/session')).json();
+  const { items } = await (await page.request.get('/api/v1/threads?view=all')).json();
+  const [old, later, newest] = items;
+  const results = page.locator('button.open-mail');
+  const ids = () => results.evaluateAll(buttons => buttons.map(button => button.id));
+  const cursors: (string | null)[] = [];
+  let state = 'initial';
+  await page.route('**/api/v1/session', route => route.fulfill({ json: { ...session, state } }));
+  await page.route('**/api/v1/threads?*', async route => {
+    const params = new URL(route.request().url()).searchParams;
+    const query = params.get('q');
+    if (!query) return route.continue();
+    cursors.push(params.get('cursor'));
+    if (cursors.length === 1) {
+      return route.fulfill({ json: { state, items: [old], nextCursor: 'next' } });
+    }
+    if (cursors.length === 2 && query !== 'ordinary') {
+      if (query === 'session') state = 'changed';
+      return route.fulfill({ status: 503, json: {
+        type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+        code: 'mailbox_restoring', retryAfterSeconds: 1,
+      } });
+    }
+    if (query !== 'unchanged') state = 'changed';
+    await route.fulfill({ json: { state, items: params.has('cursor') ? [later] : [newest, later], nextCursor: null } });
+  });
+
+  for (const query of ['unchanged', 'ordinary', 'session', 'page']) {
+    state = 'initial';
+    cursors.length = 0;
+    await search.fill(query);
+    await search.press('Enter');
+    await expect(results).toHaveCount(1);
+    await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+    await search.fill('unsent edits');
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect.poll(async () => {
+      await page.clock.fastForward(1100);
+      return results.count();
+    }, { intervals: [100] }).toBe(2);
+    const same = query === 'unchanged';
+    expect(await ids()).toEqual([same ? 'open-' + old.id : 'open-' + newest.id, 'open-' + later.id]);
+    await expect(selected).toHaveCount(same ? 1 : 0);
+    expect(cursors).toEqual(same ? [null, 'next', 'next'] :
+      query === 'page' ? [null, 'next', 'next', null] : [null, 'next', null]);
+  }
+  await accessible(page);
+});
+
+test('a search refresh discards a split revision before displaying any of its pages', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const results = page.locator('button.open-mail');
+  const { items } = await (await page.request.get('/api/v1/threads?view=all')).json();
+  const views = await (await page.request.get('/api/v1/views')).json();
+  const session = await (await page.request.get('/api/v1/session')).json();
+  let state = 'first';
+  const pages: (string | null)[] = [];
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', route => route.fulfill({ json: { ...session, state } }));
+  await page.route('**/api/v1/views', route => route.fulfill({ json: { ...views, state } }));
+  await page.route('**/api/v1/threads?*', async route => {
+    const params = new URL(route.request().url()).searchParams;
+    if (!params.has('q')) return route.continue();
+    expect(params.get('q')).toBe('floor');
+    const cursor = params.get('cursor');
+    pages.push(cursor);
+    if (state === 'second' && !cursor) await release.promise;
+    if (cursor === 'second') state = 'third';
+    const item = state === 'third' ? items[2] : items[cursor ? 1 : 0];
+    const nextCursor = cursor || state === 'third' ? null : state;
+    await route.fulfill({ json: { state, items: [item], nextCursor } });
+  });
+  await search.fill('floor');
+  await search.press('Enter');
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(results).toHaveCount(2);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  await search.fill('unsent');
+  state = 'second';
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect.poll(() => pages.length).toBe(3);
+  await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
+  await expect(results).toHaveCount(0);
+  await expect(page.getByText('Loading conversations…')).toBeVisible();
+  release.resolve();
+  await expect(results).toHaveCount(1);
+  await expect(results).toHaveAttribute('id', 'open-' + items[2].id);
+  expect(pages).toEqual([null, 'first', null, 'second', null]);
+});
