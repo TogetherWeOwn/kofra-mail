@@ -245,3 +245,76 @@ test('retry checks for a user, workspace or mailbox switch before resending a se
   }
   expect(queries).toEqual(['user', 'workspace', 'mailbox']);
 });
+
+test('moving a search result invalidates a paused page and its in-flight retry', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const results = page.locator('button.open-mail');
+  const more = page.getByRole('button', { name: 'Retry loading more' });
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  const query = 'from:mira@example.net';
+  const pages: URLSearchParams[] = [];
+  const release = Promise.withResolvers<void>();
+  let restoring = false;
+  await page.route('**/api/v1/threads?*', async route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.has('q')) return route.continue();
+    pages.push(url.searchParams);
+    if (restoring) return route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 60,
+    } });
+    url.searchParams.set('limit', '1');
+    const response = await route.fetch({ url: url.href });
+    if (url.searchParams.has('cursor')) await release.promise;
+    await route.fulfill({ response });
+  });
+  await search.fill(query);
+  await search.press('Enter');
+  await expect(results).toHaveCount(1);
+  const moved = await results.getAttribute('id');
+  restoring = true;
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(more).toBeEnabled();
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  const remove = page.getByRole('button', { name: 'Delete selected' });
+  await page.route('**/threads/update', route => route.fulfill({ status: 503, json: {
+    type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
+  } }), { times: 1 });
+  await remove.click();
+  await expect(page.getByRole('alert')).toBeVisible();
+  await expect(more).toBeEnabled();
+  await expect(results).toHaveAttribute('id', moved!);
+  restoring = false;
+  await more.click();
+  await expect.poll(() => pages.length).toBe(3);
+  expect(pages[2].get('cursor')).toBe(pages[1].get('cursor'));
+  await remove.click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  const late = page.waitForResponse(response => new URL(response.url()).searchParams.has('cursor'));
+  release.resolve();
+  await late;
+  await expect(retry).toBeEnabled();
+  await expect(results).toHaveCount(0);
+  await expect(remove).toHaveCount(0);
+  await expect(more).toHaveCount(0);
+  await search.fill('not submitted');
+  restoring = true;
+  await retry.click();
+  await expect(retry).toBeEnabled();
+  await page.clock.fastForward(60_000);
+  await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
+  await accessible(page);
+  expect(pages).toHaveLength(4);
+  restoring = false;
+  await retry.click();
+  await expect(results).toHaveCount(1);
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(results).toHaveCount(2);
+  expect(pages.map(page => page.has('cursor'))).toEqual([false, true, true, false, false, true]);
+  expect(pages.every(page => page.get('q') === query)).toBe(true);
+  const ids = await results.evaluateAll(buttons => buttons.map(button => button.id));
+  expect(ids).not.toContain(moved);
+  expect(new Set(ids).size).toBe(2);
+});
