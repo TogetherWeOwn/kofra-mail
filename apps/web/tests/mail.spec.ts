@@ -156,3 +156,92 @@ test('search retries stay in the original mailbox', async ({ page }) => {
   expect(requests).toBe(1);
   await expect(page.getByRole('searchbox')).toHaveValue('');
 });
+
+test('stalled search pauses until retry, keeping the submitted query and page', async ({ page }) => {
+  await page.clock.install();
+  await page.goto('/');
+  const content = page.locator('#mail-content');
+  await expect(content).toHaveAttribute('aria-busy', 'false');
+  const search = page.getByRole('searchbox');
+  const requests: string[] = [];
+  let stalled = true;
+  await page.route('**/api/v1/threads?*', async route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.has('q')) return route.continue();
+    requests.push(url.search);
+    if (!stalled) {
+      url.searchParams.set('limit', '1');
+      return route.continue({ url: url.href });
+    }
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 1,
+    } });
+  });
+  const results = page.locator('button.open-mail');
+  let firstId: string | null = null;
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  for (const more of [false, true]) {
+    const retry = page.getByRole('button', { name: more ? 'Retry loading more' : 'Retry search' });
+    await expect.poll(async () => {
+      await page.clock.fastForward(1100);
+      return retry.isVisible();
+    }, { intervals: [100] }).toBe(true);
+    await expect(retry).toBeEnabled();
+    await expect(content).toHaveAttribute('aria-busy', 'false');
+    await expect(content.getByRole('status')).toContainText('recovery');
+    await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
+    await expect(results).toHaveCount(more ? 1 : 0);
+    await search.fill('unsent edits');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await page.clock.fastForward(60_000);
+    await accessible(page);
+    expect(requests).toEqual(Array(5).fill(requests[0]));
+    const params = new URLSearchParams(requests[0]);
+    expect(params.get('q')).toBe('from:mira@example.net');
+    expect(params.has('cursor')).toBe(more);
+    stalled = false;
+    await retry.click();
+    await expect(results).toHaveCount(more ? 2 : 1);
+    expect(requests).toEqual(Array(6).fill(requests[0]));
+    if (!more) {
+      firstId = await results.first().getAttribute('id');
+      stalled = true;
+      requests.length = 0;
+      await page.getByRole('button', { name: 'Load more' }).click();
+    }
+  }
+  expect(firstId).toBeTruthy();
+  expect(await results.first().getAttribute('id')).toBe(firstId);
+  expect(await results.last().getAttribute('id')).not.toBe(firstId);
+});
+
+test('retry checks for a user, workspace or mailbox switch before resending a search', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const queries: string[] = [];
+  await page.route('**/api/v1/threads?*', async route => {
+    const query = new URL(route.request().url()).searchParams.get('q');
+    if (!query) return route.continue();
+    queries.push(query);
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 60,
+    } });
+  });
+  const session = await (await page.request.get('/api/v1/session')).json();
+  await page.route('**/api/v1/session', route => route.fulfill({ json: session }));
+  for (const field of ['user', 'workspace', 'mailbox']) {
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await search.fill(field);
+    await search.press('Enter');
+    const retry = page.getByRole('button', { name: 'Retry search' });
+    await expect(retry).toBeEnabled();
+    session[field].id += '-changed';
+    await retry.click();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(search).toHaveValue('');
+  }
+  expect(queries).toEqual(['user', 'workspace', 'mailbox']);
+});

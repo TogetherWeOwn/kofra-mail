@@ -215,7 +215,7 @@ for (const legacy of [false, true]) test(`only a real attachment can match the o
 });
 
 for (const kind of ['file', 'summary', 'both']) test(`first search waits for legacy part 512 verification: ${kind}`, workerdTest, async t => {
-  const { stub, deliver, reads, search } = await filenameMailbox(t);
+  const { stub, deliver, reads, search, unavailable } = await filenameMailbox(t);
   const summary = id.slice(0, -1) + '1';
   const prefix = Array.from({ length: 511 }, () => 'ordinary.txt');
   let box = stub();
@@ -237,6 +237,26 @@ for (const kind of ['file', 'summary', 'both']) test(`first search waits for leg
   assert.ok(await box.filenameTimer());
   await assert.rejects(box.evict());
   box = stub();
+  if (kind === 'file') {
+    await box.failFilenameCheckpoint(true);
+    unavailable.set(id, 503);
+    await box.expediteFilenameRetry();
+    unavailable.clear();
+    await box.failFilenameCheckpoint(false);
+  } else if (kind === 'both') {
+    await box.failFilenameCheckpoint(true);
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const start = Date.now();
+      await box.expediteFilenameRetry();
+      const due = await box.filenameTimer();
+      assert.ok(Number(due) >= start + 60_000);
+      const page = await box.mailApi(...scope, 'listThreads', { view: 'all', q: 'attachments' }, undefined, { canSendAs: [] });
+      assert.equal(page.error?.code, 'mailbox_restoring');
+      assert.equal(await box.filenameTimer(), due, 'search respects the alarm backoff');
+      assert.equal(reads() - before, 2, 'retry the failed checkpoint without rereading both originals');
+    }
+    await box.failFilenameCheckpoint(false);
+  }
   await box.expediteFilenameRetry();
   for (const q of ['attachments', '"more attachments"', '(']) {
     assert.deepEqual((await search(q)).ids, kind === 'summary' ? [] : [id]);
