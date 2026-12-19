@@ -2,6 +2,7 @@ import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.t
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { VIEWS, type Address, type Conversation, type Folder, type Label, type Message, type MessageAttachment,
   type ThreadSummary, type Verdict, type View, type ViewList } from '../../../contracts/mail-api/src/wire.ts';
+import type { MailboxIndex } from './mailbox-index.ts';
 import type { JournalEvent } from './mail-journal.ts';
 import { fail, invalid, iso, isId, need, object, requireId, text } from './mailbox-api-input.ts';
 import { caseClosure } from './mailbox-cases.ts';
@@ -203,7 +204,7 @@ function midnight(value: string, zone: Intl.DateTimeFormat | undefined): number 
   return exact.length ? Math.min(...exact) : Math.max(...candidates);
 }
 
-type Search = { clauses: string[]; values: SqlStorageValue[] };
+type Search = { clauses: string[]; values: SqlStorageValue[]; filenames: boolean };
 function searchWhere(sql: SqlStorage, query: string, timezone: string | undefined): Search {
   let zone: Intl.DateTimeFormat | undefined;
   if (timezone !== undefined) {
@@ -215,14 +216,9 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   const values: SqlStorageValue[] = [];
   const fts: string[] = [];
   const withoutNames: string[] = [];
-  const pending = sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length > 0;
   const literals = new Set<string>();
   const literalPhrases = new Set<string>();
-  const boundedNames = pending ? `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id
-      AND json_extract(data, '$.syntheticPart') IS NULL)
-    OR EXISTS (SELECT 1 FROM mailbox_filename_reindex
-      WHERE s.id <= max(after_id, checked_through) OR s.id > through_id))` :
-    `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
+  const boundedNames = `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
     OR EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = s.id))`;
   const add = (condition: string, ...params: SqlStorageValue[]) => { clauses.push(condition); values.push(...params); };
   const terms = normalizeSearch(query).matchAll(/(before|after|larger):(?=\s|$)|(?:([a-z]+):)?(?:"([^"]*)"|([^\s"]+))/g);
@@ -265,7 +261,7 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
             const columns = literal.includes(ATTACHMENT_SEARCH_BOUNDARY) ? '-attachment_names : ' : '';
             const expression = `"${literal.replaceAll('"', '""')}"`;
             fts.push(`${columns}${expression}`);
-            if ((pending || quoted !== undefined) && !columns) withoutNames.push(`-attachment_names : ${expression}`);
+            if (quoted !== undefined && !columns) withoutNames.push(`-attachment_names : ${expression}`);
           } else (quoted === undefined ? literals : literalPhrases).add(literal);
         }
       }
@@ -278,17 +274,18 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
     add(`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
       SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
         instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
-        CASE WHEN instr(terms.value, ?) = 0 ${pending || quoted ? `AND ${boundedNames}` : ''}
+        CASE WHEN instr(terms.value, ?) = 0 ${quoted ? `AND ${boundedNames}` : ''}
           THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0))`,
     JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY);
   }
-  return { clauses, values };
+  return { clauses, values, filenames: !!(fts.length || literals.size || literalPhrases.size) };
 }
 
 export function labels(sql: SqlStorage): Label[] {
   return sql.exec<{ id: string; name: string }>('SELECT id, name FROM labels ORDER BY id LIMIT ?', LIMITS.labelsPerMailbox).toArray();
 }
-export function threadPage(sql: SqlStorage, params: Record<string, string>, now: number, limit: number, position?: [number, string]) {
+export function threadPage(sql: SqlStorage, index: MailboxIndex, params: Record<string, string>, now: number,
+  limit: number, position?: [number, string]) {
   const view = params.view as View;
   if (!VIEWS.includes(view)) return invalid('/view');
   if (params.labelId !== undefined) {
@@ -302,6 +299,7 @@ export function threadPage(sql: SqlStorage, params: Record<string, string>, now:
     search.values.push(params.labelId);
   }
   if (search.clauses.includes('0')) return [];
+  if (search.filenames && !index.prepareFilenameSearch()) return fail('mailbox_restoring', { retryAfterSeconds: 1 });
   const values: SqlStorageValue[] = [now];
   const qualify = viewWhere('m', view, values, now);
   if (position) values.push(...position);

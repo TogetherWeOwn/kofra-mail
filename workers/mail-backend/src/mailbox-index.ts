@@ -94,16 +94,10 @@ export function filenameBatch(sql: SqlStorage, forSearch = false) {
     'SELECT after_id, through_id, checked_through FROM mailbox_filename_reindex').one();
   // Search can repair unsafe rows from stored metadata without moving the
   // alarm cursor. Only the alarm verifies ambiguous parts against raw MIME.
-  const groups = forSearch ? `SELECT a.message_id AS id,
-      (SELECT max(part) FROM attachments WHERE message_id = a.message_id) AS parts FROM attachments a
-    LEFT JOIN mailbox_api_display d ON d.id = a.message_id
-    WHERE a.message_id > ? AND a.message_id <= ? AND a.part = 1
-      AND (d.id IS NULL OR json_extract(d.data, '$.syntheticPart') IS NOT NULL)
-    ORDER BY a.message_id LIMIT ${FILENAME_BATCH}` :
-    `SELECT message_id AS id, count(*) AS parts FROM attachments WHERE message_id > ? AND message_id <= ?
-      GROUP BY message_id ORDER BY message_id LIMIT ${FILENAME_BATCH}`;
   const start = forSearch && checked_through > after_id ? checked_through : after_id;
-  const page = through_id ? sql.exec<{ id: string; parts: number }>(groups, start, through_id).toArray()
+  const page = through_id ? sql.exec<{ id: string; parts: number }>(`SELECT message_id AS id, count(*) AS parts
+      FROM attachments WHERE message_id > ? AND message_id <= ?
+      GROUP BY message_id ORDER BY message_id LIMIT ${FILENAME_BATCH}`, start, through_id).toArray()
     : sql.exec<{ id: string; parts: number }>(`SELECT id, ? AS parts FROM mailbox_filename_retry
       WHERE ${retryable} ORDER BY attempts, id LIMIT 2`, MAX_INDEXED_ATTACHMENTS).toArray();
   let after = start;
@@ -430,16 +424,21 @@ export class MailboxIndex {
       MAX_FILENAME_ATTEMPTS - 1, now).rowsWritten > 0;
   }
 
-  prepareFilenameSearch(limit: number) {
-    for (let remaining = limit + 1; remaining > 0; remaining -= FILENAME_BATCH) {
-      if (!this.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE checked_through < through_id').toArray().length) return;
-      this.storage.transactionSync(() => {
+  prepareFilenameSearch() {
+    // Even a one-result page needs a complete index to pick the newest hit.
+    // Keep the previous maximum request budget regardless of the page size.
+    if (!this.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE checked_through < through_id').toArray().length) return true;
+    for (let remaining = LIMITS.pageSizeMax; remaining >= 0; remaining -= FILENAME_BATCH) {
+      const more = this.storage.transactionSync(() => {
         const page = filenameBatch(this.sql, true);
         const changed = writeFilenames(this.sql, page.rows);
         this.sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?, revision = revision + ?',
           page.more ? page.after : page.through_id, changed);
+        return page.more;
       });
+      if (!more) return true;
     }
+    return false;
   }
 
   async visibleParts(rawKey: string) {

@@ -200,7 +200,8 @@ CREATE TABLE IF NOT EXISTS mailbox_api_display (
 -- delivery or hydrate a legacy message without touching its existing parts.
 -- Only the full-name writer clears the flag in the same transaction.
 CREATE TABLE IF NOT EXISTS mailbox_filename_reindex AS
-  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan, 1 AS check_visibility FROM attachments;
+  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan, 1 AS check_visibility,
+    CAST('' AS TEXT) AS checked_through FROM attachments;
 -- Legacy messages have no display record until opened. Record the verified
 -- filename range independently so phrase searches can trust its boundaries.
 CREATE TABLE IF NOT EXISTS mailbox_filename_parts (
@@ -243,7 +244,8 @@ const ADDED_COLUMNS = [
 const upgraded = new WeakSet<SqlStorage>();
 
 export function upgradeMailboxSchema(sql: SqlStorage): void {
-  if (upgraded.has(sql)) return;
+  // The storage handle survives table recreation. Its cached upgrade does not.
+  if (upgraded.has(sql) && sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_filename_checkpoint'").toArray().length) return;
   for (const [table, column, definition] of ADDED_COLUMNS) {
     const present = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some(row => row.name === column);
     if (!present) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
@@ -267,6 +269,9 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
     END;`);
   sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
     rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1 OR checked_through IS NULL`);
-  sql.exec("UPDATE mailbox_filename_reindex SET checked_through = '' WHERE checked_through IS NULL");
+  // An older reader skipped displayed rows. Only the alarm checkpoint
+  // guarantees coverage across versions while a repair is still in progress.
+  sql.exec(`UPDATE mailbox_filename_reindex SET checked_through = after_id
+    WHERE checked_through IS NULL OR (through_id IS NOT NULL AND checked_through > after_id)`);
   upgraded.add(sql);
 }

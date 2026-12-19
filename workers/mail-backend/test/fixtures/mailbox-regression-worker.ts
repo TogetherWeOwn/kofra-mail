@@ -182,6 +182,17 @@ export class RegressionMailbox extends Mailbox {
     await super.alarm();
   }
 
+  async filenameTriggers() {
+    return this.ctx.storage.sql.exec<{ name: string }>(
+      "SELECT name FROM sqlite_schema WHERE type = 'trigger' AND name GLOB 'mailbox_filename_*' ORDER BY name"
+    ).toArray().map(row => row.name);
+  }
+
+  async indexedFilenames(term: string) {
+    return this.ctx.storage.sql.exec<{ id: string }>(
+      'SELECT id FROM fts WHERE attachment_names MATCH ? ORDER BY id', term).toArray().map(row => row.id);
+  }
+
   async searchRowIds() {
     return this.ctx.storage.sql.exec<{ id: string }>('SELECT id FROM fts ORDER BY id').toArray().map(row => row.id);
   }

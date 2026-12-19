@@ -126,10 +126,33 @@ test('search waits for filename recovery and cancels superseded retries', async 
   await expect.poll(() => attempts.length).toBe(1);
   await search.fill('floor');
   await search.press('Enter');
-  await expect.poll(() => attempts.length).toBe(3);
+  await expect.poll(() => attempts.length).toBeGreaterThanOrEqual(3);
   await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
-  await expect(page.getByRole('button', { name: /Floor plan revisions/ }).first()).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Floor plan revisions' })).toBeVisible();
   expect(attempts).toEqual(['superseded', 'floor', 'floor', 'floor']);
   await expect(page.getByRole('alert')).toHaveCount(0);
   await accessible(page);
+});
+
+test('search retries stay in the original mailbox', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  let requests = 0;
+  await page.route('**/api/v1/threads?*', async route => {
+    if (!new URL(route.request().url()).searchParams.has('q')) return route.continue();
+    requests++;
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 1,
+    } });
+  });
+  await page.route('**/api/v1/session', async route => {
+    const session = await (await route.fetch()).json();
+    await route.fulfill({ json: { ...session, mailbox: undefined } });
+  });
+  await page.getByRole('searchbox').fill('invoice');
+  await page.getByRole('searchbox').press('Enter');
+  await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
+  expect(requests).toBe(1);
+  await expect(page.getByRole('searchbox')).toHaveValue('');
 });

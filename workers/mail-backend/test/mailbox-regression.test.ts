@@ -237,7 +237,8 @@ test('filename search waits for the full index before paging matches', workerdTe
   }
   for (const query of ['plain', 'hidden', 'absent']) {
     await legacy();
-    const first = await page(query, '1');
+    assert.equal((await page('has:attachment', '1')).error, undefined);
+    const first = await page(query, query === 'absent' ? '100' : '1');
     assert.deepEqual(first.error, { code: 'mailbox_restoring', retryAfterSeconds: 1 });
     assert.equal(first.body, undefined);
     if (query !== 'plain') {
@@ -373,24 +374,28 @@ test('a populated mailbox repairs clipped filename searches in place across fail
   const clipped = prefix.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `);
   await box.seedClippedFilenames(clipped);
   await restart();
-  const before = await search('blueprint');
+  // Inspect the alarm's work directly. A user search must finish checking
+  // the remaining rows before it can return a page.
+  const checkpoint = async () => {
+    const session = await box.mailApi(...scope, 'getSession', {}, undefined, { canSendAs: [] });
+    return { ids: await box.indexedFilenames('blueprint'), state: (session.body as { state: string }).state };
+  };
+  const before = await checkpoint();
   const queries = ['blueprint', '"blueprint.txt"', 'floor', '"floor plan.pdf"'];
-  for (const q of queries) assert.deepEqual((await search(q)).ids, []);
+  for (const q of queries) assert.deepEqual(await box.indexedFilenames(q), []);
   await box.run();
-  assert.deepEqual(await search('blueprint'), before, 'first batch stops at 16 short lists');
+  assert.deepEqual(await checkpoint(), before, 'first batch stops at 16 short lists');
   await box.failFilenameCheckpoint(true);
   await box.expediteFilenameRetry();
-  assert.deepEqual(await search('blueprint'), before, 'failed checkpoint rolls back the search rows too');
+  assert.deepEqual(await checkpoint(), before, 'failed checkpoint rolls back the search rows too');
   await box.failFilenameCheckpoint(false);
   await restart();
   await box.expediteFilenameRetry();
-  const partial = await search('"floor plan.pdf"');
+  const partial = await checkpoint();
   assert.deepEqual(partial.ids, ids.slice(0, 2));
   assert.notEqual(partial.state, before.state);
-  const session = await box.mailApi(...scope, 'getSession', {}, undefined, { canSendAs: [] });
-  assert.deepEqual(session.body, { state: partial.state });
   await restart();
-  assert.deepEqual(await search('blueprint'), partial);
+  assert.deepEqual(await checkpoint(), partial);
   await Promise.all([box.expediteFilenameRetry(), deliver(id, names)]);
   await restart();
   await box.run();
@@ -399,7 +404,8 @@ test('a populated mailbox repairs clipped filename searches in place across fail
   assert.deepEqual((await search('"txt floor"')).ids, []);
   await box.seedClippedFilenames(clipped, id);
   await restart();
-  assert.deepEqual((await search('blueprint')).ids, ids, 'an older writer hydrated the earlier message during rollback');
+  assert.deepEqual(await box.indexedFilenames('blueprint'), ids, 'an older writer clipped the hydrated message during rollback');
+  assert.deepEqual((await search('blueprint')).ids, [id, ...ids], 'the first search repairs displayed names too');
   await box.run();
   for (const q of queries) assert.deepEqual((await search(q)).ids, [id, ...ids]);
   const repaired = await search('blueprint');
@@ -665,12 +671,15 @@ test('mail API backup restores draft revisions, expired messages, and committed 
   await box.run();
   const published = (await manifest()).value;
   assert.ok(published.delta_keys.length, 'Replacement is in a delta beyond the snapshot');
+  const triggers = await box.filenameTriggers();
+  assert.ok(triggers.includes('mailbox_filename_checkpoint'));
   await box.wipe();
   assert.equal(await box.restoreFromBackup(...scope), 'restoring');
   assert.equal((await call('getDraft', params)).error?.code, 'mailbox_restoring');
   for (let slice = 0; slice < 10 && (await lifecycle()).state !== 'ready'; slice++) await box.run();
   assert.equal((await lifecycle()).state, 'ready');
   await box.run();
+  assert.deepEqual(await box.filenameTriggers(), triggers);
   const restored = await call('listThreads', { view: 'trash', q: 'fixture' });
   assert.equal(restored.error, undefined);
   assert.deepEqual((restored.body as { items: { id: string }[] }).items.map(item => item.id), [id]);
