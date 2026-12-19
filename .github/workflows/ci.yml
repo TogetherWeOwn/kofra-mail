@@ -57,6 +57,11 @@ jobs:
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 
+      - name: Test site inventory with synthetic responses
+        env:
+          PYTHONPATH: .github/scripts
+        run: python3 -m unittest discover -s .github/scripts/tests -p test_test_site_sweep.py
+
       - name: Setup dependencies
         uses: ./.github/actions/setup-ci-deps
 
