@@ -721,7 +721,11 @@ test('a lost generation does not block restore and is journalled as unusable onl
   assert.deepEqual(await h.confirmations(), []);
   assert.equal(await h.eventCount('api_source_lost'), 1);
   assert.deepEqual((await mail.listDrafts({})).items, []);
+  assert.equal((await mail.listViews()).drafts, 0);
   await assert.rejects(mail.getDraft(draft.id), (e) => isMailApiError(e, 'unavailable'));
+  const usable = await mail.createDraft(draftInput(mailbox.primaryAddress, { subject: 'Recovered work' }), key('usable'));
+  assert.deepEqual((await mail.listDrafts({})).items.map(item => item.id), [usable.id]);
+  assert.equal((await mail.listViews()).drafts, 1);
   assert.ok(!(await h.alerts()).includes('mail:holder_source_lost'));
   await mail.deleteDraft(draft.id);
   await h.alertFailure(false);
