@@ -219,6 +219,9 @@
     // Recovery can stall. Bound both the retries and the time spent waiting for them.
     let remainingSeconds = 4;
     for (;;) {
+      // A cursor or revision cannot identify a mailbox. Check before sending
+      // the query, then again before publishing the completed list.
+      if (filter.q && !await sameMailbox(ticket, check)) throw searchChanged;
       try {
         return check(await api.listThreads(filter));
       } catch (cause) {
@@ -227,7 +230,7 @@
         if (!Number.isFinite(seconds) || seconds > remainingSeconds) throw cause;
         remainingSeconds -= seconds;
         await new Promise(resolve => setTimeout(resolve, seconds * 1000));
-        if (request !== ticket || (!busy && !moreBusy) || !await sameMailbox(ticket, check)) throw cause;
+        if (request !== ticket || (!busy && !moreBusy)) throw cause;
       }
     }
   }
@@ -271,14 +274,13 @@
       return { next, pages, firstState };
     }
     try {
-      if (view === 'search' && (searchFailure || preservePages) && !await sameMailbox(ticket, check)) return;
       const [threadResult, draftResult, nextLabels, nextViews] = await Promise.all([
         isDrafts ? undefined : readPages((cursor) => threadPage({ ...filter, cursor }, ticket, check)),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
         api.listLabels().then(result => check(result)), api.listViews().then(result => check(result)),
         view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
       ]);
-      if (ticket !== request) return;
+      if (ticket !== request || (filter.q && !await sameMailbox(ticket, check))) return;
       searchFailure = undefined;
       const result = threadResult ?? draftResult;
       loadedPages = result?.pages ?? 1;
@@ -328,9 +330,9 @@
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
         const check = searchRead(ticket, listState);
-        if (searchFailure && !await sameMailbox(ticket, check)) return;
-        const next = await threadPage({ ...currentFilter(), cursor }, ticket, check);
-        if (ticket !== request) return;
+        const filter = { ...currentFilter(), cursor };
+        const next = await threadPage(filter, ticket, check);
+        if (ticket !== request || (filter.q && !await sameMailbox(ticket, check))) return;
         searchFailure = undefined;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
@@ -574,14 +576,20 @@
       }
     } finally { item.undoing = false; }
   }
+  async function readThread(id: string, ticket: number) {
+    const latest = await api.getThread(id);
+    if (ticket !== threadRequest) return;
+    if (view === 'search' && !await checkMailbox()) return;
+    return latest;
+  }
   async function refreshOpenThread() {
     const id = thread?.thread.id;
     if (!id) return;
     const ticket = threadRequest;
     const refreshTicket = ++threadRefresh;
     try {
-      const latest = await api.getThread(id);
-      if (ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
+      const latest = await readThread(id, ticket);
+      if (latest && ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
         thread = latest;
         reconcileSearch(latest.state);
         if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
@@ -632,8 +640,8 @@
     const scope = access;
     lastOpen = button; error = '';
     try {
-      const latest = await api.getThread(id);
-      if (ticket !== threadRequest) return;
+      const latest = await readThread(id, ticket);
+      if (!latest || ticket !== threadRequest) return;
       if (view === 'search' && latest.state !== listState) {
         invalidateSearchPages();
         return refresh();
