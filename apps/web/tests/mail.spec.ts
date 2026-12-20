@@ -148,7 +148,7 @@ test('search retries stay in the original mailbox', async ({ page }) => {
   });
   await page.route('**/api/v1/session', async route => {
     const session = await (await route.fetch()).json();
-    await route.fulfill({ json: { ...session, mailbox: undefined } });
+    await route.fulfill({ json: requests ? { ...session, mailbox: undefined } : session });
   });
   await page.getByRole('searchbox').fill('invoice');
   await page.getByRole('searchbox').press('Enter');
@@ -453,14 +453,19 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
   await expect(remove).toHaveCount(0);
   await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
 
+  const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   await page.route('**/api/v1/threads?*', async route => {
+    started.resolve();
     await release.promise;
     await route.continue();
   });
-  await page.route('**/api/v1/labels', route => route.fulfill({ status: 503, json: {
-    type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
-  } }));
+  await page.route('**/api/v1/labels', async route => {
+    await started.promise;
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
+    } });
+  });
   await refresh.click();
   await expect(page.getByRole('alert')).toBeVisible();
   await expect(remove).toHaveCount(0);
@@ -472,7 +477,7 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
   await accessible(page);
 });
 
-test('a session change during search pagination clears the selection before any query is resent', async ({ page }) => {
+for (const action of ['open', 'refresh', 'more']) test(`a search waits for the current mailbox during ${action}`, async ({ page }) => {
   await page.goto('/');
   const search = page.getByRole('searchbox');
   const results = page.locator('button.open-mail');
@@ -492,20 +497,65 @@ test('a session change during search pagination clears the selection before any 
   await search.press('Enter');
   await expect(results).toHaveCount(1);
   await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  const detail = Promise.withResolvers<void>();
+  if (action === 'open') {
+    const reading = Promise.withResolvers<void>();
+    await page.route('**/api/v1/threads/*', async route => {
+      const current = await (await route.fetch()).json();
+      reading.resolve();
+      await detail.promise;
+      await route.fulfill({ json: { ...current, state: 'changed' } });
+    }, { times: 1 });
+    await results.click();
+    await reading.promise;
+  }
   await page.route('**/api/v1/session', async route => {
     started.resolve();
     await release.promise;
-    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'different' }, state: 'another' } });
+    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'different' } } });
   });
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await started.promise;
-  await page.getByRole('button', { name: 'Load more' }).click();
-  await expect(results).toHaveCount(2);
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  if (action === 'open') {
+    const response = page.waitForResponse(r => r.url().includes('/threads/'));
+    detail.resolve();
+    await (await response).finished();
+  } else {
+    await page.getByRole('button', { name: action === 'more' ? 'Load more' : 'Refresh mail' }).click();
+  }
   release.resolve();
   await expect(search).toHaveValue('');
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(refresh).toBeEnabled();
   await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
-  expect(queries).toEqual([query, query]);
+  expect(queries).toEqual([query]);
+  await accessible(page);
+});
+
+test('a search result arriving after a mailbox switch is discarded even at the same revision', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+
+  const session = await (await page.request.get('/api/v1/session')).json();
+  let switched = false;
+  await page.route('**/api/v1/session', route => route.fulfill({ json: switched
+    ? { ...session, mailbox: { ...session.mailbox, id: 'other' } } : session }));
+  await page.route('**/api/v1/threads?*', async route => {
+    const response = await route.fetch();
+    switched = true;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  await refresh.click();
+  await expect.poll(() => switched).toBe(true);
+  await expect(refresh).toBeEnabled();
+  await expect(search).toHaveValue('');
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await accessible(page);
 });
 
 for (const action of ['refresh', 'delete']) test(`a delayed session change retires search state during ${action}`, async ({ page }) => {
@@ -551,6 +601,6 @@ for (const action of ['refresh', 'delete']) test(`a delayed session change retir
   await expect(refresh).toBeEnabled();
   await refresh.click();
   await expect(refresh).toBeEnabled();
-  expect(requests).toEqual(action === 'refresh' ? ['/api/v1/threads'] : []);
+  expect(requests).toEqual([]);
   await accessible(page);
 });
