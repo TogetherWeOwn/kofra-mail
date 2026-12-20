@@ -330,7 +330,8 @@ test.describe('draft recovery with uploads', () => {
   });
 
   test('retains sender and file edits alone for the same user and forgets them for a different user', async ({ page, origins }) => {
-    const session = await serviceAt(origins.appOrigin).getSession();
+    const service = serviceAt(origins.appOrigin);
+    const session = await service.getSession();
     await page.goto('/');
     const compose = page.getByRole('button', { name: 'Compose', exact: true });
     await compose.click();
@@ -350,11 +351,24 @@ test.describe('draft recovery with uploads', () => {
     await expect(editor.getByText('private.txt')).toBeVisible();
     await from.selectOption('hello@example.com');
     await expireSession(page);
-    await page.route('**/api/v1/session', route => route.fulfill({ json: { ...session, user: { ...session.user, id: 'another-user' } } }));
+    const transferred = await service.updateMailbox(session.mailbox!.id, { ownerUserId: 'new-admin' });
+    expect(transferred.ownerUserId).not.toBe(session.user.id);
+    await expect(service.listThreads({ view: 'inbox' })).rejects.toMatchObject({ status: 403, code: 'forbidden' });
+    expect((await page.request.post('/__fixture/sign-in-new-admin')).status()).toBe(204);
+    const signedIn = page.waitForResponse('**/api/v1/session');
+    const reads = ['threads', 'labels', 'views', 'identities', 'settings'].map(name =>
+      page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/${name}`));
     await page.getByRole('button', { name: 'Try again' }).click();
+    const response = await signedIn;
+    expect(response.status()).toBe(200);
+    const owner = await response.json();
+    expect(owner.user.id).toBe(transferred.ownerUserId);
+    expect(owner.workspace.id).toBe(session.workspace.id);
+    expect(owner.mailbox.id).toBe(session.mailbox!.id);
     await expect(compose).toBeEnabled();
     await expect(editor).toHaveCount(0);
     await compose.click();
+    for (const read of await Promise.all(reads)) expect(read.status()).toBe(200);
     await expect(from).toHaveValue(original);
     await expect(editor.getByRole('listitem')).toHaveCount(0);
   });
