@@ -507,3 +507,50 @@ test('a session change during search pagination clears the selection before any 
   await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
   expect(queries).toEqual([query, query]);
 });
+
+for (const action of ['refresh', 'delete']) test(`a delayed session change retires search state during ${action}`, async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  const remove = page.getByRole('button', { name: 'Delete selected' });
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+  await expect(remove).toBeEnabled();
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    const session = await (await route.fetch()).json();
+    started.resolve();
+    await release.promise;
+    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'other' } } });
+  });
+  const requests: string[] = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.pathname === '/api/v1/threads/update' || url.searchParams.has('q')) requests.push(url.pathname);
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await started.promise;
+  if (action === 'refresh') {
+    await page.route('**/api/v1/labels', route => route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
+    } }), { times: 1 });
+    await refresh.click();
+    await expect(page.getByRole('alert')).toBeVisible();
+    await expect(remove).toHaveCount(0);
+  } else {
+    await remove.click();
+  }
+  release.resolve();
+  await expect(search).toHaveValue('');
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await expect(remove).toHaveCount(0);
+  await expect(refresh).toBeEnabled();
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  expect(requests).toEqual(action === 'refresh' ? ['/api/v1/threads'] : []);
+  await accessible(page);
+});
