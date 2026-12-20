@@ -351,14 +351,14 @@ test('the UTC suppression digest reports a count once, with a stable count and k
     JOIN mail_alerts digest ON digest.key = fact.source WHERE fact.key LIKE 'send-suppression:%'`).all<{ recorded: number; due: number }>();
   assert.equal(due.length, 3);
   for (const row of due) assert.equal(row.due, (Math.floor(row.recorded / SEND_ALERT_DAY_MS) + 1) * SEND_ALERT_DAY_MS, 'due when its UTC day ends');
-  // D1 stamps these facts with its own clock, so the test moves them to a fixed day: no assertion depends on when it runs.
-  const dayEnd = Date.parse('2026-11-18T00:00:00Z');
+  // D1 refuses a day that its own clock has not finished, so move the facts to the day before D1 recorded them.
+  const dayEnd = Math.floor(Math.min(...due.map(row => row.recorded)) / SEND_ALERT_DAY_MS) * SEND_ALERT_DAY_MS;
   const digest = dailySendAlertKey('test', SUPPRESSION_DIGEST, dayEnd - 1);
   await db.batch([
     db.prepare("UPDATE mail_alerts SET source = ?, sent_at = ? WHERE key LIKE 'send-suppression:test:%'").bind(digest, dayEnd - 1),
     db.prepare("UPDATE OR REPLACE mail_alerts SET key = ?, created_at = ? WHERE key LIKE 'send-event:test:send_suppressed:%'").bind(digest, dayEnd),
   ]);
-  const tomorrow = Date.now() + SEND_ALERT_DAY_MS;
+  const tomorrow = dayEnd + 2 * SEND_ALERT_DAY_MS;
   assert.equal(await mailAlerts.reserveSend(digest, tomorrow, tomorrow), false, 'a day D1 has not finished cannot be reported');
   await mailAlerts.recordSuppression('test', first);
   const alerts: Record<string, unknown>[] = [];
