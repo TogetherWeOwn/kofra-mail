@@ -75,10 +75,11 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     for (const [name, value] of Object.entries(call.query ?? {})) {
       if (value !== undefined) query.set(name, String(value));
     }
-    const owner = route.query.includes('bound') ? expectedMailbox?.() : undefined;
+    const binding = route.query.includes('bound') ? expectedMailbox : undefined;
+    const owner = binding?.();
     const headers = new Headers({ Accept: 'application/json, application/problem+json' });
-    if (owner) {
-      if (!owner.mailbox) throw new MailApiError(problem('forbidden'));
+    if (binding) {
+      if (!owner?.mailbox) throw new MailApiError(problem('forbidden'));
       query.set('bound', '1');
       headers.set('X-Mail-Context', mailboxContext(owner.user.id, owner.workspace.id, owner.mailbox.id));
     }

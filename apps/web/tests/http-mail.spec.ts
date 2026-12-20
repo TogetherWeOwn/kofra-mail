@@ -54,8 +54,8 @@ test('reads the HTTP session before listing threads', async ({ page, origins }) 
   const actualViews = await service.listViews();
   const staleViews = { ...actualViews, state: 'stale-count-snapshot', items: actualViews.items.map((item) =>
     item.view === 'inbox' ? { ...item, unreadThreads: 99 } : item), };
-  await page.route(`**${detailPath}`, (route) => route.fulfill({ json: { ...staleDetail, state: 'stale-thread-snapshot' } }), { times: 1 });
-  await page.route('**/api/v1/views', (route) => route.fulfill({ json: staleViews }), { times: 1 });
+  await page.route(`**${detailPath}?bound=1`, (route) => route.fulfill({ json: { ...staleDetail, state: 'stale-thread-snapshot' } }), { times: 1 });
+  await page.route('**/api/v1/views?bound=1', (route) => route.fulfill({ json: staleViews }), { times: 1 });
   const operations: string[] = [];
   page.on('request', (request) => {
     const path = new URL(request.url()).pathname;
@@ -106,11 +106,11 @@ test('clears the reader and mailbox controls when a real transfer races a focus 
   await page.getByRole('button', { name: planRow }).click();
   await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
   const rechecked = page.waitForResponse((response) => response.url().endsWith('/api/v1/session'), { timeout: 5_000 }).catch(() => null);
-  await page.route('**/api/v1/views', async (route) => {
+  await page.route('**/api/v1/views?bound=1', async (route) => {
     await service.updateMailbox(session.mailbox!.id, { ownerUserId: nextOwner!.id });
     await route.continue();
   }, { times: 1 });
-  const denied = page.waitForResponse((response) => response.url().endsWith('/api/v1/views') && response.status() === 403);
+  const denied = page.waitForResponse((response) => response.url().endsWith('/api/v1/views?bound=1') && response.status() === 403);
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   expect((await denied).status()).toBe(403);
   expect((await service.getSession()).mailbox).toBeUndefined();
@@ -127,11 +127,90 @@ test('clears the reader and mailbox controls when a real transfer races a focus 
   await expect(page.getByRole('button', { name: 'Back to mail' })).toBeVisible();
 });
 
+test('a session switch cannot refill the new Inbox from the previous mailbox', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+
+  // The assignment has already switched back by the time the Inbox is read.
+  const recover = Promise.withResolvers<void>();
+  let first = true;
+  await page.route('**/api/v1/session', async route => {
+    if (first) {
+      first = false;
+      return route.fulfill({ json: { ...session, mailbox: other } });
+    }
+    await recover.promise;
+    await route.continue();
+  });
+  const inbox = page.waitForResponse(response => new URL(response.url()).searchParams.get('view') === 'inbox');
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  const response = await inbox;
+  expect(response.request().headers()['x-mail-context']).toBe(encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, other.id])));
+  expect(response.status()).toBe(403);
+  await expect(search).toHaveValue('');
+  await expect(page.locator('button.open-mail')).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
+  recover.resolve();
+  await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+  await expect(page.getByRole('checkbox', { name: 'Select all conversations' })).not.toBeChecked();
+});
+
+test.describe('Drive attachment ownership', () => {
+  test.use({ drive: true });
+
+  test('a save preparing its key across navigation keeps the original mailbox', async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const [plan] = (await service.listThreads({ view: 'inbox', q: 'floor' })).items;
+    await service.updateThreads({ ids: [plan.id], set: { unread: false } });
+    await page.goto('/');
+    const search = page.getByRole('searchbox');
+    await search.fill('floor');
+    await search.press('Enter');
+    await expect(page.locator('button.open-mail')).toHaveCount(1);
+    await page.getByRole('button', { name: planRow }).click();
+    await page.evaluate(() => {
+      const digest = crypto.subtle.digest.bind(crypto.subtle);
+      crypto.subtle.digest = async (...args) => {
+        crypto.subtle.digest = digest;
+        await new Promise<void>(resolve => window.addEventListener('resume-save', () => resolve(), { once: true }));
+        return digest(...args);
+      };
+    });
+    await page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' }).click();
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    const inbox = page.getByRole('button', { name: 'Inbox', exact: true });
+    if (!(await inbox.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await inbox.click();
+    await expect(page.locator('button.open-mail')).toHaveCount(2);
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+    await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    const save = page.waitForResponse(response => new URL(response.url()).pathname.endsWith('/save-to-drive'));
+    await page.evaluate(() => window.dispatchEvent(new Event('resume-save')));
+    const response = await save;
+    expect(response.request().headers()['x-mail-context']).toBe(encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id])));
+    expect(response.status()).toBe(403);
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+});
+
 test('failed detail reads leave unopened mail unread on the backend', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
   expect(plan.unread).toBe(true);
-  await page.route(`**/api/v1/threads/${plan.id}`, (route) => route.fulfill({ status: 503,
+  await page.route(`**/api/v1/threads/${plan.id}?bound=1`, (route) => route.fulfill({ status: 503,
     json: { type: 'urn:kofra-mail:problem:unavailable', title: 'Detail temporarily unavailable', code: 'unavailable', status: 503 }, }), { times: 1 });
   await page.goto('/');
   await page.getByRole('button', { name: planRow }).click();

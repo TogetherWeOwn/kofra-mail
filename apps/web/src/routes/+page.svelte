@@ -47,7 +47,9 @@
   let navCollapsed = $state(false);
   let session = $state<Session>();
   const api = createHttpMailService({
-    expectedMailbox: () => view === 'search' ? session : undefined,
+    // Navigation can outlive a session check or run while a save prepares
+    // its keys. Ownership follows the access scope, independent of the view.
+    expectedMailbox: () => session,
     onProblem: handleProblem,
   });
   let labels = $state<Label[]>([]);
@@ -185,9 +187,9 @@
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
-        const searching = view === 'search';
+        const recheck = view === 'search' || ROUTES[operation].query.includes('bound');
         applySession({ ...session, mailbox: undefined });
-        if (searching) void recoverSession();
+        if (recheck) void recoverSession();
       }
       return;
     }

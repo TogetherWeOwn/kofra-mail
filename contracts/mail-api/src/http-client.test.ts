@@ -228,6 +228,14 @@ test('a later session check is independent and a late answer cannot replace its 
   }
 });
 
+test('a missing session cannot downgrade a bound operation to an unbound request', async () => {
+  const { requests, fetch } = recording();
+  const mail = createHttpMailService({ fetch, expectedMailbox: () => undefined });
+  await assert.rejects(mail.listThreads({ view: 'inbox' }), error => isMailApiError(error, 'forbidden'));
+  await assert.rejects(mail.saveAttachmentToDrive('message', 1, { idempotencyKey: 'save' }), error => isMailApiError(error, 'forbidden'));
+  assert.equal(requests.length, 0);
+});
+
 test('a bound write cannot use a different mailbox discovered while obtaining CSRF', async () => {
   const { requests, fetch } = recording(() => json({ ...session, mailbox: { ...session.mailbox, id: 'other' } }));
   const mail = createHttpMailService({ fetch, expectedMailbox: () => session });

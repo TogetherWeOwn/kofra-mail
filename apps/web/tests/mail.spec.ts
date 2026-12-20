@@ -1,4 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
+import { mailboxContext, type Session } from '@riaklo/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -68,11 +69,11 @@ test.describe('with Drive', () => {
   test('a save whose reply was lost keeps its one Drive file when retried in a new tab after the browser cleared its storage', async ({ page }) => {
     const thread = (tab: Page) => tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
     const save = (tab: Page) => tab.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
-    const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive'));
+    const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive?bound=1'));
     await page.goto('/');
     await thread(page).click();
     let lost: { driveFileId: string } | undefined;
-    await page.route('**/save-to-drive', async route => {
+    await page.route('**/save-to-drive?bound=1', async route => {
       lost = await (await route.fetch()).json();
       await route.abort('connectionreset');
     }, { times: 1 });
@@ -217,6 +218,19 @@ test('stalled search pauses until retry, keeping the submitted query and page', 
   expect(await results.last().getAttribute('id')).not.toBe(firstId);
 });
 
+// A simulated second session needs its own Inbox. The fixture server only
+// serves the original assignment and will reject the new session's context.
+async function emptyInbox(page: Page, session: Session) {
+  const context = mailboxContext(session.user.id, session.workspace.id, session.mailbox!.id);
+  await page.route(/\/api\/v1\/(threads|labels|views)\?/, route => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (request.headers()['x-mail-context'] !== context || url.searchParams.get('bound') !== '1') return route.fallback();
+    if (url.pathname.endsWith('/threads') && (url.searchParams.get('view') !== 'inbox' || url.searchParams.has('q'))) return route.fallback();
+    return route.fulfill({ json: { state: session.state, items: [], drafts: 0, nextCursor: null } });
+  });
+}
+
 test('retry checks for a user, workspace or mailbox switch before resending a search', async ({ page }) => {
   await page.goto('/');
   const search = page.getByRole('searchbox');
@@ -245,6 +259,7 @@ test('retry checks for a user, workspace or mailbox switch before resending a se
     const retry = page.getByRole('button', { name: 'Retry search' });
     await expect(retry).toBeEnabled();
     session[field].id += '-changed';
+    await emptyInbox(page, session);
     await retry.click();
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
     await expect(search).toHaveValue('');
@@ -515,10 +530,12 @@ for (const action of ['open', 'refresh', 'more']) test(`a search waits for the c
     await results.click();
     await reading.promise;
   }
+  const replacement = { ...session, user: { ...session.user, id: 'different' } };
+  await emptyInbox(page, replacement);
   await page.route('**/api/v1/session', async route => {
     started.resolve();
     await release.promise;
-    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'different' } } });
+    await route.fulfill({ json: replacement });
   });
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await started.promise;
@@ -548,8 +565,9 @@ test('a search result arriving after a mailbox switch is discarded even at the s
 
   const session = await (await page.request.get('/api/v1/session')).json();
   let switched = false;
-  await page.route('**/api/v1/session', route => route.fulfill({ json: switched
-    ? { ...session, mailbox: { ...session.mailbox, id: 'other' } } : session }));
+  const replacement = { ...session, mailbox: { ...session.mailbox, id: 'other' } };
+  await emptyInbox(page, replacement);
+  await page.route('**/api/v1/session', route => route.fulfill({ json: switched ? replacement : session }));
   await page.route('**/api/v1/threads?*', async route => {
     const response = await route.fetch();
     switched = true;
@@ -577,11 +595,13 @@ for (const action of ['refresh', 'delete']) test(`a delayed session change retir
 
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  const session = await (await page.request.get('/api/v1/session')).json();
+  const replacement = { ...session, user: { ...session.user, id: 'other' } };
+  await emptyInbox(page, replacement);
   await page.route('**/api/v1/session', async route => {
-    const session = await (await route.fetch()).json();
     started.resolve();
     await release.promise;
-    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'other' } } });
+    await route.fulfill({ json: replacement });
   });
   const requests: string[] = [];
   page.on('request', request => {
@@ -622,6 +642,8 @@ for (const action of ['refresh', 'delete']) test(`a search ${action} cannot borr
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const session = await (await page.request.get('/api/v1/session')).json();
+  const replacement = { ...session, user: { ...session.user, id: 'other' } };
+  await emptyInbox(page, replacement);
   let first = true;
   await page.route('**/api/v1/session', async route => {
     if (first) {
@@ -630,7 +652,7 @@ for (const action of ['refresh', 'delete']) test(`a search ${action} cannot borr
       await release.promise;
       return route.fulfill({ json: session });
     }
-    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'other' } } });
+    await route.fulfill({ json: replacement });
   });
   const sent: string[] = [];
   page.on('request', request => {
