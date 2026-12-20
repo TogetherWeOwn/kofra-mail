@@ -233,6 +233,12 @@ test('retry checks for a user, workspace or mailbox switch before resending a se
   const session = await (await page.request.get('/api/v1/session')).json();
   await page.route('**/api/v1/session', route => route.fulfill({ json: session }));
   for (const field of ['user', 'workspace', 'mailbox']) {
+    // Each simulated switch starts from the fixture's actual mailbox.
+    if (field !== 'user') {
+      Object.assign(session, await (await page.request.get('/api/v1/session')).json());
+      await page.reload();
+      await expect(search).toBeEnabled();
+    }
     await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
     await search.fill(field);
     await search.press('Enter');
@@ -279,7 +285,7 @@ test('moving a search result invalidates a paused page and its in-flight retry',
   await expect(more).toBeEnabled();
   await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
   const remove = page.getByRole('button', { name: 'Delete selected' });
-  await page.route('**/threads/update', route => route.fulfill({ status: 503, json: {
+  await page.route('**/threads/update?bound=1', route => route.fulfill({ status: 503, json: {
     type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
   } }), { times: 1 });
   await remove.click();
@@ -333,8 +339,8 @@ test('search only extends a selection with pages from the same mailbox state', a
   const cursors: (string | null)[] = [];
   const views = await (await page.request.get('/api/v1/views')).json();
   let state = 'initial';
-  await page.route('**/api/v1/views', route => route.fulfill({ json: { ...views, state } }));
-  await page.route('**/api/v1/labels', route => route.fulfill({ json: { ...labels, state } }));
+  await page.route('**/api/v1/views?bound=1', route => route.fulfill({ json: { ...views, state } }));
+  await page.route('**/api/v1/labels?bound=1', route => route.fulfill({ json: { ...labels, state } }));
   await page.route('**/api/v1/session', route => route.fulfill({ json: { ...session, state } }));
   await page.route('**/api/v1/threads?*', async route => {
     const params = new URL(route.request().url()).searchParams;
@@ -388,9 +394,9 @@ test('a search refresh discards a split revision before displaying any of its pa
   let state = 'first';
   const pages: (string | null)[] = [];
   const release = Promise.withResolvers<void>();
-  await page.route('**/api/v1/labels', route => route.fulfill({ json: { ...labels, state } }));
+  await page.route('**/api/v1/labels?bound=1', route => route.fulfill({ json: { ...labels, state } }));
   await page.route('**/api/v1/session', route => route.fulfill({ json: { ...session, state } }));
-  await page.route('**/api/v1/views', route => route.fulfill({ json: { ...views, state } }));
+  await page.route('**/api/v1/views?bound=1', route => route.fulfill({ json: { ...views, state } }));
   await page.route('**/api/v1/threads?*', async route => {
     const params = new URL(route.request().url()).searchParams;
     if (!params.has('q')) return route.continue();
@@ -439,7 +445,7 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
   await search.fill('unsent');
   const views = await (await page.request.get('/api/v1/views')).json();
   let conflicts = 0;
-  await page.route('**/api/v1/views', route => route.fulfill({ json: { ...views, state: 'other-' + ++conflicts } }));
+  await page.route('**/api/v1/views?bound=1', route => route.fulfill({ json: { ...views, state: 'other-' + ++conflicts } }));
   await refresh.click();
   await expect(retry).toBeEnabled();
   await expect(results).toHaveCount(0);
@@ -447,7 +453,7 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
   await expect(page.getByText('No conversations match your search.')).toHaveCount(0);
   await page.clock.fastForward(60_000);
   expect(conflicts).toBe(2);
-  await page.unroute('**/api/v1/views');
+  await page.unroute('**/api/v1/views?bound=1');
   await retry.click();
   await expect(results).toHaveCount(1);
   await expect(remove).toHaveCount(0);
@@ -460,7 +466,7 @@ test('search pauses on repeated count conflicts and ignores a late page after a 
     await release.promise;
     await route.continue();
   });
-  await page.route('**/api/v1/labels', async route => {
+  await page.route('**/api/v1/labels?bound=1', async route => {
     await started.promise;
     await route.fulfill({ status: 503, json: {
       type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
@@ -585,7 +591,7 @@ for (const action of ['refresh', 'delete']) test(`a delayed session change retir
   await page.evaluate(() => window.dispatchEvent(new Event('focus')));
   await started.promise;
   if (action === 'refresh') {
-    await page.route('**/api/v1/labels', route => route.fulfill({ status: 503, json: {
+    await page.route('**/api/v1/labels?bound=1', route => route.fulfill({ status: 503, json: {
       type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
     } }), { times: 1 });
     await refresh.click();
@@ -602,5 +608,48 @@ for (const action of ['refresh', 'delete']) test(`a delayed session change retir
   await refresh.click();
   await expect(refresh).toBeEnabled();
   expect(requests).toEqual([]);
+  await accessible(page);
+});
+
+for (const action of ['refresh', 'delete']) test(`a search ${action} cannot borrow an earlier focus check`, async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await page.getByRole('checkbox', { name: 'Select all conversations' }).check();
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const session = await (await page.request.get('/api/v1/session')).json();
+  let first = true;
+  await page.route('**/api/v1/session', async route => {
+    if (first) {
+      first = false;
+      started.resolve();
+      await release.promise;
+      return route.fulfill({ json: session });
+    }
+    await route.fulfill({ json: { ...session, user: { ...session.user, id: 'other' } } });
+  });
+  const sent: string[] = [];
+  page.on('request', request => {
+    const url = new URL(request.url());
+    if (url.searchParams.has('q') || url.pathname.endsWith('/threads/update')) sent.push(url.pathname);
+  });
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await started.promise;
+  await page.getByRole('button', { name: action === 'refresh' ? 'Refresh mail' : 'Delete selected' }).click();
+  await expect(search).toHaveValue('');
+  const late = page.waitForResponse(response => response.url().endsWith('/session'));
+  release.resolve();
+  await (await late).finished();
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  await expect(refresh).toBeEnabled();
+  await refresh.click();
+  await expect(refresh).toBeEnabled();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Delete selected' })).toHaveCount(0);
+  expect(sent).toEqual([]);
   await accessible(page);
 });

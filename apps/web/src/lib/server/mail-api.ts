@@ -1,4 +1,4 @@
-import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, problem } from '@riaklo/mail-contract';
+import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, mailboxContext, problem } from '@riaklo/mail-contract';
 import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, Session } from '@riaklo/mail-contract';
 import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
@@ -212,6 +212,15 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const directory = new Directory(env.DIRECTORY, principal.workspaceId, local?.members?.bind(local));
     const mailbox = staff?.mailbox ?? await directory.byUser(principal.userId);
     if (route.access !== 'admin' && op !== 'getSession' && !mailbox) fail('forbidden');
+    const expected = request.headers.get('x-mail-context');
+    if (expected !== null || url.searchParams.has('bound')) {
+      // The marker makes older servers reject this operation as an unknown
+      // query field instead of silently ignoring its precondition.
+      const markers = url.searchParams.getAll('bound');
+      if (!route.query.includes('bound') || markers.length !== 1 || markers[0] !== '1') fail('invalid_request');
+      if (!mailbox || expected !== mailboxContext(principal.userId, principal.workspaceId, mailbox.id)) fail('forbidden');
+      url.searchParams.delete('bound');
+    }
     const sendEnabled = !staff && env.MAIL_SEND_ENABLED === 'on';
     const draftUploadsEnabled = !staff && env.MAIL_DRAFT_UPLOADS_ENABLED === 'on';
     if ((m3.has(op) && !sendEnabled) || (uploads.has(op) && !draftUploadsEnabled)) fail('not_implemented');
@@ -257,6 +266,13 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const params = undoParams ?? parsePath(pattern, url.pathname);
     const input = !httpWrite && route.body === 'json' ? await readJson(request, op) : query;
     if (op === 'getBodyUrl' && (!('remoteImages' in input) || typeof input.remoteImages !== 'boolean')) fail('invalid_request', { errors: [{ field: '/remoteImages', code: 'invalid' }] });
+
+    // Rate limiting and reading the request body can outlive an assignment.
+    // Check the primary again immediately before dispatching a bound operation.
+    if (expected !== null) {
+      const current = staff ? await staff.lookup() : await new Directory(env.DIRECTORY, principal.workspaceId).byUser(principal.userId);
+      if (!current || current.id !== mailbox?.id) fail('forbidden');
+    }
 
     let result: OperationResult;
     if (route.access === 'admin') {

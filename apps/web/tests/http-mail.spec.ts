@@ -429,13 +429,13 @@ for (const countsFirst of [false, true]) test(`search cannot archive a hit moved
   const labels = await service.listLabels();
   const writes: string[] = [];
   page.on('request', request => {
-    if (request.url().endsWith('/threads/update')) writes.push(request.method());
+    if (new URL(request.url()).pathname.endsWith('/threads/update')) writes.push(request.method());
   });
   const first = Promise.withResolvers<void>();
   let replay = true;
   let pageRead = false;
   let countsRead = false;
-  await page.route('**/api/v1/labels', route => route.fulfill({ json: labels }), { times: 1 });
+  await page.route('**/api/v1/labels?bound=1', route => route.fulfill({ json: labels }), { times: 1 });
   await page.route('**/api/v1/threads?*', async route => {
     if (pageRead) return route.continue();
     pageRead = true;
@@ -444,7 +444,7 @@ for (const countsFirst of [false, true]) test(`search cannot archive a hit moved
     if (!countsFirst) first.resolve();
     else replay = false;
   });
-  await page.route('**/api/v1/views', async route => {
+  await page.route('**/api/v1/views?bound=1', async route => {
     if (countsRead) return route.continue();
     countsRead = true;
     if (!countsFirst) await first.promise;

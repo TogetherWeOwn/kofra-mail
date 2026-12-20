@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { defineConformance } from '../../../contracts/mail-api/src/conformance.ts';
+import { createHttpMailService } from '../../../contracts/mail-api/src/http-client.ts';
 import { isMailApiError } from '../../../contracts/mail-api/src/errors.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY } from '../src/mailbox-schema.ts';
 import { startMailHttpFixture } from './fixtures/mail-http.ts';
@@ -148,4 +149,47 @@ test('content is not served from the API origin and a transfer revokes the old U
     assert.equal(after.status, 404);
     assert.equal(await after.text(), '');
   } finally { await fixture.close(); }
+});
+
+test('a mailbox reassignment between validation and execution blocks retained reads and writes', async t => {
+  const fixture = await startMailHttpFixture({ drive: true });
+  t.after(() => fixture.close());
+  const { threadId, messageId } = await fixture.deliver({
+    from: { name: 'Sender', email: 'sender@example.net' }, to: [], subject: 'Orchid', text: 'Notes', html: '<p>Notes</p>',
+    attachments: [{ name: 'plan.txt', type: 'text/plain', bytes: new Uint8Array([42]) }],
+  }, 'other');
+  const { messages: [message] } = await fixture.as('other').getThread(threadId);
+  const [{ part }] = message.attachments;
+  const owner = await fixture.as('member').getSession();
+  const mail = createHttpMailService({
+    baseUrl: fixture.origin + '/api/v1',
+    expectedMailbox: () => owner,
+    fetch: (input, init) => {
+      const request = new Request(input, init);
+      request.headers.set('x-fixture-account', 'member');
+      if (request.method !== 'GET') request.headers.set('origin', fixture.origin);
+      return fetch(request);
+    },
+  });
+  const search = () => mail.listThreads({ view: 'all', q: 'orchid' });
+  assert.deepEqual((await search()).items, []);
+  await mail.getSession();
+  await fixture.directoryChange("UPDATE mailboxes SET user_id = 'unassigned' WHERE user_id = 'member'");
+  await fixture.directoryChange("UPDATE mailboxes SET user_id = 'member' WHERE user_id = 'other'");
+  for (const operation of [
+    search, () => mail.listViews(), () => mail.listLabels(), () => mail.getThread(threadId),
+    () => mail.getBodyUrl(messageId, { remoteImages: false }), () => mail.getAttachmentUrl(messageId, part),
+    () => mail.saveAttachmentToDrive(messageId, part, { idempotencyKey: 'save-plan' }),
+  ]) {
+    await assert.rejects(operation(), error => isMailApiError(error, 'forbidden'));
+  }
+  for (const set of [{ unread: false }, { folder: 'trash' as const }]) {
+    await assert.rejects(mail.updateThreads({ ids: [threadId], set }), error => isMailApiError(error, 'forbidden'));
+  }
+  const [untouched] = (await fixture.as('member').listThreads({ view: 'inbox', q: 'orchid' })).items;
+  assert.equal(untouched.id, threadId);
+  assert.equal(untouched.unread, true);
+  await fixture.directoryChange("UPDATE mailboxes SET user_id = 'other' WHERE user_id = 'member'");
+  await fixture.directoryChange("UPDATE mailboxes SET user_id = 'member' WHERE user_id = 'unassigned'");
+  assert.deepEqual((await search()).items, []);
 });

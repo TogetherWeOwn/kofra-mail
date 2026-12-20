@@ -35,7 +35,6 @@
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
-  const api = createHttpMailService({ onProblem: handleProblem });
   const links = [
     { key: 'inbox', text: 'Inbox', icon: Inbox }, { key: 'starred', text: 'Starred', icon: Star },
     { key: 'sent', text: 'Sent', icon: Send }, { key: 'drafts', text: 'Drafts', icon: File },
@@ -47,6 +46,10 @@
   let navOpen = $state(false);
   let navCollapsed = $state(false);
   let session = $state<Session>();
+  const api = createHttpMailService({
+    expectedMailbox: () => view === 'search' ? session : undefined,
+    onProblem: handleProblem,
+  });
   let labels = $state<Label[]>([]);
   let views = $state<ViewList>();
   let rows = $state<ThreadSummary[]>([]);
@@ -181,7 +184,11 @@
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
-      else if (session?.mailbox) applySession({ ...session, mailbox: undefined });
+      else if (session?.mailbox) {
+        const searching = view === 'search';
+        applySession({ ...session, mailbox: undefined });
+        if (searching) void recoverSession();
+      }
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
@@ -577,6 +584,7 @@
     } finally { item.undoing = false; }
   }
   async function readThread(id: string, ticket: number) {
+    if (view === 'search' && (!await checkMailbox() || ticket !== threadRequest)) return;
     const latest = await api.getThread(id);
     if (ticket !== threadRequest) return;
     if (view === 'search' && !await checkMailbox()) return;

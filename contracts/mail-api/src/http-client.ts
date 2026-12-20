@@ -1,5 +1,6 @@
 import { ERROR_STATUS, MailApiError, isMailApiError, problem } from './errors.ts';
 import type { MailErrorCode, Problem } from './errors.ts';
+import { mailboxContext } from './headers.ts';
 import { API_PREFIX, ROUTES } from './routes.ts';
 import type { Conditional, Idempotent, MailService, Operation, UploadInput } from './service.ts';
 import type { Session } from './wire.ts';
@@ -28,27 +29,38 @@ function unexpected(response: Response): MailApiError {
 }
 
 /** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
-export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, onProblem }: {
+export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
+  expectedMailbox?: () => Session | undefined;
   onProblem?: (error: MailApiError, operation: Operation) => void;
 } = {}): MailService {
   let end = baseUrl.length;
   while (end > 0 && baseUrl[end - 1] === '/') end--;
   const base = baseUrl.slice(0, end);
   let csrfToken: string | undefined;
-  let sessionRead: Promise<Session> | undefined;
+  let generation = 0;
+  let latestSession: Promise<Session>;
+  let pending = false;
 
   function getSession(): Promise<Session> {
-    sessionRead ??= request('getSession').then((session) => {
+    // An explicit check must start after its caller's action. An older
+    // response cannot replace the identity or token of a newer check.
+    const version = ++generation;
+    pending = true;
+    latestSession = request('getSession').then(session => {
+      if (version !== generation) return latestSession;
       if (typeof session.csrfToken !== 'string' || !session.csrfToken) {
         csrfToken = undefined;
         throw new MailApiError(problem('internal', { title: 'Mail session is missing a CSRF token' }));
       }
       csrfToken = session.csrfToken;
       return session;
-    }).finally(() => { sessionRead = undefined; });
-    return sessionRead;
+    }, cause => {
+      if (version !== generation) return latestSession;
+      throw cause;
+    }).finally(() => { if (version === generation) pending = false; });
+    return latestSession;
   }
 
   async function request<K extends Operation>(operation: K, call: Call = {}): Promise<Awaited<ReturnType<MailService[K]>>> {
@@ -63,9 +75,23 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     for (const [name, value] of Object.entries(call.query ?? {})) {
       if (value !== undefined) query.set(name, String(value));
     }
-    const search = query.size ? `?${query}` : '';
+    const owner = route.query.includes('bound') ? expectedMailbox?.() : undefined;
     const headers = new Headers({ Accept: 'application/json, application/problem+json' });
-    const token = route.method === 'GET' ? csrfToken : (sessionRead ? (await sessionRead).csrfToken : csrfToken ?? (await getSession()).csrfToken);
+    if (owner) {
+      if (!owner.mailbox) throw new MailApiError(problem('forbidden'));
+      query.set('bound', '1');
+      headers.set('X-Mail-Context', mailboxContext(owner.user.id, owner.workspace.id, owner.mailbox.id));
+    }
+    const search = query.size ? `?${query}` : '';
+    let token = csrfToken;
+    if (route.method !== 'GET' && (pending || !token)) {
+      const next = await (pending ? latestSession : getSession());
+      if (owner && (!next.mailbox || headers.get('X-Mail-Context') !== mailboxContext(next.user.id, next.workspace.id, next.mailbox.id))) {
+        throw new MailApiError(problem('forbidden'));
+      }
+      token = next.csrfToken;
+    }
+    const version = generation;
     if (route.method !== 'GET' && token !== undefined) headers.set('X-CSRF-Token', token);
     if (route.idempotency === 'required' && call.options?.idempotencyKey !== undefined) {
       headers.set('Idempotency-Key', call.options.idempotencyKey);
@@ -87,16 +113,17 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     };
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
-    if (response.status === 401 && csrfToken === token) csrfToken = undefined;
     const value: unknown = await response.json().catch(() => undefined);
+    const current = version === generation;
+    if (current && response.status === 401 && csrfToken === token) csrfToken = undefined;
     const { onAnswer, idempotencyKey } = call.options ?? {};
     if (onAnswer && idempotencyKey !== undefined) {
       onAnswer({ replayed: response.headers.get('Idempotency-Replayed') === 'true', idempotencyKey: response.headers.get('Idempotency-Key') ?? idempotencyKey });
     }
     if (response.status !== route.success) {
       const error = isProblem(value, response.status) ? new MailApiError(value) : unexpected(response);
-      if (isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
-      onProblem?.(error, operation);
+      if (current && isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
+      if (current || (!owner && operation !== 'getSession')) onProblem?.(error, operation);
       throw error;
     }
     if (!isObject(value)) throw unexpected(response);
