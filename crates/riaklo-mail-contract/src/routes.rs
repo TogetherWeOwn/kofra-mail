@@ -66,6 +66,7 @@ pub struct RouteSpec {
 }
 
 const PAGED: &[&str] = &["cursor", "limit"];
+const BOUND: &[&str] = &["bound"];
 
 const fn route(
     operation: &'static str,
@@ -128,20 +129,25 @@ use Method::{Delete, Get, Patch, Post, Put};
 
 pub const ROUTES: &[RouteSpec] = &[
     route("getSession", Get, "/session", 200).state(),
-    route("listViews", Get, "/views", 200).state(),
+    route("listViews", Get, "/views", 200).query(BOUND).state(),
     route("listThreads", Get, "/threads", 200)
-        .query(&["view", "labelId", "q", "tz", "cursor", "limit"])
+        .query(&["view", "labelId", "q", "tz", "bound", "cursor", "limit"])
         .state(),
-    route("getThread", Get, "/threads/{threadId}", 200).state(),
-    route("updateThreads", Post, "/threads/update", 200).state(),
-    route("getBodyUrl", Post, "/messages/{messageId}/body-url", 200),
+    route("getThread", Get, "/threads/{threadId}", 200)
+        .query(BOUND)
+        .state(),
+    route("updateThreads", Post, "/threads/update", 200)
+        .query(BOUND)
+        .state(),
+    route("getBodyUrl", Post, "/messages/{messageId}/body-url", 200).query(BOUND),
     route(
         "getAttachmentUrl",
         Post,
         "/messages/{messageId}/attachments/{part}/url",
         200,
     )
-    .body(Absent),
+    .body(Absent)
+    .query(BOUND),
     route(
         "saveAttachmentToDrive",
         Post,
@@ -149,8 +155,11 @@ pub const ROUTES: &[RouteSpec] = &[
         201,
     )
     .idempotent()
-    .body(Absent),
-    route("listLabels", Get, "/labels", 200).state(),
+    .body(Absent)
+    .query(BOUND),
+    route("listLabels", Get, "/labels", 200)
+        .query(BOUND)
+        .state(),
     route("createLabel", Post, "/labels", 201).idempotent(),
     route("renameLabel", Patch, "/labels/{labelId}", 200),
     route("deleteLabel", Delete, "/labels/{labelId}", 204),

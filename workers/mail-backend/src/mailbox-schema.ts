@@ -1,5 +1,7 @@
 // FTS5's unicode61 tokenizer drops punctuation but indexes private-use tokens.
 export const ATTACHMENT_SEARCH_BOUNDARY = String.fromCodePoint(0xE000);
+// The old index could clip the 16th name (512 characters per legacy name plus separators).
+export const FIRST_CLIPPABLE_PART = 16;
 
 export const TIMERS_SCHEMA = `
 -- claim: the token of the alarm call that claimed the row; every other write clears it.
@@ -194,6 +196,32 @@ CREATE TABLE IF NOT EXISTS mailbox_case_purge_checkpoint (id INTEGER PRIMARY KEY
 CREATE TABLE IF NOT EXISTS mailbox_api_display (
   id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, data TEXT NOT NULL, body_override TEXT
 );
+-- Capture the old index once. On rollback an older writer can clip a new
+-- delivery or hydrate a legacy message without touching its existing parts.
+-- Only the full-name writer clears the flag in the same transaction.
+CREATE TABLE IF NOT EXISTS mailbox_filename_reindex AS
+  SELECT '' AS after_id, max(message_id) AS through_id, 0 AS revision, 0 AS rescan, 1 AS check_visibility,
+    CAST('' AS TEXT) AS checked_through FROM attachments;
+-- Legacy messages have no display record until opened. Record the verified
+-- filename range independently so phrase searches can trust its boundaries.
+CREATE TABLE IF NOT EXISTS mailbox_filename_parts (
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, kept INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS mailbox_filename_retry (
+  id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, attempts INTEGER NOT NULL, retry_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS mailbox_filename_attempts ON mailbox_filename_retry(attempts, id);
+CREATE INDEX IF NOT EXISTS mailbox_filename_dormant ON mailbox_filename_retry(retry_at) WHERE retry_at IS NOT NULL;
+CREATE TRIGGER IF NOT EXISTS mailbox_filename_delivery AFTER INSERT ON attachments
+WHEN NEW.part = ${FIRST_CLIPPABLE_PART}
+BEGIN
+  UPDATE mailbox_filename_reindex SET rescan = 1;
+END;
+CREATE TRIGGER IF NOT EXISTS mailbox_filename_hydration AFTER INSERT ON mailbox_api_display
+WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id AND part = ${FIRST_CLIPPABLE_PART})
+BEGIN
+  UPDATE mailbox_filename_reindex SET rescan = 1;
+END;
 CREATE TABLE IF NOT EXISTS bayes (token TEXT PRIMARY KEY, ham INTEGER NOT NULL, spam INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (kind TEXT NOT NULL, id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (kind, id));
 CREATE TABLE IF NOT EXISTS backup_capture (row_no INTEGER PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL);
@@ -210,14 +238,40 @@ const ADDED_COLUMNS = [
   ['mailbox_sends', 'raw_key', 'raw_key TEXT'],
   ['mailbox_sends', 'released_at', 'released_at INTEGER'],
   ['mailbox_send_links', 'expired_at', 'expired_at INTEGER'],
+  ['mailbox_filename_reindex', 'check_visibility', 'check_visibility INTEGER NOT NULL DEFAULT 1'],
+  ['mailbox_filename_reindex', 'checked_through', 'checked_through TEXT'],
 ] as const;
 const upgraded = new WeakSet<SqlStorage>();
 
 export function upgradeMailboxSchema(sql: SqlStorage): void {
-  if (upgraded.has(sql)) return;
+  // The storage handle survives table recreation. Its cached upgrade does not.
+  if (upgraded.has(sql) && sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_filename_checkpoint'").toArray().length) return;
   for (const [table, column, definition] of ADDED_COLUMNS) {
     const present = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some(row => row.name === column);
     if (!present) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
   }
+  // A rollback writer may acknowledge the clipping repair while still indexing
+  // hidden text. Keep its acknowledgement separate from the visibility repair.
+  sql.exec(`CREATE TRIGGER IF NOT EXISTS mailbox_filename_checkpoint AFTER UPDATE OF after_id ON mailbox_filename_reindex
+    BEGIN
+      UPDATE mailbox_filename_reindex SET checked_through = NULL;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mailbox_filename_visibility AFTER INSERT ON attachments
+    WHEN NEW.part = ${FIRST_CLIPPABLE_PART} OR
+      (NEW.part = 1 AND NOT EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = NEW.message_id))
+    BEGIN
+      UPDATE mailbox_filename_reindex SET check_visibility = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS mailbox_filename_open AFTER INSERT ON mailbox_api_display
+    WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id)
+    BEGIN
+      UPDATE mailbox_filename_reindex SET check_visibility = 1;
+    END;`);
+  sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
+    rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1 OR checked_through IS NULL`);
+  // An older reader skipped displayed rows. Only the alarm checkpoint
+  // guarantees coverage across versions while a repair is still in progress.
+  sql.exec(`UPDATE mailbox_filename_reindex SET checked_through = after_id
+    WHERE checked_through IS NULL OR (through_id IS NOT NULL AND checked_through > after_id)`);
   upgraded.add(sql);
 }

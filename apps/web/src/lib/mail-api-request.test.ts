@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mailboxContext } from '@riaklo/mail-contract';
 import { handleMailApi, type MailApiEnvironment } from './server/mail-api.ts';
 
 const app = 'http://127.0.0.1:4178';
@@ -60,4 +61,29 @@ test('an unexpected error answers internal without its details', async () => {
   const text = await res.text();
   assert.deepEqual([res.status, JSON.parse(text).code], [500, 'internal']);
   assert.doesNotMatch(text, /database fixture detail/);
+});
+
+test('a change during rate limiting stops a bound request before mailbox dispatch', async () => {
+  for (const write of [false, true]) {
+    let owner = 'mailbox';
+    let calls = 0;
+    const limiter = { async limit() { owner = 'other'; return { success: true }; } };
+    const response = await handleMailApi(request(write ? '/threads/update?bound=1' : '/threads?q=floor&bound=1', {
+      method: write ? 'POST' : 'GET',
+      headers: { origin: app, 'x-csrf-token': principal.csrfToken, 'content-type': 'application/json',
+        'x-mail-context': mailboxContext(principal.userId, principal.workspaceId, owner) },
+      body: write ? JSON.stringify({ ids: ['one'], set: { unread: false } }) : undefined,
+    }), {
+      ...env,
+      DIRECTORY: { async batch() { return []; }, prepare: () => ({ bind() { return this; },
+        async first<T>() { return { id: owner, primary_address: 'member@example.com' } as T; },
+        async all<T>() { return { results: [] as T[] }; },
+      }) },
+      MAIL_RATE_READS: limiter, MAIL_RATE_WRITES: limiter,
+      MAILBOX: { getByName: () => ({ mailApi: async () => { calls++; return { body: { state: 's1' } }; } }) },
+    });
+    assert.equal(owner, 'other');
+    assert.equal(calls, 0);
+    assert.equal(response.status, 403);
+  }
 });

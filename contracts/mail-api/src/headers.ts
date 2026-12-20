@@ -1,5 +1,10 @@
 import type { Limits } from './limits.ts';
 
+// A precondition only. The server still resolves the mailbox from the authenticated user.
+export function mailboxContext(userId: string, workspaceId: string, mailboxId: string): string {
+  return encodeURIComponent(JSON.stringify([userId, workspaceId, mailboxId]));
+}
+
 const encoder = new TextEncoder();
 const utf8Bytes = (text: string) => encoder.encode(text).length;
 

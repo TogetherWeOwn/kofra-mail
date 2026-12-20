@@ -149,7 +149,9 @@
         "method": "GET",
         "operation": "listViews",
         "path": "/views",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": true,
         "success": 200
@@ -167,6 +169,7 @@
           "labelId",
           "q",
           "tz",
+          "bound",
           "cursor",
           "limit"
         ],
@@ -182,7 +185,9 @@
         "method": "GET",
         "operation": "getThread",
         "path": "/threads/{threadId}",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": true,
         "success": 200
@@ -195,7 +200,9 @@
         "method": "POST",
         "operation": "updateThreads",
         "path": "/threads/update",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": true,
         "success": 200
@@ -208,7 +215,9 @@
         "method": "POST",
         "operation": "getBodyUrl",
         "path": "/messages/{messageId}/body-url",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": false,
         "success": 200
@@ -221,7 +230,9 @@
         "method": "POST",
         "operation": "getAttachmentUrl",
         "path": "/messages/{messageId}/attachments/{part}/url",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": false,
         "success": 200
@@ -234,7 +245,9 @@
         "method": "POST",
         "operation": "saveAttachmentToDrive",
         "path": "/messages/{messageId}/attachments/{part}/save-to-drive",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": false,
         "success": 201
@@ -247,7 +260,9 @@
         "method": "GET",
         "operation": "listLabels",
         "path": "/labels",
-        "query": [],
+        "query": [
+          "bound"
+        ],
         "reauth": false,
         "state": true,
         "success": 200

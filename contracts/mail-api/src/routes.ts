@@ -37,15 +37,15 @@ const paged = ['cursor', 'limit'] as const;
 export const ROUTES = {
   getSession: route({ method: 'GET', path: '/session', success: 200, state: true }),
 
-  listViews: route({ method: 'GET', path: '/views', success: 200, state: true }),
-  listThreads: route({ method: 'GET', path: '/threads', success: 200, query: ['view', 'labelId', 'q', 'tz', ...paged], state: true }),
-  getThread: route({ method: 'GET', path: '/threads/{threadId}', success: 200, state: true }),
-  updateThreads: route({ method: 'POST', path: '/threads/update', success: 200, state: true }),
-  getBodyUrl: route({ method: 'POST', path: '/messages/{messageId}/body-url', success: 200 }),
-  getAttachmentUrl: route({ method: 'POST', path: '/messages/{messageId}/attachments/{part}/url', success: 200, body: 'none' }),
-  saveAttachmentToDrive: route({ method: 'POST', path: '/messages/{messageId}/attachments/{part}/save-to-drive', success: 201, idempotency: 'required', body: 'none' }),
+  listViews: route({ method: 'GET', path: '/views', success: 200, query: ['bound'], state: true }),
+  listThreads: route({ method: 'GET', path: '/threads', success: 200, query: ['view', 'labelId', 'q', 'tz', 'bound', ...paged], state: true }),
+  getThread: route({ method: 'GET', path: '/threads/{threadId}', success: 200, query: ['bound'], state: true }),
+  updateThreads: route({ method: 'POST', path: '/threads/update', success: 200, query: ['bound'], state: true }),
+  getBodyUrl: route({ method: 'POST', path: '/messages/{messageId}/body-url', success: 200, query: ['bound'] }),
+  getAttachmentUrl: route({ method: 'POST', path: '/messages/{messageId}/attachments/{part}/url', success: 200, query: ['bound'], body: 'none' }),
+  saveAttachmentToDrive: route({ method: 'POST', path: '/messages/{messageId}/attachments/{part}/save-to-drive', success: 201, query: ['bound'], idempotency: 'required', body: 'none' }),
 
-  listLabels: route({ method: 'GET', path: '/labels', success: 200, state: true }),
+  listLabels: route({ method: 'GET', path: '/labels', success: 200, query: ['bound'], state: true }),
   createLabel: route({ method: 'POST', path: '/labels', success: 201, idempotency: 'required' }),
   renameLabel: route({ method: 'PATCH', path: '/labels/{labelId}', success: 200 }),
   deleteLabel: route({ method: 'DELETE', path: '/labels/{labelId}', success: 204 }),

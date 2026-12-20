@@ -31,17 +31,20 @@ export async function resolveStaffInbox(request: Request, env: AccessSettings, d
 
   // Use the primary on every request so removing an assignment revokes access
   // even when an already issued Access session has time left.
-  const directory = db.withSession?.('first-primary') ?? db;
-  const assignment = await directory.prepare(`
+  const subject = claims.sub;
+  const email = claims.email.toLowerCase();
+  const lookup = () => (db.withSession?.('first-primary') ?? db).prepare(`
     SELECT a.display_name, m.id, m.primary_address
     FROM staff_mailbox_access a JOIN mailboxes m ON m.workspace_id = a.workspace_id AND m.id = a.mailbox_id
     WHERE a.workspace_id = ? AND a.mailbox_id = ? AND a.access_subject = ? AND a.email = ?
-  `).bind(scope.workspaceId, scope.mailboxId, claims.sub, claims.email.toLowerCase())
+  `).bind(scope.workspaceId, scope.mailboxId, subject, email)
     .first<{ display_name: string; id: string; primary_address: string }>();
+  const assignment = await lookup();
   if (!assignment) return null;
 
   const csrfToken = await sha256(new Uint8Array(new TextEncoder().encode(`mail-csrf:${token}`)));
   return {
+    lookup,
     mailbox: { id: assignment.id, primary_address: assignment.primary_address },
     principal: {
       userId: claims.sub,

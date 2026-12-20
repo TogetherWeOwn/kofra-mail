@@ -120,6 +120,9 @@ test('cold ready lookup projects primitives and does not modify storage or the a
   assert.deepEqual(await call('messageRecord', 'w', 'ready', 'owner-ready', 'm'), {
     value: { rawKey: 'raw-key', attachments: [{ part: 1, objectKey: null }], verdict },
   });
+  assert.deepEqual(await call('messageRecord', 'w', 'ready', 'owner-ready', 'legacy'), {
+    value: { rawKey: 'legacy-key', attachments: [{ part: 511, objectKey: null }], verdict },
+  });
   assert.deepEqual(await call('snapshot', 'ready'), before);
 });
 test('non-ready mailbox returns null without starting a restore', async () => {
