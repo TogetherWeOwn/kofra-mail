@@ -55,7 +55,8 @@
   let initializing = $state(true);
   let busy = $state(false);
   let moreBusy = $state(false);
-  let pausedSearch = $state<'refresh' | 'more'>();
+  let searchFailure = $state<'refresh' | 'more' | 'error'>();
+  const pausedSearch = $derived(searchFailure === 'error' ? undefined : searchFailure);
   let mutating = $state(false);
   let searchText = $state('');
   let query = $state('');
@@ -133,7 +134,7 @@
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
     if (changed) {
       access++; request++; threadRequest++;
-      pausedSearch = undefined;
+      searchFailure = undefined;
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
@@ -146,17 +147,24 @@
     if (next?.workspace.role !== 'admin') admin = false;
     return changed;
   }
+  // A list request can expire while its session read is pending. Only a
+  // newer access scope can supersede the identity returned by that read.
+  async function checkMailbox() {
+    const scope = access;
+    const next = await api.getSession();
+    if (scope !== access) return;
+    if (!applySession(next)) return next;
+    if (next.mailbox) {
+      await refresh();
+      await restoreRetainedDraft();
+    }
+  }
   async function recoverSession() {
     if (recoveringAccess) return;
     recoveringAccess = true;
-    const scope = access;
     try {
-      const next = await api.getSession();
-      if (scope !== access) return;
-      if (applySession(next) && next.mailbox) {
-        await refresh();
-        await restoreRetainedDraft();
-      } else reconcileSearch(next.state);
+      const next = await checkMailbox();
+      if (next) reconcileSearch(next.state);
     } catch {
     } finally { recoveringAccess = false; }
   }
@@ -186,7 +194,7 @@
     request++;
     clearSearchResults();
     loadedPages = 1; busy = false; moreBusy = false;
-    if (pausedSearch) pausedSearch = 'refresh';
+    if (pausedSearch) searchFailure = 'refresh';
   }
   // These reads run concurrently. Their opaque revisions must agree regardless
   // of which response arrives first.
@@ -202,14 +210,10 @@
     };
   }
   async function sameMailbox(ticket: number, check: ReturnType<typeof searchRead>) {
-    const next = await api.getSession();
-    if (ticket !== request || (!busy && !moreBusy)) return false;
-    if (!applySession(next)) {
-      check(next);
-      return true;
-    }
-    if (next.mailbox) void refresh();
-    return false;
+    const next = await checkMailbox();
+    if (!next || ticket !== request || (!busy && !moreBusy)) return false;
+    check(next);
+    return true;
   }
   async function threadPage(filter: ThreadQuery, ticket: number, check: ReturnType<typeof searchRead>) {
     // Recovery can stall. Bound both the retries and the time spent waiting for them.
@@ -233,14 +237,15 @@
       // attempt before exposing any actions or starting one fresh read.
       if (page === 'refresh' || cause === searchChanged) invalidateSearchPages();
       if (cause === searchChanged) {
-        pausedSearch = 'refresh';
+        searchFailure = 'refresh';
         if (!rebuilding) return refresh(false, 'rebuild');
         return;
       }
       if (isMailApiError(cause, 'mailbox_restoring')) {
-        pausedSearch = page;
+        searchFailure = page;
         return;
       }
+      searchFailure ??= 'error';
     }
     showError(cause);
   }
@@ -266,7 +271,7 @@
       return { next, pages, firstState };
     }
     try {
-      if (view === 'search' && (pausedSearch || preservePages) && !await sameMailbox(ticket, check)) return;
+      if (view === 'search' && (searchFailure || preservePages) && !await sameMailbox(ticket, check)) return;
       const [threadResult, draftResult, nextLabels, nextViews] = await Promise.all([
         isDrafts ? undefined : readPages((cursor) => threadPage({ ...filter, cursor }, ticket, check)),
         isDrafts ? readPages((cursor) => api.listDrafts({ cursor })) : undefined,
@@ -274,7 +279,7 @@
         view === 'sent' && session.features.m3 ? refreshSends(ticket) : undefined,
       ]);
       if (ticket !== request) return;
-      pausedSearch = undefined;
+      searchFailure = undefined;
       const result = threadResult ?? draftResult;
       loadedPages = result?.pages ?? 1;
       listState = result?.firstState;
@@ -323,10 +328,10 @@
         drafts = appendUnique(drafts, next.items); cursor = next.nextCursor;
       } else {
         const check = searchRead(ticket, listState);
-        if (pausedSearch && !await sameMailbox(ticket, check)) return;
+        if (searchFailure && !await sameMailbox(ticket, check)) return;
         const next = await threadPage({ ...currentFilter(), cursor }, ticket, check);
         if (ticket !== request) return;
-        pausedSearch = undefined;
+        searchFailure = undefined;
         const added = next.items.find((item) => !existingIds.has(item.id));
         if (added) focusId = `open-${added.id}`;
         rows = appendUnique(rows, next.items); cursor = next.nextCursor;
@@ -372,22 +377,16 @@
     const search = view === 'search' ? query : undefined;
     const revision = listState;
     // Load more can extend the same search while session or count reads are
-    // outstanding. A session must still pass through the identity check first.
+    // outstanding.
     function stillRelevant() {
       return scope === access && (ticket === request || (search !== undefined &&
         view === 'search' && query === search && revision !== undefined && listState === revision));
     }
     try {
-      const next = await api.getSession();
-      if (!stillRelevant()) return;
-      const sendEnabled = !session?.features.m3 && next.features.m3;
-      const changed = applySession(next);
-      if (!next.mailbox) return;
-      if (changed) {
-        await refresh();
-        await restoreRetainedDraft();
-        return;
-      }
+      const hadSend = session?.features.m3;
+      const next = await checkMailbox();
+      if (!next?.mailbox || !stillRelevant()) return;
+      const sendEnabled = !hadSend && next.features.m3;
       const latest = view === 'search' && next.state !== listState ? undefined : await api.listViews();
       const state = latest?.state ?? next.state;
       if (!stillRelevant()) return;
@@ -485,9 +484,8 @@
       const preferences = await api.getSettings();
       if (scope !== access || (saved && retainedDraft !== saved)) return;
       if (saved) {
-        const current = await api.getSession();
-        if (scope !== access || retainedDraft !== saved) return;
-        if (applySession(current)) { await refresh(); return; }
+        const current = await checkMailbox();
+        if (!current || retainedDraft !== saved) return;
         reconcileSearch(current.state);
       }
       const active = identities.filter((identity) => identity.sendAs === 'active');
@@ -603,7 +601,7 @@
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
-    rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; pausedSearch = undefined;
+    rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
   }
@@ -614,6 +612,19 @@
     searchText = [searchText.trim(), filter].filter(Boolean).join(' ');
     if (!filter.endsWith(':')) { query = searchText; void navigate('search'); }
     else document.getElementById('mail-search')?.focus();
+  }
+  async function updateThreads(ids: string[], set: ThreadChange) {
+    if (view === 'search') {
+      const listTicket = request;
+      const ticket = threadRequest;
+      const next = await checkMailbox();
+      if (!next || listTicket !== request || ticket !== threadRequest) return;
+      if (next.state !== listState) {
+        reconcileSearch(next.state);
+        return;
+      }
+    }
+    return api.updateThreads({ ids, set });
   }
   async function open(id: string, button: HTMLButtonElement) {
     const ticket = ++threadRequest;
@@ -630,8 +641,8 @@
       thread = latest;
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
       if (ticket !== threadRequest || !latest.thread.unread) return;
-      const changed = await api.updateThreads({ ids: [id], set: { unread: false } });
-      if (scope !== access) return;
+      const changed = await updateThreads([id], { unread: false });
+      if (!changed || scope !== access) return;
       if (ticket === threadRequest && thread?.thread.id === id) {
         thread = { ...thread, state: changed.state, thread: { ...thread.thread, unread: false } };
       }
@@ -671,8 +682,8 @@
     const ticket = threadRequest;
     const scope = access;
     try {
-      const changed = await api.updateThreads({ ids, set: change });
-      if (scope !== access) return;
+      const changed = await updateThreads(ids, change);
+      if (!changed || scope !== access) return;
       if (view === 'search') {
         if (pausedSearch || change.folder || moreBusy) invalidateSearchPages();
         else if (changed.state !== listState) clearSearchResults();
@@ -840,7 +851,7 @@
       {:else if view === 'spam' || view === 'trash'}<p class="expiry muted">Messages in {heading} are automatically removed after {session.limits.spamTrashRetentionDays} days.</p>{/if}
       {#if busy && !rows.length}<p class="empty">Loading conversations…</p>
       {:else if !rows.length && !pausedSearch}
-        {#if view === 'search' && error}<p class="empty">Refresh mail to try the search again.</p>
+        {#if searchFailure === 'error'}<p class="empty">Refresh mail to try the search again.</p>
         {:else}<p class="empty">{view === 'search' ? 'No conversations match your search.' : 'No conversations here.'}</p>{/if}
       {:else if rows.length}
         <span hidden id="unread-conversation">Unread conversation.</span>
