@@ -7,7 +7,12 @@ import { Outbox } from '../../src/outbox.ts';
 import { handleEmail, handleQueue, handleScheduled, type Env } from '../../src/worker.ts';
 
 export { MailAdmin } from '../../src/entry.ts';
-export { Sweeper as RecoverySweeper };
+export class RecoverySweeper extends Sweeper {
+  async holders(key: string) {
+    return this.ctx.storage.sql.exec<{ holder: string; state: string }>(
+      'SELECT holder, state FROM generation_holders WHERE key = ? ORDER BY holder', key).toArray();
+  }
+}
 
 export class RecoveryMailbox extends Mailbox {
   async saveDraft(ws: string, mb: string, id: string, bytes: Uint8Array<ArrayBuffer>) {

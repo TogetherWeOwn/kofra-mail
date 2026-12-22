@@ -160,10 +160,12 @@ export class Outbox {
     ]);
   }
 
-  async due(now: number): Promise<Array<{ id: string; lease: number; retries: number; redrives: number }>> {
-    const result = await this.db.withSession('first-primary').prepare(`SELECT id, lease, retries, redrives FROM deliveries
+  async due(now: number): Promise<Array<{ id: string; workspaceId: string; rawKey: string; lease: number; retries: number; redrives: number }>> {
+    const result = await this.db.withSession('first-primary').prepare(`SELECT id, workspace_id AS workspaceId, raw_key AS rawKey,
+      lease, retries, redrives FROM deliveries
       WHERE state = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?`)
-      .bind(now, RECONCILE_PAGE).all<{ id: string; lease: number; retries: number; redrives: number }>();
+      .bind(now, RECONCILE_PAGE)
+      .all<{ id: string; workspaceId: string; rawKey: string; lease: number; retries: number; redrives: number }>();
     return result.results;
   }
 

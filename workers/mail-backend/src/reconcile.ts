@@ -11,6 +11,7 @@ type ReconcilePorts = {
   outbox: Pick<Outbox, 'due' | 'reserve' | 'alertDue' | 'alerted'>;
   mailAlerts?: Pick<MailAlerts, 'pending' | 'reserveSend' | 'sent' | 'deferred' | 'prune' | 'recordFailed' | 'recordStuck' | 'suppressionCount'>;
   now(): number;
+  retain(row: { id: string; workspaceId: string; rawKey: string }): Promise<unknown>;
   send(id: string): Promise<void>;
   alert: (event: Parameters<Alert>[0] | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert) => Promise<void>;
   sendAlert?(event: DailySendAlert): Promise<void>;
@@ -24,7 +25,8 @@ export async function reconcile(ports: ReconcilePorts): Promise<{ enqueueErrors:
   for (const row of await outbox.due(now)) {
     if (row.retries >= STUCK_RETRIES) await ports.mailAlerts?.recordStuck(row.id, row.redrives, now);
     if (await outbox.reserve(row.id, row.lease, now)) {
-      try { await ports.send(row.id); } catch { enqueueErrors++; }
+      // Ingress holds the raw object provisionally. Mail still undelivered at a re-drive must outlive that hold.
+      try { await ports.retain(row); await ports.send(row.id); } catch { enqueueErrors++; }
     }
   }
   const { mailAlerts } = ports;

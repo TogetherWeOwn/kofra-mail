@@ -204,6 +204,7 @@ export class MailboxIndex {
     this.storage.transactionSync(() => {
       if (this.received(id)) return;
       if (this.known(parsed.dedupeKey)) {
+        this.releaseDuplicate(id, rawKey, parsed);
         this.apply({ type: 'receipt', id });
         this.journal.append({ type: 'receipt', id });
       } else {
@@ -211,6 +212,14 @@ export class MailboxIndex {
         this.journal.append(this.insertMessage(source, prepared, auth));
       }
     });
+  }
+
+  // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the indexed copy.
+  private releaseDuplicate(id: string, rawKey: string, { messageId, dedupeKey }: ParsedMail): void {
+    const copy = this.sql.exec<{ attKeys: string }>('SELECT att_keys AS attKeys FROM messages WHERE message_id IS ? AND dedupe_key = ?',
+      messageId, dedupeKey).toArray()[0];
+    const keys = new Set([rawKey, ...JSON.parse(copy?.attKeys ?? '[]') as string[]]);
+    for (const key of keys) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(id));
   }
 
   fileSent(id: string, messageId: string, folderRev: number): void {
