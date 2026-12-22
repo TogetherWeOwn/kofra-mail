@@ -25,6 +25,7 @@ function jobs(text) {
 
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
+const minutes = (part) => Number(/^(?: {4}| {8})?timeout-minutes: (\d+)/m.exec(part)?.[1] ?? 0);
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
 const runsProjectCode = (block) =>
@@ -64,6 +65,17 @@ for (const { file, text } of workflows) {
     for (const [name, block] of Object.entries(jobs(text))) {
       if (/^ {4}uses: /m.test(block)) continue;
       assert.ok(!(canWrite(block) && runsProjectCode(block)), `${name} can write and runs code`);
+    }
+  });
+
+  test(`${file}: a job's timeout covers the time limits of its steps`, () => {
+    for (const [name, block] of Object.entries(jobs(text))) {
+      const limit = minutes(header(block));
+      const needed = steps(block).reduce((total, step) => total + minutes(step), 0);
+      assert.ok(
+        !limit || needed <= limit,
+        `${name} stops after ${limit} minutes but its steps may use ${needed}, which cuts off the last ones, such as a rollback. Raise the job's timeout-minutes.`,
+      );
     }
   });
 
