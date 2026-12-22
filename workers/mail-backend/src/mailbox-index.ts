@@ -20,7 +20,7 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
-import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readAuthoredHeaders, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -198,6 +198,7 @@ export class MailboxIndex {
     if (!isDeliveryId(id) || !Number.isSafeInteger(createdAt) || createdAt < 0) throw new Error('Invalid delivery for mailbox');
     if (this.received(id)) return;
     const parsed = await this.parse(rawKey);
+    if (await this.storedUnderOldKey(parsed)) parsed.dedupeKey = parsed.oldDedupeKey;
     const source: MessageSource = { id, rawKey, createdAt };
     const prepared = this.known(parsed.dedupeKey) ? null : await this.holdAndStore(source, parsed);
     const auth = internal ? INTERNAL_VERDICT : authVerdict(authResults, parsed.sender, parsed.singleFrom);
@@ -232,7 +233,7 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM receipts WHERE id = ?', id).toArray().length > 0;
   }
 
-  private known(key: string): boolean {
+  private known(key: string | null): boolean {
     return this.sql.exec('SELECT 1 FROM fingerprints WHERE key = ?', key).toArray().length > 0;
   }
 
@@ -261,6 +262,19 @@ export class MailboxIndex {
       this.apply({ type: 'receipt', id });
       this.journal.append({ type: 'receipt', id });
     });
+  }
+
+  // Older versions left the headers out of the key, so an old key also matches a different message that reuses the Message-ID.
+  private async storedUnderOldKey({ messageId, dedupeKey, oldDedupeKey, authored }: ParsedMail): Promise<boolean> {
+    if (!messageId || this.known(dedupeKey) || !this.known(oldDedupeKey)) return false;
+    const stored = this.sql.exec<{ rawKey: string }>('SELECT raw_key AS rawKey FROM messages WHERE message_id = ? AND dedupe_key = ?',
+      messageId, oldDedupeKey).toArray()[0];
+    if (!stored) return false;
+    const raw = await this.objects.get(stored.rawKey).catch((error: unknown) => {
+      if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
+      throw error;
+    });
+    return raw !== null && await readAuthoredHeaders(raw).catch(() => null) === authored;
   }
 
   private referenceFor(id: string): string { return `message:${this.holderScope}:${id}`; }
@@ -295,7 +309,9 @@ export class MailboxIndex {
       if (matches.length) { threadId = matches[0].threadId; break; }
     }
     const attKeys = [...new Set(parsed.attachments.flatMap(a => a.key ? [a.key] : []))];
-    const event: MessageEvent = { type: 'message', ...source, threadId, dedupeKey: parsed.dedupeKey,
+    // Without a Message-ID, equal bytes can be two real messages. Only the delivery ID marks a retry.
+    const dedupeKey = parsed.dedupeKey ?? `delivery/${source.id}`;
+    const event: MessageEvent = { type: 'message', ...source, threadId, dedupeKey,
       subjectKey: parsed.subjectKey, auth, attKeys };
     this.upsertThread(threadId, parsed.subjectNorm, parsed.subjectKey, source.createdAt);
     const rowid = this.sql.exec<{ rowid: number }>(`INSERT INTO messages
@@ -303,10 +319,10 @@ export class MailboxIndex {
        gmail_id, message_id, dedupe_key, auth, att_keys, indexed) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, NULL, ?, ?, ?, ?, 1)
        RETURNING rowid`,
     source.id, source.rawKey, parsed.size, parsed.sentDate, parsed.sender, parsed.to, parsed.cc, parsed.subject,
-    parsed.snippet, threadId, source.createdAt, parsed.messageId, parsed.dedupeKey, auth, JSON.stringify(attKeys)).one().rowid;
+    parsed.snippet, threadId, source.createdAt, parsed.messageId, dedupeKey, auth, JSON.stringify(attKeys)).one().rowid;
     this.insertDerived(source.id, rowid, parsed);
     this.sql.exec('INSERT INTO receipts VALUES (?)', source.id);
-    this.sql.exec('INSERT INTO fingerprints VALUES (?)', parsed.dedupeKey);
+    this.sql.exec('INSERT INTO fingerprints VALUES (?)', dedupeKey);
     return event;
   }
 

@@ -3,6 +3,7 @@ import PostalMime, { addressParser, type Address } from 'postal-mime';
 import { sha256 } from '../../src/bytes.ts';
 import { bodyForIndex } from '../../src/mail-text.ts';
 import { parseObjectKey } from '../../src/object-key.ts';
+import { authoredHeaders } from '../../src/parse-mail.ts';
 import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../../contracts/mail-api/src/wire.ts';
@@ -71,7 +72,10 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const singleFrom = fromMailboxes === 1;
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
-  const dedupeKey = messageId && part !== null ? `${messageId}:${await sha256(raw.subarray(part))}` : `raw/${key.digest}`;
+  const authored = authoredHeaders(parsed.headers);
+  const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
+  const dedupeKey = messageId && `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${authored}${bodyDigest}`)))}`;
+  const oldDedupeKey = messageId && part !== null ? `${messageId}:${bodyDigest}` : `raw/${key.digest}`;
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
@@ -99,7 +103,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, oldDedupeKey, authored, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }

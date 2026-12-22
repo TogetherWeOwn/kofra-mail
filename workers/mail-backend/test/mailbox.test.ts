@@ -110,6 +110,47 @@ test('dedupes wire-header variants but preserves distinct bodies and Message-IDs
   assert.deepEqual((await state(box)).messages.map(message => message.id), [ids[0], ids[2], ids[3]]);
 });
 
+const messageIds = async (box: Fixture) => (await state(box)).messages.map(message => message.id);
+const withHeader = (line: string, trace = '') => {
+  const [head, body] = new TextDecoder().decode(mime(trace)).split('\r\n\r\n');
+  const name = line.slice(0, line.indexOf(':') + 1);
+  return new TextEncoder().encode(`${[...head.split('\r\n').filter(other => !other.startsWith(name)), line].join('\r\n')}\r\n\r\n${body}`);
+};
+
+test('keeps identical messages without a Message-ID apart and indexes each delivery once', async () => {
+  const box = api.getByName('no-message-id');
+  const key = await upload(new TextEncoder().encode('From: cron@outside.test\r\nSubject: Backup\r\n\r\nBackup finished\r\n'));
+  for (const id of [ids[0], ids[1], ids[0], ids[1]]) await box.ingest(id, key);
+  assert.deepEqual(await messageIds(box), [ids[0], ids[1]]);
+});
+
+test('keeps each message that reuses a Message-ID with another authored header and drops its resend', async () => {
+  const box = api.getByName('reused-message-id');
+  const lines = ['Subject: A report', 'Subject: Another report', 'From: other@example.test', 'Reply-To: other@example.test', 'To: other@example.test',
+    'Cc: other@example.test', 'Date: Wed, 23 Dec 2026 10:00:00 +0000', 'In-Reply-To: <other@example.test>', 'References: <other@example.test>',
+    'Content-Type: text/plain; charset=windows-1251', 'Content-Transfer-Encoding: 8bit', 'Content-Disposition: inline'];
+  const deliveries = Array.from({ length: 2 * lines.length }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
+  for (const [i, line] of lines.entries()) await box.ingest(deliveries[i], await upload(withHeader(line)));
+  for (const [i, line] of lines.entries()) await box.ingest(deliveries[lines.length + i], await upload(withHeader(line, 'Received: by relay.example.test\r\n')));
+  assert.deepEqual(await messageIds(box), deliveries.slice(0, lines.length));
+});
+
+test('tells a resend from a reused Message-ID when an older version stored the message', async () => {
+  const box = api.getByName('old-dedupe-key');
+  await box.ingest(ids[0], await upload());
+  const segment = await box.flush('old-dedupe-key');
+  assert.ok(segment);
+  const oldKey = `<first@example.test>:${await sha256(new TextEncoder().encode('Evidence for tomorrow\r\n'))}`;
+  const page = (await readArtifact(segment)).bytes.toString();
+  await journal.put(segment, page.replace(/<first@example\.test>:[a-f0-9]{64}/, oldKey));
+  await box.wipe();
+  await box.replay(segment);
+  await box.ingest(ids[1], await upload(mime('Received: by relay.example.test\r\n')));
+  await box.ingest(ids[2], await upload(withHeader('Subject: Another report')));
+  await box.ingest(ids[3], await upload(withHeader('Subject: Another report', 'Received: by relay.example.test\r\n')));
+  assert.deepEqual(await messageIds(box), [ids[0], ids[2]]);
+});
+
 test('a content hash mismatch cannot create an index entry', async () => {
   const box = api.getByName('corrupt');
   const wrongKey = `raw/${'0'.repeat(64)}/${ids[0]}`;

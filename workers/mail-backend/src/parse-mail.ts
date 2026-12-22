@@ -30,6 +30,18 @@ function headerIds(value: string | undefined): string[] {
   return value?.slice(0, 8192).match(/<[^<>\s]{1,512}>/g) ?? [];
 }
 
+// The headers Mail reads. A relay can change others, such as Received, when it sends the same message again.
+const AUTHORED_HEADERS = ['from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
+  'content-type', 'content-transfer-encoding', 'content-disposition'];
+
+export const authoredHeaders = (headers: Email['headers']): string =>
+  JSON.stringify(AUTHORED_HEADERS.map(name => headers.filter(header => header.key === name).map(header => header.value)));
+
+export async function readAuthoredHeaders(raw: Uint8Array<ArrayBuffer>): Promise<string> {
+  const { parsed } = await boundedMime(raw.slice(0, bodyStart(raw) ?? raw.length));
+  return authoredHeaders(parsed.headers);
+}
+
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];
   hasHtml: boolean; remoteImages: boolean; textTruncated: boolean;
@@ -128,7 +140,10 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const singleFrom = fromMailboxes === 1;
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
-  const dedupeKey = messageId && part !== null ? `${messageId}:${await sha256(raw.subarray(part))}` : `raw/${key.digest}`;
+  const authored = authoredHeaders(parsed.headers);
+  const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
+  const dedupeKey = messageId && `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${authored}${bodyDigest}`)))}`;
+  const oldDedupeKey = messageId && part !== null ? `${messageId}:${bodyDigest}` : `raw/${key.digest}`;
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
@@ -157,7 +172,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, oldDedupeKey, authored, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }
