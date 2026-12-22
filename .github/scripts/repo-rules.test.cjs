@@ -39,16 +39,40 @@ function pullRequestCommands({ on, jobs }) {
   return Object.values(jobs).flatMap((job) => job.steps ?? []).map((step) => step.run ?? "").join("\n");
 }
 
+function testPatterns(source, text) {
+  const isPackage = source.endsWith("package.json");
+  const commands = isPackage ? Object.values(JSON.parse(text).scripts ?? {}).join("\n") : pullRequestCommands(parse(text));
+  const base = isPackage ? path.posix.dirname(source) : ".";
+  return [...commands.matchAll(TEST_FILE)].map(([glob]) => glob).concat(pythonTests(commands)).map((glob) => globRegex(path.posix.join(base, glob)));
+}
+
 test("every committed test file runs under a package script or a pull request workflow", () => {
   const sources = lines(git("ls-files", "package.json", "*/package.json", ".github/workflows/*.y*ml"));
-  const runners = sources.flatMap((source) => {
-    const text = fs.readFileSync(path.join(ROOT, source), "utf8");
-    const commands = source.endsWith("package.json") ? Object.values(JSON.parse(text).scripts ?? {}).join("\n") : pullRequestCommands(parse(text));
-    const base = source.endsWith("package.json") ? path.posix.dirname(source) : ".";
-    return [...commands.matchAll(TEST_FILE)].map(([glob]) => glob).concat(pythonTests(commands)).map((glob) => globRegex(path.posix.join(base, glob)));
-  });
+  const runners = sources.flatMap((source) => testPatterns(source, fs.readFileSync(path.join(ROOT, source), "utf8")));
   const orphans = lines(git("ls-files", "*.test.ts", "*.test.mjs", "*.test.cjs", "*/tests/test_*.py")).filter((file) => !runners.some((runner) => runner.test(file)));
   assert.deepEqual(orphans, [], "No pull request check runs these test files. Add a .test file's directory to a node --test glob in the nearest package.json, and a Python test to the unittest step in ci.yml.");
+});
+
+test("a Python test counts as run only when a pull request workflow's command selects it", () => {
+  const discover = "python3 -m unittest discover";
+  const runs = (on, command) =>
+    testPatterns("ci.yml", `${on}\njobs:\n  lint:\n    steps:\n      - run: ${command}\n`).some((pattern) => pattern.test("ci/tests/test_sweep.py"));
+  for (const [counts, on] of [
+    [true, "on: pull_request"],
+    [true, "on: [push, pull_request]"],
+    [true, "on:\n    push:\n    pull_request:"],
+    [true, '"on": { "pull_request": { branches: [main] } }'],
+    [false, "on: [push, pull_request_target]"],
+    [false, "on:\n  schedule:\n    - cron: 17 * * * *"],
+  ]) assert.equal(runs(on, `${discover} -s ci/tests -p test_sweep.py`), counts, on);
+  for (const [counts, command] of [
+    [true, `${discover} -s ci/tests -p 'test_sweep.py'`],
+    [true, `${discover} -s "ci/tests" -p "test_*.py"`],
+    [true, `${discover} --pattern='test_*.py' --start-directory ci/tests`],
+    [true, `|\n          ${discover} \\\n            -s ci/tests && mkdir -p out`],
+    [false, `${discover} -s ci/tests -p 'test_other.py'`],
+    [false, `echo skipped # ${discover} -s ci/tests`],
+  ]) assert.equal(runs("on: pull_request", command), counts, command);
 });
 
 test("no compiler suppressions or any types", () => {
