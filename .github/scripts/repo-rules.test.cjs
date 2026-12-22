@@ -33,10 +33,14 @@ const pythonTests = (commands) =>
     return `${values["start-directory"]}/${values.pattern}`;
   });
 
+// A # starts a shell comment only at the start of a word, outside quotes.
+const withoutComments = (script) =>
+  script.replace(/\\[^]|"(?:\\[^]|[^"\\])*"|'[^']*'|(?<![^\s;&|()])#.*/g, (part) => (part.startsWith("#") ? "" : part));
+
 function pullRequestCommands({ on, jobs }) {
   const events = typeof on === "object" && !Array.isArray(on) ? Object.keys(on) : [on].flat();
   if (!events.includes("pull_request")) return "";
-  return Object.values(jobs).flatMap((job) => job.steps ?? []).map((step) => step.run ?? "").join("\n");
+  return Object.values(jobs).flatMap((job) => job.steps ?? []).map((step) => withoutComments(String(step.run ?? ""))).join("\n");
 }
 
 function testPatterns(source, text) {
@@ -55,6 +59,7 @@ test("every committed test file runs under a package script or a pull request wo
 
 test("a Python test counts as run only when a pull request workflow's command selects it", () => {
   const discover = "python3 -m unittest discover";
+  const block = (...script) => ["|", ...script].join("\n          ");
   const runs = (on, command) =>
     testPatterns("ci.yml", `${on}\njobs:\n  lint:\n    steps:\n      - run: ${command}\n`).some((pattern) => pattern.test("ci/tests/test_sweep.py"));
   for (const [counts, on] of [
@@ -69,9 +74,14 @@ test("a Python test counts as run only when a pull request workflow's command se
     [true, `${discover} -s ci/tests -p 'test_sweep.py'`],
     [true, `${discover} -s "ci/tests" -p "test_*.py"`],
     [true, `${discover} --pattern='test_*.py' --start-directory ci/tests`],
-    [true, `|\n          ${discover} \\\n            -s ci/tests && mkdir -p out`],
+    [true, block(`${discover} \\`, "  -s ci/tests && mkdir -p out")],
+    [true, block("# Sweep tests, don't skip", `${discover} -s ci/tests -p test_sweep.py # see #84`)],
+    [true, block(`echo step#1 it\\'s "step \\" # 2" 'step # 3' && ${discover} -s ci/tests`)],
     [false, `${discover} -s ci/tests -p 'test_other.py'`],
     [false, `echo skipped # ${discover} -s ci/tests`],
+    [false, block("echo skipped", `# ${discover} -s ci/tests -p test_sweep.py`)],
+    [false, block(`echo skipped # ${discover} -s ci/tests`)],
+    [false, block(`${discover} -s ci/tests -p test_other.py # -p test_sweep.py`)],
   ]) assert.equal(runs("on: pull_request", command), counts, command);
 });
 
