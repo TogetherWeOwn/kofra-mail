@@ -17,8 +17,6 @@ jobs:
     if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 25
-    # Job-level, so a manual run from another branch (skipped by the `if`) never takes the
-    # pending slot and replaces a waiting deploy.
     concurrency:
       group: mail-production
       cancel-in-progress: false

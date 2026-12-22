@@ -79,6 +79,15 @@ for (const { file, text } of workflows) {
     }
   });
 
+  test(`${file}: a run that skips every job never takes a concurrency slot`, () => {
+    const top = text.split(/^jobs:\n/m)[0];
+    const first = Object.values(jobs(text)).map(header).filter((block) => !/^ {4}needs:/m.test(block));
+    assert.ok(
+      !/^concurrency:/m.test(top) || top.includes("github.run_id") || first.some((block) => !/^ {4}if:/m.test(block)),
+      "A run whose jobs all skip still joins a workflow-level concurrency group and cancels the run waiting in it. Move concurrency: into the job.",
+    );
+  });
+
   if (/^\s*pull_request_target:/m.test(text)) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
       assert.doesNotMatch(

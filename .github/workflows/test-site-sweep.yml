@@ -9,15 +9,14 @@ permissions:
   contents: read
   pull-requests: read
 
-concurrency:
-  group: test-site-sweep
-  cancel-in-progress: false
-
 jobs:
   sweep:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    concurrency:
+      group: test-site-sweep
+      cancel-in-progress: false
     environment:
       name: production
       deployment: false

@@ -11,8 +11,6 @@ permissions:
 jobs:
   deploy_preview:
     name: Deploy mail preview
-    # Job-level, so a run the `if` skips never takes the pending slot and replaces a
-    # queued teardown (see mail-preview-cleanup.yml).
     concurrency:
       group: kofra-mail-preview-${{ github.event.pull_request.number }}
       cancel-in-progress: false
