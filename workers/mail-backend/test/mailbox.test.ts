@@ -135,20 +135,63 @@ test('keeps each message that reuses a Message-ID with another authored header a
   assert.deepEqual(await messageIds(box), deliveries.slice(0, lines.length));
 });
 
+const relayed = 'Received: by relay.example.test\r\n';
+const bodyless = (subject: string, trace = '') => new TextEncoder().encode(
+  `${trace}Message-ID: <first@example.test>\r\nFrom: sender@example.test\r\nTo: reader@example.test\r\nSubject: ${subject}\r\n`);
+const allBytesKey = async (bytes: Uint8Array<ArrayBuffer>) => `raw/${await sha256(bytes)}`;
+
+async function rebuildWithOldKeys(box: Fixture, scope: string, oldKeys: string[]) {
+  const segment = await box.flush(scope);
+  assert.ok(segment);
+  const page = (await readArtifact(segment)).bytes.toString();
+  await journal.put(segment, page.replace(/<first@example\.test>:[a-f0-9]{64}/g, () => oldKeys.shift()!));
+  await box.wipe();
+  await box.replay(segment);
+}
+
 test('tells a resend from a reused Message-ID when an older version stored the message', async () => {
   const box = api.getByName('old-dedupe-key');
   await box.ingest(ids[0], await upload());
-  const segment = await box.flush('old-dedupe-key');
-  assert.ok(segment);
-  const oldKey = `<first@example.test>:${await sha256(new TextEncoder().encode('Evidence for tomorrow\r\n'))}`;
-  const page = (await readArtifact(segment)).bytes.toString();
-  await journal.put(segment, page.replace(/<first@example\.test>:[a-f0-9]{64}/, oldKey));
-  await box.wipe();
-  await box.replay(segment);
-  await box.ingest(ids[1], await upload(mime('Received: by relay.example.test\r\n')));
+  await rebuildWithOldKeys(box, 'old-dedupe-key', [`<first@example.test>:${await sha256(new TextEncoder().encode('Evidence for tomorrow\r\n'))}`]);
+  await box.ingest(ids[1], await upload(mime(relayed)));
   await box.ingest(ids[2], await upload(withHeader('Subject: Another report')));
-  await box.ingest(ids[3], await upload(withHeader('Subject: Another report', 'Received: by relay.example.test\r\n')));
+  await box.ingest(ids[3], await upload(withHeader('Subject: Another report', relayed)));
   assert.deepEqual(await messageIds(box), [ids[0], ids[2]]);
+});
+
+test('tells a resend without a body from a reused Message-ID when an older version stored both messages', async () => {
+  const box = api.getByName('old-bodyless-key');
+  const stored = [bodyless('A report'), bodyless('Another report')];
+  for (const [i, bytes] of stored.entries()) await box.ingest(ids[i], await upload(bytes));
+  await rebuildWithOldKeys(box, 'old-bodyless-key', await Promise.all(stored.map(allBytesKey)));
+  const resends = [bodyless('Another report', relayed), bodyless('A report', relayed)];
+  const reused = [bodyless('A third report'), bodyless('A report', 'Reply-To: other@example.test\r\n')];
+  const deliveries = ['4', '5', '6', '7'].map(last => `01KBN8ZJ7G000000000000000${last}`);
+  for (const [i, bytes] of [...resends, ...reused].entries()) await box.ingest(deliveries[i], await upload(bytes));
+  assert.deepEqual(await messageIds(box), [ids[0], ids[1], deliveries[2], deliveries[3]]);
+});
+
+test('waits for the restored old copy before it judges a resend without a body', async () => {
+  const source = api.getByName('bodyless-source');
+  const bytes = bodyless('A report');
+  await source.ingest(ids[0], await upload(bytes));
+  await source.publishBackup('bodyless', 100);
+  const pageKey = (await readManifest('bodyless')).value.snapshot_key!.replace(/head\.json$/, '1.json');
+  const oldKey = await allBytesKey(bytes);
+  await journal.put(pageKey, (await readArtifact(pageKey)).bytes.toString().replace(/<first@example\.test>:[a-f0-9]{64}/g, oldKey));
+  const resend = await upload(bodyless('A report', relayed));
+
+  const replayed = api.getByName('bodyless-replayed');
+  await replayed.restoreBackup('bodyless', [[ids[1], resend, 101, 102]]);
+  assert.deepEqual(await messageIds(replayed), [ids[0]]);
+
+  const live = api.getByName('bodyless-live');
+  await live.beginRestore('bodyless');
+  while (await live.advanceRestore([]) === 'restoring') {}
+  assert.match(await live.ingestError(ids[1], resend), /index is incomplete/);
+  await live.rebuildSearch();
+  await live.ingest(ids[1], resend);
+  assert.deepEqual(await messageIds(live), [ids[0]]);
 });
 
 test('a content hash mismatch cannot create an index entry', async () => {

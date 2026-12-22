@@ -19,7 +19,7 @@ import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.t
 import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
-import type { ReadyLife } from './mailbox-recovery.ts';
+import type { ReadyLife, RestoringLife } from './mailbox-recovery.ts';
 import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readAuthoredHeaders, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
@@ -37,6 +37,7 @@ export type MailboxObjects = {
 export class PermanentMailError extends Error {}
 export class MissingMailError extends PermanentMailError {}
 export class LifecycleConflict extends Error {}
+export class IndexPending extends Error {}
 
 type MessageEvent = Extract<JournalEvent, { type: 'message' }>;
 type MessageSource = Pick<MessageEvent, 'id' | 'rawKey' | 'createdAt'>;
@@ -198,7 +199,7 @@ export class MailboxIndex {
     if (!isDeliveryId(id) || !Number.isSafeInteger(createdAt) || createdAt < 0) throw new Error('Invalid delivery for mailbox');
     if (this.received(id)) return;
     const parsed = await this.parse(rawKey);
-    if (await this.storedUnderOldKey(parsed)) parsed.dedupeKey = parsed.oldDedupeKey;
+    parsed.dedupeKey = await this.oldKeyOf(parsed) ?? parsed.dedupeKey;
     const source: MessageSource = { id, rawKey, createdAt };
     const prepared = this.known(parsed.dedupeKey) ? null : await this.holdAndStore(source, parsed);
     const auth = internal ? INTERNAL_VERDICT : authVerdict(authResults, parsed.sender, parsed.singleFrom);
@@ -264,17 +265,28 @@ export class MailboxIndex {
     });
   }
 
-  // Older versions left the headers out of the key, so an old key also matches a different message that reuses the Message-ID.
-  private async storedUnderOldKey({ messageId, dedupeKey, oldDedupeKey, authored }: ParsedMail): Promise<boolean> {
-    if (!messageId || this.known(dedupeKey) || !this.known(oldDedupeKey)) return false;
-    const stored = this.sql.exec<{ rawKey: string }>('SELECT raw_key AS rawKey FROM messages WHERE message_id = ? AND dedupe_key = ?',
-      messageId, oldDedupeKey).toArray()[0];
-    if (!stored) return false;
-    const raw = await this.objects.get(stored.rawKey).catch((error: unknown) => {
-      if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
-      throw error;
-    });
-    return raw !== null && await readAuthoredHeaders(raw).catch(() => null) === authored;
+  // Older versions keyed a message by its Message-ID and body, or by all of its bytes when it had no body. The first key also
+  // matches a different message that reuses the ID, and the second misses a resend. So compare the stored headers. Once the
+  // stored message is gone, nothing tells a resend from a reused ID, and the new delivery is kept.
+  private async oldKeyOf({ messageId, dedupeKey, oldKeys, bodyless, authored, subject, sentDate }: ParsedMail): Promise<string | null> {
+    if (!messageId || this.known(dedupeKey)) return null;
+    if (this.known(oldKeys.bytes)) return oldKeys.bytes;
+    if (!bodyless && !this.known(oldKeys.body)) return null;
+    // One ID can be on any number of messages. Past these limits a resend is kept as a second copy.
+    const copies = this.sql.exec<{ rawKey: string; key: string }>(`SELECT rawKey, key FROM (
+      SELECT raw_key AS rawKey, dedupe_key AS key, subject, sent_date FROM messages WHERE message_id = ? ORDER BY internal_date DESC, id DESC LIMIT 64)
+      WHERE key = ? OR (? AND key GLOB 'raw/*' AND subject = ? AND sent_date IS ?) LIMIT 8`,
+    messageId, oldKeys.body, Number(bodyless), subject, sentDate).toArray();
+    for (const { rawKey, key } of copies) {
+      const raw = await this.objects.get(rawKey).catch((error: unknown) => {
+        if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
+        throw error;
+      });
+      if (raw && await readAuthoredHeaders(raw).catch(() => null) === authored) return key;
+    }
+    // A restored copy that was keyed by its bytes has no Message-ID until it is indexed.
+    if (bodyless && this.unindexed('', 1).length) throw new IndexPending('Mailbox index is incomplete; retry');
+    return null;
   }
 
   private referenceFor(id: string): string { return `message:${this.holderScope}:${id}`; }
@@ -383,9 +395,10 @@ export class MailboxIndex {
       if (!this.pendingReindex(id)) return;
       if (!(error instanceof PermanentMailError)) throw error;
       this.sql.exec('UPDATE messages SET indexed = 2 WHERE id = ? AND indexed = 0', id);
-      const life = this.lifecycle<ReadyLife>();
-      if (error.cause instanceof MailParseRefused && life?.state === 'ready') {
-        this.setLifecycle({ ...life, restoreRefused: (life.restoreRefused ?? 0) + 1 });
+      const life = this.lifecycle<ReadyLife | RestoringLife>();
+      if (error.cause instanceof MailParseRefused && life) {
+        this.setLifecycle(life.state === 'ready' ? { ...life, restoreRefused: (life.restoreRefused ?? 0) + 1 }
+          : { ...life, refused: (life.refused ?? 0) + 1 });
       }
       return;
     }

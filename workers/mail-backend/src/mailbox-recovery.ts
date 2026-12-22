@@ -1,6 +1,6 @@
 import { deltaRange, INCARNATION, journalPrefix, readDelta, writeDelta } from './journal-backup.ts';
 import { sha256 } from './bytes.ts';
-import { MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
+import { IndexPending, MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 import type { ConfirmAnswer, ConfirmEntry } from './sweep-ledger.ts';
 import type { ReplayDelivery } from './outbox.ts';
@@ -16,6 +16,7 @@ const MAX_UPLOAD_PAGES_PER_RUN = 128;
 const MAX_DELTA_KEYS = 20_000;
 const EVENT_HASH = /^[a-f0-9]{64}$/;
 const MAX_CLEANUP_DELETES = 100;
+const REPLAY_INDEX_BATCH = 16;
 
 type Bucket = Pick<R2Bucket, 'get' | 'put'> & Partial<Pick<R2Bucket, 'list' | 'delete'>>;
 export type CleanupCursor = { incarnation: string; snapshot: string | null; snapshots: string | null; deltas: string | null };
@@ -502,6 +503,10 @@ export class MailboxRecovery {
             if (row.kind === 'file_sent') this.index.fileSent(row.id, row.fileMessageId!, row.fileFolderRev!);
             else await this.index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
           } catch (error) {
+            if (error instanceof IndexPending) {
+              for (const { id, rawKey } of this.index.unindexed('', REPLAY_INDEX_BATCH)) await this.index.reindex(id, rawKey);
+              return this.index.lifecycle<RestoringLife>()!;
+            }
             const parseRefused = error instanceof PermanentMailError && error.cause instanceof MailParseRefused;
             if (!(error instanceof MissingMailError) && !parseRefused) throw error;
             this.index.skipMissing(row.id);

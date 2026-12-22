@@ -143,7 +143,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const authored = authoredHeaders(parsed.headers);
   const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
   const dedupeKey = messageId && `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${authored}${bodyDigest}`)))}`;
-  const oldDedupeKey = messageId && part !== null ? `${messageId}:${bodyDigest}` : `raw/${key.digest}`;
+  const oldKeys = { body: `${messageId}:${bodyDigest}`, bytes: `raw/${key.digest}` };
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
@@ -172,7 +172,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, oldDedupeKey, authored, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, oldKeys, bodyless: part === null || part === raw.length, authored, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }
