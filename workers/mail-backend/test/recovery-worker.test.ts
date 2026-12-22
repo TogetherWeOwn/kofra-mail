@@ -12,7 +12,8 @@ const workspace = 'workspace';
 const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 'missing', 'size', 'legacy', 'collected',
   'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
-  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss', 'resend'];
+  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss', 'resend',
+  'resend-restore'];
 const queue = 'recovery-delivery';
 let mf: Miniflare;
 let db: D1Database;
@@ -1180,6 +1181,46 @@ test('a delivery keeps its raw message until its row is done, however late, and 
   assert.deepEqual(await holders(raw), []);
   assert.deepEqual(await holders(indexed), held(`${scope}${resent}`));
   assert.deepEqual(await holders(attachment), held(`${scope}${resent}`));
+});
+
+test('a restore from deltas still releases what a duplicate delivery held', limits, async () => {
+  const mailbox = 'resend-restore';
+  const target = box(mailbox);
+  const sweeper = sweepers.getByName(workspace);
+  const holder = (id: string) => `message:${boxes.idFromName(nameOf(mailbox))}:${id}`;
+  const holding = async (key: string) => plain(await sweeper.holders(key)).map(row => row.holder).sort();
+  const message = seq;
+  const attempt = (trace: string) => {
+    seq = message;
+    return ingest(mailbox, 'Report', [`Received: by ${trace}.example.test`, 'Content-Type: application/octet-stream; name=data.bin',
+      'Content-Disposition: attachment; filename=data.bin', '', 'restored data\r\n'.repeat(20_000)].join('\r\n'));
+  };
+
+  refusePut = 'att';
+  const late = await attempt('first');
+  assert.equal((await consume(late)).disposition, 'ack');
+  refusePut = undefined;
+  const attachment = refusedPuts.at(-1)!;
+  const resent = await attempt('second');
+  assert.equal((await consume(resent)).disposition, 'ack');
+  await target.forceSnapshot();
+  await flush(mailbox);
+
+  await sweeper.failMessageReleases(true);
+  await requeue(late);
+  await flush(mailbox);
+  assert.deepEqual(await holding(attachment), [holder(late), holder(resent)].sort());
+  await sweeper.failMessageReleases(false);
+  await target.wipe();
+  await target.restoreFromBackup(workspace, mailbox);
+  await untilReady(mailbox);
+  assert.equal(await target.hasReceipt(late), true, 'the published receipt must come back from its delta');
+  await flush(mailbox);
+
+  assert.deepEqual((await target.dump()).messages.map(row => row.id), [resent]);
+  assert.deepEqual(await holding((await delivery(late)).raw_key), []);
+  assert.deepEqual(await holding((await delivery(resent)).raw_key), [holder(resent)]);
+  assert.deepEqual(await holding(attachment), [holder(resent)]);
 });
 
 test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts once', limits, async () => {

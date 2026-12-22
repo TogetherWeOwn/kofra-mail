@@ -8,6 +8,12 @@ import { handleEmail, handleQueue, handleScheduled, type Env } from '../../src/w
 
 export { MailAdmin } from '../../src/entry.ts';
 export class RecoverySweeper extends Sweeper {
+  private messageReleasesFail = false;
+  async failMessageReleases(fail: boolean) { this.messageReleasesFail = fail; }
+  override async release(key: string, holder: string, caseRetention?: boolean) {
+    if (this.messageReleasesFail && holder.startsWith('message:')) throw new Error('Fixture refused the release');
+    return super.release(key, holder, caseRetention);
+  }
   async holders(key: string) {
     return this.ctx.storage.sql.exec<{ holder: string; state: string }>(
       'SELECT holder, state FROM generation_holders WHERE key = ? ORDER BY holder', key).toArray();
