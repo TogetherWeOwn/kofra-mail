@@ -159,7 +159,7 @@ const { MAIL_HOSTILE_MESSAGES = '960', MAIL_HOSTILE_FROM = '4800', MAIL_HOSTILE_
 const lists: ListVector[] = MAIL_HOSTILE_LISTS ? JSON.parse(readFileSync(MAIL_HOSTILE_LISTS, 'utf8')) : [];
 const messagesPerTest = 10 * layout.batch;
 const rawMode: Raw | undefined = MAIL_HOSTILE_RAW ? { frame: /frame|both/.test(MAIL_HOSTILE_RAW), rules: /rules|both/.test(MAIL_HOSTILE_RAW) } : undefined;
-const messagesFrom = (from: number) => Array.from({ length: layout.batch }, (_, i) => hostileMessage(Number(MAIL_HOSTILE_SEED), from + i, lists, layout));
+const messagesFrom = (from: number, end = Infinity) => Array.from({ length: Math.min(layout.batch, end - from) }, (_, i) => hostileMessage(Number(MAIL_HOSTILE_SEED), from + i, lists, layout));
 const calm: Omit<HostileMessage, 'id' | 'ri'> = {
   family: 'calm', html: '<p>Hello</p>', text: 'Hello', subject: 'Hello', raw: new TextEncoder().encode('Content-Type: text/html\r\n\r\n<p>Hello</p>'), attachments: [], verdict: 'none',
 };
@@ -193,7 +193,7 @@ test.describe('generated hostile messages', () => {
     test.setTimeout(MAIL_HOSTILE_REPORT ? 3_600_000 : 180_000);
     const wrong: (Finding & { engine: Engine })[] = [];
     for (let from = start; from < Math.min(start + messagesPerTest, last); from += layout.batch) {
-      const messages = messagesFrom(from);
+      const messages = messagesFrom(from, last);
       const bodies: Map<string, string>[] = [];
       for (const engine of rawMode ? ['ts'] as const : ['ts', 'rust'] as const) {
         const began = Date.now();

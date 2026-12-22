@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net';
 import { readFile } from 'node:fs/promises';
 import { fileURLToPath, URL as NodeURL } from 'node:url';
 import { build } from 'esbuild';
-import { Miniflare } from 'miniflare';
+import { Miniflare, type MiniflareOptions } from 'miniflare';
 import type { HostileMessage } from './hostile.ts';
 
 export type Link = { url: string; expiresAt: string };
@@ -12,30 +12,35 @@ export interface Served { id: string; ri: boolean; status: number; html: string 
 const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
 const path = (name: string) => fileURLToPath(new NodeURL(name, import.meta.url));
 
-async function freePort(): Promise<number> {
-  // Below the ports the system hands out by itself, so nothing else takes this one before the Worker listens on it.
-  const port = 20_000 + Math.floor(Math.random() * 12_000);
-  const server = createServer().listen(port, '127.0.0.1');
-  const free = await new Promise<boolean>(resolve => server.once('listening', () => resolve(true)).once('error', () => resolve(false)));
-  if (!free) return freePort();
-  await new Promise(resolve => server.close(resolve));
-  return port;
+/** The Worker is told its own origin before it listens, so its port is chosen here, below the ones the system hands out by itself. */
+async function startOnFreePort(options: (origin: string) => MiniflareOptions) {
+  for (;;) {
+    const port = 20_000 + Math.floor(Math.random() * 12_000), origin = `http://localhost:${port}`;
+    const mf = new Miniflare({ ...options(origin), host: '127.0.0.1', port });
+    try {
+      await mf.ready;
+      return { mf, origin };
+    } catch (error) {
+      // It cleans up, then throws the start failure again.
+      await mf.dispose().catch(() => {});
+      if ((error as { code?: string }).code !== 'ERR_ADDRESS_IN_USE') throw error;
+    }
+  }
 }
 
 /** The real content Worker over HTTP on loopback, with an in-memory object store and a scripted sender web server. */
 export async function startContentHost({ appOrigin, rust }: { appOrigin: string; rust: boolean }) {
-  const [compiled, wasm, port] = await Promise.all([
+  const [compiled, wasm] = await Promise.all([
     build({
       entryPoints: [path('./hostile-worker.ts')], bundle: true, write: false, format: 'esm', target: 'es2024', external: ['cloudflare:workers'],
       plugins: [{ name: 'wasm-module', setup: b => b.onResolve({ filter: /\.wasm$/ }, () => ({ path: './riaklo_mail_content.wasm', external: true })) }],
     }),
-    readFile(path('../src/rust/riaklo_mail_content.wasm')), freePort(),
+    readFile(path('../src/rust/riaklo_mail_content.wasm')),
   ]);
-  const origin = `http://localhost:${port}`;
   const store = new Map<string, Uint8Array<ArrayBuffer>>();
   const fetched: string[] = [];
-  const mf = new Miniflare({
-    host: '127.0.0.1', port, handleStructuredLogs: () => {},
+  const { mf, origin } = await startOnFreePort(origin => ({
+    handleStructuredLogs: () => {},
     workers: [{
       name: 'content', compatibilityDate: '2026-07-30', compatibilityFlags: ['enable_request_signal'],
       modules: [{ type: 'ESModule', path: 'worker.mjs', contents: compiled.outputFiles[0].text }, { type: 'CompiledWasm', path: 'riaklo_mail_content.wasm', contents: wasm }],
@@ -65,8 +70,7 @@ export async function startContentHost({ appOrigin, rust }: { appOrigin: string;
         return new Response(png, { headers: { 'content-type': 'image/png', 'set-cookie': 'sender=1' } });
       },
     }],
-  });
-  await mf.ready;
+  }));
   const pages = new Map<string, string>();
   let rules: Record<string, string> = {};
   const rawServer = createServer((request, response) => {
