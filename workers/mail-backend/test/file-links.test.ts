@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
 import PostalMime from 'postal-mime';
-import type { FileLink, LinkExpiry, MailService } from '../../../contracts/mail-api/src/index.ts';
+import type { FileLink, LinkExpiry, MailApiError, MailService } from '../../../contracts/mail-api/src/index.ts';
 import { locationFingerprint } from '../../../packages/link-storage/src/location.ts';
 import { LINK_PART_TIMEOUT_MS } from '../../../packages/link-storage/src/multipart.ts';
 import type { SendLink } from '../src/file-links.ts';
@@ -447,6 +447,7 @@ test('a restore that rewinds an unpublished revoke never opens a link to deleted
   assert.equal((await links.fetch(path(link, '/download'))).status, 404);
 }, uploadOptions));
 
+// The fixture stamps a deletion with the real clock, so the fixed start must stay ahead of it for the sweep to run.
 test('workspace byte caps hold across mailboxes and deletion refunds only live usage', () => withLinks(async (h, mail) => {
   const results = await Promise.allSettled([mail.createLinkUpload({ name: 'a.bin', size: 60 }, { idempotencyKey: 'cap-a' }),
     h.as('other').createLinkUpload({ name: 'b.bin', size: 60 }, { idempotencyKey: 'cap-b' })]);
@@ -456,9 +457,15 @@ test('workspace byte caps hold across mailboxes and deletion refunds only live u
   await (winner === 0 ? mail : h.as('other')).deleteLinkUpload((results[winner] as PromiseFulfilledResult<{ id: string }>).value.id);
   await h.advance(minute);
   await h.backendCron();
-  await assert.rejects(mail.createLinkUpload({ name: 'c.bin', size: 85 }, { idempotencyKey: 'cap-c' }), { code: 'limit_reached' });
+  const upload85 = (key: string) => mail.createLinkUpload({ name: 'c.bin', size: 85 }, { idempotencyKey: key });
+  const dailyCap = (error: MailApiError) => error.code === 'limit_reached' && error.problem.limit === 140;
+  await assert.rejects(upload85('cap-c'), dailyCap);
   assert.equal((await mail.createLinkUpload({ name: 'd.bin', size: 10 }, { idempotencyKey: 'cap-d' })).size, 10);
-}, { ...uploadOptions, configureWorkers: worker => {
+  await h.advance(minute - 1);
+  await assert.rejects(upload85('cap-last-ms'), dailyCap);
+  await h.advance(1);
+  assert.equal((await upload85('cap-next-day')).size, 85, 'the daily cap resets at 00:00 UTC');
+}, { ...uploadOptions, startedAt: Date.parse('2099-11-17T23:58:00Z'), configureWorkers: worker => {
   worker.bindings = { ...worker.bindings, LINK_WORKSPACE_LIMITS: JSON.stringify({ [WS]: { liveBytes: 100, dailyBytes: 140 } }) };
 } }));
 
