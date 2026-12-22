@@ -195,14 +195,20 @@ for (let from = 0; from < count; from += perPage) {
     const early = requests.filter((request) => request.includes('/v1/img/')).length + reader.fetched().length;
     if (early) problems.push(`${early} remote image requests before anyone asked`);
 
-    const withImages = ids.filter((id) => reader.mail.get(id)!.remoteImages.length);
+    const remote = ids.filter((id) => reader.mail.get(id)!.remoteImages.length + reader.mail.get(id)!.remoteBackgrounds.length);
+    const refused = remote.filter((id) => reader.mail.get(id)!.verdict === 'phishing');
+    for (const id of refused) {
+      await expect(page.locator(`#${id}`).getByText('Remote images stay blocked because this message may be phishing.')).toBeVisible();
+      await expect(page.locator(`#${id}`).getByRole('button', { name: 'Show images' })).toHaveCount(0);
+    }
+    const withImages = remote.filter((id) => !refused.includes(id));
     const again = performance.now();
     await press(withImages, 'Show images');
     await Promise.all(withImages.map((id) => expect(page.locator(`#${id}`).getByText('Remote images shown')).toBeVisible()));
     await inspectAll(withImages, true);
     tally.imagesMs = performance.now() - again;
 
-    const wanted = withImages.map((id) => reader.mail.get(id)!).filter((item) => item.verdict !== 'phishing').flatMap((item) => [...item.remoteImages, ...item.remoteBackgrounds]);
+    const wanted = withImages.map((id) => reader.mail.get(id)!).flatMap((item) => [...item.remoteImages, ...item.remoteBackgrounds]);
     for (const request of requests) {
       const { origin, pathname } = new URL(request);
       const kind = origin === reader.contentOrigin && /^\/v1\/(body|cid|img)\//.exec(pathname)?.[1];

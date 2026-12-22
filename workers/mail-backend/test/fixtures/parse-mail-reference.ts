@@ -6,6 +6,8 @@ import { parseObjectKey } from '../../src/object-key.ts';
 import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../../contracts/mail-api/src/wire.ts';
+import { sanitiseCss } from '../../../mail-content/src/css.ts';
+import { kept as keptElements, maxStyleBytes, removed as removedElements } from '../../../mail-content/src/elements.ts';
 
 const EXTERNAL_ATTACHMENT_BYTES = 256 * 1024;
 export const MAX_INDEXED_ATTACHMENTS = 512;
@@ -39,7 +41,7 @@ function headerIds(value: string | undefined): string[] {
 
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];
-  hasHtml: boolean; remoteImages: boolean; textTruncated: boolean;
+  hasHtml: boolean; remoteImages: boolean; backgroundsRead: true; textTruncated: boolean;
   inline: number[]; syntheticPart?: number; replyHeaders: ThreadingHeaders;
   searchFrom: string; searchTo: string; searchSubject: string;
 };
@@ -131,10 +133,24 @@ function remoteSrcset(value: string): boolean {
 
 function hasRemoteImages(html: string): boolean {
   let remote = false;
+  let removed = 0;
+  let sheet: string | null = null;
+  const background = (css: string, inline: boolean) => css.length <= maxStyleBytes && sanitiseCss(css, inline).some(part => typeof part !== 'string');
   const parser = new Parser({
     onopentag(name, attrs) {
-      if (name !== 'img' && name !== 'source') return;
-      remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) || remoteSrcset(attrs.srcset ?? '');
+      remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) ||
+        ((name === 'img' || name === 'source') && remoteSrcset(attrs.srcset ?? '')) ||
+        (!removed && keptElements.has(name) && background(attrs.style ?? '', true));
+      if (remote) parser.pause();
+      if (removedElements.has(name)) removed++;
+      if (name === 'style' && !removed) sheet = '';
+    },
+    ontext(text) { if (sheet !== null) sheet += text; },
+    onclosetag(name, implied) {
+      if (removedElements.has(name)) removed--;
+      if (name !== 'style' || sheet === null) return;
+      remote = !implied && background(sheet, false);
+      sheet = null;
       if (remote) parser.pause();
     },
   }, { decodeEntities: true });
@@ -156,7 +172,7 @@ function buildDisplay(parsed: Awaited<ReturnType<typeof readMailMime>>, subject:
   const encoder = new TextEncoder();
   return {
     from, to, cc, replyTo: wireAddresses(parsed.replyTo), hasHtml: !!parsed.html,
-    remoteImages: !!parsed.html && hasRemoteImages(parsed.html),
+    remoteImages: !!parsed.html && hasRemoteImages(parsed.html), backgroundsRead: true,
     textTruncated: parsed.text
       ? encoder.encodeInto(parsed.text, new Uint8Array(LIMITS.messageTextBytes)).read < parsed.text.length
       : encoder.encode(body).byteLength >= LIMITS.messageTextBytes - 3,

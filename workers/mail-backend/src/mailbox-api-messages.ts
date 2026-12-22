@@ -145,6 +145,11 @@ export function missingThreadDisplay(sql: SqlStorage, id: string, now: number): 
   return sql.exec<{ id: string; raw_key: string }>(`SELECT m.id, m.raw_key FROM messages m WHERE m.thread_id = ? AND ${active('m')}
     AND NOT EXISTS (SELECT 1 FROM mailbox_api_display d WHERE d.id = m.id) LIMIT ?`, id, now, LIMITS.threadMessages).toArray();
 }
+export function unreadBackgrounds(sql: SqlStorage, id: string, now: number): { id: string; raw_key: string }[] {
+  return sql.exec<{ id: string; raw_key: string }>(`SELECT m.id, m.raw_key FROM messages m JOIN mailbox_api_display d ON d.id = m.id
+    WHERE m.thread_id = ? AND ${active('m')} AND json_extract(d.data, '$.hasHtml') AND NOT json_extract(d.data, '$.remoteImages')
+    AND json_extract(d.data, '$.backgroundsRead') IS NULL ORDER BY m.internal_date DESC LIMIT ?`, id, now, LIMITS.threadMessages).toArray();
+}
 export function getThread(sql: SqlStorage, id: string, now: number, state: string): Conversation {
   if (!isId(id)) return fail('not_found');
   const rows = threadRows(sql, id, now);
