@@ -6,10 +6,10 @@ import { fileURLToPath, URL as NodeURL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
 import type { HostileMessage } from './hostile.ts';
-import { images } from './proxy-fixtures.ts';
 
 export type Link = { url: string; expiresAt: string };
 export interface Served { id: string; ri: boolean; status: number; html: string }
+const png = new Uint8Array(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
 const path = (name: string) => fileURLToPath(new NodeURL(name, import.meta.url));
 
 async function freePort(): Promise<number> {
@@ -62,7 +62,7 @@ export async function startContentHost({ appOrigin, rust }: { appOrigin: string;
         if (redirect) return new Response(null, { status: 302, headers: { location: redirect === 'own' ? `${appOrigin}/api/v1/session` : url.href } });
         if (/html-as|\.html/.test(url.pathname)) return new Response('<script>1</script>', { headers: { 'content-type': 'image/png' } });
         if (/svg/.test(url.pathname)) return new Response('<svg xmlns="http://www.w3.org/2000/svg"/>', { headers: { 'content-type': 'image/svg+xml' } });
-        return new Response(new Uint8Array(images['image/png']), { headers: { 'content-type': 'image/png', 'set-cookie': 'sender=1' } });
+        return new Response(png, { headers: { 'content-type': 'image/png', 'set-cookie': 'sender=1' } });
       },
     }],
   });
@@ -124,5 +124,5 @@ export const withoutTokens = (html: string) => html.replace(signedUrl, (_, purpo
   return `${purpose}(${JSON.stringify(claims.part ?? claims.u)})`;
 });
 
-/** The remote images the Worker signed for in a served body. */
-export const signedImages = (html: string) => [...html.matchAll(signedUrl)].flatMap(([, , payload]) => claimsIn(payload).u ?? []).map(url => new URL(url).href);
+/** The remote images the Worker signed for in a served body, as a server sees them: without the fragment. */
+export const signedImages = (html: string) => [...html.matchAll(signedUrl)].flatMap(([, , payload]) => claimsIn(payload).u ?? []).map(url => new URL(url).href.split('#')[0]);
