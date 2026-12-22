@@ -20,16 +20,20 @@ function grep(pattern, ...paths) {
 const TEST_FILE = /[\w./*-]+\.test\.(?:ts|mjs|cjs)\b/g;
 const globRegex = (glob) => new RegExp(`^${glob.replace(/[.+^${}()|[\]\\]/g, "\\$&").replace(/\*/g, "[^/]*")}$`);
 
-test("every committed test file runs under a package script or a workflow", () => {
+const PYTHON_TESTS = /unittest discover -s (\S+) -p (\S+)/g;
+
+test("every committed test file runs under a package script or a pull request workflow", () => {
   const sources = lines(git("ls-files", "package.json", "*/package.json", ".github/workflows/*.yml"));
   const runners = sources.flatMap((source) => {
     const text = fs.readFileSync(path.join(ROOT, source), "utf8");
+    if (source.endsWith(".yml") && !/^ {2}pull_request:/m.test(text)) return [];
     const commands = source.endsWith("package.json") ? Object.values(JSON.parse(text).scripts ?? {}).join("\n") : text;
     const base = source.endsWith("package.json") ? path.posix.dirname(source) : ".";
-    return [...commands.matchAll(TEST_FILE)].map(([glob]) => globRegex(path.posix.join(base, glob)));
+    const python = [...commands.matchAll(PYTHON_TESTS)].map(([, dir, glob]) => `${dir}/${glob}`);
+    return [...commands.matchAll(TEST_FILE)].map(([glob]) => glob).concat(python).map((glob) => globRegex(path.posix.join(base, glob)));
   });
-  const orphans = lines(git("ls-files", "*.test.ts", "*.test.mjs", "*.test.cjs")).filter((file) => !runners.some((runner) => runner.test(file)));
-  assert.deepEqual(orphans, [], "No script runs these test files. Add their directory to a node --test glob in the nearest package.json.");
+  const orphans = lines(git("ls-files", "*.test.ts", "*.test.mjs", "*.test.cjs", "*/tests/test_*.py")).filter((file) => !runners.some((runner) => runner.test(file)));
+  assert.deepEqual(orphans, [], "No pull request check runs these test files. Add a .test file's directory to a node --test glob in the nearest package.json, and a Python test to the unittest step in ci.yml.");
 });
 
 test("no compiler suppressions or any types", () => {
