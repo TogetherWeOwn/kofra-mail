@@ -3,15 +3,16 @@ const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { parse } = require("yaml");
 const { decide } = require("./ci-changes.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  .map((f) => ({
-    file: f,
-    text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
-  }));
+  .map((f) => {
+    const source = readFileSync(join(dir, f), "utf8");
+    return { file: f, text: source.replace(/^\s*#.*\n/gm, ""), workflow: parse(source) };
+  });
 
 function jobs(text) {
   const body = text.split(/^jobs:\n/m)[1] ?? "";
@@ -25,7 +26,6 @@ function jobs(text) {
 
 const header = (block) => block.split(/^ {4}steps:\n/m)[0];
 const steps = (block) => block.split(/^ {6}- /m).slice(1);
-const minutes = (part) => Number(/^(?: {4}| {8})?timeout-minutes: (\d+)/m.exec(part)?.[1] ?? 0);
 const canWrite = (block) =>
   /contents: write|write-all|create-github-app-token|packages: write/.test(block);
 const runsProjectCode = (block) =>
@@ -33,7 +33,7 @@ const runsProjectCode = (block) =>
     block,
   );
 
-for (const { file, text } of workflows) {
+for (const { file, text, workflow } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
       const ref = m[1];
@@ -69,21 +69,22 @@ for (const { file, text } of workflows) {
   });
 
   test(`${file}: a job's timeout covers the time limits of its steps`, () => {
-    for (const [name, block] of Object.entries(jobs(text))) {
-      const limit = minutes(header(block));
-      const needed = steps(block).reduce((total, step) => total + minutes(step), 0);
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      // GitHub stops a job after 360 minutes by default. An expression has no value until the run.
+      const limit = Number(job["timeout-minutes"] ?? 360);
+      const needed = (job.steps ?? []).reduce((total, step) => total + (Number(step["timeout-minutes"]) || 0), 0);
       assert.ok(
-        !limit || needed <= limit,
+        Number.isNaN(limit) || needed <= limit,
         `${name} stops after ${limit} minutes but its steps may use ${needed}, which cuts off the last ones, such as a rollback. Raise the job's timeout-minutes.`,
       );
     }
   });
 
   test(`${file}: a run that skips every job never takes a concurrency slot`, () => {
-    const top = text.split(/^jobs:\n/m)[0];
-    const first = Object.values(jobs(text)).map(header).filter((block) => !/^ {4}needs:/m.test(block));
+    const group = String(workflow.concurrency?.group ?? workflow.concurrency ?? "");
+    const first = Object.values(workflow.jobs).filter((job) => !job.needs);
     assert.ok(
-      !/^concurrency:/m.test(top) || top.includes("github.run_id") || first.some((block) => !/^ {4}if:/m.test(block)),
+      !group || group.includes("github.run_id") || first.some((job) => job.if === undefined),
       "A run whose jobs all skip still joins a workflow-level concurrency group and cancels the run waiting in it. Move concurrency: into the job.",
     );
   });
