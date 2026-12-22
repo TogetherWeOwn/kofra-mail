@@ -25,9 +25,6 @@ jobs:
         (github.event.action == 'unlabeled' && github.event.label.name == 'preview') ||
         (github.event.action == 'closed' && contains(github.event.pull_request.labels.*.name, 'preview'))
       )
-    # Job-level so that events which skip this job, such as a closed PR without
-    # the label, never take the group's pending slot. GitHub replaces a pending
-    # run in a group with a newer one, which would drop a queued teardown.
     concurrency:
       group: kofra-mail-preview-${{ github.event.pull_request.number }}
       cancel-in-progress: false

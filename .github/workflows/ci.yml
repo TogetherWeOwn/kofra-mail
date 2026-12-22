@@ -54,6 +54,9 @@ jobs:
             exit 1
           fi
 
+      - name: Setup dependencies
+        uses: ./.github/actions/setup-ci-deps
+
       - name: Test workflow scripts
         run: node --test .github/scripts/*.test.cjs
 
@@ -61,9 +64,6 @@ jobs:
         env:
           PYTHONPATH: .github/scripts
         run: python3 -m unittest discover -s .github/scripts/tests -p test_test_site_sweep.py
-
-      - name: Setup dependencies
-        uses: ./.github/actions/setup-ci-deps
 
       - name: Check formatting
         run: |
