@@ -32,7 +32,7 @@ ifeq ($(TEST_ARGS),)
 	npm test -w @riaklo/mail-content
 	cargo test --locked
 else
-	node --test --test-timeout=120000 --test-force-exit $(TEST_ARGS)
+	node --test --test-timeout=120000 --test-force-exit --require ./tools/flush-test-output.cjs $(TEST_ARGS)
 endif
 
 build:
