@@ -1,12 +1,15 @@
 import { ulid } from 'ulid';
 import { isObjectKey } from './kofra.ts';
 import { isObjectDigest, parseObjectKey, type ObjectKind } from './object-key.ts';
+import { DELIVERY_HOLDER } from './outbox.ts';
 import { RETENTION_MS } from './reconcile.ts';
 
 const SWEEP_BATCH = 4;
 const EXPIRY_BATCH = 64;
 export const CONFIRM_BATCH = 64;
 export const PROVISIONAL_TTL = 7 * 24 * 60 * 60 * 1000;
+export const REVIEW_MS = PROVISIONAL_TTL;
+const REVIEW_RETRY_MS = 24 * 60 * 60 * 1000;
 const MIN_BACKOFF = 60_000;
 const MAX_BACKOFF = 6 * 60 * MIN_BACKOFF;
 const LEDGER = `
@@ -52,13 +55,17 @@ const GENERATION_COLUMNS = [['deleted_at', 'deleted_at INTEGER']] as const;
 const HOLDER_COLUMNS = [
   ['state', `state TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held', 'provisional', 'expired', 'tombstone'))`],
   ['expires_at', `expires_at INTEGER CHECK ((expires_at IS NOT NULL) = (state = 'provisional'))`],
+  ['review_at', 'review_at INTEGER'],
 ] as const;
 const HOLDER_INDEX = `CREATE INDEX IF NOT EXISTS provisional_expiry ON generation_holders(expires_at, key, holder)
   WHERE state = 'provisional'`;
+const REVIEW_INDEX = `CREATE INDEX IF NOT EXISTS review_due ON generation_holders(review_at, key, holder)
+  WHERE state = 'held' AND review_at IS NOT NULL`;
 
 type HolderState = 'held' | 'provisional' | 'expired' | 'tombstone';
 export type HoldTarget = { kind: ObjectKind; digest: string } | { key: string };
 export type ConfirmEntry = { key: string; holder: string };
+export type HolderReview = ConfirmEntry & { reviewAt: number };
 export type ConfirmAnswer = 'held' | 'rehold' | 'lost' | 'released';
 export type SendHolders = { raw: string; index: string };
 export type SendRegistration = { state: 'registered'; key: string } | { state: 'released' } | { state: 'mismatch' };
@@ -82,6 +89,7 @@ export class SweepLedger {
         if (!generationColumns.has(name)) this.sql.exec(`ALTER TABLE generations ADD COLUMN ${definition}`);
       }
       this.sql.exec(HOLDER_INDEX);
+      this.sql.exec(REVIEW_INDEX);
     });
   }
 
@@ -272,10 +280,24 @@ export class SweepLedger {
 
   private addHolder(key: string, holder: string, now: number): void {
     const state = this.holderState(key, holder);
-    if (state === 'held' || state === 'tombstone') return;
-    if (state === undefined) this.sql.exec('INSERT INTO generation_holders(key, holder) VALUES (?, ?)', key, holder);
-    else this.sql.exec(`UPDATE generation_holders SET state = 'held', expires_at = NULL WHERE key = ? AND holder = ?`, key, holder);
-    if (state !== 'provisional') this.count(key, 1, now);
+    if (state === 'tombstone') return;
+    this.sql.exec(`INSERT INTO generation_holders(key, holder, review_at) VALUES (?, ?, ?)
+      ON CONFLICT(key, holder) DO UPDATE SET state = 'held', expires_at = NULL, review_at = excluded.review_at`,
+      key, holder, holder.startsWith(DELIVERY_HOLDER) ? now + REVIEW_MS : null);
+    if (state === undefined || state === 'expired') this.count(key, 1, now);
+  }
+
+  // Moves each date before the caller looks the delivery up. A failed lookup then repeats, and a hold taken again meanwhile keeps its own date.
+  takeReviews(now: number): HolderReview[] {
+    return this.sql.exec<HolderReview>(`UPDATE generation_holders SET review_at = ? WHERE rowid IN (
+        SELECT rowid FROM generation_holders WHERE state = 'held' AND review_at <= ? ORDER BY review_at LIMIT ?)
+      RETURNING key, holder, review_at AS reviewAt`, now + REVIEW_RETRY_MS, now, EXPIRY_BATCH).toArray();
+  }
+
+  releaseReviewed({ key, holder, reviewAt }: HolderReview, now: number): void {
+    if (!this.sql.exec(`SELECT 1 FROM generation_holders WHERE key = ? AND holder = ? AND state = 'held' AND review_at = ?`,
+      key, holder, reviewAt).toArray().length) return;
+    this.release(key, holder, now);
   }
 
   retire(key: string, holder: string, now: number): void {
@@ -309,7 +331,9 @@ export class SweepLedger {
       ORDER BY retry_at, key LIMIT 1`).toArray()[0];
     const expiry = this.sql.exec<{ expires_at: number }>(`SELECT expires_at FROM generation_holders
       WHERE state = 'provisional' ORDER BY expires_at, key, holder LIMIT 1`).toArray()[0];
-    const due = [first ? first.last_ref_at + RETENTION_MS : undefined, retry?.retry_at, expiry?.expires_at]
+    const review = this.sql.exec<{ review_at: number }>(`SELECT review_at FROM generation_holders
+      WHERE state = 'held' AND review_at IS NOT NULL ORDER BY review_at LIMIT 1`).toArray()[0];
+    const due = [first ? first.last_ref_at + RETENTION_MS : undefined, retry?.retry_at, expiry?.expires_at, review?.review_at]
       .filter((at): at is number => at !== undefined);
     return due.length ? Math.min(...due) : null;
   }

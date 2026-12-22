@@ -99,8 +99,7 @@ export async function handleEmail(message: InboundMail, env: Partial<Env>): Prom
       if (env.MAIL_STAFF_INBOX_ENABLED !== 'on') return target?.workspaceId === env.MAIL_STAFF_WORKSPACE_ID ? null : target;
       return target && staff && target.workspaceId === staff.workspaceId && target.mailboxId === staff.mailboxId ? target : null;
     },
-    register: (workspaceId, digest, id) => mailNamespace(env, workspaceId, SWEEPER).getByName(workspaceId)
-      .holdProvisional({ kind: 'raw', digest }, deliveryHolder(id)),
+    register: (workspaceId, digest, id) => mailNamespace(env, workspaceId, SWEEPER).getByName(workspaceId).register('raw', digest, `delivery:${id}`),
     put: (workspaceId, key, bytes) => mailObjects(env, workspaceId).put(key, bytes),
     insert: row => outbox.insert(row),
     send: async id => { await DELIVER.send(id); },
@@ -171,8 +170,6 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
   const alert = mailAlert(env.ALERTS);
   const [result] = await Promise.all([reconcile({
     outbox: new Outbox(env.DIRECTORY), mailAlerts: new MailAlerts(env.DIRECTORY), now,
-    retain: ({ id, workspaceId, rawKey }) => mailNamespace(env, workspaceId, env.SWEEPER).getByName(workspaceId)
-      .confirm([{ key: rawKey, holder: deliveryHolder(id) }]),
     send: async id => { await env.DELIVER.send(id); }, alert, sendAlert: alert,
   }), outbound, handoffs, links, driveSaves]);
   if (result.enqueueErrors || result.alertErrors) {

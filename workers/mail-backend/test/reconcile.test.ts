@@ -30,13 +30,10 @@ async function insert(n: number, createdAt = 100) {
     mailboxId: 'mailbox', rawKey: `raw/${'a'.repeat(64)}`, authResults: null, createdAt });
 }
 
-const SWEEPER = { getByName: () => ({ confirm: async () => ['held'] }) };
-
 function ports(now: number) {
   const alerts: (AlertEvent | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert)[] = [];
   const queued: string[] = [];
   return { alerts, queued, outbox, now: () => now,
-    retain: async () => {},
     send: async (deliveryId: string) => { queued.push(deliveryId); },
     alert: async (event: AlertEvent | HandoffStuckAlert | LinkReportedAlert | ViewRefusedAlert) => { alerts.push(event); },
     index: async (): Promise<MailboxOutcome> => 'indexed', release: async () => {},
@@ -324,7 +321,7 @@ test('an invalid send-alert environment does not stop inbound delivery reconcili
   const queued: string[] = [];
   let sendBatches = 0;
   const env = { MAIL_BACKEND_ENABLED: 'on', MAIL_SEND_ENABLED: 'on', MAIL_ENVIRONMENT: 'invalid environment', DIRECTORY: db,
-    DELIVERY_QUEUE_NAME: 'deliver', DEAD_LETTER_QUEUE_NAME: 'dlq', DELIVER: { async send(id: string) { queued.push(id); } }, SWEEPER,
+    DELIVERY_QUEUE_NAME: 'deliver', DEAD_LETTER_QUEUE_NAME: 'dlq', DELIVER: { async send(id: string) { queued.push(id); } },
     SEND: { async sendBatch() { sendBatches++; } },
   } as unknown as Env;
   await handleScheduled({} as ScheduledController, env);
@@ -429,7 +426,7 @@ test('a late cron leases deliveries at run time rather than its stale scheduled 
   const queued: string[] = [];
   const env = {
     MAIL_BACKEND_ENABLED: 'on', DIRECTORY: db, DELIVERY_QUEUE_NAME: 'deliver', DEAD_LETTER_QUEUE_NAME: 'dlq',
-    DELIVER: { send: async (id: string) => { queued.push(id); } }, SWEEPER,
+    DELIVER: { send: async (id: string) => { queued.push(id); } },
   } as unknown as Env;
   await handleScheduled({ scheduledTime: now - 3_600_000 } as ScheduledController, env);
   assert.deepEqual(queued, [id(8)]);
@@ -465,8 +462,7 @@ test('a broken queue moves the due row off the head with capped backoff and neve
   for (let retry = 1; retry <= 10; retry++) {
     const p = ports(now);
     p.send = async deliveryId => { p.queued.push(deliveryId); throw new Error('queue unavailable'); };
-    assert.deepEqual(await outbox.due(now), [{ id: id(4), workspaceId: 'workspace', rawKey: `raw/${'a'.repeat(64)}`,
-      lease: retry - 1, retries: retry - 1, redrives: 0 }]);
+    assert.deepEqual(await outbox.due(now), [{ id: id(4), lease: retry - 1, retries: retry - 1, redrives: 0 }]);
     await reconcile(p);
     assert.deepEqual(p.queued, [id(4)]);
     assert.deepEqual(await outbox.due(now), []);
@@ -497,28 +493,6 @@ test('claiming the final reservation late leaves a full processing window', asyn
   assert.deepEqual(early.queued, []);
   assert.equal(await outbox.claim(id(6), early.now(), 'distinct-copy'), null);
   assert.equal(await outbox.complete(id(6), claim.lease, early.now(), 'last-queue-copy'), true);
-});
-
-test('a second copy of a queue message releases the hold when the first copy loses its completion answer', async () => {
-  await insert(20);
-  const p = ports(100);
-  const claimed = Promise.withResolvers<void>();
-  const first = deliver(id(20), {
-    ...p,
-    index: async () => { await claimed.promise; return 'indexed'; },
-    outbox: {
-      claim: outbox.claim.bind(outbox), get: outbox.get.bind(outbox),
-      defer: outbox.defer.bind(outbox), deferReset: outbox.deferReset.bind(outbox), reject: outbox.reject.bind(outbox),
-      complete: async (...args: Parameters<Outbox['complete']>) => { await outbox.complete(...args); throw new Error('Completion answer lost'); },
-    },
-  }, 'queue-id');
-  let releases = 0;
-  await deliver(id(20), {
-    ...p,
-    index: async () => { claimed.resolve(); await assert.rejects(first, /Completion answer lost/); return 'indexed'; },
-    release: async () => { releases++; },
-  }, 'queue-id');
-  assert.equal(releases, 1);
 });
 
 test('the same queue message can resume an active lease after a D1 completion failure', async () => {

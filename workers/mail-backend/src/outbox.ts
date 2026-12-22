@@ -1,3 +1,5 @@
+export const DELIVERY_HOLDER = 'delivery:';
+
 export type NewDelivery = {
   id: string;
   workspaceId: string;
@@ -88,6 +90,12 @@ export class Outbox {
     return decode(row);
   }
 
+  async open(ids: string[]): Promise<Set<string>> {
+    const { results } = await this.db.withSession('first-primary').prepare(`SELECT id FROM deliveries
+      WHERE state <> 'done' AND id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all<{ id: string }>();
+    return new Set(results.map(({ id }) => id));
+  }
+
   async claim(id: string, now: number, owner: string): Promise<Delivery | null> {
     const row = await this.db.prepare(`UPDATE deliveries SET
       lease = CASE WHEN next_attempt_at <= ?2 THEN lease + 1 ELSE lease END,
@@ -160,12 +168,10 @@ export class Outbox {
     ]);
   }
 
-  async due(now: number): Promise<Array<{ id: string; workspaceId: string; rawKey: string; lease: number; retries: number; redrives: number }>> {
-    const result = await this.db.withSession('first-primary').prepare(`SELECT id, workspace_id AS workspaceId, raw_key AS rawKey,
-      lease, retries, redrives FROM deliveries
+  async due(now: number): Promise<Array<{ id: string; lease: number; retries: number; redrives: number }>> {
+    const result = await this.db.withSession('first-primary').prepare(`SELECT id, lease, retries, redrives FROM deliveries
       WHERE state = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at, id LIMIT ?`)
-      .bind(now, RECONCILE_PAGE)
-      .all<{ id: string; workspaceId: string; rawKey: string; lease: number; retries: number; redrives: number }>();
+      .bind(now, RECONCILE_PAGE).all<{ id: string; lease: number; retries: number; redrives: number }>();
     return result.results;
   }
 

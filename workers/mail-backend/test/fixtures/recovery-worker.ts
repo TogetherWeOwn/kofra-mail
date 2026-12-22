@@ -12,6 +12,11 @@ export class RecoverySweeper extends Sweeper {
     return this.ctx.storage.sql.exec<{ holder: string; state: string }>(
       'SELECT holder, state FROM generation_holders WHERE key = ? ORDER BY holder', key).toArray();
   }
+  async review() {
+    this.env = { ...this.env, MAIL_SWEEP_ENABLED: 'on' };
+    this.ctx.storage.sql.exec('UPDATE generation_holders SET review_at = 0 WHERE review_at IS NOT NULL');
+    await this.alarm();
+  }
 }
 
 export class RecoveryMailbox extends Mailbox {

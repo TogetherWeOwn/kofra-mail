@@ -37,9 +37,7 @@ export async function deliver(body: unknown, ports: DeliveryPorts, queueMessageI
     await ports.outbox.defer(row.id, row.lease, queueMessageId, ports.now());
   } else if (outcome === 'rejected') {
     await ports.outbox.reject(row.id, row.lease, queueMessageId, ports.now());
-  } else if (await ports.outbox.complete(row.id, row.lease, ports.now(), queueMessageId)
-    // Two copies of one queue message share its claim. The copy that finds the row done may be the only one left to release it.
-    || (await ports.outbox.get(row.id))?.state === 'done') {
+  } else if (await ports.outbox.complete(row.id, row.lease, ports.now(), queueMessageId)) {
     await ports.release(row.workspaceId, row.rawKey, row.id, row.source);
   }
 }

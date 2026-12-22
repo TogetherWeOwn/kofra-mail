@@ -304,6 +304,20 @@ test('release deletes a holder in any state except tombstone and counts only hel
   assert.deepEqual(await ledger.holders(key), []);
 });
 
+test('a delivery hold taken again while its review waits for the row is not released', async () => {
+  const ledger = freshLedger();
+  const key = await ledger.register('raw', digest('a'), 'delivery:1', 100);
+  const [stale] = await ledger.takeReviews(100 + TTL);
+  await ledger.hold(key, 'delivery:1', 101 + TTL);
+  await ledger.releaseReviewed(stale, 102 + TTL);
+  assert.deepEqual(await ledger.holders(key), [{ key, holder: 'delivery:1', state: 'held', expires_at: null }]);
+  assert.equal(await ledger.nextSweepAt(), 101 + 2 * TTL, 'the new hold gets its own review');
+
+  const [review] = await ledger.takeReviews(101 + 2 * TTL);
+  await ledger.releaseReviewed(review, 101 + 2 * TTL);
+  assert.deepEqual(await ledger.holders(key), []);
+});
+
 test('nextSweepAt takes the earliest of retention, retry and provisional expiry', async () => {
   const ledger = freshLedger();
   const released = await ledger.register('raw', digest('1'), 'delivery:1', 100);
@@ -339,7 +353,7 @@ test('a ledger written by the previous schema migrates its holders to held', asy
   const ledger = freshLedger();
   const key = `raw/${digest('a')}/01JZ0000000000000000000000`;
   await ledger.seedLegacy(key, ['delivery:1', 'message:scope:1'], 100);
-  assert.deepEqual(await ledger.holderColumns(), ['key', 'holder', 'state', 'expires_at']);
+  assert.deepEqual(await ledger.holderColumns(), ['key', 'holder', 'state', 'expires_at', 'review_at']);
   assert.deepEqual(await ledger.holders(key), [
     { key, holder: 'delivery:1', state: 'held', expires_at: null },
     { key, holder: 'message:scope:1', state: 'held', expires_at: null },

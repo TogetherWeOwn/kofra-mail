@@ -1140,7 +1140,7 @@ test('a retained completion for a collected duplicate is recorded as a receipt o
   assert.deepEqual((await target.dump()).messages.map(message => message.id), [original]);
 });
 
-test('a resend after two interrupted attempts leaves one message, held only by the copy that was indexed', limits, async () => {
+test('a delivery keeps its raw message until its row is done, however late, and an attempt without a row does not', limits, async () => {
   const mailbox = 'resend';
   const file = ['Content-Type: multipart/mixed; boundary=parts', '', '--parts', 'Content-Type: application/octet-stream; name=data.bin',
     'Content-Disposition: attachment; filename=data.bin', '', 'data\r\n'.repeat(60_000), '--parts--', ''].join('\r\n');
@@ -1149,31 +1149,37 @@ test('a resend after two interrupted attempts leaves one message, held only by t
     seq = message;
     return ingest(mailbox, 'Report', `Received: by ${trace}.example.test\r\n${file}`);
   };
-  const holder = `message:${boxes.idFromName(nameOf(mailbox))}:`;
-  const holders = async (key: string) => plain(await sweepers.getByName(workspace).holders(key));
+  const sweeper = sweepers.getByName(workspace);
+  const scope = `message:${boxes.idFromName(nameOf(mailbox))}:`;
+  const holders = async (key: string) => plain(await sweeper.holders(key));
+  const held = (...ids: string[]) => ids.map(holder => ({ holder, state: 'held' }));
+
   refusePut = 'raw';
   await assert.rejects(attempt('first'));
   refusePut = 'att';
   const interrupted = await attempt('second');
   assert.equal((await consume(interrupted)).disposition, 'ack');
   refusePut = undefined;
+  const [unaccepted, attachment] = refusedPuts;
   const { state: waiting, raw_key: raw } = await delivery(interrupted);
   assert.equal(waiting, 'pending');
-  await makeDue(interrupted);
-  assert.equal((await request('/scheduled')).status, 204);
-  assert.deepEqual(await holders(raw), [{ holder: `delivery:${interrupted}`, state: 'held' }, { holder: `${holder}${interrupted}`, state: 'held' }]);
+  assert.deepEqual((await holders(unaccepted)).map(({ state }) => state), ['held'], 'a release that never reviews must keep every hold');
+
+  await sweeper.review();
+  assert.deepEqual(await holders(unaccepted), []);
+  assert.deepEqual(await holders(raw), held(`delivery:${interrupted}`, `${scope}${interrupted}`));
+
   const resent = await attempt('third');
   assert.equal((await consume(resent)).disposition, 'ack');
   await requeue(interrupted);
   await flush(mailbox);
   assert.deepEqual((await box(mailbox).dump()).messages.map(row => row.id), [resent]);
-
-  const indexed = [{ holder: `${holder}${resent}`, state: 'held' }];
-  const [unaccepted, attachment] = refusedPuts;
-  assert.deepEqual((await holders(unaccepted)).map(({ state }) => state), ['provisional']);
+  const { raw_key: indexed } = await delivery(resent);
+  await sweeper.hold(indexed, `delivery:${resent}`);
+  await sweeper.review();
   assert.deepEqual(await holders(raw), []);
-  assert.deepEqual(await holders((await delivery(resent)).raw_key), indexed);
-  assert.deepEqual(await holders(attachment), indexed);
+  assert.deepEqual(await holders(indexed), held(`${scope}${resent}`));
+  assert.deepEqual(await holders(attachment), held(`${scope}${resent}`));
 });
 
 test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts once', limits, async () => {
