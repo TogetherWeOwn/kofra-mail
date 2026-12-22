@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { fileURLToPath, URL as NodeURL } from 'node:url';
 import { build } from 'esbuild';
+import { Miniflare } from 'miniflare';
 import type { ProviderResult } from '../src/mailbox-send-dispatch.ts';
 import type { QuotaPort } from '../src/mailbox-send-quota.ts';
-import type { ConsumerMailbox, ConsumerPorts, StoredResult } from '../src/send-consumer.ts';
+import type { ConsumerMailbox, ConsumerPorts } from '../src/send-consumer.ts';
+import { migrateDirectory } from './fixtures/directory-db.ts';
 
 // The mailbox modules use TypeScript syntax Node does not strip, so the core is bundled as the Worker would be.
 const bundled = await build({ entryPoints: [fileURLToPath(new NodeURL('../src/send-consumer.ts', import.meta.url))], bundle: true, format: 'esm',
@@ -159,17 +161,27 @@ test('a stale or gone refusal releases that fence once; a stale ambiguous result
   assert.deepEqual(await dispatchSend(message, failing.ports), { ack: true, step: 'unrecorded', fence: { epoch: 0, attempt: 1 } });
 });
 
-test('storeSendResult writes ids, indexes and the provider id only, with notify_after five minutes on', async () => {
-  const writes: unknown[][] = [];
-  const db = { prepare: (sql: string) => ({ bind: (...values: unknown[]) => ({ run: async () => { writes.push([sql.includes('ON CONFLICT DO NOTHING'), ...values]); } }) }) };
-  const row = (result: ProviderResult): StoredResult => ({ workspaceId: 'w1', mailboxId: 'm', sendId: 's', fence: { epoch: 2, attempt: 3 }, result, createdAt: 1000 });
-  for (const result of [{ kind: 'accepted', messageId: 'id', suppressed: [1, 3] }, { kind: 'accepted', messageId: null }, { kind: 'rejected', reason: 'rejected' },
-    { kind: 'try_later' }, { kind: 'outage', code: 'E_ACCOUNT_SUSPENDED' }, { kind: 'ambiguous' }, { kind: 'ambiguous', code: 'E_X' }] as ProviderResult[]) {
-    await storeSendResult(db as never, row(result));
-  }
-  assert.deepEqual(writes.map(([conflict, , , , , , kind, messageId, detail, suppressed, created, notify]) => [conflict, kind, messageId, detail, suppressed, created, notify]), [
-    [true, 'accepted', 'id', null, 10, 1000, 301_000], [true, 'accepted', null, null, 0, 1000, 301_000], [true, 'rejected', null, 'rejected', 0, 1000, 301_000],
-    [true, 'try_later', null, null, 0, 1000, 301_000], [true, 'outage', null, 'E_ACCOUNT_SUSPENDED', 0, 1000, 301_000],
-    [true, 'ambiguous', null, null, 0, 1000, 301_000], [true, 'ambiguous', null, 'E_X', 0, 1000, 301_000],
-  ]);
+test('storeSendResult fits the migrated send_results table, and a repeated store of one fence keeps the first result', async t => {
+  const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  t.after(() => mf.dispose());
+  const db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
+  await migrateDirectory(db);
+  const store = (attempt: number, result: ProviderResult, createdAt = 1000) => storeSendResult(db,
+    { workspaceId: 'w1', mailboxId: 'm', sendId: 's', fence: { epoch: 2, attempt }, result, createdAt });
+  const stored = async () => (await db.prepare(`SELECT kind, message_id, detail, suppressed, created_at, notify_after, notify_failures, unapplied
+    FROM send_results WHERE workspace_id = 'w1' AND mailbox_id = 'm' AND send_id = 's' AND fence_epoch = 2 ORDER BY fence_attempt`)
+    .all<Record<string, unknown>>()).results.map(row => Object.values(row));
+  const longest = 'x'.repeat(998);
+  const results: ProviderResult[] = [{ kind: 'accepted', messageId: 'id', suppressed: [1, 3] }, { kind: 'accepted', messageId: null },
+    { kind: 'accepted', messageId: longest, suppressed: [0, 49] }, { kind: 'rejected', reason: 'rejected' }, { kind: 'try_later' },
+    { kind: 'outage', code: 'E_ACCOUNT_SUSPENDED' }, { kind: 'ambiguous' }, { kind: 'ambiguous', code: 'E_X' }];
+  for (const [i, result] of results.entries()) await store(i + 1, result);
+  const first = [['accepted', 'id', null, 10], ['accepted', null, null, 0], ['accepted', longest, null, 2 ** 49 + 1], ['rejected', null, 'rejected', 0],
+    ['try_later', null, null, 0], ['outage', null, 'E_ACCOUNT_SUSPENDED', 0], ['ambiguous', null, null, 0], ['ambiguous', null, 'E_X', 0],
+  ].map(row => [...row, 1000, 301_000, 0, 0]);
+  assert.deepEqual(await stored(), first);
+  await store(1, { kind: 'try_later' }, 2000);
+  assert.deepEqual(await stored(), first, 'the retry changes neither the result nor its schedule');
+  await assert.rejects(store(99, { kind: 'rejected', reason: 'Bad reason' }), /CHECK constraint failed/);
+  assert.deepEqual(await stored(), first, 'a refused result leaves no row');
 });

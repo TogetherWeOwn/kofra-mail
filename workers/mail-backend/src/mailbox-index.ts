@@ -9,17 +9,18 @@ import {
   checkDispatch, checkFence, checkKinds, checkMark, checkReleaseEntry, checkSendRecord, epochMs, LEDGER_STATES, SEND_FAILURES, sendRow, sentCopyId,
   TERMINAL, validReason, validSendId,
 } from './mailbox-send-store.ts';
-import { ATTACHMENT_SEARCH_BOUNDARY, MAILBOX_SCHEMA, upgradeMailboxSchema } from './mailbox-schema.ts';
-import { FOLDER_MASK, SENT } from './mailbox-api-messages.ts';
+import { ATTACHMENT_SEARCH_BOUNDARY, FIRST_CLIPPABLE_PART, MAILBOX_SCHEMA, upgradeMailboxSchema } from './mailbox-schema.ts';
+import { FOLDER_MASK, SENT, uncertainLastPart } from './mailbox-api-messages.ts';
 import { JOURNAL_FLUSH } from './mailbox-timers.ts';
 import { IDEM_EXPIRY } from './mailbox-upload.ts';
 import type { ConfirmAnswer, ConfirmEntry, HoldTarget } from './sweep-ledger.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
 import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife } from './mailbox-recovery.ts';
-import { normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -71,6 +72,93 @@ export function storedLifecycle<T>(storage: DurableObjectStorage): T | null {
   upgradeMailboxSchema(storage.sql);
   const row = storage.sql.exec<{ value: string }>('SELECT value FROM lifecycle WHERE id = 1').toArray()[0];
   return row ? JSON.parse(row.value) as T : null;
+}
+
+function searchNames(parts: { part: number; name: string }[], kept: number) {
+  return normalizeSearch(parts.filter(a => a.part <= kept).map(a => indexedAttachmentName(a.name))
+    .join(` ${ATTACHMENT_SEARCH_BOUNDARY} `));
+}
+
+function storedNames(sql: SqlStorage, id: string, kept: number) {
+  return searchNames(sql.exec<{ part: number; name: string }>(
+    'SELECT part, name FROM attachments WHERE message_id = ? ORDER BY part', id).toArray(), kept);
+}
+
+const FILENAME_BATCH = 16;
+const MAX_FILENAME_ATTEMPTS = 4;
+const FILENAME_RECHECK_MS = 60 * 60_000;
+const retryable = `attempts BETWEEN 1 AND ${MAX_FILENAME_ATTEMPTS - 1}`;
+
+export function filenameBatch(sql: SqlStorage, forSearch = false) {
+  const { after_id, through_id, checked_through } = sql.exec<{ after_id: string; through_id: string | null; checked_through: string }>(
+    'SELECT after_id, through_id, checked_through FROM mailbox_filename_reindex').one();
+  // Search can repair unsafe rows from stored metadata without moving the
+  // alarm cursor. Only the alarm verifies ambiguous parts against raw MIME.
+  const start = forSearch && checked_through > after_id ? checked_through : after_id;
+  const page = through_id ? sql.exec<{ id: string; parts: number }>(`SELECT message_id AS id, count(*) AS parts
+      FROM attachments WHERE message_id > ? AND message_id <= ?
+      GROUP BY message_id ORDER BY message_id LIMIT ${FILENAME_BATCH}`, start, through_id).toArray()
+    : sql.exec<{ id: string; parts: number }>(`SELECT id, ? AS parts FROM mailbox_filename_retry
+      WHERE ${retryable} ORDER BY attempts, id LIMIT 2`, MAX_INDEXED_ATTACHMENTS).toArray();
+  let after = start;
+  let large = 0;
+  const rows = [];
+  for (const { id, parts } of page) {
+    if (parts >= FIRST_CLIPPABLE_PART && ++large > 2) break;
+    after = id;
+    const row = sql.exec<{ raw_key: string; display: number; kept: number | null; attempts: number | null }>(
+      `SELECT m.raw_key, d.id IS NOT NULL AS display, r.attempts,
+        CASE WHEN d.id IS NULL THEN v.kept ELSE coalesce(json_extract(d.data, '$.syntheticPart') - 1, ?) END AS kept
+        FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id
+        LEFT JOIN mailbox_filename_parts v ON v.id = m.id
+        LEFT JOIN mailbox_filename_retry r ON r.id = m.id WHERE m.id = ? AND m.indexed = 1`, parts, id).toArray()[0];
+    if (!row) continue;
+    // A previous writer persisted 511 even when verification failed.
+    const ambiguous = !row.display && parts === MAX_INDEXED_ATTACHMENTS && uncertainLastPart(sql, id);
+    const verify = ambiguous && row.kept !== parts && row.attempts !== 0;
+    const kept = row.display || ambiguous ? row.kept : parts;
+    rows.push({ id, ...row, verify, kept: verify ? null : kept ?? parts });
+  }
+  return { after_id, through_id, after, rows, more: !!through_id && page.length > 0 && after !== through_id };
+}
+
+function writeFilenames(sql: SqlStorage, rows: ReturnType<typeof filenameBatch>['rows'], alarmTime?: number) {
+  let changed = 0;
+  for (const row of rows) {
+    const { id, raw_key, display } = row;
+    if (!sql.exec(`SELECT 1 FROM messages m LEFT JOIN mailbox_api_display d ON d.id = m.id
+      WHERE m.id = ? AND m.raw_key = ? AND m.indexed = 1 AND (d.id IS NOT NULL) = ?`, id, raw_key, display).toArray().length) continue;
+    const kept = row.kept ?? MAX_INDEXED_ATTACHMENTS - 1;
+    const update = sql.exec(`UPDATE fts SET attachment_names = ?1
+      WHERE rowid = (SELECT rowid FROM messages WHERE id = ?2) AND id = ?2 AND attachment_names <> ?1`,
+      storedNames(sql, id, kept), id);
+    const marked = !display && sql.exec(`INSERT INTO mailbox_filename_parts VALUES (?, ?)
+      ON CONFLICT(id) DO UPDATE SET kept = excluded.kept WHERE kept <> excluded.kept`, id, kept).rowsWritten;
+    if (update.rowsWritten || marked) changed++;
+    if (alarmTime !== undefined && (row.verify || row.attempts)) {
+      const attempts = row.kept === null ? (row.attempts ?? 0) + 1 : 0;
+      sql.exec('INSERT OR REPLACE INTO mailbox_filename_retry VALUES (?, ?, ?)', id, attempts,
+        attempts >= MAX_FILENAME_ATTEMPTS ? alarmTime + FILENAME_RECHECK_MS : null);
+    }
+  }
+  return changed;
+}
+
+export function reindexAttachmentNames(sql: SqlStorage, batch: ReturnType<typeof filenameBatch>, now: number) {
+  const { after_id, through_id, after, rows, more } = batch;
+  const cursor = sql.exec<{ checked_through: string }>(
+    'SELECT checked_through FROM mailbox_filename_reindex WHERE after_id = ? AND through_id IS ?',
+    after_id, through_id).toArray()[0];
+  if (!cursor) return;
+  const changed = writeFilenames(sql, rows, now);
+  sql.exec('UPDATE mailbox_filename_reindex SET after_id = ?, through_id = ?, revision = revision + ?',
+    more ? after : '', more ? through_id : null, changed);
+  // A rollback writer can replace already repaired FTS rows. Its checkpoint
+  // invalidates read-ahead. Only this writer restores it in the same commit.
+  sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?', more ? cursor.checked_through : '');
+  if (more) return 'next';
+  if (sql.exec(`SELECT 1 FROM mailbox_filename_retry WHERE ${retryable} LIMIT 1`).toArray().length) return 'retry';
+  return false;
 }
 
 export class MailboxIndex {
@@ -222,20 +310,9 @@ export class MailboxIndex {
       subject_key = CASE WHEN subject_key = '' THEN excluded.subject_key ELSE subject_key END`, id, subjectNorm, createdAt, subjectKey);
   }
 
-  private insertSearchDisplay(id: string, rowid: number, parsed: ParsedMail | Prepared) {
+  private insertSearchDisplay(id: string, rowid: number, parsed: ParsedMail | Prepared, names: string) {
     const display = parsed.display;
     const searchBody = display ? normalizeSearch(parsed.body) : parsed.body;
-    let names: string;
-    if (display) {
-      let remaining = 8192;
-      const bounded = parsed.attachments.flatMap(({ name }) => {
-        if (remaining <= 0) return [];
-        const clipped = name.slice(0, remaining);
-        remaining -= clipped.length + 1;
-        return [clipped];
-      });
-      names = normalizeSearch(bounded.join(` ${ATTACHMENT_SEARCH_BOUNDARY} `));
-    } else names = parsed.attachments.map(a => a.name).join(' ').slice(0, 8192);
     this.sql.exec('INSERT INTO fts(rowid, id, subject, addresses, body, attachment_names) VALUES (?, ?, ?, ?, ?, ?)',
       rowid, id, display?.searchSubject ?? parsed.subject,
       display ? `${display.searchFrom} ${display.searchTo}`.slice(0, 16_384) : `${parsed.sender} ${parsed.to} ${parsed.cc}`,
@@ -245,10 +322,16 @@ export class MailboxIndex {
   }
 
   private insertDerived(id: string, rowid: number, parsed: Prepared) {
-    this.insertSearchDisplay(id, rowid, parsed);
+    this.insertSearchDisplay(id, rowid, parsed, searchNames(parsed.attachments, parsed.visibleParts));
     for (const attachment of parsed.attachments) {
       this.sql.exec('INSERT OR REPLACE INTO attachments VALUES (?, ?, ?, ?, ?, ?)', id, attachment.part, attachment.name,
         attachment.mimeType, attachment.size, attachment.key);
+    }
+    if (!parsed.display && parsed.attachments.length) {
+      this.sql.exec('INSERT OR REPLACE INTO mailbox_filename_parts VALUES (?, ?)', id, parsed.visibleParts);
+    }
+    if (parsed.attachments.length >= FIRST_CLIPPABLE_PART || (!parsed.display && parsed.attachments.length)) {
+      this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0');
     }
   }
 
@@ -333,6 +416,41 @@ export class MailboxIndex {
 
   async readObject(key: string): Promise<Uint8Array<ArrayBuffer>> { return this.objects.get(key); }
 
+  resumeFilenameRetries(now: number) {
+    // When the alarm budget is exhausted only later mailbox activity can
+    // request another attempt. A permanently missing object cannot spin.
+    return this.sql.exec(`UPDATE mailbox_filename_retry SET attempts = ?, retry_at = NULL
+      WHERE id IN (SELECT id FROM mailbox_filename_retry WHERE retry_at <= ? ORDER BY retry_at LIMIT 2)`,
+      MAX_FILENAME_ATTEMPTS - 1, now).rowsWritten > 0;
+  }
+
+  prepareFilenameSearch() {
+    // Even a one-result page needs a complete index to pick the newest hit.
+    // Keep the previous maximum request budget regardless of the page size.
+    if (!this.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE checked_through < through_id').toArray().length) return true;
+    for (let remaining = LIMITS.pageSizeMax; remaining >= 0; remaining -= FILENAME_BATCH) {
+      const page = filenameBatch(this.sql, true);
+      // Only the alarm can distinguish a real last file from an overflow
+      // summary. Leave this page unchecked until it has examined the original.
+      if (page.rows.some(row => row.verify)) return false;
+      this.storage.transactionSync(() => {
+        const changed = writeFilenames(this.sql, page.rows);
+        this.sql.exec('UPDATE mailbox_filename_reindex SET checked_through = ?, revision = revision + ?',
+          page.more ? page.after : page.through_id, changed);
+      });
+      if (!page.more) return true;
+    }
+    return false;
+  }
+
+  async visibleParts(rawKey: string) {
+    try { return (await this.parse(rawKey)).visibleParts; }
+    catch {
+      // Neither missing nor temporarily unavailable MIME proves an overflow.
+      return null;
+    }
+  }
+
   async hydrateApiDisplay(id: string, rawKey: string): Promise<void> {
     let parsed: ParsedMail;
     try { parsed = await this.parse(rawKey); }
@@ -345,8 +463,15 @@ export class MailboxIndex {
       const row = this.sql.exec<{ rowid: number }>(`SELECT m.rowid FROM messages m WHERE m.id = ? AND m.raw_key = ? AND m.indexed = 1
         AND NOT EXISTS (SELECT 1 FROM mailbox_api_display d WHERE d.id = m.id)`, id, rawKey).toArray()[0];
       if (!row) return;
+      const names = storedNames(this.sql, id, parsed.visibleParts);
+      const changed = parsed.attachments.length && !this.sql.exec(`SELECT 1 FROM fts
+        WHERE rowid = ? AND attachment_names = ? AND EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = ?)`,
+        row.rowid, names, id).toArray().length;
       this.sql.exec('DELETE FROM fts WHERE rowid = ?', row.rowid);
-      this.insertSearchDisplay(id, row.rowid, parsed);
+      this.insertSearchDisplay(id, row.rowid, parsed, names);
+      if (parsed.attachments.length) {
+        this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0, revision = revision + ?', changed ? 1 : 0);
+      }
     });
   }
 

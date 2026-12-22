@@ -3,7 +3,7 @@ import { env as bindings } from 'cloudflare:workers';
 import type { RequestHandler } from './$types';
 import { handleMailApi } from '#lib/server/mail-api.ts';
 
-const forwardHeaders = ['accept', 'content-type', 'content-length', 'x-csrf-token', 'idempotency-key', 'if-match'];
+const forwardHeaders = ['accept', 'content-type', 'content-length', 'x-csrf-token', 'x-mail-context', 'idempotency-key', 'if-match'];
 const handle: RequestHandler = ({ request, url, locals }) => {
   // Vite has no Durable Object bindings. Its local test relay is compiled out
   // of the Worker build and neither sends cookies nor forwards account selection.

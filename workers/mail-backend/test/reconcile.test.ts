@@ -347,29 +347,32 @@ test('the UTC suppression digest reports a count once, with a stable count and k
   await Promise.all([mailAlerts.recordSuppression('test', first), mailAlerts.recordSuppression('test', first)]);
   await mailAlerts.recordSuppression('test', `mailbox-b:${id(1)}:0`);
   await mailAlerts.recordSuppression('other', first);
-  const now = Date.now();
-  const today = dailySendAlertKey('test', SUPPRESSION_DIGEST, now);
-  const yesterday = dailySendAlertKey('test', SUPPRESSION_DIGEST, now - SEND_ALERT_DAY_MS);
-  const dayStart = Math.floor(now / SEND_ALERT_DAY_MS) * SEND_ALERT_DAY_MS;
-  assert.equal(await mailAlerts.reserveSend(today, now + SEND_ALERT_DAY_MS, dayStart + SEND_ALERT_DAY_MS), false);
-
+  const { results: due } = await db.prepare(`SELECT fact.sent_at AS recorded, digest.created_at AS due FROM mail_alerts fact
+    JOIN mail_alerts digest ON digest.key = fact.source WHERE fact.key LIKE 'send-suppression:%'`).all<{ recorded: number; due: number }>();
+  assert.equal(due.length, 3);
+  for (const row of due) assert.equal(row.due, (Math.floor(row.recorded / SEND_ALERT_DAY_MS) + 1) * SEND_ALERT_DAY_MS, 'due when its UTC day ends');
+  // D1 refuses a day that its own clock has not finished, so move the facts to the day before D1 recorded them.
+  const dayEnd = Math.floor(Math.min(...due.map(row => row.recorded)) / SEND_ALERT_DAY_MS) * SEND_ALERT_DAY_MS;
+  const digest = dailySendAlertKey('test', SUPPRESSION_DIGEST, dayEnd - 1);
   await db.batch([
-    db.prepare('UPDATE mail_alerts SET source = ?, sent_at = sent_at - ? WHERE source = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
-    db.prepare('UPDATE mail_alerts SET key = ?, created_at = created_at - ? WHERE key = ?').bind(yesterday, SEND_ALERT_DAY_MS, today),
+    db.prepare("UPDATE mail_alerts SET source = ?, sent_at = ? WHERE key LIKE 'send-suppression:test:%'").bind(digest, dayEnd - 1),
+    db.prepare("UPDATE OR REPLACE mail_alerts SET key = ?, created_at = ? WHERE key LIKE 'send-event:test:send_suppressed:%'").bind(digest, dayEnd),
   ]);
+  const tomorrow = dayEnd + 2 * SEND_ALERT_DAY_MS;
+  assert.equal(await mailAlerts.reserveSend(digest, tomorrow, tomorrow), false, 'a day D1 has not finished cannot be reported');
   await mailAlerts.recordSuppression('test', first);
   const alerts: Record<string, unknown>[] = [];
   const sendAlert = mailAlert({ fetch: async (_url: RequestInfo | URL, init?: RequestInit) => {
     alerts.push(JSON.parse(String(init?.body)));
     return new Response(null, { status: alerts.length === 1 ? 503 : 204 });
   } });
-  await reconcile({ ...ports(now), mailAlerts, sendAlert });
-  await reconcile({ ...ports(now + 60_000), mailAlerts, sendAlert });
-  await reconcile({ ...ports(now + 120_000), mailAlerts, sendAlert });
+  await reconcile({ ...ports(dayEnd - 1), mailAlerts, sendAlert });
+  assert.equal(alerts.length, 0, 'nothing is sent in the last millisecond of the day');
+  for (const at of [dayEnd, dayEnd + 60_000, dayEnd + 120_000]) await reconcile({ ...ports(at), mailAlerts, sendAlert });
   assert.equal(alerts.length, 2);
   assert.deepEqual(alerts[0], alerts[1]);
   assert.deepEqual(alerts[0], { source: 'mail:send_suppressed', title: 'Outbound mail recipients suppressed',
-    environment: 'test', time: dayStart - SEND_ALERT_DAY_MS, count: 2, key: alerts[0].key });
+    environment: 'test', time: dayEnd - SEND_ALERT_DAY_MS, count: 2, key: alerts[0].key });
   assert.match(String(alerts[0].key), /^[a-f0-9]{64}$/);
 });
 

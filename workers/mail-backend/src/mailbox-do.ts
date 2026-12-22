@@ -15,7 +15,7 @@ import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
 import { mailObjects } from './mail-objects.ts';
-import { MailboxIndex, PermanentMailError, storedLifecycle } from './mailbox-index.ts';
+import { filenameBatch, MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
 import {
   BackupConflict, FLAGS_FLUSH_MS, MailboxRecovery, PUBLISH_BUDGET_MS, readyLife, restoringLife, SETTINGS_FLUSH_MS, SNAPSHOT_INTERVAL_MS,
   type CleanupCursor, type Lifecycle, type ReadyLife, type RestoringLife, type Scope,
@@ -53,6 +53,7 @@ import { enableRustContract } from './rust-contract.ts';
 export type MailboxDeliveryResult = 'indexed' | 'deferred' | 'rejected';
 
 const HELD_RECHECK_MS = 15 * 60_000;
+const FILENAME_REINDEX = 'filename_reindex';
 type TimerClaim = TimerRow & { token: string; until: number; retained?: boolean };
 const thenable = (value: unknown): value is PromiseLike<unknown> => typeof (value as { then?: unknown } | null)?.then === 'function';
 const ALERT_COOLDOWN_MS = 24 * 60 * 60_000;
@@ -107,6 +108,34 @@ export class Mailbox extends DurableObject<Env> {
     register(UPLOAD_EXPIRY, uploadExpiry(ports));
     this.registerTimerKind(IDEM_EXPIRY, idemExpiry(ports, outbound, HELD_RECHECK_MS));
     this.registerTimerKind(CASE_EXPIRY, caseExpiry(ctx.storage.sql, ports.ready, ports.journalDue));
+    // Keep only the last batch's part counts (at most two) while its checkpoint
+    // is failing. Raw keys identify immutable originals. Eviction just rechecks them.
+    let pendingParts: { incarnation: string; counts: Map<string, number> } | undefined;
+    this.registerTimerKind(FILENAME_REINDEX, {
+      run: async timer => {
+        const plan = await timer.local(() => {
+          const ready = ports.ready();
+          if (ready) return { ...ready, batch: filenameBatch(ctx.storage.sql) };
+        });
+        if (!plan) return;
+        const previous = pendingParts?.incarnation === plan.incarnation ? pendingParts.counts : undefined;
+        const counts = new Map<string, number>();
+        for (const row of plan.batch.rows) {
+          if (row.kept !== null) continue;
+          row.kept = previous?.get(row.raw_key) ?? await plan.index.visibleParts(row.raw_key);
+          if (row.kept !== null) counts.set(row.raw_key, row.kept);
+        }
+        pendingParts = { incarnation: plan.incarnation, counts };
+        await timer.local(timers => {
+          if (ports.ready()?.incarnation !== plan.incarnation) return;
+          const more = reindexAttachmentNames(ctx.storage.sql, plan.batch, timer.now);
+          if (more === undefined) return;
+          if (more) timers.set(FILENAME_REINDEX, timer.ref, timer.now + (more === 'retry' ? this.timerRetryMs : 1000));
+          else timers.delete(FILENAME_REINDEX, timer.ref);
+        });
+        pendingParts = undefined;
+      },
+    });
     const sending = env.MAIL_SEND_ENABLED === 'on';
     const drive = sendDrive(this.sendPorts());
     this.registerTimerKind(SEND_DRIVE, {
@@ -123,7 +152,11 @@ export class Mailbox extends DurableObject<Env> {
   }
 
   private async adoptArmedAlarm(): Promise<void> {
-    const state = storedLifecycle<Lifecycle>(this.ctx.storage)?.state;
+    // Existing timers must still be adopted on startup. A cold content lookup
+    // must not install a new schema or schedule filename work.
+    const { sql } = this.ctx.storage;
+    const existing = sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'lifecycle'").toArray().length;
+    const state = existing ? this.lifecycleState() : storedLifecycle<Lifecycle>(this.ctx.storage)?.state;
     const armed = await this.ctx.storage.getAlarm();
     const timers = this.timerTable();
     const earliest = timers.earliest();
@@ -960,9 +993,20 @@ export class Mailbox extends DurableObject<Env> {
     await this.lowerLane(now);
   }
 
+  private scheduleFilenameRepair(timers: TimerTable, now: number, index?: MailboxIndex) {
+    if (timers.due(FILENAME_REINDEX, 'attachments') !== null) return false;
+    if (!this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_filename_reindex WHERE through_id IS NOT NULL').toArray().length &&
+        !index?.resumeFilenameRetries(this.mailApiNow())) return false;
+    timers.set(FILENAME_REINDEX, 'attachments', now);
+    return true;
+  }
+
   private async ready(index: MailboxIndex, scope: Scope): Promise<boolean> {
     let life = index.lifecycle<Lifecycle>();
-    if (life?.state === 'ready') return true;
+    if (life?.state === 'ready') {
+      if (this.scheduleFilenameRepair(this.timerTable(), this.timerNow(), index)) await this.rearm();
+      return true;
+    }
     if (life && life.state !== 'init') {
       if (this.timerTable().due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF) === null || await this.ctx.storage.getAlarm() === null) {
         await this.lowerLane(Date.now());
@@ -1102,6 +1146,7 @@ export class Mailbox extends DurableObject<Env> {
       const claims = await this.work.run(async () => {
         const timers = this.timerTable();
         const now = this.timerNow();
+        if (life?.state === 'ready') this.scheduleFilenameRepair(timers, now);
         const lane = timers.due(JOURNAL_FLUSH, JOURNAL_FLUSH_REF);
         const laneDue = lane !== null && lane <= now;
         const due: TimerRow[] = timers.dueRows(now, TIMER_BATCH - (laneDue ? 1 : 0), JOURNAL_FLUSH);

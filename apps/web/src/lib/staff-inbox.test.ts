@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { mailboxContext } from '@riaklo/mail-contract';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { handleMailApi, handleStaffAttachment, type MailApiEnvironment } from './server/mail-api.ts';
 
@@ -97,7 +98,14 @@ test('only an assigned Access identity can read the shared inbox or download its
   assert.equal(await attachment.text(), 'fixture');
   assert.equal(calls, 2);
 
-  assigned = false;
+  const read = request(valid, '/api/v1/threads?q=floor&bound=1');
+  read.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
+  const revoked = await handleMailApi(read, {
+    ...env, MAIL_RATE_READS: { async limit() { assigned = false; return { success: true }; } },
+  });
+  assert.equal(revoked.status, 403);
+  assert.equal(calls, 2);
+  assert.equal(assigned, false);
   assert.equal((await handleMailApi(request(valid), env)).status, 401);
   assert.equal((await handleStaffAttachment(request(valid), env, 'message', '1')).status, 401);
   assert.equal(calls, 2);

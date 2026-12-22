@@ -197,3 +197,48 @@ test('refuses dot segments rather than allowing URL normalization to route the r
   await assert.rejects(mail.getThread('..'), (err) => isMailApiError(err, 'invalid_request'));
   assert.equal(requests.length, 0);
 });
+
+test('a later session check is independent and a late answer cannot replace its write token', async () => {
+  for (const expired of [false, true]) {
+    let release!: () => void;
+    const pending = new Promise<void>(resolve => { release = resolve; });
+    const current = { ...session, csrfToken: 'next-token', user: { ...session.user, id: 'next' } };
+    const problems: string[] = [];
+    const { fetch, requests } = recording(
+      async () => {
+        await pending;
+        return expired ? Response.json({ code: 'unauthenticated', title: 'Expired', status: 401, type: 'expired' }, { status: 401 }) : json(session);
+      },
+      () => json(current),
+      request => {
+        assert.equal(request.headers.get('X-CSRF-Token'), current.csrfToken);
+        return json({ state: 'updated' });
+      },
+    );
+    const mail = createHttpMailService({ fetch, onProblem: error => problems.push(error.code) });
+    const focus = mail.getSession();
+    const action = mail.getSession();
+    assert.equal(requests.length, 2);
+    assert.deepEqual(await action, current);
+    release();
+    assert.deepEqual(await focus, current);
+    await mail.updateThreads({ ids: ['one'], set: { unread: false } });
+    assert.equal(requests.length, 3);
+    assert.deepEqual(problems, []);
+  }
+});
+
+test('a missing session cannot downgrade a bound operation to an unbound request', async () => {
+  const { requests, fetch } = recording();
+  const mail = createHttpMailService({ fetch, expectedMailbox: () => undefined });
+  await assert.rejects(mail.listThreads({ view: 'inbox' }), error => isMailApiError(error, 'forbidden'));
+  await assert.rejects(mail.saveAttachmentToDrive('message', 1, { idempotencyKey: 'save' }), error => isMailApiError(error, 'forbidden'));
+  assert.equal(requests.length, 0);
+});
+
+test('a bound write cannot use a different mailbox discovered while obtaining CSRF', async () => {
+  const { requests, fetch } = recording(() => json({ ...session, mailbox: { ...session.mailbox, id: 'other' } }));
+  const mail = createHttpMailService({ fetch, expectedMailbox: () => session });
+  await assert.rejects(mail.updateThreads({ ids: ['one'], set: { unread: false } }), error => isMailApiError(error, 'forbidden'));
+  assert.equal(requests.length, 1);
+});
