@@ -1,9 +1,15 @@
+import { appendFileSync, readFileSync } from 'node:fs';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import AxeBuilder from '@axe-core/playwright';
-import { expect, test, type Page } from '@playwright/test';
+import { expect, test, type Browser, type Page } from '@playwright/test';
 import { vectors } from '../../../workers/mail-content/test/corpus.ts';
+import { hostileMessage, type HostileMessage, type ListVector } from '../../../workers/mail-content/test/hostile.ts';
 import { createRuntime, render } from '../../../workers/mail-content/test/runtime.ts';
+import { layout, renderBatch, startHostile, type Engine, type Finding, type Hostile, type Raw, type Rendered } from './fixtures/hostile.ts';
+
+// The trace recorder puts its own script in every frame, which the frame's lock then reports as blocked.
+test.use({ trace: 'off' });
 
 async function startHost(handler: RequestListener) {
   const server = createServer(handler);
@@ -142,4 +148,71 @@ for (const vector of overlays) test(`app warning stays visible and clickable: ${
   await expect(page.getByRole('button', { name: 'Warning acknowledged' })).toBeVisible();
   const result = await new AxeBuilder({ page }).exclude('iframe').analyze();
   expect(result.violations.filter(violation => violation.impact === 'serious' || violation.impact === 'critical')).toEqual([]);
+});
+
+/**
+ * The long run sets these: more messages, another seed, extra payloads from public lists (JSON `[{ source, html }]`), a file for
+ * one JSON line per batch, and messages served past the cleaner (`frame`, `rules`, `both`, or `none` of the later layers left on).
+ * The short run starts at 4,800: earlier ones hold long runs of rare characters, and Chromium can need over 15 s to find fonts for them.
+ */
+const { MAIL_HOSTILE_MESSAGES = '960', MAIL_HOSTILE_FROM = '4800', MAIL_HOSTILE_SEED = '20261222', MAIL_HOSTILE_LISTS, MAIL_HOSTILE_REPORT, MAIL_HOSTILE_RAW, MAIL_HOSTILE_BARE } = process.env;
+const lists: ListVector[] = MAIL_HOSTILE_LISTS ? JSON.parse(readFileSync(MAIL_HOSTILE_LISTS, 'utf8')) : [];
+const messagesPerTest = 10 * layout.batch;
+const rawMode: Raw | undefined = MAIL_HOSTILE_RAW ? { frame: /frame|both/.test(MAIL_HOSTILE_RAW), rules: /rules|both/.test(MAIL_HOSTILE_RAW) } : undefined;
+const messagesFrom = (from: number) => Array.from({ length: layout.batch }, (_, i) => hostileMessage(Number(MAIL_HOSTILE_SEED), from + i, lists, layout));
+const calm: Omit<HostileMessage, 'id' | 'ri'> = {
+  family: 'calm', html: '<p>Hello</p>', text: 'Hello', subject: 'Hello', raw: new TextEncoder().encode('Content-Type: text/html\r\n\r\n<p>Hello</p>'), attachments: [], verdict: 'none',
+};
+
+test.describe('generated hostile messages', () => {
+  test.skip(({ colorScheme, isMobile }) => colorScheme === 'dark' || isMobile, 'These pages set their own size and colours.');
+  const hosts = {} as Record<Engine, Hostile>;
+  test.beforeAll(async () => { [hosts.ts, hosts.rust] = await Promise.all([startHostile(false), startHostile(true)]); });
+  test.afterAll(async () => { await Promise.all(Object.values(hosts).map(host => host.close())); });
+
+  const pictures = new Map<string, Buffer | undefined>();
+  const options = { raw: rawMode, bare: MAIL_HOSTILE_BARE, open: !!MAIL_HOSTILE_REPORT };
+  async function renderAll(browser: Browser, engine: Engine, messages: HostileMessage[]): Promise<Rendered> {
+    const key = `${engine} ${messages.map(message => Number(message.ri)).join('')}`;
+    if (!rawMode && !pictures.has(key)) pictures.set(key, (await renderBatch(browser, hosts[engine], messages.map(({ ri }, i) => ({ ...calm, id: `m${i}`, ri })), options)).shot);
+    const whole = await renderBatch(browser, hosts[engine], messages, { ...options, calm: pictures.get(key) });
+    const stuck = (result: Rendered) => result.findings.filter(({ kind }) => kind === 'stuck');
+    if (messages.length === 1 || !stuck(whole).length) return whole;
+    // One hung frame holds up its neighbours, so each message is rendered again alone to name it and to check the others.
+    const alone: Rendered[] = [];
+    for (const message of messages) alone.push(await renderAll(browser, engine, [message]));
+    return {
+      findings: [...whole.findings.filter(({ kind }) => kind !== 'stuck'), ...alone.flatMap(({ findings }) => findings), ...(alone.some(result => stuck(result).length) ? [] : stuck(whole))],
+      bodies: new Map(alone.flatMap(({ bodies }) => [...bodies])), rustCalls: whole.rustCalls, shot: alone.every(({ shot }) => shot) ? alone[0].shot : undefined,
+      frames: alone.reduce((sum, { frames }) => sum + frames, 0), imagesFetched: alone.reduce((sum, { imagesFetched }) => sum + imagesFetched, 0),
+    };
+  }
+
+  const first = Number(MAIL_HOSTILE_FROM), last = first + Number(MAIL_HOSTILE_MESSAGES);
+  for (let start = first; start < last; start += messagesPerTest) test(`stay inert with either cleaner, from message ${start}`, async ({ browser, browserName }) => {
+    test.setTimeout(MAIL_HOSTILE_REPORT ? 3_600_000 : 180_000);
+    const wrong: (Finding & { engine: Engine })[] = [];
+    for (let from = start; from < Math.min(start + messagesPerTest, last); from += layout.batch) {
+      const messages = messagesFrom(from);
+      const bodies: Map<string, string>[] = [];
+      for (const engine of rawMode ? ['ts'] as const : ['ts', 'rust'] as const) {
+        const began = Date.now();
+        const { bodies: made, shot, ...result } = await renderAll(browser, engine, messages);
+        bodies.push(made);
+        if (!rawMode) expect(result.rustCalls > 0, 'the setting chooses the cleaner').toBe(engine === 'rust');
+        if (bodies.length === 2) for (const [key, html] of bodies[0]) if (made.get(key) !== html) result.findings.push({ kind: 'differ', id: key.split(' ')[0], detail: key });
+        wrong.push(...result.findings.map(finding => ({ ...finding, engine })));
+        if (MAIL_HOSTILE_REPORT) appendFileSync(MAIL_HOSTILE_REPORT, `${JSON.stringify({ browser: browserName, version: browser.version(), engine, from, count: messages.length, bodies: made.size, shot: !!shot, ms: Date.now() - began, ...result })}\n`);
+      }
+    }
+    expect(wrong).toEqual([]);
+  });
+
+  for (const layer of ['frame', 'rules'] as const) test(`stay out of the app past the cleaner, with only the ${layer === 'frame' ? "frame's lock" : 'content rules'}`, async ({ browser }) => {
+    const { findings, frames } = await renderBatch(browser, hosts.ts, messagesFrom(layout.batch * 400), { raw: { frame: layer === 'frame', rules: layer === 'rules' } });
+    // Only the content rules stop a request, so the frame's lock alone lets images load.
+    const stopped = ['ran', 'app', 'popup', 'stuck', ...(layer === 'rules' ? ['outside'] : [])];
+    expect(findings.filter(({ kind }) => stopped.includes(kind))).toEqual([]);
+    expect(frames).toBe(layout.batch);
+  });
 });
