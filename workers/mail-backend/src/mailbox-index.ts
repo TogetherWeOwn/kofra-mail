@@ -204,13 +204,19 @@ export class MailboxIndex {
     this.storage.transactionSync(() => {
       if (this.received(id)) return;
       if (this.known(parsed.dedupeKey)) {
-        this.apply({ type: 'receipt', id });
-        this.journal.append({ type: 'receipt', id });
+        this.commitEvents([{ type: 'receipt', id, releases: this.duplicateKeys(rawKey, parsed) }]);
       } else {
         if (!prepared) throw new Error('Mailbox fingerprint changed unexpectedly');
         this.journal.append(this.insertMessage(source, prepared, auth));
       }
     });
+  }
+
+  // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the indexed copy.
+  private duplicateKeys(rawKey: string, { messageId, dedupeKey }: ParsedMail): string[] {
+    const copy = this.sql.exec<{ attKeys: string }>('SELECT att_keys AS attKeys FROM messages WHERE message_id IS ? AND dedupe_key = ?',
+      messageId, dedupeKey).toArray()[0];
+    return [...new Set([rawKey, ...JSON.parse(copy?.attKeys ?? '[]') as string[]])];
   }
 
   fileSent(id: string, messageId: string, folderRev: number): void {
@@ -516,6 +522,7 @@ export class MailboxIndex {
     for (const event of events) { this.apply(event); this.journal.append(event); }
   }
 
+  // A restore repeats only the snapshot and the events after it. Queue a release while applying one of those, or a restore loses it.
   enqueueRelease(seq: number, key: string, holder: string): void {
     if (!count(seq) || seq === 0 || !isObjectKey(key) || !bounded(holder, 256)) throw new Error('Invalid pending holder release');
     this.sql.exec('INSERT OR IGNORE INTO mailbox_pending_releases(seq, object_key, holder) VALUES (?, ?, ?)', seq, key, holder);
@@ -633,6 +640,7 @@ export class MailboxIndex {
       case 'receipt':
         if (!isDeliveryId(event.id)) throw new Error('Invalid receipt');
         this.sql.exec('INSERT INTO receipts VALUES (?)', event.id);
+        for (const key of event.releases ?? []) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(event.id));
         break;
       case 'label':
         if (!bounded(event.id, 256) || !bounded(event.name, 512)) throw new Error('Invalid label');
