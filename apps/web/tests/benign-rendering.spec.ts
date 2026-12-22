@@ -85,6 +85,8 @@ const test = playwright.extend<object, { reader: Reader }>({
     await reader.close();
   }, { scope: 'worker', timeout: 60_000 }],
 });
+// The trace recorder adds its own script to every frame, and the sandbox reports each one as blocked.
+test.use({ trace: 'off' });
 
 function inspect() {
   const parsed = document.createElement('div');
