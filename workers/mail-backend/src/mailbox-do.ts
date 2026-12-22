@@ -441,12 +441,10 @@ export class Mailbox extends DurableObject<Env> {
           if (!unpublished) return { result: { body } };
           return published ? fail('mailbox_restoring', { retryAfterSeconds: 1 }) : { reread: unpublished };
         }
-        if (write && linkUploadGate(this.env)) {
-          const key = apiKey(options.idempotencyKey);
-          const pending = this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_api_in_progress WHERE key = ? AND expires_at > ?', key, this.mailApiNow()).toArray();
-          if (pending.length) return fail('idempotency_in_progress', { retryAfterSeconds: 1 });
-          await this.assertNoLinkUploadKey(scope, key);
-        }
+        const key = apiKey(options.idempotencyKey);
+        const pending = this.ctx.storage.sql.exec('SELECT 1 FROM mailbox_api_in_progress WHERE key = ? AND expires_at > ?', key, this.mailApiNow()).toArray();
+        if (pending.length) return fail('idempotency_in_progress', { retryAfterSeconds: 1 });
+        await this.assertNoLinkUploadKey(scope, key);
         if (operation === 'sendDraft') {
           const claims = this.ctx.storage.sql.exec<{ upload_id: string }>(
             'SELECT upload_id FROM mailbox_link_claims WHERE draft_id = ? AND send_id IS NULL', params.draftId ?? '').toArray();

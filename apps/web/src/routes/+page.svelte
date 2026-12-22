@@ -177,7 +177,8 @@
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
       const prior = session;
       const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && (edits.to || edits.cc || edits.bcc || edits.subject || edits.body || edits.inReplyTo || edits.existing)) {
+      if (prior?.mailbox && edits && (edits.to || edits.cc || edits.bcc || edits.subject || edits.body || edits.inReplyTo ||
+        edits.attachments.length || edits.from !== draft?.from || edits.existing)) {
         retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
       }
       applySession(undefined);

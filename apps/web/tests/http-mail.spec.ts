@@ -1,3 +1,4 @@
+import AxeBuilder from '@axe-core/playwright';
 import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
@@ -372,6 +373,84 @@ test('restores expired draft edits only for the same verified mailbox binding', 
   await expect(editor.getByLabel('To', { exact: true })).toHaveValue('');
   await expect(editor.getByLabel('Subject')).toHaveValue('');
   await expect(editor.getByLabel('Message body')).toHaveValue('');
+});
+
+test.describe('draft recovery with uploads', () => {
+  test.use({ draftUploads: true });
+
+  test('saves and reopens the same reply with the edited sender and replacement file after a 401', async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { input, saved } = await existingReply(service);
+    const old = await service.createUpload({ name: 'old.txt', type: 'text/plain', bytes: new Blob(['old']) }, { idempotencyKey: crypto.randomUUID() });
+    await service.replaceDraft(saved.id, { ...input, attachments: [{ kind: 'upload', uploadId: old.id }] }, { ifMatch: saved.revision });
+    await page.goto('/');
+    const editor = await openSavedDraft(page, saved.subject);
+    const from = editor.getByRole('combobox', { name: 'From', exact: true });
+    await from.selectOption('hello@example.com');
+    await editor.getByRole('button', { name: 'Remove old.txt' }).click();
+    const uploaded = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/uploads');
+    await editor.getByLabel('Upload attachments').setInputFiles({ name: 'new.txt', mimeType: 'text/plain', buffer: Buffer.from('new') });
+    const replacement = await (await uploaded).json();
+    await expect(editor.getByText('new.txt')).toBeVisible();
+    await expireSession(page);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(from).toHaveValue('hello@example.com');
+    await expect(editor.getByRole('listitem')).toHaveText(['new.txt']);
+    const { violations } = await new AxeBuilder({ page }).exclude('iframe').analyze();
+    expect(violations.filter(item => item.impact === 'serious' || item.impact === 'critical')).toEqual([]);
+    await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(editor).toHaveCount(0);
+    expect((await service.listDrafts({})).items).toMatchObject([{ id: saved.id, inReplyTo: input.inReplyTo, from: 'hello@example.com',
+      attachments: [{ kind: 'upload', uploadId: replacement.id, name: 'new.txt' }] }]);
+    await page.reload();
+    await openSavedDraft(page, saved.subject);
+    await expect(from).toHaveValue('hello@example.com');
+    await expect(editor.getByRole('listitem')).toHaveText(['new.txt']);
+  });
+
+  test('retains sender and file edits alone for the same user and forgets them for a different user', async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const session = await service.getSession();
+    await page.goto('/');
+    const compose = page.getByRole('button', { name: 'Compose', exact: true });
+    await compose.click();
+    const editor = page.getByRole('dialog', { name: 'New message' });
+    const from = editor.getByRole('combobox', { name: 'From', exact: true });
+    const original = await from.inputValue();
+    expect(original).not.toBe('hello@example.com');
+    await from.selectOption('hello@example.com');
+    await expireSession(page);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(from).toHaveValue('hello@example.com');
+    await from.selectOption(original);
+    await editor.getByLabel('Upload attachments').setInputFiles({ name: 'private.txt', mimeType: 'text/plain', buffer: Buffer.from('file') });
+    await expect(editor.getByText('private.txt')).toBeVisible();
+    await expireSession(page);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(editor.getByText('private.txt')).toBeVisible();
+    await from.selectOption('hello@example.com');
+    await expireSession(page);
+    const transferred = await service.updateMailbox(session.mailbox!.id, { ownerUserId: 'new-admin' });
+    expect(transferred.ownerUserId).not.toBe(session.user.id);
+    await expect(service.listThreads({ view: 'inbox' })).rejects.toMatchObject({ status: 403, code: 'forbidden' });
+    expect((await page.request.post('/__fixture/sign-in-new-admin')).status()).toBe(204);
+    const signedIn = page.waitForResponse('**/api/v1/session');
+    const reads = ['threads', 'labels', 'views', 'identities', 'settings'].map(name =>
+      page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/${name}`));
+    await page.getByRole('button', { name: 'Try again' }).click();
+    const response = await signedIn;
+    expect(response.status()).toBe(200);
+    const owner = await response.json();
+    expect(owner.user.id).toBe(transferred.ownerUserId);
+    expect(owner.workspace.id).toBe(session.workspace.id);
+    expect(owner.mailbox.id).toBe(session.mailbox!.id);
+    await expect(compose).toBeEnabled();
+    await expect(editor).toHaveCount(0);
+    await compose.click();
+    for (const read of await Promise.all(reads)) expect(read.status()).toBe(200);
+    await expect(from).toHaveValue(original);
+    await expect(editor.getByRole('listitem')).toHaveCount(0);
+  });
 });
 
 test('restores all saved-draft fields and replaces the original draft', async ({ page, origins }) => {
