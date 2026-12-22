@@ -22,7 +22,8 @@ A test site with a custom domain stops the sweep before any resource changes.
 A denied listing or a detectable gap or contradiction stops the sweep too.
 
 Env: CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, GITHUB_TOKEN (PR lookups),
-GITHUB_REPOSITORY. Dry run unless --apply.
+GITHUB_REPOSITORY. Dry run unless --apply. --inventory-check needs only the
+Cloudflare pair, sends only GET requests and prints only totals.
 """
 import argparse, datetime as dt, json, os, re, sys, urllib.error, urllib.parse, urllib.request
 from http.client import HTTPException
@@ -387,6 +388,40 @@ def remove(cf, item):
 def custom_domain_breaches(cf, prefix):
     return [d for d in cf.get_all("workers/domains") if d["service"].startswith(prefix)]
 
+class InventoryCheck(Cloudflare):
+    """Read every listing through a client that refuses any method but GET, and keep only totals."""
+    def __init__(self, cf):
+        super().__init__(cf.t, cf.a, self.get_only)
+        self.send, self.requests, self.listings = cf.http, 0, {}
+    def get_only(self, method, url, token):
+        if method != "GET":
+            raise SweepError("the inventory check sends only GET requests")
+        self.requests += 1
+        status, body = self.send(method, url, token)
+        self.replies.append(body)
+        return status, body
+    def get_all(self, path):
+        self.replies = []
+        rows = super().get_all(path)
+        self.listings[path] = {
+            "requests": len(self.replies), "rows": len(rows),
+            "reported_total": self.replies[0].get("result_info", {}).get("total_count"),
+            "null_diagnostics": sum(body.get("errors", ()) is None for body in self.replies)}
+        return rows
+
+def inventory_check(cf, prefix):
+    cf = InventoryCheck(cf)
+    try:
+        breaches, items = custom_domain_breaches(cf, prefix), inventory(cf, prefix)
+    except (OSError, HTTPException, ValueError):
+        raise SweepError("a listing request failed, inventory incomplete") from None
+    print(json.dumps({
+        "inventory": "complete", "get_requests": cf.requests, "listings": cf.listings,
+        "test_sites": len({site_key(item["name"], prefix) for item in items}),
+        "test_resources": {kind: sum(item["kind"] == kind for item in items) for kind in ORDER},
+        "test_worker_custom_domains": len(breaches)}, indent=2))
+    return 2 if breaches else 0
+
 def main(argv=None, cf=None, now=None, pr_lookup=None):
     try:
         return sweep(argv, cf, now, pr_lookup)
@@ -397,15 +432,21 @@ def main(argv=None, cf=None, now=None, pr_lookup=None):
 def sweep(argv, cf, now, pr_lookup):
     ap = argparse.ArgumentParser()
     ap.add_argument("--project", required=True)
-    ap.add_argument("--apply", action="store_true")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--apply", action="store_true")
+    mode.add_argument("--inventory-check", action="store_true", help="read every listing with GET only and print totals")
     ap.add_argument("--idle-hours", type=float, default=24)
     ap.add_argument("--max-hours", type=float, default=72)
     ap.add_argument("--only", help="limit to one site key or resource name")
     a = ap.parse_args(argv)
+    if a.inventory_check and a.only is not None:
+        ap.error("--inventory-check covers every site, so it cannot take --only")
     if not 2 <= len(a.project) <= 20 or not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", a.project):
         raise SystemExit("project must be 2-20 lower-case letters/digits with optional internal hyphens")
     prefix = f"ts-{a.project}-"
     cf = cf or Cloudflare(os.environ["CLOUDFLARE_API_TOKEN"], os.environ["CLOUDFLARE_ACCOUNT_ID"])
+    if a.inventory_check:
+        return inventory_check(cf, prefix)
     now = now or dt.datetime.now(dt.timezone.utc)
     if pr_lookup is None:
         repo, gh = os.environ.get("GITHUB_REPOSITORY", ""), os.environ.get("GITHUB_TOKEN", "")

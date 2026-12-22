@@ -36,6 +36,8 @@ The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks
 
 For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
 
+To check that every listing can be read in full, run `python3 .github/scripts/test_site_sweep.py --project kofra-mail --inventory-check` with `CLOUDFLARE_ACCOUNT_ID` and a read-only `CLOUDFLARE_API_TOKEN`. The check sends only GET requests, refuses `--apply` and prints totals without resource names or IDs. It exits 0 when every listing completes, 1 when a listing fails or contradicts itself, and 2 when a test Worker has a custom domain.
+
 A count alone cannot verify teardown. A provider can omit a Worker from a successful listing even while that Worker still exists. To verify a hosted site, keep the following evidence private.
 
 1. Record the account and every expected resource type and ID from provisioning. Confirm the inventory and direct checks use that same account.

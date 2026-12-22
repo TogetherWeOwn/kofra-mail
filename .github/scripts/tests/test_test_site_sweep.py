@@ -178,7 +178,7 @@ class SyntheticAccount:
         if self.override.get(path):
             replies = self.override[path]
             reply = replies.pop(0) if len(replies) > 1 else replies[0]
-            if isinstance(reply, OSError):
+            if isinstance(reply, Exception):
                 raise reply
             return reply if isinstance(reply, tuple) else (200, reply)
         if method == "DELETE":
@@ -1045,6 +1045,58 @@ class NullDiagnostics(unittest.TestCase):
                 rc, out, err = account_run(account, "--apply", *args, prs={90: "closed"}, pr_lookup=lookup)
                 self.assertEqual((rc, account.mutations()), (1, []))
                 self.assertIn(message, out + err)
+
+class InventoryCheck(unittest.TestCase):
+    def test_reports_totals_with_get_requests_only(self):
+        account = NullDiagnosticsAccount(page_size=1, queue_ending="totals zeroed")
+        rc, out, err = account_run(account, "--inventory-check", pr_lookup=lambda n: self.fail("looked up a pull request"))
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual({method for method, _ in account.calls}, {"GET"})
+        self.assertEqual(json.loads(out), {
+            "inventory": "complete", "get_requests": 12,
+            "listings": {
+                "workers/domains": {"requests": 1, "rows": 1, "reported_total": 1, "null_diagnostics": 1},
+                "workers/scripts": {"requests": 1, "rows": 4, "reported_total": None, "null_diagnostics": 0},
+                "d1/database": {"requests": 4, "rows": 3, "reported_total": 3, "null_diagnostics": 0},
+                "r2/buckets": {"requests": 3, "rows": 3, "reported_total": 3, "null_diagnostics": 0},
+                "queues": {"requests": 3, "rows": 2, "reported_total": 2, "null_diagnostics": 3}},
+            "test_sites": 3, "test_resources": {"worker": 2, "queue": 1, "d1": 2, "r2": 2},
+            "test_worker_custom_domains": 0})
+
+    def test_counts_a_test_worker_custom_domain_without_naming_it(self):
+        account = NullDiagnosticsAccount()
+        account.lists["workers/domains"].append({"id": "dom2", "service": "ts-kofra-mail-pr90-web", "hostname": "private.example.test"})
+        rc, out, err = account_run(account, "--inventory-check")
+        self.assertEqual((rc, err, account.mutations()), (2, "", []))
+        self.assertEqual(json.loads(out)["test_worker_custom_domains"], 1)
+        self.assertNotRegex(out, "pr90|dom2|example")
+
+    def test_failed_listing_prints_no_totals(self):
+        for path, reply in itertools.product(NAMES, ((403, {"success": False, "errors": [{"code": 10000, "message": "private-value"}]}),
+                                                     {"success": True, **NULL_DIAGNOSTICS, "result": None},
+                                                     TimeoutError("private-value"), ValueError("private-value"))):
+            with self.subTest(path=path, reply=reply):
+                account = NullDiagnosticsAccount(override={path: reply})
+                rc, out, err = account_run(account, "--inventory-check")
+                self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                self.assertIn("Sweep stopped before any change", err)
+                self.assertNotIn("private-value", err)
+
+    def test_client_refuses_every_write_before_sending_it(self):
+        account = SyntheticAccount()
+        client = S.InventoryCheck(S.Cloudflare("tok", "acct", http=account.http))
+        for write in (lambda: client.delete("workers/scripts/ts-kofra-mail-pr90-web"),
+                      *(lambda method=method: client.http(method, f"{S.CF}/accounts/acct/queues", "tok") for method in ("POST", "PUT", "PATCH", "DELETE"))):
+            with self.assertRaises(S.SweepError):
+                write()
+        self.assertEqual(account.calls, [])
+
+    def test_cannot_be_combined_with_apply_or_a_selector(self):
+        for extra in (("--apply",), ("--only", "ts-kofra-mail-pr90")):
+            account = SyntheticAccount()
+            with self.assertRaises(SystemExit):
+                account_run(account, "--inventory-check", *extra)
+            self.assertEqual(account.calls, [])
 
 class QueueConsumers(unittest.TestCase):
     site = "ts-kofra-mail-recovery"
