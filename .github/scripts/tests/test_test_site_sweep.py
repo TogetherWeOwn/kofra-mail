@@ -1199,7 +1199,7 @@ class ResourceDeletion(unittest.TestCase):
         for kind in self.paths:
             valid = {"success": True} if kind == "queue" else success(None)
             for reply in [
-                (200, dict(valid, success=False)), (200, dict(valid, errors=None)),
+                (200, dict(valid, success=False)), (200, dict(valid, errors=None)), (200, {**valid, **NULL_DIAGNOSTICS}),
                 (200, dict(valid, success=False, errors=[error])), (200, dict(valid, errors=[error])),
                 (200, dict(valid, success=1)), (200, dict(valid, messages=[42])),
                 (200, dict(valid, result={"deleted": False})), (200, {}), (200, None),
