@@ -26,7 +26,7 @@ use crate::urls::{
     is_remote_image_url, is_web_url, measure_html, trim_url, HtmlEscape,
 };
 
-pub const SANITIZER_VERSION: u32 = 2;
+pub const SANITIZER_VERSION: u32 = 3;
 pub const MAX_BODY_HTML_BYTES: i64 = 8 * 1024 * 1024;
 pub const MAX_STYLE_BYTES: i64 = 1024 * 1024;
 pub const MAX_REMOTE_IMAGES: usize = 100;
@@ -144,7 +144,6 @@ const GLOBAL_ATTRS: &[&str] = &[
     "lang",
     "class",
     "style",
-    "title",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq)]

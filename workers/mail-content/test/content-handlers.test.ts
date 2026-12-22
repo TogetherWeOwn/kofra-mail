@@ -283,7 +283,7 @@ test('oversized CID expansion falls back before emitting a body over 8 MiB', asy
 });
 
 test('oversized kept markup without CID references falls back to escaped text', async () => {
-  const paragraph = `<p title='${'"'.repeat(8 * 1024)}'>large attribute</p>`;
+  const paragraph = `<p class='${'"'.repeat(8 * 1024)}'>large attribute</p>`;
   await record(alpha, alternative(paragraph.repeat(175), '<private>&fallback'));
   const res = await get(await bodyUrl());
   assert.equal(res.status, 200);

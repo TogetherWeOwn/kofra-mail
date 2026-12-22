@@ -30,7 +30,7 @@ test('the production caps are the ones the memory budget was sized for', () => {
 });
 
 test('an input that escapes to six times its size, at the input cap', async () => {
-  const html = fit(`<p title='`, '"', `'>x</p>`, RUST_MAX_UNITS);
+  const html = fit(`<p class='`, '"', `'>x</p>`, RUST_MAX_UNITS);
   assert.equal(html.length, RUST_MAX_UNITS);
   await measure('escaping attribute', () => rustSanitise(html, false, undefined));
 });

@@ -51,6 +51,8 @@ const functions = new Set(`rgb rgba hsl hsla hwb lab lch oklab oklch color color
   blur brightness contrast drop-shadow grayscale hue-rotate invert opacity saturate sepia
   cubic-bezier steps`.split(/\s+/));
 
+const dataImageProperties = new Set('background background-image border-image border-image-source content list-style list-style-image'.split(' '));
+
 function declarationValue(property: string, value: string): CssPart[] | undefined {
   // Do not emit literal markup delimiters into a raw-text <style> element.
   if (/[\\<>\u0000-\u0008\u000b\u000e-\u001f\u007f]/.test(value)) return undefined;
@@ -73,7 +75,7 @@ function declarationValue(property: string, value: string): CssPart[] | undefine
         if (!arg) return undefined;
         const url = arg[1] ?? arg[2] ?? arg[3];
         parts.push(value.slice(start, match.index));
-        if (isDataImage(url)) {
+        if (isDataImage(url) && dataImageProperties.has(property)) {
           parts.push(cssUrl(url));
         } else if ((property === 'background' || property === 'background-image') && isRemoteImageUrl(url)) {
           parts.push({ url });
