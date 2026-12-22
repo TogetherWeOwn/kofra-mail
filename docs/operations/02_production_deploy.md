@@ -4,7 +4,7 @@
 
 ## How a deploy happens
 
-Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below), with a 15-minute timeout. It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
 
 A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced push never deploys. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
 
@@ -35,6 +35,8 @@ Instead of a staging environment, add the `preview` label to a same-repository p
 The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Inventory requires Workers Scripts Read and metadata read access for D1, Workers R2 Storage and Queues on the selected account.
 
 For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
+
+To check that every listing can be read in full, run `python3 .github/scripts/test_site_sweep.py --project kofra-mail --inventory-check` with `CLOUDFLARE_ACCOUNT_ID` and a read-only `CLOUDFLARE_API_TOKEN`. The check sends only GET requests, refuses `--apply` and prints totals without resource names or IDs. It exits 0 when every listing completes, 1 when a listing fails or contradicts itself, and 2 when a test Worker has a custom domain.
 
 A count alone cannot verify teardown. A provider can omit a Worker from a successful listing even while that Worker still exists. To verify a hosted site, keep the following evidence private.
 

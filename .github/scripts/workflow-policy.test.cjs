@@ -3,15 +3,16 @@ const { spawnSync } = require("node:child_process");
 const { readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
+const { parse } = require("yaml");
 const { decide } = require("./ci-changes.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  .map((f) => ({
-    file: f,
-    text: readFileSync(join(dir, f), "utf8").replace(/^\s*#.*\n/gm, ""),
-  }));
+  .map((f) => {
+    const source = readFileSync(join(dir, f), "utf8");
+    return { file: f, text: source.replace(/^\s*#.*\n/gm, ""), workflow: parse(source) };
+  });
 
 function jobs(text) {
   const body = text.split(/^jobs:\n/m)[1] ?? "";
@@ -32,7 +33,22 @@ const runsProjectCode = (block) =>
     block,
   );
 
-for (const { file, text } of workflows) {
+function cutOffJobs(workflow) {
+  return Object.entries(workflow.jobs).flatMap(([name, job]) => {
+    // GitHub stops a job after 360 minutes by default. An expression has no value until the run.
+    const limit = Number(job["timeout-minutes"] ?? 360);
+    const needed = (job.steps ?? []).reduce((total, step) => total + (Number(step["timeout-minutes"]) || 0), 0);
+    return needed > limit ? [`${name} stops after ${limit} minutes but its steps may use ${needed}`] : [];
+  });
+}
+
+function skippedRunTakesSlot(workflow) {
+  const group = String(workflow.concurrency?.group ?? workflow.concurrency ?? "");
+  const first = Object.values(workflow.jobs).filter((job) => !job.needs);
+  return group !== "" && !group.includes("github.run_id") && first.every((job) => job.if !== undefined);
+}
+
+for (const { file, text, workflow } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
       const ref = m[1];
@@ -67,6 +83,17 @@ for (const { file, text } of workflows) {
     }
   });
 
+  test(`${file}: a job's timeout covers the time limits of its steps`, () => {
+    assert.deepEqual(cutOffJobs(workflow), [], "The last steps, such as a rollback, can be cut off. Raise the job's timeout-minutes.");
+  });
+
+  test(`${file}: a run that skips every job never takes a concurrency slot`, () => {
+    assert.ok(
+      !skippedRunTakesSlot(workflow),
+      "A run whose jobs all skip still joins a workflow-level concurrency group and cancels the run waiting in it. Move concurrency: into the job.",
+    );
+  });
+
   if (/^\s*pull_request_target:/m.test(text)) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
       assert.doesNotMatch(
@@ -77,6 +104,30 @@ for (const { file, text } of workflows) {
     });
   }
 }
+
+test("the timeout check adds up step limits and knows GitHub's default job limit", () => {
+  for (const [cutOff, job] of [
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 16 }, { timeout-minutes: '${{ vars.LIMIT }}' }] }"],
+    [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
+    [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
+    [false, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [false, "{ steps: [{ timeout-minutes: 160 }, { timeout-minutes: 200 }] }"],
+    [false, "{ uses: ./.github/workflows/build.yml }"],
+  ]) assert.equal(cutOffJobs(parse(`jobs: { deploy: ${job} }`)).length > 0, cutOff, job);
+});
+
+test("the queue check fails only when every job can skip and runs share a workflow-level group", () => {
+  const runId = "'sweep-${{ github.run_id }}'";
+  for (const [taken, workflow] of [
+    [true, "{ concurrency: sweep, jobs: { sweep: { if: vars.ON } } }"],
+    [true, `{ concurrency: { group: sweep }, env: { RUN: ${runId} }, jobs: { sweep: { if: vars.ON } } }`],
+    [true, "{ concurrency: sweep, jobs: { sweep: { if: vars.ON }, report: { needs: sweep } } }"],
+    [false, "{ jobs: { sweep: { if: vars.ON, concurrency: sweep } } }"],
+    [false, `{ concurrency: { group: ${runId} }, jobs: { sweep: { if: vars.ON } } }`],
+    [false, "{ concurrency: sweep, jobs: { sweep: { if: vars.ON }, always: { steps: [] } } }"],
+  ]) assert.equal(skippedRunTakesSlot(parse(workflow)), taken, workflow);
+});
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
   for (const { file, text } of workflows) {

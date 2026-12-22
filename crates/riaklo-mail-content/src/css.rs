@@ -250,6 +250,16 @@ fn url_argument(value: &[u16], at: usize) -> Option<(usize, usize, usize)> {
     (value.get(close) == Some(&0x29)).then_some((from, to, close + 1))
 }
 
+const DATA_IMAGE_PROPERTIES: [&str; 7] = [
+    "background",
+    "background-image",
+    "border-image",
+    "border-image-source",
+    "content",
+    "list-style",
+    "list-style-image",
+];
+
 fn declaration_value(property: &[u16], value: &[u16]) -> Option<Vec<CssPart>> {
     // Do not emit literal markup delimiters into a raw-text <style> element.
     if value
@@ -279,7 +289,11 @@ fn declaration_value(property: &[u16], value: &[u16]) -> Option<Vec<CssPart>> {
                     let (from, to, after) = url_argument(value, last_index)?;
                     let url = value.get(from..to)?;
                     parts.push(CssPart::Text(value.get(start..match_index)?.to_vec()));
-                    if is_data_image(url) {
+                    if is_data_image(url)
+                        && DATA_IMAGE_PROPERTIES
+                            .iter()
+                            .any(|name| js::eq_ascii(property, name))
+                    {
                         parts.push(CssPart::Text(css_url(url)));
                     } else if (js::eq_ascii(property, "background")
                         || js::eq_ascii(property, "background-image"))

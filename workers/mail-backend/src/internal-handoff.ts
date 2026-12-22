@@ -2,6 +2,7 @@ import { sha256 } from './bytes.ts';
 import { linkFloorBelow } from './file-links.ts';
 import { senderHolds } from './mailbox-send-sender.ts';
 import { parseObjectKey } from './object-key.ts';
+import { DELIVERY_HOLDER } from './outbox.ts';
 import type { SendRecord } from './mail-journal.ts';
 import type { SweeperReferences } from './worker.ts';
 
@@ -37,7 +38,7 @@ export const HANDOFF_CALL_MS = 10_000;
 export const handoffKey = (workspaceId: string, mailboxId: string, sendId: string) => `internal:${workspaceId}:${mailboxId}:${sendId}`;
 export const handoffHolder = (key: string) => `handoff:${key}`;
 export const HANDOFF_KEY_MAX = 256 - handoffHolder('').length;
-export const deliveryHolder = (id: string) => `delivery:${id}`;
+export const deliveryHolder = (id: string) => `${DELIVERY_HOLDER}${id}`;
 
 export function handoffLinkFloorBelow(record: SendRecord, now: number, floor?: number): boolean {
   return linkFloorBelow(record.links, now, floor);

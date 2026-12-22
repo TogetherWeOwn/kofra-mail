@@ -36,7 +36,7 @@ test('the checker rejects a serialized frame even if the DOM parser discards it'
 
 test('sanitiser stops before constructing oversized kept markup without CID references', async () => {
   const value = '"'.repeat(8 * 1024);
-  const output = await render(runtime, { html: `<p title='${value}'>fixture</p>`.repeat(175) });
+  const output = await render(runtime, { html: `<p class='${value}'>fixture</p>`.repeat(175) });
   assert.equal(output.unsafe, 'output_too_large', `sanitiser returned ${Buffer.byteLength(output.html)} bytes`);
   assert.ok(Buffer.byteLength(output.html) < 1024);
   assert.deepEqual(output.refs, []);

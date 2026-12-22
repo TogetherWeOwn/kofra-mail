@@ -3,7 +3,7 @@ import { measureTextPiece, rustBoundedPlainText, rustBoundedPlainTextPieces, rus
 import { cssUrl, decodeAttribute, escapeAttribute, escapeHtml, escapeText, getContentId, isAnchorUrl, isDataImage,
   isRemoteImageUrl, isWebUrl, measureHtml, trimUrl, type HtmlEscape } from './urls.ts';
 
-export const SANITIZER_VERSION = 2;
+export const SANITIZER_VERSION = 3;
 export const maxBodyHtmlBytes = 8 * 1024 * 1024;
 const maxStyleBytes = 1024 * 1024;
 
@@ -22,7 +22,7 @@ export interface SanitiseOptions {
 const kept = new Set('a abbr b blockquote br caption center code col colgroup dd del div dl dt em font h1 h2 h3 h4 h5 h6 hr i img ins li ol p pre q s small span strike strong style sub sup table tbody td tfoot th thead tr tt u ul wbr'.split(' '));
 const removed = new Set('script noscript template iframe frame frameset object embed applet form input button select textarea option svg math link meta base title audio video source track canvas xmp noembed noframes plaintext listing'.split(' '));
 const voidKept = new Set(['br', 'col', 'hr', 'img', 'wbr']);
-const globalAttrs = new Set('align valign bgcolor color width height border cellpadding cellspacing colspan rowspan dir lang class style title'.split(' '));
+const globalAttrs = new Set('align valign bgcolor color width height border cellpadding cellspacing colspan rowspan dir lang class style'.split(' '));
 const htmlNamespace = 'http://www.w3.org/1999/xhtml';
 const prefix = '<!doctype html><html><head><meta charset="utf-8"><style>body { font-family: system-ui, sans-serif; overflow-wrap: anywhere; } pre { white-space: pre-wrap; overflow-wrap: anywhere; } img { max-width: 100%; }</style></head><body>';
 const emptyImage = '<span></span>';

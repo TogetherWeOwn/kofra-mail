@@ -94,6 +94,7 @@ Raw MIME is read and parsed under a per-isolate memory budget, and `cid` and `at
 Content-Security-Policy: default-src 'none'; img-src https://content.<content-domain> data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors https://mail.<suite-domain>; sandbox allow-popups allow-popups-to-escape-sandbox
 Referrer-Policy: no-referrer
 X-Content-Type-Options: nosniff
+X-DNS-Prefetch-Control: off
 Cache-Control: private, no-store
 ```
 
@@ -123,7 +124,7 @@ Only PNG, JPEG, GIF or WebP whose magic bytes match the type, served `inline`. A
 An allowlist sanitiser on the Workers `HTMLRewriter`, with no DOM. Anything not listed is removed. The element, attribute, URL and CSS lists are in `workers/mail-content/src/sanitise.ts` and `css.ts`, and the vector corpus (`workers/mail-content/test/corpus/vectors.json`, run by `sanitise.test.ts`) holds them. Three rules are easy to break:
 
 - **Raw-text elements are never unwrapped.** `HTMLRewriter` passes the contents of raw-text and RCDATA elements through as unescaped text, so unwrapping one would turn its text into live markup that the attribute and URL rules never saw. Every such element is removed with its content, except `style`, whose text is sanitised as CSS.
-- **Warnings live outside the iframe.** The app draws the phishing and suspicious-sender warnings above the iframe, never inside the content document. Message CSS cannot paint outside its iframe, so no `position`, `z-index`, `transform` or negative margin can hide them.
+- **Warnings live outside the iframe.** The app draws the phishing and suspicious-sender warnings above the iframe, never inside the content document. Message CSS cannot paint outside its iframe, so no `position`, `z-index`, `transform` or negative margin can hide them. That holds only while every attribute and style on the lists draws inside its own element. Check a new one in each browser before adding it.
 - **A cached body holds no tokens.** Any output cache stores token-free output, with `cid` and image references as placeholders, keyed by `(raw digest, ri, verdict, sanitizer version)`. Each authorised response mints its own URLs into it, so a cached body never carries another mailbox's or another request's tokens.
 
 ## 5. Remote-image proxy (`img`)

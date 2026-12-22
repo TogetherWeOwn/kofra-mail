@@ -205,7 +205,7 @@ test('workerd: a buffered image becomes a response with exactly the rebuilt head
   });
   assert.equal(response.status, 200);
   assert.deepEqual([...response.headers.keys()].sort(), ['cache-control', 'content-length', 'content-security-policy',
-    'content-type', 'referrer-policy', 'x-content-type-options']);
+    'content-type', 'referrer-policy', 'x-content-type-options', 'x-dns-prefetch-control']);
   assert.equal(response.headers.get('content-length'), String(whole.length));
   assert.equal(response.headers.get('cache-control'), 'private, no-store');
   assert.ok(Buffer.from(await response.arrayBuffer()).equals(Buffer.from(whole)));

@@ -1,8 +1,8 @@
 <script module lang="ts">
   import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
-  export type DraftEdits = {
-    to: string; cc: string; bcc: string; subject: string; body: string; inReplyTo?: string;
+  export type DraftEdits = Pick<Draft, 'from' | 'subject' | 'body' | 'inReplyTo' | 'attachments'> & {
+    to: string; cc: string; bcc: string;
     existing?: Pick<Draft, 'id' | 'revision'>;
   };
 </script>
@@ -29,6 +29,8 @@
   function startInitial() {
     const next = start(initial);
     if (restoredEdits) {
+      next.from = restoredEdits.from;
+      next.attachments = restoredEdits.attachments;
       next.toText = restoredEdits.to;
       next.ccText = restoredEdits.cc;
       next.bccText = restoredEdits.bcc;
@@ -41,6 +43,7 @@
   let form = $state(startInitial());
   export function snapshotEdits(): DraftEdits {
     return {
+      from: form.from, attachments: $state.snapshot(form.attachments),
       to: form.toText, cc: form.ccText, bcc: form.bccText, subject: form.subject, body: form.body, inReplyTo: form.inReplyTo,
       existing: 'id' in form ? { id: form.id, revision: form.revision } : undefined,
     };

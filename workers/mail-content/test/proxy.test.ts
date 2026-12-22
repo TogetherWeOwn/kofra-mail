@@ -633,6 +633,7 @@ test('headers: built from scratch with the section 3.1 set; no upstream header p
     ['content-type', 'image/jpeg'],
     ['referrer-policy', 'no-referrer'],
     ['x-content-type-options', 'nosniff'],
+    ['x-dns-prefetch-control', 'off'],
   ]);
   for (const name of Object.keys(upstreamHeaders).filter(n => n !== 'content-length' && n !== 'cache-control' && n !== 'content-security-policy'))
     assert.equal(headers.get(name), null, name);

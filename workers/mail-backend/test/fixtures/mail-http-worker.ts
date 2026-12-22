@@ -61,6 +61,7 @@ interface FixtureEnv extends Omit<BackendEnv, 'MAILBOX'> {
 }
 
 const encoder = new TextEncoder();
+let demoAccount: string | undefined;
 let time: number | undefined;
 let signingKey: Promise<CryptoKey> | undefined;
 function key(env: FixtureEnv) {
@@ -978,6 +979,10 @@ export default {
     if (url.pathname === '/healthz') return new Response(null);
     if (url.pathname.startsWith('/__fixture/')) {
       if (req.method !== 'POST' || req.headers.get('x-fixture-control') !== env.CONTROL_KEY) return missing();
+      if (url.pathname === '/__fixture/sign-in-new-admin' && env.DEFAULT_ACCOUNT === 'demo') {
+        demoAccount = 'newAdmin';
+        return new Response(null, { status: 204 });
+      }
       if (url.pathname === '/__fixture/deliver') return incoming(req, env, req.headers.get('x-fixture-to')!, req.headers.get('x-fixture-from')!);
       if (url.pathname === '/__fixture/now') return Response.json(now(env));
       if (url.pathname === '/__fixture/send-event') {
@@ -1279,7 +1284,7 @@ export default {
     }
     const authKey = await crypto.subtle.importKey('raw', encoder.encode(env.CSRF_KEY), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
     const resolve = async (request: Request): Promise<LocalPrincipal | null> => {
-      const account = request.headers.get('x-fixture-account') ?? env.DEFAULT_ACCOUNT;
+      const account = request.headers.get('x-fixture-account') ?? demoAccount ?? env.DEFAULT_ACCOUNT;
       const principal = account && Object.hasOwn(env.ACCOUNTS, account) ? env.ACCOUNTS[account] : undefined;
       if (!principal) return null;
       return { userId: principal.userId, name: principal.name, workspaceId: principal.ws, role: principal.role, credentialEpoch: 1,

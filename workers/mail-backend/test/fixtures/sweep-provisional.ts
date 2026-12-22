@@ -2,7 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import type { ObjectKind } from '../../src/object-key.ts';
 import { RETENTION_MS } from '../../src/reconcile.ts';
 import { Sweeper } from '../../src/sweeper-do.ts';
-import { SweepLedger, type ConfirmEntry, type HoldTarget, type SendHolders, type SendReleaseMode } from '../../src/sweep-ledger.ts';
+import { SweepLedger, type ConfirmEntry, type HolderReview, type HoldTarget, type SendHolders, type SendReleaseMode } from '../../src/sweep-ledger.ts';
 import type { Env } from '../../src/worker.ts';
 
 export type HolderRow = { key: string; holder: string; state: string; expires_at: number | null };
@@ -39,6 +39,8 @@ export class ProvisionalLedger extends DurableObject {
   async confirm(entries: ConfirmEntry[], now: number) { return this.ledger().confirm(entries, now); }
   async release(key: string, holder: string, now: number) { this.ledger().release(key, holder, now); }
   async retire(key: string, holder: string, now: number) { this.ledger().retire(key, holder, now); }
+  async takeReviews(now: number) { return this.ledger().takeReviews(now); }
+  async releaseReviewed(review: HolderReview, now: number) { this.ledger().releaseReviewed(review, now); }
   async candidates(now: number) { return this.ledger().candidates(now); }
   async registerSend(mailbox: string, sendId: string, digest: string, holders: SendHolders, now: number) {
     return JSON.stringify(this.ledger().registerSend(mailbox, sendId, digest, holders, now));

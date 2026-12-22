@@ -412,6 +412,7 @@ export function contentSecurityHeaders(origins: ContentOrigins): Headers {
       + `base-uri 'none'; form-action 'none'; frame-ancestors ${app.origin}; sandbox allow-popups allow-popups-to-escape-sandbox`,
     'referrer-policy': 'no-referrer',
     'x-content-type-options': 'nosniff',
+    'x-dns-prefetch-control': 'off',
     'cache-control': 'private, no-store',
   });
 }

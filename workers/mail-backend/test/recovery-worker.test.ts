@@ -6,21 +6,25 @@ import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
-import type { RecoveryMailbox } from './fixtures/recovery-worker.ts';
+import type { RecoveryMailbox, RecoverySweeper } from './fixtures/recovery-worker.ts';
 
 const workspace = 'workspace';
 const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 'missing', 'size', 'legacy', 'collected',
   'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
-  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss'];
+  'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss', 'resend',
+  'resend-restore'];
 const queue = 'recovery-delivery';
 let mf: Miniflare;
 let db: D1Database;
 let state: Awaited<ReturnType<Miniflare['getR2Bucket']>>;
+let sweepers: { getByName(name: string): RecoverySweeper };
 let boxes: { idFromName(name: string): { toString(): string }; getByName(name: string): RecoveryMailbox };
 let seq = 0;
 const objects = new Map<string, ArrayBuffer>();
 const unavailable = new Set<string>();
+let refusePut: 'raw' | 'att' | undefined;
+const refusedPuts: string[] = [];
 const missingBuckets = new Set<string>();
 const failedReads = new Map<string, number>();
 const alerts: Array<{ source: string; key: string; title: string }> = [];
@@ -86,6 +90,10 @@ before(async () => {
       const url = new URL(request.url);
       if (url.origin !== 'https://storage.example.test') return new Response(null, { status: 403 });
       if (request.method === 'PUT') {
+        if (refusePut && url.pathname.startsWith(objectPath(`${refusePut}/`))) {
+          refusedPuts.push(url.pathname.slice(objectPath('').length));
+          return new Response(null, { status: 503 });
+        }
         objects.set(url.pathname, await request.arrayBuffer());
         return new Response(null, { status: 200 });
       }
@@ -108,6 +116,7 @@ before(async () => {
   await migrateDirectory(db);
   await seedDirectory(db, workspace, mailboxes);
   boxes = await mf.getDurableObjectNamespace('MAILBOX') as unknown as typeof boxes;
+  sweepers = await mf.getDurableObjectNamespace('SWEEPER') as unknown as typeof sweepers;
   state = await mf.getR2Bucket('MAIL_STATE');
 });
 after(() => mf?.dispose());
@@ -1130,6 +1139,88 @@ test('a retained completion for a collected duplicate is recorded as a receipt o
   await untilReady(mailbox);
   assert.equal(await target.hasReceipt(duplicate), true);
   assert.deepEqual((await target.dump()).messages.map(message => message.id), [original]);
+});
+
+test('a delivery keeps its raw message until its row is done, however late, and an attempt without a row does not', limits, async () => {
+  const mailbox = 'resend';
+  const file = ['Content-Type: multipart/mixed; boundary=parts', '', '--parts', 'Content-Type: application/octet-stream; name=data.bin',
+    'Content-Disposition: attachment; filename=data.bin', '', 'data\r\n'.repeat(60_000), '--parts--', ''].join('\r\n');
+  const message = seq;
+  const attempt = (trace: string) => {
+    seq = message;
+    return ingest(mailbox, 'Report', `Received: by ${trace}.example.test\r\n${file}`);
+  };
+  const sweeper = sweepers.getByName(workspace);
+  const scope = `message:${boxes.idFromName(nameOf(mailbox))}:`;
+  const holders = async (key: string) => plain(await sweeper.holders(key));
+  const held = (...ids: string[]) => ids.map(holder => ({ holder, state: 'held' }));
+
+  refusePut = 'raw';
+  await assert.rejects(attempt('first'));
+  refusePut = 'att';
+  const interrupted = await attempt('second');
+  assert.equal((await consume(interrupted)).disposition, 'ack');
+  refusePut = undefined;
+  const [unaccepted, attachment] = refusedPuts;
+  const { state: waiting, raw_key: raw } = await delivery(interrupted);
+  assert.equal(waiting, 'pending');
+  assert.deepEqual((await holders(unaccepted)).map(({ state }) => state), ['held'], 'a release that never reviews must keep every hold');
+
+  await sweeper.review();
+  assert.deepEqual(await holders(unaccepted), []);
+  assert.deepEqual(await holders(raw), held(`delivery:${interrupted}`, `${scope}${interrupted}`));
+
+  const resent = await attempt('third');
+  assert.equal((await consume(resent)).disposition, 'ack');
+  await requeue(interrupted);
+  await flush(mailbox);
+  assert.deepEqual((await box(mailbox).dump()).messages.map(row => row.id), [resent]);
+  const { raw_key: indexed } = await delivery(resent);
+  await sweeper.hold(indexed, `delivery:${resent}`);
+  await sweeper.review();
+  assert.deepEqual(await holders(raw), []);
+  assert.deepEqual(await holders(indexed), held(`${scope}${resent}`));
+  assert.deepEqual(await holders(attachment), held(`${scope}${resent}`));
+});
+
+test('a restore from deltas still releases what a duplicate delivery held', limits, async () => {
+  const mailbox = 'resend-restore';
+  const target = box(mailbox);
+  const sweeper = sweepers.getByName(workspace);
+  const holder = (id: string) => `message:${boxes.idFromName(nameOf(mailbox))}:${id}`;
+  const holding = async (key: string) => plain(await sweeper.holders(key)).map(row => row.holder).sort();
+  const message = seq;
+  const attempt = (trace: string) => {
+    seq = message;
+    return ingest(mailbox, 'Report', [`Received: by ${trace}.example.test`, 'Content-Type: application/octet-stream; name=data.bin',
+      'Content-Disposition: attachment; filename=data.bin', '', 'restored data\r\n'.repeat(20_000)].join('\r\n'));
+  };
+
+  refusePut = 'att';
+  const late = await attempt('first');
+  assert.equal((await consume(late)).disposition, 'ack');
+  refusePut = undefined;
+  const attachment = refusedPuts.at(-1)!;
+  const resent = await attempt('second');
+  assert.equal((await consume(resent)).disposition, 'ack');
+  await target.forceSnapshot();
+  await flush(mailbox);
+
+  await sweeper.failMessageReleases(true);
+  await requeue(late);
+  await flush(mailbox);
+  assert.deepEqual(await holding(attachment), [holder(late), holder(resent)].sort());
+  await sweeper.failMessageReleases(false);
+  await target.wipe();
+  await target.restoreFromBackup(workspace, mailbox);
+  await untilReady(mailbox);
+  assert.equal(await target.hasReceipt(late), true, 'the published receipt must come back from its delta');
+  await flush(mailbox);
+
+  assert.deepEqual((await target.dump()).messages.map(row => row.id), [resent]);
+  assert.deepEqual(await holding((await delivery(late)).raw_key), []);
+  assert.deepEqual(await holding((await delivery(resent)).raw_key), [holder(resent)]);
+  assert.deepEqual(await holding(attachment), [holder(resent)]);
 });
 
 test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts once', limits, async () => {
