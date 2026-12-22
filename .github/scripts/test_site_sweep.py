@@ -68,6 +68,12 @@ def cf_success(body, path):
                 return False
     return True
 
+def listing_success(body, path):
+    if (LISTINGS[path].get("null_diagnostics") and isinstance(body, dict)
+            and all(field in body and body[field] is None for field in ("errors", "messages"))):
+        body = {**body, "errors": [], "messages": []}
+    return cf_success(body, path)
+
 def http(method, url, token, body=None, ctype="application/json"):
     data = None if body is None else (body if isinstance(body, bytes) else json.dumps(body).encode())
     req = urllib.request.Request(url, data=data, method=method)
@@ -100,15 +106,16 @@ def ts(s):
 # D1 and queues page by number and every result_info field is optional. R2 pages
 # by cursor and must report total_count. Each signal a reply carries votes on
 # whether the listing is finished, and get_all ends only when every vote agrees.
+# Successful domain and queue listings can send errors and messages both as null.
 LISTINGS = {
-    "workers/domains": {"paging": "none", "name": "service", "id": "id"},
+    "workers/domains": {"paging": "none", "name": "service", "id": "id", "null_diagnostics": True},
     "workers/scripts": {"paging": "none", "name": "id", "id": "id", "kind": "worker",
                         "created": "created_on", "modified": "modified_on"},
     "d1/database": {"paging": "page", "name": "name", "id": "uuid", "kind": "d1", "created": "created_at"},
     "r2/buckets": {"paging": "cursor", "name": "name", "id": "name", "kind": "r2", "created": "creation_date"},
     # The empty page past the last queue can report zero for both totals.
     "queues": {"paging": "page", "name": "queue_name", "id": "queue_id", "kind": "queue",
-               "created": "created_on", "modified": "modified_on", "past_end": "zero totals"},
+               "created": "created_on", "modified": "modified_on", "past_end": "zero totals", "null_diagnostics": True},
 }
 MAX_PAGES = 1000
 MINIMUM = {"count": 0, "page": 1, "per_page": 1, "total_count": 0, "total_pages": 0}
@@ -145,7 +152,7 @@ class Cloudflare:
                 params = {"per_page": 100, **({"cursor": cursor} if cursor else {})}
             query = f"?{urllib.parse.urlencode(params)}" if params else ""
             code, body = self.http("GET", f"{CF}/accounts/{self.a}/{path}{query}", self.t)
-            if code != 200 or not cf_success(body, path):
+            if code != 200 or not listing_success(body, path):
                 raise listing_error(path, code, body)
             result = body.get("result")
             if path == "r2/buckets":
