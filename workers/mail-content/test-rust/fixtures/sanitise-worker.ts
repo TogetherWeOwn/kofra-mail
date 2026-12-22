@@ -143,7 +143,7 @@ function prepareShape(options: Record<string, unknown>): Prepared {
   switch (shape) {
     case 'anchors': html = '<a>'.repeat(n); break;
     case 'anchorsText': html = '<a href="https://l.example/x">t</a>'.repeat(n); break;
-    case 'quotes': html = `<p title='${'"'.repeat(Number(options.q ?? 8192))}'>x</p>`.repeat(n); break;
+    case 'quotes': html = `<p class='${'"'.repeat(Number(options.q ?? 8192))}'>x</p>`.repeat(n); break;
     case 'styleDrop': html = `<style class="d">${'/*drop*/'.repeat(n)}</style><p>Keep this paragraph.</p>`; break;
     case 'styleKept': html = `<style>${'p{color:red}'.repeat(n)}</style><p>x</p>`; break;
     case 'images': html = Array.from({ length: n }, (_, i) => `<img src="https://sender.example/${i}">`).join(''); break;
@@ -156,7 +156,7 @@ function prepareShape(options: Record<string, unknown>): Prepared {
     case 'unterminatedTag': html = `<a href="${'x'.repeat(n)}`; break;
     case 'unterminatedComment': html = `<p>a</p><!--${'x'.repeat(n)}`; break;
     case 'bigComment': html = `<p>a</p><!--${'x'.repeat(n)}--><p>b</p>`; break;
-    case 'bigAttr': html = `<p title="${'x'.repeat(n)}">y</p>`; break;
+    case 'bigAttr': html = `<p class="${'x'.repeat(n)}">y</p>`; break;
     case 'bigAttrLong': html = `<a href="https://l.example/${'x'.repeat(n)}">y</a>`; break;
     case 'bigText': html = `<p>${'café '.repeat(n)}</p>`; break;
     case 'bigTextNul': html = `<p>${'a\u0000'.repeat(n)}</p>`; break;
@@ -217,7 +217,7 @@ export default {
     if (path === '/run') return Response.json(await runBatch(await request.json<RunRequest>()));
     if (path === '/probe') {
       enableRustContent(env.MAIL_RUST_CONTENT);
-      const html = '<p style="color:red" title="a&amp;b">Hello <a href="https://l.example/x">link</a><img src="cid:logo"></p>';
+      const html = '<p style="color:red" class="a&amp;b">Hello <a href="https://l.example/x">link</a><img src="cid:logo"></p>';
       const out = await sanitise(html, { ri: true });
       const plain = sanitisePlainText('a < b & c');
       const bounded = boundedPlainText(['a < b', ' & c'], 100000);

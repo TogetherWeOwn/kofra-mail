@@ -3,7 +3,7 @@ import { parse, type DefaultTreeAdapterTypes as Tree } from 'parse5';
 import postcss, { type Declaration } from 'postcss';
 
 const elements = new Set('a abbr b blockquote br caption center code col colgroup dd del div dl dt em font h1 h2 h3 h4 h5 h6 hr i img ins li ol p pre q s small span strike strong style sub sup table tbody td tfoot th thead tr tt u ul wbr'.split(' '));
-const globalAttrs = new Set('align valign bgcolor color width height border cellpadding cellspacing colspan rowspan dir lang class style title'.split(' '));
+const globalAttrs = new Set('align valign bgcolor color width height border cellpadding cellspacing colspan rowspan dir lang class style'.split(' '));
 const extras = { a: ['href', 'target', 'rel'], img: ['src', 'alt'] } as Record<string, string[] | undefined>;
 const dataImage = /^data:image\/(?:png|jpeg|gif|webp)(?:;base64)?,(.*)$/i;
 
@@ -40,7 +40,7 @@ function checkCSS(css: string, origin: string, inline: boolean) {
     const rest = decl.value.replace(/\burl\("((?:\\[\da-f]{1,6} |[^"\\])*)"\)/gi, (_, contents: string) => {
       urls++;
       const url = contents.replace(/\\([\da-f]{1,6}) /gi, (_, hex: string) => String.fromCodePoint(parseInt(hex, 16)));
-      if (!dataImage.test(url)) assert.match(decl.prop, /^(?:background|background-image)$/);
+      assert.match(decl.prop, dataImage.test(url) ? /^(?:background(?:-image)?|border-image(?:-source)?|content|list-style(?:-image)?)$/ : /^background(?:-image)?$/);
       checkImage(url, origin);
       return '';
     });

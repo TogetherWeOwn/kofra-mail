@@ -60,8 +60,8 @@
   {"id":"attribute-target-rel","html":"<a href='https://content.example/next' target=_top rel=opener>Keep</a>"},
   {"id":"attribute-referrerpolicy","html":"<img src='cid:logo' referrerpolicy=unsafe-url loading=lazy decoding=async>","refs":1},
   {"id":"attribute-legacy-globals","html":"<table ALIGN=center BGCOLOR='#fff' width=560 height=100 border=0 cellpadding=5 cellspacing=0><tr><td valign=top color=red colspan=2 rowspan=1 dir=ltr lang=en class=note style='padding: 4px' title='Fixture'>Keep</td></tr></table>"},
-  {"id":"attribute-quotes-and-entities","html":"<p title='She said &quot;hello&quot; &amp; left' lang=en>A &amp; B</p>","text":"A & B"},
-  {"id":"attribute-literal-quote","html":"<p title='x\" onclick=\"fixture()'>Keep</p>","text":"Keep"},
+  {"id":"attribute-quotes-and-entities","html":"<p class='She said &quot;hello&quot; &amp; left' lang=en>A &amp; B</p>","text":"A & B"},
+  {"id":"attribute-literal-quote","html":"<p class='x\" onclick=\"fixture()'>Keep</p>","text":"Keep"},
   {"id":"attribute-duplicate-name","html":"<a HREF='https://content.example/first' href='javascript:fixture' target=_top>Keep</a>"},
   {"id":"attribute-wrong-element-href","html":"<div href='https://sender.example/next'>Keep</div>"},
   {"id":"attribute-wrong-element-src","html":"<a src='cid:non-image' alt=removed>Keep</a>","refs":0},
@@ -198,7 +198,7 @@
   {"id":"newsletter-kept-formatting","html":"<h1>Dispatch</h1><h2>Update</h2><h3>Notes</h3><h4>Thursday</h4><h5>Summary</h5><h6>End</h6><blockquote><q>Thanks!</q></blockquote><p><b>Bold</b> <i>Italic</i> <em>Emphasis</em> <font color=red>Red</font> <tt>Mono</tt> <code>Code</code><wbr><br><u>Underline</u> <s>Old</s> <strike>Old</strike> <del>Old</del> <ins>New</ins> H<sub>2</sub>O x<sup>2</sup></p><hr><ol><li>First</li></ol><dl><dt>Term</dt><dd>Entry</dd></dl><pre>Hours 10–12</pre>","has":"Hours 10–12"},
   {"id":"newsletter-columns","html":"<table width=560><colgroup><col width=360><col width=200></colgroup><tr><td>Events this weekend</td><td><img alt=Map src='cid:map@mail.example'></td></tr></table>","refs":1},
   {"id":"placeholder-looking-text","html":"<p>__kofra_ref_0__ &amp; {{ref:0}}</p><img src='cid:logo'>","text":"__kofra_ref_0__ & {{ref:0}}","refs":1},
-  {"id":"placeholder-nul-slot","html":"<p title='\u0000h0\u0000'>\u0000h0\u0000 \u0000a0\u0000</p><img src='cid:logo'>","text":"\ufffdh0\ufffd \ufffda0\ufffd","refs":1},
+  {"id":"placeholder-nul-slot","html":"<p class='\u0000h0\u0000'>\u0000h0\u0000 \u0000a0\u0000</p><img src='cid:logo'>","text":"\ufffdh0\ufffd \ufffda0\ufffd","refs":1},
   {"id":"plain-empty","html":""},
   {"id":"plain-space","html":" \n\t\n"}
 ]
