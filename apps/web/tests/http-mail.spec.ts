@@ -453,6 +453,26 @@ test.describe('draft recovery with uploads', () => {
   });
 });
 
+for (const action of ['Reply', 'Forward']) test(`${action} saves the same draft after a session expiry as without one`, async ({ page }) => {
+  await page.goto('/');
+  const editor = page.getByRole('dialog', { name: 'New message' });
+  const saved = async (expire: boolean) => {
+    await page.getByRole('button', { name: planRow }).click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+    await editor.getByLabel('Subject').fill('Edited subject');
+    if (expire) {
+      await expireSession(page);
+      await page.getByRole('button', { name: 'Try again' }).click();
+    }
+    const request = page.waitForRequest((sent) => new URL(sent.url()).pathname === '/api/v1/drafts' && sent.method() === 'POST');
+    await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+    return (await request).postDataJSON();
+  };
+  const expected = await saved(false);
+  await page.reload();
+  expect(await saved(true)).toEqual(expected);
+});
+
 test('restores all saved-draft fields and replaces the original draft', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const { input, saved } = await existingReply(service);

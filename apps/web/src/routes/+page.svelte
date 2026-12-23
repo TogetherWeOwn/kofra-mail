@@ -173,12 +173,14 @@
     } catch {
     } finally { recoveringAccess = false; }
   }
+  function hasContent({ from, ...rest }: DraftEdits) {
+    return from !== draft?.from || Object.values(rest).some((value) => value?.length);
+  }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
       const prior = session;
       const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && (edits.to || edits.cc || edits.bcc || edits.subject || edits.body || edits.inReplyTo ||
-        edits.attachments.length || edits.from !== draft?.from || edits.existing)) {
+      if (prior?.mailbox && edits && hasContent(edits)) {
         retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
       }
       applySession(undefined);
@@ -473,7 +475,7 @@
       if (scope !== access) return;
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
-      const reference = saved?.edits.existing;
+      const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;
@@ -481,7 +483,7 @@
         catch (cause) {
           if (!saved || !reference || !isMailApiError(cause) || cause.status !== 404) throw cause;
           if (scope !== access || retainedDraft !== saved) return;
-          const { existing: _deleted, ...edits } = saved.edits;
+          const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = reference;
           saved = { ...saved, edits };
           retainedDraft = saved;
         }
@@ -489,7 +491,7 @@
         if (existing) {
           restoredEdits = saved?.edits;
           if (saved) forgetRetainedDraft();
-          draft = reference ? { ...existing, id: reference.id, revision: reference.revision } : existing;
+          draft = existing;
           return;
         }
       }
