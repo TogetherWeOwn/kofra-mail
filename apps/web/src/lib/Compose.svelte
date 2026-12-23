@@ -1,10 +1,8 @@
 <script module lang="ts">
   import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
-  export type DraftEdits = Pick<Draft, 'from' | 'subject' | 'body' | 'inReplyTo' | 'attachments'> & {
-    to: string; cc: string; bcc: string;
-    existing?: Pick<Draft, 'id' | 'revision'>;
-  };
+  /** The whole form, so edits kept across a session expiry carry every draft field. */
+  export type DraftEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
 </script>
 
 <script lang="ts">
@@ -23,34 +21,13 @@
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
   } = $props();
   const addressText = (items: AddressInput[]) => items.map(({ email }) => email).join(', ');
-  function start(value: ComposeDraft) {
+  function start(value: ComposeDraft): DraftEdits {
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
-  function startInitial() {
-    const next = start(initial);
-    if (restoredEdits) {
-      next.from = restoredEdits.from;
-      next.attachments = restoredEdits.attachments;
-      next.toText = restoredEdits.to;
-      next.ccText = restoredEdits.cc;
-      next.bccText = restoredEdits.bcc;
-      next.subject = restoredEdits.subject;
-      next.body = restoredEdits.body;
-      next.inReplyTo = restoredEdits.inReplyTo;
-    }
-    return next;
-  }
+  function startInitial() { return restoredEdits ?? start(initial); }
   let form = $state(startInitial());
-  export function snapshotEdits(): DraftEdits {
-    return {
-      from: form.from, attachments: $state.snapshot(form.attachments),
-      to: form.toText, cc: form.ccText, bcc: form.bccText, subject: form.subject, body: form.body, inReplyTo: form.inReplyTo,
-      existing: 'id' in form ? { id: form.id, revision: form.revision } : undefined,
-    };
-  }
-  function initiallyShowCc() {
-    return restoredEdits ? Boolean(restoredEdits.cc || restoredEdits.bcc) : initial.cc.length > 0 || initial.bcc.length > 0;
-  }
+  export function snapshotEdits(): DraftEdits { return $state.snapshot(form); }
+  function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
   let error = $state('');

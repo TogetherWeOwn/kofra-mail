@@ -205,6 +205,46 @@ test.describe('Drive attachment ownership', () => {
     await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
     await expect(page.getByRole('alert')).toHaveCount(0);
   });
+
+  test('a save still preparing its next key when the mailbox switches is not announced in the new one', async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const session = await service.getSession();
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+    await page.goto('/');
+    await page.getByRole('button', { name: planRow }).click();
+    // The message body moves the button when it loads.
+    await expect(page.locator('iframe')).toBeVisible();
+    // An answer that names a later save makes the page work out a new key before it reports the save.
+    await page.route('**/save-to-drive?bound=1', async route => {
+      const response = await route.fetch();
+      await page.evaluate(() => {
+        const digest = crypto.subtle.digest.bind(crypto.subtle);
+        const resumed = new Promise<void>(resolve => window.addEventListener('resume-save', () => resolve(), { once: true }));
+        let running = 0;
+        crypto.subtle.digest = async (...args) => {
+          running++;
+          document.body.dataset.save = 'waiting';
+          await resumed;
+          const value = await digest(...args);
+          running--;
+          // The timer fires after the save has used its key, or has started the next digest.
+          setTimeout(() => { if (!running) document.body.dataset.save = 'finished'; });
+          return value;
+        };
+      });
+      await route.fulfill({ response, headers: { ...response.headers(), 'idempotency-key': crypto.randomUUID() } });
+    });
+    await page.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' }).click();
+    await expect(page.locator('body')).toHaveAttribute('data-save', 'waiting');
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await page.evaluate(() => window.dispatchEvent(new Event('resume-save')));
+    await expect(page.locator('body')).toHaveAttribute('data-save', 'finished');
+    await expect(page.getByText('floor-plan-notes.txt')).toHaveCount(0);
+  });
 });
 
 test('failed detail reads leave unopened mail unread on the backend', async ({ page, origins }) => {
@@ -451,6 +491,26 @@ test.describe('draft recovery with uploads', () => {
     await expect(from).toHaveValue(original);
     await expect(editor.getByRole('listitem')).toHaveCount(0);
   });
+});
+
+for (const action of ['Reply', 'Forward']) test(`${action} saves the same draft after a session expiry as without one`, async ({ page }) => {
+  await page.goto('/');
+  const editor = page.getByRole('dialog', { name: 'New message' });
+  const saved = async (expire: boolean) => {
+    await page.getByRole('button', { name: planRow }).click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+    await editor.getByLabel('Subject').fill('Edited subject');
+    if (expire) {
+      await expireSession(page);
+      await page.getByRole('button', { name: 'Try again' }).click();
+    }
+    const request = page.waitForRequest((sent) => new URL(sent.url()).pathname === '/api/v1/drafts' && sent.method() === 'POST');
+    await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+    return (await request).postDataJSON();
+  };
+  const expected = await saved(false);
+  await page.reload();
+  expect(await saved(true)).toEqual(expected);
 });
 
 test('restores all saved-draft fields and replaces the original draft', async ({ page, origins }) => {
