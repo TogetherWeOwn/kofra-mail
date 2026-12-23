@@ -336,6 +336,49 @@ for (const [storedBy, resent] of [['this release', 'another trace'], ['this rele
   });
 }
 
+// In every case the object of the first copy is lost and the message is stored again.
+for (const [deleted, kept] of [['the second copy', 1], ['both copies', 0], ['the second copy while a restore hides the first', 0],
+  ['the first copy while a restore hides the second', 0]] as const) {
+  test(`the user deletes ${deleted} for good: another resend leaves ${kept} readable`, async () => {
+    for (const storedBy of ['this release', 'an older release']) for (const how of ['missing', 'damaged']) for (const trace of [1, 5]) for (const restored of [false, true]) {
+      // Without the exact bytes, nothing tells a lost message of an older release from another one with its Message-ID.
+      if (storedBy === 'an older release' && (trace !== 1 || deleted.startsWith('the first'))) continue;
+      const scope = `deleted ${deleted} ${storedBy} ${how} ${trace} ${restored}`.replaceAll(' ', '-');
+      const box = api.getByName(scope);
+      const message = (trace: number) => bodyless('A lost report', `Received: by relay${trace}.example.test\r\n`);
+      const keyOf = async (trace: number) => sweep.register('raw', await sha256(message(trace)), 'fixture:upload');
+      let delivered = 0;
+      const deliver = async (trace: number) => { await box.ingest(deliveryId(++delivered), await upload(message(trace))); };
+      const lose = async (trace: number) => {
+        if (how === 'missing') await raw.delete(await keyOf(trace));
+        else await raw.put(await keyOf(trace), message(trace).with(0, 0));
+      };
+      const restore = async () => { await box.publishBackup(scope, 100, false, true); await box.wipe(); await box.restoreBackup(scope, []); };
+      const readable = async () => (await Promise.all((await box.search('lost')).map(id => box.readIndexed(id).then(() => 1, () => 0)))).filter(Boolean).length;
+
+      await deliver(1);
+      if (storedBy === 'an older release') { await publishWithOldKeys(box, scope, [await allBytesKey(message(1))]); await box.wipe(); await box.restoreBackup(scope, []); }
+      await lose(1);
+      if (deleted.endsWith('hides the first')) await restore();
+      await deliver(4);
+      if (deleted.endsWith('hides the second')) { await deliver(1); await lose(4); await restore(); }
+
+      await box.label('trash', 'Trash');
+      for (const id of deleted === 'both copies' ? [2, 1] : [deleted.startsWith('the first') ? 1 : 2]) {
+        await box.flags(deliveryId(id), 0, ['trash']);
+        assert.equal(await box.emptyTrash(), 1);
+      }
+      if (restored) await restore();
+      await deliver(trace);
+      assert.equal(await readable(), kept, scope);
+      if (trace === 1) await lose(1);
+      await restore();
+      await deliver(6);
+      assert.equal(await readable(), kept, `${scope}, then restored`);
+    }
+  });
+}
+
 test('a content hash mismatch cannot create an index entry', async () => {
   const box = api.getByName('corrupt');
   const wrongKey = `raw/${'0'.repeat(64)}/${ids[0]}`;

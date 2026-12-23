@@ -34,7 +34,7 @@ function headerIds(value: string | undefined): string[] {
 // one there, Mail keeps both copies, because nothing in the message tells that from a change by the sender. The author fields of RFC 5322
 // and MIME count everywhere, except Sender in list mail (see LIST_HEADERS).
 const AUTHOR_HEADERS = /^(?:message-id|from|sender|reply-to|to|cc|bcc|subject|comments|keywords|date|in-reply-to|references|resent-\S+|mime-version|content-\S+)$/;
-// These never count. Each attempt gets new signatures and new results from the receiver, which writes them under its own Received line.
+// These never count. Each attempt gets new signatures and new results from the receiver.
 const ATTEMPT_HEADERS = /^(?:received-spf|authentication-results|arc-\S+|(?:dkim|domainkey)-signature|x-cf-\S+)$/;
 // These do not count at either end of the sender's headers, where a relay, a filter or a mailing list adds them.
 const RELAY_HEADERS = /^(?:return-path|delivered-to|x-spam\S*)$/;

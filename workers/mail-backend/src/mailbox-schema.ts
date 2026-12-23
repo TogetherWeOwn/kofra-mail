@@ -240,6 +240,7 @@ WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id AND part = ${FI
 BEGIN
   UPDATE mailbox_filename_reindex SET rescan = 1;
 END;
+-- Also holds the notes about deleted copies, see leftNote in mailbox-index.ts.
 CREATE TABLE IF NOT EXISTS bayes (token TEXT PRIMARY KEY, ham INTEGER NOT NULL, spam INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (kind TEXT NOT NULL, id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (kind, id));
 CREATE TABLE IF NOT EXISTS backup_capture (row_no INTEGER PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL);
