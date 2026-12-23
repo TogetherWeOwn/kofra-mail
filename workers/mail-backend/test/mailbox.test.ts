@@ -136,6 +136,23 @@ test('keeps each message that reuses a Message-ID with another authored header a
 });
 
 const relayed = 'Received: by relay.example.test\r\n';
+const latin1 = (text: string) => new Uint8Array(Buffer.from(text, 'latin1'));
+const report = (subject: string, trace = '', body = 'Evidence for today', id = 'first') => latin1(
+  `${trace}Message-ID: <${id}@example.test>\r\nFrom: sender@example.test\r\nSubject: ${subject}\r\n\r\n${body}\r\n`);
+
+test('keeps messages that differ only in bytes that decoding loses and drops their resends', async () => {
+  const box = api.getByName('undecodable-bytes');
+  const subjects = ['A b', 'A c', '=?ISO-8859-1?Q?=E9?= b', '=?ISO-8859-1?Q?=E8?= b', '\xe9 b', '\xe8 b', '\xef\xbf\xbd b',
+    '\xc3\xa0 b', '\xc3 b', '10\xc2\xa0EUR b', '10 EUR b'];
+  const doubled = (body: string, trace = '') => latin1(Buffer.from(report('A d', trace, body)).toString('latin1').replaceAll('\r\n', '\r\r\n'));
+  const withId = (id: string, trace = '') => report('A e', trace, undefined, id);
+  const deliveries = [...subjects.map(subject => report(subject)), doubled('Yes'), doubled('No'), withId('\xe9'), withId('\xc9'),
+    ...subjects.map((subject, i) => report(subject.replace(/ b$/, i % 2 ? '\r\n\tb' : '  b'), relayed)), doubled('Yes', relayed), doubled('No', relayed),
+    withId('\xe9', relayed), withId('\xc9', relayed)];
+  for (const [i, bytes] of deliveries.entries()) await box.ingest(deliveryId(i), await upload(bytes));
+  assert.deepEqual(await messageIds(box), Array.from({ length: subjects.length + 4 }, (_, i) => deliveryId(i)));
+});
+
 const bodyless = (subject: string, trace = '') => new TextEncoder().encode(
   `${trace}Message-ID: <first@example.test>\r\nFrom: sender@example.test\r\nTo: reader@example.test\r\nSubject: ${subject}\r\n`);
 const allBytesKey = async (bytes: Uint8Array<ArrayBuffer>) => `raw/${await sha256(bytes)}`;
@@ -172,11 +189,12 @@ async function publishWithOldKeys(box: Fixture, scope: string, oldKeys: string[]
 test('tells a resend from a reused Message-ID when an older version stored the message', async () => {
   const box = api.getByName('old-dedupe-key');
   await box.ingest(ids[0], await upload());
-  await rebuildWithOldKeys(box, 'old-dedupe-key', [await bodyKey('Evidence for tomorrow')]);
-  await box.ingest(ids[1], await upload(mime(relayed)));
-  await box.ingest(ids[2], await upload(withHeader('Subject: Another report')));
-  await box.ingest(ids[3], await upload(withHeader('Subject: Another report', relayed)));
-  assert.deepEqual(await messageIds(box), [ids[0], ids[2]]);
+  await box.ingest(ids[1], await upload(report('\xe9')));
+  await rebuildWithOldKeys(box, 'old-dedupe-key', [await bodyKey('Evidence for tomorrow'), await bodyKey('Evidence for today')]);
+  const deliveries = [mime(relayed), withHeader('Subject: Another report'), withHeader('Subject: Another report', relayed),
+    report('\xe9', relayed), report('\xe8'), report('\xe8', relayed)];
+  for (const [i, bytes] of deliveries.entries()) await box.ingest(deliveryId(i + 4), await upload(bytes));
+  assert.deepEqual(await messageIds(box), [ids[0], ids[1], deliveryId(5), deliveryId(8)]);
 });
 
 test('tells a resend without a body from a reused Message-ID when an older version stored both messages', async () => {

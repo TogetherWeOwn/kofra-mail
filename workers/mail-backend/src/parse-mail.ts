@@ -1,6 +1,6 @@
 import { ChunkedHtmlParser, type AttributeUse, type ValueReader } from './html-chunks.ts';
 import { addressParser, type Address, type Email } from 'postal-mime';
-import { boundedMime, MailParseRefused, sourceBlocks, viewMime, type PartSource, type TextResult } from './bounded-mime.ts';
+import { boundedMime, HEADER_LIMITS, MailParseRefused, sourceBlocks, viewMime, type PartSource, type TextResult } from './bounded-mime.ts';
 import { sha256 } from './bytes.ts';
 import { bodyFromChunks } from './mail-text.ts';
 import { parseObjectKey } from './object-key.ts';
@@ -31,18 +31,53 @@ function headerIds(value: string | undefined): string[] {
 }
 
 // The headers Mail reads. A relay can change others, such as Received, when it sends the same message again.
-const AUTHORED_HEADERS = ['from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
+const AUTHORED_HEADERS = ['message-id', 'from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
   'content-type', 'content-transfer-encoding', 'content-disposition'];
 
-export async function dedupeKeyOf(messageId: string, headers: Email['headers'], bodyDigest: string): Promise<string> {
-  const authored = AUTHORED_HEADERS.map(name => headers.filter(header => header.key === name).map(header => header.value));
+const BRACKETED = /<[^<>]*>/g;
+
+// PostalMime decodes every invalid byte to U+FFFD and every kind of space to ' ', so different messages can parse the same. This finds
+// the fields and the body where PostalMime does, but keeps each byte as one character. As in DKIM's relaxed form, only the case of
+// a name, folding, and runs of spaces and tabs count as equal, because a relay can change those.
+function authoredHeaders(raw: Uint8Array, messageId: string | null): { authored: string[][]; body: number } {
+  const decoder = new TextDecoder();
+  const fields: Array<{ text: string; bytes: string }> = [];
+  let next = 0;
+  let size = 0;
+  for (let lines = 1; ; lines++) {
+    const start = next;
+    next = raw.indexOf(10, start) + 1 || raw.length;
+    let end = next;
+    while (end > start && (raw[end - 1] === 10 || raw[end - 1] === 13)) end--;
+    if (end === start) break;
+    if (lines > HEADER_LIMITS.lines || (size += end - start) > HEADER_LIMITS.nodeBytes) throw new MailParseRefused('headers');
+    const text = decoder.decode(raw.subarray(start, end));
+    let bytes = '';
+    for (let i = start; i < end; i += 4096) bytes += String.fromCharCode(...raw.subarray(i, Math.min(end, i + 4096)));
+    const field = fields.at(-1);
+    if (field && !/^\S/.test(text)) {
+      field.text += `\n${text}`;
+      field.bytes += /^[ \t]/.test(bytes) ? bytes : `\n${bytes}`;
+    } else fields.push({ text, bytes });
+  }
+  const named = fields.map(({ text, bytes }) => {
+    const name = text.split(':', 1)[0].trim().toLowerCase();
+    // Text around the ID does not make another message.
+    const id = messageId && name === 'message-id' ? text.match(BRACKETED)?.indexOf(messageId) ?? -1 : -1;
+    return { name, bytes: id < 0 ? bytes : `${name}:${bytes.match(BRACKETED)![id]}` };
+  });
+  const authored = AUTHORED_HEADERS.map(name => named.filter(field => field.name === name).map(({ bytes }) =>
+    bytes.replace(/[ \t]+/g, ' ').replace(/^ | $/g, '').replace(/ ?: ?/, ':').replace(/^[^:]*/, written => written.toLowerCase())));
+  return { authored, body: next };
+}
+
+async function dedupeKeyOf(messageId: string, authored: string[][], bodyDigest: string): Promise<string> {
   return `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${JSON.stringify(authored)}${bodyDigest}`)))}`;
 }
 
 export async function readDedupeKey(messageId: string, raw: Uint8Array<ArrayBuffer>): Promise<string> {
-  const part = bodyStart(raw) ?? raw.length;
-  const { parsed } = await boundedMime(raw.slice(0, part));
-  return dedupeKeyOf(messageId, parsed.headers, await sha256(raw.subarray(part)));
+  const { authored, body } = authoredHeaders(raw, messageId);
+  return dedupeKeyOf(messageId, authored, await sha256(raw.subarray(body)));
 }
 
 export type MessageDisplay = {
@@ -143,9 +178,11 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const singleFrom = fromMailboxes === 1;
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
-  const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
-  const dedupeKey = messageId && await dedupeKeyOf(messageId, parsed.headers, bodyDigest);
-  const oldKeys = { body: `${messageId}:${bodyDigest}`, bytes: `raw/${key.digest}` };
+  const oldBody = part ?? raw.length;
+  const oldDigest = await sha256(raw.subarray(oldBody));
+  const oldKeys = { body: `${messageId}:${oldDigest}`, bytes: `raw/${key.digest}` };
+  const { authored, body: newBody } = authoredHeaders(raw, messageId);
+  const dedupeKey = messageId && await dedupeKeyOf(messageId, authored, newBody === oldBody ? oldDigest : await sha256(raw.subarray(newBody)));
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
