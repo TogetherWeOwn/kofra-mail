@@ -14,6 +14,8 @@ const workflows = readdirSync(dir)
     return { file: f, text: source.replace(/^\s*#.*\n/gm, ""), workflow: parse(source) };
   });
 
+const { "runs-on": image } = workflows.find(({ file }) => file === "ci.yml").workflow.jobs.lint;
+
 function jobs(text) {
   const body = text.split(/^jobs:\n/m)[1] ?? "";
   const found = {};
@@ -94,6 +96,14 @@ for (const { file, text, workflow } of workflows) {
     );
   });
 
+  test(`${file}: every job runs on the image that pull requests test`, () => {
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      // A job that calls a reusable workflow has no runner of its own.
+      if (job.uses) continue;
+      assert.equal(job["runs-on"], image, `${name} runs on an image that no pull request tests. Set runs-on: ${image}, as ci.yml does.`);
+    }
+  });
+
   if (/^\s*pull_request_target:/m.test(text)) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
       assert.doesNotMatch(
@@ -104,6 +114,10 @@ for (const { file, text, workflow } of workflows) {
     });
   }
 }
+
+test("ci.yml pins its runner image", () => {
+  assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
+});
 
 test("the timeout check adds up step limits and knows GitHub's default job limit", () => {
   for (const [cutOff, job] of [
