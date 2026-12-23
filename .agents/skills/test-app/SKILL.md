@@ -14,4 +14,4 @@ Open the printed loopback URL. The demo seeds example messages through the inbou
 
 Walk the changed flow as a user in light and dark mode and at phone width. Stop the demo process you started when done. For a regression the Playwright suite should catch, run `npm run test:e2e -w @riaklo/mail-web -- <spec>` after `npm exec -- playwright install chromium`.
 
-Report what you opened, what you did, and what you saw. Never point the demo at production data or real addresses.
+Never point the demo at production data or real addresses.

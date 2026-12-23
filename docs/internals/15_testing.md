@@ -1,7 +1,5 @@
 # Testing
 
-> For maintainers. What to test.
-
 ## What to test
 
-Keep a test when it pins a trust boundary (content isolation, sanitising, signed URLs, access), the mail API contract, storage and migration safety, a memory or size budget, or the deploy pipeline's gates. Proof that a one-off bug is fixed does not need a permanent test.
+"Assert what the code's users can observe, so that the test fails when that behavior breaks and keeps passing when only the internals change." ([pstack](https://github.com/backnotprop/pstack/blob/main/skills/principle-test-behavior-not-implementation/SKILL.md))

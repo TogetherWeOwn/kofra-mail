@@ -58,4 +58,4 @@ A denied inventory request, inconsistent listing or unverifiable pull request st
 
 Live sending, real sender allow-list promotion, the monthly sending ceiling, and a Cloudflare billing renewal day other than the first need launch approval. Production environment variables keep launch features off until then.
 
-Running a tool that touches production needs the owner's approval, and such a tool prints only pass or fail results, never values.
+A tool that touches production prints only pass or fail results, never values.
