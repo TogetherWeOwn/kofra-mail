@@ -16,7 +16,7 @@ let mf: Miniflare;
 type Fixture = Pick<FixtureMailbox, 'ingest' | 'ingestError' | 'search' | 'label' | 'flags' | 'draft' | 'bayes' | 'flush' | 'replay' | 'replayError' | 'state' | 'wipe' |
   'publishBackup' | 'waitForManifest' | 'releaseManifest' | 'restoreBackup' | 'setting' | 'createBaseline' | 'publishOnce' | 'publishError' |
   'beginRestore' | 'advanceRestore' | 'restoreStepError' | 'restoreCursor' | 'rebuildSearch' | 'failNextSnapshotPage' | 'rawGetCount' | 'seedBayes' |
-  'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError'>;
+  'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError' | 'forgetCopies'>;
 let sweep: Pick<FixtureSweeper, 'register' | 'hold' | 'release' | 'candidates' | 'deleteDue'>;
 let refNamespace: { getByName(name: string): typeof sweep };
 const state = async (box: Fixture, after = '') => JSON.parse(await box.state(after)) as {
@@ -290,6 +290,51 @@ test('searches again after a restored copy gets its Message-ID behind the point 
   await box.ingest(ids[3], await upload(bodyless('A report', relayed)));
   assert.deepEqual(await messageIds(box), [ids[0], ids[1]]);
 });
+
+for (const [storedBy, resent] of [['this release', 'another trace'], ['this release', 'the same bytes'], ['an older release', 'the same bytes']]) {
+  test(`mail that ${storedBy} stored, that was lost and that an older release restored: a resend with ${resent} stays until it is deleted for good`, async () => {
+    const scope = `older-restore-${storedBy}-${resent}`.replaceAll(' ', '-');
+    const box = api.getByName(scope);
+    const message = (trace: number) => bodyless('A lost report', `Received: by relay${trace}.example.test\r\n`);
+    let delivered = 0;
+    const deliver = async (trace: number) => { await box.ingest(deliveryId(delivered++), await upload(message(trace))); };
+    const restore = async () => { await box.wipe(); await box.restoreBackup(scope, []); };
+    const readable = async () => {
+      const found = await box.search('lost');
+      for (const id of found) await box.readIndexed(id);
+      return found.length;
+    };
+
+    await deliver(1);
+    if (storedBy === 'this release') await box.publishBackup(scope, 100);
+    else await publishWithOldKeys(box, scope, [await allBytesKey(message(1))]);
+    await raw.delete(await sweep.register('raw', await sha256(message(1)), 'fixture:upload'));
+    await restore();
+    await box.forgetCopies();
+    for (const trace of resent === 'another trace' ? [2, 3, 4] : [1, 1, 2]) {
+      await deliver(trace);
+      assert.equal(await readable(), 1);
+    }
+    await box.publishBackup(scope, 100, false, true);
+    await restore();
+    assert.equal(await readable(), 1);
+
+    await box.label('trash', 'Trash');
+    await box.flags((await box.search('lost'))[0], 0, ['trash']);
+    assert.equal(await box.emptyTrash(), 1);
+    // The key of an older release covers the trace, so there only the same bytes are known to be deleted.
+    const again = async () => { for (const trace of storedBy === 'this release' ? [5, 1] : [1]) await deliver(trace); };
+    await again();
+    await box.publishBackup(scope, 100, false, true);
+    await restore();
+    await again();
+    assert.equal(await readable(), 0);
+    await box.publishBackup(scope, 100, false, true);
+    for (const { key } of (await journal.list({ prefix: `journal/${scope}/` })).objects) {
+      assert.ok(!(await readArtifact(key)).bytes.includes('first@example.test'), key);
+    }
+  });
+}
 
 test('a content hash mismatch cannot create an index entry', async () => {
   const box = api.getByName('corrupt');

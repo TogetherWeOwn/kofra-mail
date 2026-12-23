@@ -32,12 +32,13 @@ function headerIds(value: string | undefined): string[] {
 
 // A relay adds its headers above the ones it got, so all headers below the last Received line count as the sender's. If a relay rewrites
 // one there, Mail keeps both copies, because nothing in the message tells that from a change by the sender. The author fields of RFC 5322
-// and MIME count everywhere.
+// and MIME count everywhere, except Sender in list mail (see LIST_HEADERS).
 const AUTHOR_HEADERS = /^(?:message-id|from|sender|reply-to|to|cc|bcc|subject|comments|keywords|date|in-reply-to|references|resent-\S+|mime-version|content-\S+)$/;
 // These never count. Each attempt gets new signatures and new results from the receiver, which writes them under its own Received line.
 const ATTEMPT_HEADERS = /^(?:received-spf|authentication-results|arc-\S+|(?:dkim|domainkey)-signature|x-cf-\S+)$/;
 // These do not count at either end of the sender's headers, where a relay, a filter or a mailing list adds them.
 const RELAY_HEADERS = /^(?:return-path|delivered-to|x-spam\S*)$/;
+// The same, only in mail with a List-Id. A list also writes Sender above the last Received line, so there it does not count either.
 const LIST_HEADERS = /^(?:list-\S+|precedence|sender)$/;
 
 const BRACKETED = /<[^<>]*>/g;
@@ -99,6 +100,8 @@ export async function readCopyDigest(messageId: string, raw: Uint8Array<ArrayBuf
 
 // The key outlives a deleted message. It holds the Message-ID only where a restore needs that for threading, as older versions did.
 export const copyKeys = (messageId: string, digest: string) => ({ named: `${messageId}:${digest}`, opaque: `copy/${digest}` });
+export const nextCopyKeys = async (messageId: string, { opaque }: ReturnType<typeof copyKeys>) =>
+  copyKeys(messageId, await sha256(new Uint8Array(new TextEncoder().encode(opaque))));
 
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];

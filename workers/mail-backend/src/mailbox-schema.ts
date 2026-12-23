@@ -117,12 +117,13 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_by_header_id ON messages(message_id, internal_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, internal_date DESC);
 CREATE INDEX IF NOT EXISTS messages_unindexed ON messages(id) WHERE indexed = 0;
+CREATE INDEX IF NOT EXISTS messages_by_key ON messages(dedupe_key);
 CREATE INDEX IF NOT EXISTS mailbox_api_recent ON messages(internal_date DESC, thread_id DESC, id DESC) WHERE indexed = 1;
 CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS fingerprints (key TEXT PRIMARY KEY);
--- The key of each stored message under the current rule, or its own key when an older version wrote that and it covers only the body,
--- or when the message cannot be read. The trigger below records new messages. A search records older ones, oldest first, and a mark
--- is the last one it reached for a Message-ID. Both tables are derived from messages and are never in snapshots or the journal.
+-- Older versions keyed mail without a body by all of its bytes. This is the key of such a message under the current rule. A search records
+-- it, oldest first, and a mark is the last message it reached for a Message-ID. Both tables are derived from messages and are never in
+-- snapshots or the journal.
 CREATE TABLE IF NOT EXISTS mailbox_copy_keys (id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, key TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS mailbox_copy_key ON mailbox_copy_keys(key);
 CREATE TABLE IF NOT EXISTS mailbox_copy_marks (
@@ -131,7 +132,6 @@ CREATE TABLE IF NOT EXISTS mailbox_copy_marks (
 -- A restore or an older version can put a message behind the mark. Start again, so that it is not skipped.
 CREATE TRIGGER IF NOT EXISTS mailbox_copy_added AFTER INSERT ON messages
 BEGIN
-  INSERT INTO mailbox_copy_keys SELECT NEW.id, NEW.dedupe_key WHERE NEW.dedupe_key NOT LIKE 'delivery/%';
   DELETE FROM mailbox_copy_marks WHERE message_id = NEW.message_id AND (internal_date, id) > (NEW.internal_date, NEW.id);
 END;
 CREATE TRIGGER IF NOT EXISTS mailbox_copy_named AFTER UPDATE OF message_id ON messages WHEN NEW.message_id IS NOT OLD.message_id

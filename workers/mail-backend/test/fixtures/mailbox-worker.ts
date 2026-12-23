@@ -291,6 +291,11 @@ export class FixtureMailbox extends DurableObject<Env> {
     });
   }
   async wipe() { await this.ctx.storage.deleteAll(); }
+  // A restore by a release from before the duplicate check leaves none of these.
+  async forgetCopies() {
+    this.ctx.storage.sql.exec(`DROP TRIGGER IF EXISTS mailbox_copy_added; DROP TRIGGER IF EXISTS mailbox_copy_named;
+      DROP TABLE IF EXISTS mailbox_copy_marks; DROP TABLE IF EXISTS mailbox_copy_keys; DROP INDEX IF EXISTS messages_by_key;`);
+  }
   async emptyTrash() { return this.index().emptyTrash(); }
   async readIndexed(id: string) {
     const lengths: number[] = [];

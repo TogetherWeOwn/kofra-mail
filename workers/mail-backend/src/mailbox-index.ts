@@ -20,7 +20,7 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife, RestoringLife } from './mailbox-recovery.ts';
-import { copyKeys, MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readCopyDigest, type ParsedMail } from './parse-mail.ts';
+import { copyKeys, MAX_INDEXED_ATTACHMENTS, nextCopyKeys, normalizeSearch, parseMail, partDigest, partStream, readCopyDigest, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -47,7 +47,10 @@ type MessageSource = Pick<MessageEvent, 'id' | 'rawKey' | 'createdAt'>;
 type Prepared = Omit<ParsedMail, 'attachments'> & { attachments: Array<{
   part: number; name: string; mimeType: string; size: number; key: string | null;
 }> };
-type Repeated = Pick<ParsedMail, 'oldKeys' | 'bodyless'> & { messageId: string; keys: NonNullable<ParsedMail['copyKeys']>; known: string | undefined };
+type CopyKeys = NonNullable<ParsedMail['copyKeys']>;
+// taken: the keys of this message that are in use, oldest first. free: the key for one more copy.
+type Repeated = Pick<ParsedMail, 'oldKeys' | 'bodyless'> & { messageId: string; keys: CopyKeys; taken: string[]; free: string };
+type StoredCopy = { id: string; rawKey: string; attKeys: string; indexed: number };
 type SnapshotTable = 'messages' | 'labels' | 'drafts' | 'bayes' | 'settings';
 export type SnapshotRow = { row_no: number; kind: string; value: string };
 type SnapshotMessage = Omit<MessageEvent, 'type'> & { flags: number; gmailId: string | null; labels: string[]; expiresAt?: number | null; folderRev?: number };
@@ -206,19 +209,22 @@ export class MailboxIndex {
     if (this.received(id)) return;
     const source: MessageSource = { id, rawKey, createdAt };
     let parsed: ParsedMail | null = await this.parse(rawKey);
-    const candidate = this.repeated(parsed);
+    const candidate = await this.repeated(parsed);
     // Each message can have 25 MiB. Hold only one while the stored copies are read.
     if (candidate) parsed = null;
     const earlier = candidate && await this.earlierCopy(rawKey, candidate);
     let prepared: Prepared | null = null;
-    if (!earlier || earlier.lost) {
+    if (!earlier) {
       parsed ??= await this.parse(rawKey);
-      if (earlier) parsed.dedupeKey = earlier.key;
+      if (candidate) parsed.dedupeKey = candidate.free;
       prepared = await this.holdAndStore(source, parsed);
     }
     this.storage.transactionSync(() => {
       if (this.received(id)) return;
-      if (earlier?.lost) this.freeKey(earlier.key);
+      for (const hidden of earlier?.hidden ?? []) {
+        for (const key of this.messageObjectKeys(hidden)) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(hidden));
+        this.commitEvents([{ type: 'purge', id: hidden }]);
+      }
       if (!prepared || this.known(prepared.dedupeKey)) {
         // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the stored copy.
         const attKeys = prepared ? prepared.attachments.flatMap(a => a.key ? [a.key] : []) : earlier?.attKeys ?? [];
@@ -228,17 +234,6 @@ export class MailboxIndex {
         this.journal.append(this.insertMessage(source, prepared, auth));
       }
     });
-  }
-
-  // The new delivery takes the key of a stored message that nobody can read. With one message per key, a purge of the new one is final.
-  private freeKey(key: string) {
-    const rows = this.sql.exec<{ id: string }>(`UPDATE messages SET dedupe_key = 'delivery/' || id
-      WHERE dedupe_key = ?1 AND id IN (SELECT id FROM mailbox_copy_keys WHERE key = ?1) RETURNING id`, key).toArray();
-    for (const { id } of rows) {
-      this.sql.exec('DELETE FROM mailbox_copy_keys WHERE id = ?', id);
-      this.sql.exec('DELETE FROM fingerprints WHERE key = ?', key);
-      this.sql.exec("INSERT OR IGNORE INTO fingerprints VALUES ('delivery/' || ?)", id);
-    }
   }
 
   fileSent(id: string, messageId: string, folderRev: number): void {
@@ -285,45 +280,64 @@ export class MailboxIndex {
     });
   }
 
-  private repeated({ messageId, copyKeys: keys, oldKeys, bodyless }: ParsedMail): Repeated | null {
+  // A message whose stored copy nobody can read is stored once more, under the next key of its chain. No key moves to another row, so a last
+  // key without a row always means that the user deleted the message for good, also after an older version restored the mailbox.
+  private async repeated({ messageId, copyKeys: keys, oldKeys, bodyless, dedupeKey }: ParsedMail): Promise<Repeated | null> {
     if (!messageId || !keys) return null;
-    const known = [keys.named, keys.opaque, oldKeys.bytes].find(key => this.known(key));
-    return known || bodyless || this.known(oldKeys.body) ? { messageId, keys, oldKeys, bodyless, known } : null;
+    const inUse = (at: CopyKeys) => [at.named, at.opaque].find(key => this.known(key));
+    const first = inUse(keys);
+    const taken = [this.known(oldKeys.bytes) ? oldKeys.bytes : [], first ?? []].flat();
+    let next = await nextCopyKeys(messageId, keys);
+    let free = first ? next : keys;
+    for (let key = inUse(next); key; key = inUse(next)) {
+      taken.push(key);
+      next = await nextCopyKeys(messageId, next);
+      free = next;
+    }
+    if (!taken.length && !bodyless && !this.known(oldKeys.body)) return null;
+    const opaque = dedupeKey === keys.opaque || taken.at(-1)?.startsWith('copy/');
+    return { messageId, keys, oldKeys, bodyless, taken, free: opaque ? free.opaque : free.named };
+  }
+
+  private storedAs(key: string): StoredCopy | undefined {
+    return this.sql.exec<StoredCopy>('SELECT id, raw_key AS rawKey, att_keys AS attKeys, indexed FROM messages WHERE dedupe_key = ?', key).toArray()[0];
   }
 
   // Older versions keyed a message by its Message-ID and body, or by all of its bytes when it had no body. The first key also
   // matches a different message that reuses the ID, and the second misses a resend. So compare the stored message. A copy that nobody
-  // can read does not count, so that the only readable copy stays. A known key without a stored message belongs to a purged one.
-  private async earlierCopy(rawKey: string, { messageId, keys, oldKeys, bodyless, known }: Repeated):
-  Promise<{ key: string; lost: boolean; attKeys: string[] } | null> {
-    const compared = new Set<string>();
-    let unindexed = false;
-    let next: string | null = null;
-    let lost = false;
-    for (const search of [false, true]) {
-      if (search) {
-        // A restored copy that was keyed by its bytes has no Message-ID until it is indexed. That can happen during the reads below.
-        unindexed = bodyless && this.unindexed('', 1).length > 0;
-        next = await this.recordCopies(messageId);
+  // can read does not count, so that the only readable copy stays.
+  private async earlierCopy(rawKey: string, { messageId, keys, oldKeys, bodyless, taken }: Repeated): Promise<{ attKeys: string[]; hidden: string[] } | null> {
+    const same = async (copy: StoredCopy) => await this.visible(copy.id, copy.rawKey) &&
+      (copy.rawKey === rawKey || await this.storedKey(messageId, copy.rawKey) === keys.opaque);
+    const found = (copy?: StoredCopy, hidden: string[] = []) => ({ attKeys: copy ? JSON.parse(copy.attKeys) as string[] : [], hidden });
+    const last = taken.at(-1);
+    if (last) {
+      const copy = this.storedAs(last);
+      if (!copy || await same(copy)) {
+        // A restore hid an earlier copy whose object was missing. This delivery has that object, so the next restore would show the copy again.
+        return found(copy, [...taken, oldKeys.body].flatMap(key => this.storedAs(key) ?? [])
+          .filter(earlier => earlier.indexed === 2 && earlier.rawKey === rawKey).map(({ id }) => id));
       }
-      const copies = this.sql.exec<{ id: string; rawKey: string; key: string; attKeys: string }>(`SELECT m.id, m.raw_key AS rawKey,
-        m.dedupe_key AS key, m.att_keys AS attKeys FROM mailbox_copy_keys k JOIN messages m ON m.id = k.id
-        WHERE k.key IN (?, ?, ?, ?) LIMIT ?`, keys.named, keys.opaque, oldKeys.body, oldKeys.bytes, COPY_READS).toArray();
+    }
+    const older = this.storedAs(oldKeys.body);
+    if (older && await same(older)) return found(older);
+    if (!bodyless) return null;
+    const compared = new Set<string>();
+    for (const search of [false, true]) {
+      // A restored copy that was keyed by its bytes has no Message-ID until it is indexed. That can happen during the reads below.
+      const unindexed = search && this.unindexed('', 1).length > 0;
+      const next = search ? await this.recordCopies(messageId) : null;
+      const copies = this.sql.exec<StoredCopy>(`SELECT m.id, m.raw_key AS rawKey, m.att_keys AS attKeys, m.indexed
+        FROM mailbox_copy_keys k JOIN messages m ON m.id = k.id WHERE k.key = ? LIMIT ?`, keys.opaque, COPY_READS).toArray();
       for (const copy of copies) {
         if (compared.has(copy.id)) continue;
         compared.add(copy.id);
-        const stored = !await this.visible(copy.id, copy.rawKey) ? null
-          : copy.rawKey === rawKey ? keys.opaque : await this.storedKey(messageId, copy.rawKey);
-        if (stored === keys.opaque) return { key: copy.key, lost: false, attKeys: JSON.parse(copy.attKeys) as string[] };
-        if (!stored) this.sql.exec('UPDATE mailbox_copy_keys SET key = ? WHERE id = ?', copy.key, copy.id);
-        lost ||= copy.key === known;
+        if (await same(copy)) return found(copy);
+        this.sql.exec('DELETE FROM mailbox_copy_keys WHERE id = ?', copy.id);
       }
-      if (copies.length === COPY_READS) throw new IndexPending(next);
+      if (copies.length === COPY_READS || next || unindexed) throw new IndexPending(next);
     }
-    if (next || unindexed) throw new IndexPending(next);
-    if (!known) return null;
-    if (!lost) return { key: known, lost, attKeys: [] };
-    return known === oldKeys.bytes ? null : { key: known, lost, attKeys: [] };
+    return null;
   }
 
   // A restore hides a message whose object is missing. The object can be back, for example because the sender sent the same bytes again.
@@ -350,12 +364,12 @@ export class MailboxIndex {
   // One bounded step. Returns a message with this ID while more are left, and null at the end.
   async recordCopies(messageId: string): Promise<string | null> {
     const page = this.unrecorded(messageId);
-    const recorded: Array<{ id: string; at: number; key: string }> = [];
+    const recorded: Array<{ id: string; at: number; key: string | null }> = [];
     let reads = 0;
     for (const { id, at, key, rawKey } of page.slice(0, COPY_ROWS)) {
       const byBytes = key.startsWith('raw/');
       if (byBytes && ++reads > COPY_READS) break;
-      recorded.push({ id, at, key: (byBytes ? await this.storedKey(messageId, rawKey) : null) ?? key });
+      recorded.push({ id, at, key: byBytes ? await this.storedKey(messageId, rawKey) : null });
     }
     const last = recorded.at(-1);
     if (!last) return null;
@@ -363,7 +377,7 @@ export class MailboxIndex {
       // Indexing after a restore can add a message to this page during the reads.
       const now = this.unrecorded(messageId);
       if (recorded.some(({ id }, i) => now[i]?.id !== id)) return false;
-      for (const { id, key } of recorded) this.sql.exec('INSERT OR REPLACE INTO mailbox_copy_keys VALUES (?, ?)', id, key);
+      for (const { id, key } of recorded) if (key) this.sql.exec('INSERT OR REPLACE INTO mailbox_copy_keys VALUES (?, ?)', id, key);
       this.sql.exec(`INSERT INTO mailbox_copy_marks VALUES (?, ?, ?)
         ON CONFLICT(message_id) DO UPDATE SET internal_date = excluded.internal_date, id = excluded.id`, messageId, last.at, last.id);
       return true;
@@ -1342,7 +1356,6 @@ export class MailboxIndex {
     if (event.type === 'message') {
       validMessage(event);
       this.upsertThread(event.threadId, '', event.subjectKey, event.createdAt);
-      this.freeKey(event.dedupeKey);
       this.insertRestoredMessage(event);
     } else {
       if (event.type === 'purge' && !event.caseRetention) releases = this.messageObjectKeys(event.id).map(key => ({ key, holder: this.referenceFor(event.id) }));
