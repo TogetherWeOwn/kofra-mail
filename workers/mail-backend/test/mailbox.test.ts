@@ -24,7 +24,7 @@ const state = async (box: Fixture, after = '') => JSON.parse(await box.state(aft
 };
 let api: { getByName(name: string): Fixture };
 let alarmApi: { getByName(name: string): Pick<AlarmMailbox, 'setLabel' | 'saveDraft' | 'scheduledAt' | 'publishNow' |
-  'wipe' | 'restoreState' | 'restoreFromBackup' | 'deliver'>; idFromName(name: string): { toString(): string } };
+  'wipe' | 'restoreState' | 'restoreFromBackup' | 'deliver' | 'setFlags' | 'emptyTrash' | 'visible'>; idFromName(name: string): { toString(): string } };
 let db: D1Database;
 const kofraRaw = new Map<string, Uint8Array<ArrayBuffer>>();
 let raw: Awaited<ReturnType<Miniflare['getR2Bucket']>>;
@@ -45,7 +45,7 @@ before(async () => {
       const { pathname } = new URL(request.url);
       if (request.method === 'GET') {
         const bytes = kofraRaw.get(pathname);
-        assert.ok(bytes, `Unexpected object GET: ${pathname}`);
+        if (!bytes) return new Response('<Error><Code>NoSuchKey</Code></Error>', { status: 404 });
         return new Response(bytes, { headers: { 'content-length': String(bytes.byteLength) } });
       }
       assert.equal(request.method, 'PUT');
@@ -62,7 +62,7 @@ before(async () => {
   journal = await mf.getR2Bucket('STATE');
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
   await migrateDirectory(db);
-  await seedDirectory(db, 'fixture', ['orchestrated', 'many-copies']);
+  await seedDirectory(db, 'fixture', ['orchestrated', 'many-copies', 'body-kept', 'body-lost', 'headers-kept', 'headers-lost']);
   await db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('draft-deadline', 'workspace', 'user-draft-deadline', 'draft-deadline@other.test')").run();
 });
 after(async () => { await mf?.dispose(); });
@@ -132,13 +132,35 @@ test('keeps each message that reuses a Message-ID with another authored header a
   const lines = ['Subject: A report', 'Subject: Another report', 'From: other@example.test', 'Reply-To: other@example.test', 'To: other@example.test',
     'Cc: other@example.test', 'Date: Wed, 23 Dec 2026 10:00:00 +0000', 'In-Reply-To: <other@example.test>', 'References: <other@example.test>',
     'Content-Type: text/plain; charset=windows-1251', 'Content-Transfer-Encoding: 8bit', 'Content-Disposition: inline',
-    'Subject: A  report', 'Sender: other@example.test', 'X-Note: one', 'X-Note: two', 'X-Note: two\r\nX-Note: two', 'X-Other: two'];
-  const deliveries = Array.from({ length: 2 * lines.length + 1 }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
+    'Subject: A  report', 'Sender: other@example.test', 'X-Note: one', 'X-Note: two', 'X-Note: two\r\nX-Note: two', 'X-Other: two',
+    'Subject: A\t\treport', 'X-Spam-Status: one\r\nX-Note: two', 'List-Id: <team.example.test>\r\nSender: other@example.test\r\nX-Note: two'];
+  const deliveries = Array.from({ length: 2 * lines.length + 2 }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
   for (const [i, line] of lines.entries()) await box.ingest(deliveries[i], await upload(withHeader(line)));
   for (const [i, line] of lines.entries()) await box.ingest(deliveries[lines.length + i], await upload(withHeader(line, relayed)));
   const fromList = withHeader(`${lines[0]}\r\nList-Id: <team.example.test>\r\nPrecedence: list\r\nSender: team@example.test`, relayed);
-  await box.ingest(deliveries.at(-1)!, await upload(fromList));
-  assert.deepEqual(await messageIds(box), deliveries.slice(0, lines.length));
+  await box.ingest(deliveries.at(-2)!, await upload(fromList));
+  await box.ingest(deliveries.at(-1)!, await upload(withHeader(lines[0], `Comments: another\r\n${relayed}`)));
+  assert.deepEqual(await messageIds(box), [...deliveries.slice(0, lines.length), deliveries.at(-1)]);
+});
+
+test('mail without a body separator leaves no Message-ID behind after a purge, and its resend stays dropped', async () => {
+  const box = api.getByName('opaque-key');
+  const restored = api.getByName('opaque-key-restored');
+  await box.ingest(ids[0], await upload(bodyless('A report')));
+  await box.label('trash', 'Trash');
+  await box.flags(ids[0], 0, ['trash']);
+  assert.equal(await box.emptyTrash(), 1);
+  await box.publishBackup('opaque-key', 100);
+  await restored.restoreBackup('opaque-key', []);
+  const resend = await upload(bodyless('A report', relayed));
+  for (const mailbox of [box, restored]) {
+    await mailbox.ingest(ids[1], resend);
+    assert.deepEqual(await messageIds(mailbox), []);
+  }
+  await restored.publishBackup('opaque-key', 100, false, true);
+  for (const { key } of (await journal.list({ prefix: 'journal/opaque-key/' })).objects) {
+    assert.ok(!(await readArtifact(key)).bytes.includes('first@example.test'), key);
+  }
 });
 
 const latin1 = (text: string) => new Uint8Array(Buffer.from(text, 'latin1'));
@@ -169,7 +191,7 @@ async function writeOldKeys(artifacts: string[], oldKeys: string[]) {
   const old = new Map<string, string>();
   for (const artifact of artifacts) {
     const page = (await readArtifact(artifact)).bytes.toString();
-    await journal.put(artifact, page.replace(/<first@example\.test>:[a-f0-9]{64}/g, (key: string) => {
+    await journal.put(artifact, page.replace(/(?:<first@example\.test>:|copy\/)[a-f0-9]{64}/g, (key: string) => {
       if (!old.has(key)) old.set(key, oldKeys[old.size]);
       return old.get(key)!;
     }));
@@ -567,6 +589,49 @@ test('the alarm finishes the search for the old copy of a deferred resend', asyn
   assert.equal(await box.deliver(id), 'indexed');
   assert.deepEqual(JSON.parse(await box.restoreState()).messages, stored.map((_, i) => ({ id: deliveryId(i) })));
 });
+
+for (const [i, mailboxId] of ['body-kept', 'body-lost', 'headers-kept', 'headers-lost'].entries()) {
+  test(`resends leave one readable copy until it is deleted for good: ${mailboxId}`, async () => {
+    const lost = mailboxId.endsWith('lost');
+    const box = alarmApi.getByName(JSON.stringify(['fixture', mailboxId]));
+    await box.setLabel('fixture', mailboxId, 'trash', 'Trash');
+    const deliver = async (n: number) => {
+      const bytes = (i < 2 ? mime : (trace: string) => bodyless('A report', trace))(`Received: by relay${n}.example.test\r\n`);
+      const id = deliveryId(100 + 10 * i + n);
+      const rawKey = `raw/${await sha256(bytes)}/${id}`;
+      kofraRaw.set(`/mail-fixture/${rawKey}`, bytes);
+      await new Outbox(db).insert({ id, rawKey, workspaceId: 'fixture', mailboxId, envelopeFrom: 'sender@example.test',
+        envelopeTo: 'reader@example.test', authResults: null, createdAt: 100 + n });
+      assert.equal(await box.deliver(id), 'indexed');
+      return { id, path: `/mail-fixture/${rawKey}` };
+    };
+    const restore = async () => {
+      await box.publishNow();
+      await box.wipe();
+      assert.equal(await box.restoreFromBackup('fixture', mailboxId), 'restoring');
+      for (let step = 0; step < 3; step++) await box.publishNow();
+    };
+    const visible = async () => JSON.parse(await box.visible()) as string[];
+
+    const first = await deliver(1);
+    if (lost) kofraRaw.delete(first.path);
+    const second = await deliver(2);
+    await deliver(3);
+    const kept = lost ? second : first;
+    assert.deepEqual(await visible(), lost ? [first.id, second.id] : [first.id]);
+    await restore();
+    await deliver(4);
+    assert.deepEqual(await visible(), [kept.id]);
+    assert.ok(kofraRaw.has(kept.path));
+
+    await box.setFlags('fixture', mailboxId, kept.id, 0, ['trash']);
+    assert.equal(await box.emptyTrash('fixture', mailboxId), 1);
+    await deliver(5);
+    await restore();
+    await deliver(6);
+    assert.deepEqual(await visible(), []);
+  });
+}
 
 test('one scheduled alarm publishes a draft behind 65 unflushed events by the settings deadline', async () => {
   const workspace = 'workspace';

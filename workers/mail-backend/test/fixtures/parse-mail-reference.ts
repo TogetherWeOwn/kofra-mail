@@ -3,7 +3,7 @@ import PostalMime, { addressParser, type Address } from 'postal-mime';
 import { sha256 } from '../../src/bytes.ts';
 import { bodyForIndex } from '../../src/mail-text.ts';
 import { parseObjectKey } from '../../src/object-key.ts';
-import { readDedupeKey } from '../../src/parse-mail.ts';
+import { copyKeys, readCopyDigest } from '../../src/parse-mail.ts';
 import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../../contracts/mail-api/src/wire.ts';
@@ -73,7 +73,8 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
   const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
-  const dedupeKey = messageId && await readDedupeKey(messageId, raw);
+  const copy = messageId === null ? null : copyKeys(messageId, await readCopyDigest(messageId, raw));
+  const dedupeKey = copy && (part === null ? copy.opaque : copy.named);
   const oldKeys = { body: `${messageId}:${bodyDigest}`, bytes: `raw/${key.digest}` };
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
@@ -102,7 +103,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, oldKeys, bodyless: part === null || part === raw.length, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, copyKeys: copy, oldKeys, bodyless: part === null || part === raw.length, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }

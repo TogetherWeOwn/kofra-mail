@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { MailboxIndex } from '../../src/mailbox-index.ts';
 import { journalPrefix, replayJournal, writeDelta } from '../../src/journal-backup.ts';
 import { MAX_PARSED_PART_BYTES, sha256 } from '../../src/bytes.ts';
+import { ObjectMissingError } from '../../src/object-errors.ts';
 import { parseObjectKey, type ObjectKind } from '../../src/object-key.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
 import { MailboxRecovery, readyLife, restoringLife, SETTINGS_FLUSH_MS, type Lifecycle, type ReadyLife } from '../../src/mailbox-recovery.ts';
@@ -32,6 +33,10 @@ export class AlarmMailbox extends Mailbox {
   override async alarm() {}
   async publishNow() { await super.alarm(); }
   async wipe() { await this.ctx.storage.deleteAll(); }
+  async emptyTrash(ws: string, mb: string) { return this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.emptyTrash()); }
+  async visible() {
+    return JSON.stringify(this.ctx.storage.sql.exec('SELECT id FROM messages WHERE indexed = 1 ORDER BY id').toArray().map(row => row.id));
+  }
   async restoreState() {
     return JSON.stringify({
       labels: this.ctx.storage.sql.exec('SELECT id, name FROM labels ORDER BY id').toArray(),
@@ -97,7 +102,7 @@ export class FixtureMailbox extends DurableObject<Env> {
       get: async key => {
         this.rawReads++;
         const object = await this.env.RAW.get(key);
-        if (!object) throw new Error('Missing fixture object');
+        if (!object) throw new ObjectMissingError('Missing fixture object');
         return new Uint8Array(await object.arrayBuffer());
       },
       put: async (key, bytes) => { await this.env.RAW.put(key, bytes); },
