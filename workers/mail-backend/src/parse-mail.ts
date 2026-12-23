@@ -34,7 +34,7 @@ function headerIds(value: string | undefined): string[] {
 // one there, Mail keeps both copies, because nothing in the message tells that from a change by the sender. The author fields of RFC 5322
 // and MIME count everywhere, except Sender in list mail (see LIST_HEADERS).
 const AUTHOR_HEADERS = /^(?:message-id|from|sender|reply-to|to|cc|bcc|subject|comments|keywords|date|in-reply-to|references|resent-\S+|mime-version|content-\S+)$/;
-// These never count. Each attempt gets new signatures and new results from the receiver.
+// These never count, wherever they are and whoever wrote them, because each attempt gets new signatures and new receiver results.
 const ATTEMPT_HEADERS = /^(?:received-spf|authentication-results|arc-\S+|(?:dkim|domainkey)-signature|x-cf-\S+)$/;
 // These do not count at either end of the sender's headers, where a relay, a filter or a mailing list adds them.
 const RELAY_HEADERS = /^(?:return-path|delivered-to|x-spam\S*)$/;
@@ -98,10 +98,12 @@ export async function readCopyDigest(messageId: string, raw: Uint8Array<ArrayBuf
   return copyDigestOf(authored, await sha256(raw.subarray(body)));
 }
 
-// The key outlives a deleted message. It holds the Message-ID only where a restore needs that for threading, as older versions did.
-export const copyKeys = (messageId: string, digest: string) => ({ named: `${messageId}:${digest}`, opaque: `copy/${digest}` });
-export const nextCopyKeys = async (messageId: string, { opaque }: ReturnType<typeof copyKeys>) =>
-  copyKeys(messageId, await sha256(new Uint8Array(new TextEncoder().encode(opaque))));
+// The last 8 digits count the stored copies of a message, so one key leads to all of them. A key outlives a deleted message. It holds the
+// Message-ID only where a restore needs that for threading, as older versions did.
+export const copyKeys = (messageId: string, digest: string, copy = 0) => {
+  const key = digest.slice(0, 56) + copy.toString(16).padStart(8, '0');
+  return { named: `${messageId}:${key}`, opaque: `copy/${key}` };
+};
 
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];

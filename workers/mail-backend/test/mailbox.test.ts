@@ -16,8 +16,8 @@ let mf: Miniflare;
 type Fixture = Pick<FixtureMailbox, 'ingest' | 'ingestError' | 'search' | 'label' | 'flags' | 'draft' | 'bayes' | 'flush' | 'replay' | 'replayError' | 'state' | 'wipe' |
   'publishBackup' | 'waitForManifest' | 'releaseManifest' | 'restoreBackup' | 'setting' | 'createBaseline' | 'publishOnce' | 'publishError' |
   'beginRestore' | 'advanceRestore' | 'restoreStepError' | 'restoreCursor' | 'rebuildSearch' | 'failNextSnapshotPage' | 'rawGetCount' | 'seedBayes' |
-  'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError' | 'forgetCopies'>;
-let sweep: Pick<FixtureSweeper, 'register' | 'hold' | 'release' | 'candidates' | 'deleteDue'>;
+  'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError' | 'forgetCopies' | 'visible'>;
+let sweep: Pick<FixtureSweeper, 'register' | 'hold' | 'release' | 'held' | 'candidates' | 'deleteDue'>;
 let refNamespace: { getByName(name: string): typeof sweep };
 const state = async (box: Fixture, after = '') => JSON.parse(await box.state(after)) as {
   modseq: number; messages: Record<string, unknown>[]; labels: unknown[]; drafts: unknown[]; bayes: unknown[]; settings: unknown[];
@@ -956,3 +956,85 @@ test('indexes text from HTML-only mail without indexing script or head contents'
   assert.deepEqual(await box.search('ignorescript'), []);
   assert.deepEqual(await box.search('ignoretitle'), []);
 });
+
+// The history of one message. 3: it arrives with trace 3. o: it arrives with trace 1 and an older release stores it. x3: the object of that copy
+// is lost. l8: eight others arrive that have its Message-ID and look the same in the list. -3,1: the user deletes these copies for good.
+// -*: the user deletes every copy in the list. b: a full backup. r: a backup of the changes since then, and a restore.
+async function live(scope: string, history: string, damaged = false) {
+  const box = api.getByName(scope);
+  const message = (trace: string, header = '') => bodyless('A lost report', `Received: by relay${trace}.example.test\r\nReply-To: ${scope}@example.test\r\n${header}`);
+  const traces = new Map<string, string>();
+  let delivered = 0;
+  const ingest = async (id: number, key: string) => { while (await box.ingestError(deliveryId(id), key).then(error => /index is incomplete/.test(error) || assert.equal(error, ''))); };
+  const deliver = async (trace: string) => {
+    const key = await upload(message(trace));
+    traces.set(key, trace);
+    await ingest(++delivered, key);
+  };
+  const listed = async () => {
+    const visible = JSON.parse(await box.visible()) as string[];
+    return (await state(box)).messages.filter(({ id, rawKey }) => traces.has(rawKey as string) && visible.includes(id as string));
+  };
+  const restore = async () => { await box.wipe(); await box.restoreBackup(scope, []); };
+  const run = async (steps: string) => {
+    for (const [step] of steps.matchAll(/\S+/g)) {
+      const what = step.slice(1);
+      if (/^\d/.test(step)) await deliver(step);
+      else if (step === 'o') { await deliver('1'); await publishWithOldKeys(box, scope, [await allBytesKey(message('1'))]); await restore(); }
+      else if (step === 'b') await box.publishBackup(scope, 100, false, true);
+      else if (step === 'r') { await box.publishBackup(scope, 100); await restore(); }
+      else if (step[0] === 'l') for (let i = 0; i < Number(what); i++) await ingest(1000 + i, await upload(message('1', `X-Other: ${i}\r\n`)));
+      else if (step[0] === 'x') {
+        const key = await upload(message(what));
+        if (damaged) await raw.put(key, message(what).with(0, 0)); else await raw.delete(key);
+      } else {
+        await box.label('trash', 'Trash');
+        for (const { id, rawKey } of await listed()) if (what === '*' || what.split(',').includes(traces.get(rawKey as string)!)) await box.flags(id as string, 0, ['trash']);
+        assert.ok(await box.emptyTrash() > 0, step);
+      }
+    }
+  };
+  await run(history);
+  return { box, run, objects: [...traces.keys()], returnObjects: async () => { for (const trace of traces.values()) await upload(message(trace)); },
+    readable: async () => (await Promise.all((await listed()).map(({ id }) => box.readIndexed(id as string).then(() => 1, () => 0)))).filter(Boolean).length };
+}
+
+test('no note links a message to its deliveries after the user deleted every copy', async () => {
+  const counts = [{ id: 'sender:friend@example.test', ham: 3, spam: 5 }];
+  for (const [i, deletions] of ['-4 b -1', '-1 b -4', 'b -1,4', '-4 r 5 b -5'].entries()) for (const damaged of [false, true]) {
+    const { box, run, readable } = await live(`links-${i}-${damaged}`, '1 x1 4', damaged);
+    await box.bayes('sender:friend@example.test', 3, 5);
+    await run(deletions);
+    assert.deepEqual((await state(box)).bayes, counts, deletions);
+    await run('r 6 r');
+    assert.deepEqual((await state(box)).bayes, counts, `${deletions}, then restored`);
+    assert.equal(await readable(), 0);
+    await box.forgetCopies(`copy/left/${'a'.repeat(64)}/${ids[0]}`);
+    assert.deepEqual((await state(box)).bayes, counts, 'the link of an older release');
+  }
+});
+
+test('the copies that a restore hid go with the last copy that the user deletes', async () => {
+  for (const [i, history] of ['1 x1 r 8 x8 1 l1 -*', '1 x1 r 4 l1 -4', '1 x1 4 1 x4 r l1 -1', '1 x1 r 4 x4 r 5 l1 -5', 'o x1 4 1 x4 r l1 -1'].entries()) for (const damaged of [false, true]) {
+    const { box, run, objects, returnObjects, readable } = await live(`hidden-${i}-${damaged}`, history, damaged);
+    assert.deepEqual(await messageIds(box), [deliveryId(1000)], history);
+    for (const key of objects) assert.ok(!await sweep.held(key), history);
+    await returnObjects();
+    await run('r 9 r');
+    assert.equal(await readable(), 0, `${history}, then restored`);
+    await box.readIndexed(deliveryId(1000));
+  }
+});
+
+for (const others of [8, 64]) {
+  test(`a copy that is known to be the message counts after ${others} others arrived that look the same`, async () => {
+    const histories = { [`1 x1 4 l${others} -4`]: 1, [`o x1 4 1 x1 l${others} -4`]: 1, [`o 2 x1 3 l${others} -3`]: 1,
+      [`1 x1 4 l${others} -1,4`]: 0, [`o 2 x1 3 l${others} -1,3`]: 0, [`o x1 4 l${others} -4`]: 0 };
+    await Promise.all(Object.entries(histories).map(async ([history, kept], i) => {
+      const { run, readable } = await live(`others-${others}-${i}`, `${history} 5`);
+      assert.equal(await readable(), kept, history);
+      await run('r 6');
+      assert.equal(await readable(), kept, `${history}, then restored`);
+    }));
+  });
+}

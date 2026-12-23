@@ -20,7 +20,7 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife, RestoringLife } from './mailbox-recovery.ts';
-import { copyKeys, MAX_INDEXED_ATTACHMENTS, nextCopyKeys, normalizeSearch, parseMail, partDigest, partStream, readCopyDigest, type ParsedMail } from './parse-mail.ts';
+import { copyKeys, MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readCopyDigest, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -48,9 +48,11 @@ type Prepared = Omit<ParsedMail, 'attachments'> & { attachments: Array<{
   part: number; name: string; mimeType: string; size: number; key: string | null;
 }> };
 type CopyKeys = NonNullable<ParsedMail['copyKeys']>;
-// taken: the keys of this message that are in use, oldest first. free: the key for one more copy.
-type Repeated = Pick<ParsedMail, 'oldKeys' | 'bodyless'> & { messageId: string; keys: CopyKeys; taken: string[]; free: string };
-type StoredCopy = { id: string; key: string; rawKey: string; attKeys: string; indexed: number };
+// last: the newest key of this message that was ever in use. free: the key for one more copy.
+type Repeated = Pick<ParsedMail, 'oldKeys' | 'bodyless'> & { messageId: string; keys: CopyKeys; last: string | undefined; free: string };
+type StoredCopy = { id: string; rawKey: string; attKeys: string; indexed: number };
+// hidden: copies to delete now. proven: messages of older versions that turned out to be this message.
+type Earlier = { duplicate: boolean; attKeys: string[]; hidden: string[]; proven: string[] };
 type SnapshotTable = 'messages' | 'labels' | 'drafts' | 'bayes' | 'settings';
 export type SnapshotRow = { row_no: number; kind: string; value: string };
 type SnapshotMessage = Omit<MessageEvent, 'type'> & { flags: number; gmailId: string | null; labels: string[]; expiresAt?: number | null; folderRev?: number };
@@ -64,10 +66,12 @@ const COPY_READS = 8;
 
 const SUBJECT_KEY = /^[a-f0-9]{64}$/;
 const messageIdOf = (dedupeKey: string) => dedupeKey.startsWith('<') && /:[a-f0-9]{64}$/.test(dedupeKey) ? dedupeKey.slice(0, -65) : null;
-// Notes a copy that the user still saw when the copy with this key was deleted. LOOKS_SAME compares what the list shows, IS_SAME the messages.
-// The notes are among the spam counts, because every deployed version restores those, and reads them only by token.
-const leftNote = (key: string, left = '') => `copy/${key.slice(-64)}/${left}`;
-const LOOKS_SAME = 1, IS_SAME = 2;
+const isCopyKey = (key: string) => /[/:][a-f0-9]{56}00000[a-f0-9]{3}$/.test(key);
+// A note about the stored message with this ID. same: its bytes proved that it is the message with this key, although an older version stored
+// it under another key. left: the user still saw it when they deleted a copy and this was the newest key. It may be another message that
+// looks the same. The notes are among the spam counts, because every deployed version restores those, and reads them only by token.
+const note = (kind: 'same' | 'left', key: string, id = '') => `copy/${kind}/${key.slice(-64)}/${id}`;
+const STORED_COPY = 'id, raw_key AS rawKey, att_keys AS attKeys, indexed';
 const bounded = (s: unknown, limit: number): s is string => typeof s === 'string' && s.length > 0 && s.length <= limit;
 const count = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
 
@@ -213,20 +217,23 @@ export class MailboxIndex {
     if (this.received(id)) return;
     const source: MessageSource = { id, rawKey, createdAt };
     let parsed: ParsedMail | null = await this.parse(rawKey);
-    const candidate = await this.repeated(parsed);
+    const candidate = this.repeated(parsed);
     // Each message can have 25 MiB. Hold only one while the stored copies are read.
     if (candidate) parsed = null;
     const earlier = candidate && await this.earlierCopy(rawKey, candidate);
     let prepared: Prepared | null = null;
-    if (!earlier) {
+    if (!earlier?.duplicate) {
       parsed ??= await this.parse(rawKey);
       if (candidate) parsed.dedupeKey = candidate.free;
       prepared = await this.holdAndStore(source, parsed);
     }
     this.storage.transactionSync(() => {
       if (this.received(id)) return;
-      this.purgeHidden(earlier?.hidden ?? []);
-      if (earlier?.note) this.commitEvents([{ type: 'bayes', token: earlier.note, ham: IS_SAME, spam: 0 }]);
+      for (const id of earlier?.hidden ?? []) {
+        for (const key of this.messageObjectKeys(id)) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(id));
+        this.commitEvents([{ type: 'purge', id }]);
+      }
+      if (candidate && earlier) this.addNotes('same', candidate.keys.opaque, earlier.proven);
       if (!prepared || this.known(prepared.dedupeKey)) {
         // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the stored copy.
         const attKeys = prepared ? prepared.attachments.flatMap(a => a.key ? [a.key] : []) : earlier?.attKeys ?? [];
@@ -251,11 +258,9 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM receipts WHERE id = ?', id).toArray().length > 0;
   }
 
-  private purgeHidden(ids: string[]) {
-    for (const id of ids) {
-      for (const key of this.messageObjectKeys(id)) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(id));
-      this.commitEvents([{ type: 'purge', id }]);
-    }
+  private addNotes(kind: 'same' | 'left', key: string, ids: string[]) {
+    const added = ids.map(id => note(kind, key, id)).filter(token => !this.sql.exec('SELECT 1 FROM bayes WHERE token = ?', token).toArray().length);
+    this.commitEvents(added.map(token => ({ type: 'bayes', token, ham: 1, spam: 0 })));
   }
 
   private known(key: string | null): boolean {
@@ -289,98 +294,106 @@ export class MailboxIndex {
     });
   }
 
-  // A message whose stored copy nobody can read is stored once more, under the next key of its chain. No key moves to another row, so a last
-  // key without a row always means that the user deleted that copy, also after an older version restored the mailbox. See leftAfter for the others.
-  private async repeated({ messageId, copyKeys: keys, oldKeys, bodyless, dedupeKey }: ParsedMail): Promise<Repeated | null> {
+  // A message whose stored copy nobody can read is stored once more, under the next key. No key moves to another row, so a last key without a
+  // row always means that the user deleted that copy, also after an older version restored the mailbox. See earlierCopy for the others.
+  private repeated({ messageId, copyKeys: keys, oldKeys, bodyless, dedupeKey }: ParsedMail): Repeated | null {
     if (!messageId || !keys) return null;
-    const later = await this.copiesAfter(messageId, keys);
-    const copies = [this.inUse(keys) ?? [], later.taken].flat();
-    const taken = [this.known(oldKeys.bytes) ? oldKeys.bytes : [], copies].flat();
-    const free = copies.length ? later.next : keys;
-    if (!taken.length && !bodyless && !this.known(oldKeys.body)) return null;
-    const opaque = dedupeKey === keys.opaque || taken.at(-1)?.startsWith('copy/');
-    return { messageId, keys, oldKeys, bodyless, taken, free: opaque ? free.opaque : free.named };
+    const newest = this.newestKey(messageId, keys.opaque);
+    const last = newest ?? (this.known(oldKeys.bytes) ? oldKeys.bytes : undefined);
+    if (!last && !bodyless && !this.known(oldKeys.body)) return null;
+    const free = newest ? copyKeys(messageId, newest.slice(-64), Number.parseInt(newest.slice(-8), 16) + 1) : keys;
+    return { messageId, keys, oldKeys, bodyless, last, free: dedupeKey === keys.opaque || last?.startsWith('copy/') ? free.opaque : free.named };
   }
 
-  private inUse(at: CopyKeys) { return [at.named, at.opaque].find(key => this.known(key)); }
+  private newestKey(messageId: string | null, key: string): string | undefined {
+    const digits = key.slice(-64, -8);
+    return this.sql.exec<{ key: string }>(`SELECT key FROM fingerprints WHERE (key > ?1 AND key < ?1 || 'g') OR (key > ?2 AND key < ?2 || 'g')
+      ORDER BY substr(key, -8) DESC LIMIT 1`, `copy/${digits}`, `${messageId}:${digits}`).toArray()[0]?.key;
+  }
 
-  private async copiesAfter(messageId: string, keys: CopyKeys) {
-    const taken: string[] = [];
-    let next = await nextCopyKeys(messageId, keys);
-    for (let key = this.inUse(next); key; key = this.inUse(next)) {
-      taken.push(key);
-      next = await nextCopyKeys(messageId, next);
-    }
-    return { taken, next };
+  // The stored copies of a message, by their keys or by a note that proved it. Those in the list come first.
+  private copiesOf(messageId: string | null, key: string, except: string[] = []): StoredCopy[] {
+    const digits = key.slice(-64, -8);
+    return this.sql.exec<StoredCopy>(`SELECT ${STORED_COPY} FROM messages WHERE id IN (
+        SELECT id FROM messages WHERE dedupe_key > ?1 AND dedupe_key < ?1 || 'g'
+        UNION ALL SELECT id FROM messages WHERE dedupe_key > ?2 AND dedupe_key < ?2 || 'g'
+        UNION ALL SELECT substr(token, -26) FROM bayes WHERE token > ?3 AND token < ?3 || '~')
+      AND id NOT IN (SELECT value FROM json_each(?4)) ORDER BY indexed = 2, id DESC LIMIT ?5`,
+    `copy/${digits}`, `${messageId}:${digits}`, note('same', copyKeys('', key.slice(-64)).opaque), JSON.stringify(except), COPY_ROWS).toArray();
   }
 
   private storedAs(key: string): StoredCopy | undefined {
-    return this.sql.exec<StoredCopy>('SELECT id, dedupe_key AS key, raw_key AS rawKey, att_keys AS attKeys, indexed FROM messages WHERE dedupe_key = ?', key).toArray()[0];
+    return this.sql.exec<StoredCopy>(`SELECT ${STORED_COPY} FROM messages WHERE dedupe_key = ?`, key).toArray()[0];
   }
 
   // Older versions keyed a message by its Message-ID and body, or by all of its bytes when it had no body. The first key also
   // matches a different message that reuses the ID, and the second misses a resend. So compare the stored message. A copy that nobody
   // can read does not count, so that the only readable copy stays.
-  private async earlierCopy(rawKey: string, { messageId, keys, oldKeys, bodyless, taken }: Repeated): Promise<{ attKeys: string[]; hidden: string[]; note?: string } | null> {
+  private async earlierCopy(rawKey: string, { messageId, keys, oldKeys, bodyless, last }: Repeated): Promise<Earlier> {
+    const older = [oldKeys.body, oldKeys.bytes].flatMap(key => this.storedAs(key) ?? []);
+    const copies = this.copiesOf(messageId, keys.opaque);
+    const left = last === undefined ? [] : this.sql.exec<StoredCopy>(`SELECT ${STORED_COPY} FROM messages
+      WHERE id IN (SELECT substr(token, -26) FROM bayes WHERE token > ?1 AND token < ?1 || '~') ORDER BY id DESC`, note('left', last)).toArray();
+    const proven = new Set(copies.map(({ id }) => id));
+    const added = new Set(older.filter(copy => !proven.has(copy.id) && parseObjectKey(copy.rawKey)?.digest === parseObjectKey(rawKey)?.digest).map(({ id }) => id));
+    const isProven = ({ id }: StoredCopy) => proven.has(id) || added.has(id);
+
+    // Without a row for its last key the message is deleted, unless the user still sees another copy or saw one at that time.
+    const newest = last === undefined ? undefined : this.storedAs(last);
+    let deleted = last !== undefined && !newest;
+    const seen = ({ id }: StoredCopy) => left.some(copy => copy.id === id) || !this.hidden(id);
+    const rank = (copy: StoredCopy) => copy.id === newest?.id ? 0 : copy.rawKey === rawKey ? 1 : 2;
+    const all = [...new Map([newest ?? [], older, copies, left].flat().map(copy => [copy.id, copy])).values()];
+    const candidates = all.filter(copy => !deleted || copy.indexed === 0 || seen(copy)).sort((a, b) => rank(a) - rank(b)).slice(0, COPY_READS);
+
     // Null when nobody can read the copy.
     const same = async (copy: StoredCopy) => await this.visible(copy.id, copy.rawKey)
       ? copy.rawKey === rawKey || await this.storedKey(messageId, copy.rawKey).then(key => key && key === keys.opaque) : null;
-    const found = (copy?: StoredCopy, hidden: string[] = []) => ({ attKeys: copy ? JSON.parse(copy.attKeys) as string[] : [], hidden });
-    const last = taken.at(-1);
-    if (last) {
-      const copy = this.storedAs(last);
-      let lost = false;
-      for (const left of copy ? [] : this.leftAfter(last, taken)) {
-        const equal = await same(left);
-        if (equal) return { ...found(left), note: left.note === IS_SAME ? undefined : leftNote(last, left.id) };
-        // Nobody can read this copy, and the key of an older version does not tell which message it was. Then the deletion stands.
-        lost ||= equal === null && (taken.includes(left.key) || left.note === IS_SAME);
-      }
-      if (lost) return null;
-      if (!copy || await same(copy)) {
-        // A restore hid an earlier copy whose object was missing. This delivery has that object, so the next restore would show the copy again.
-        return found(copy, [...taken, oldKeys.body].flatMap(key => this.storedAs(key) ?? [])
-          .filter(earlier => earlier.indexed === 2 && earlier.rawKey === rawKey).map(({ id }) => id));
-      }
+    const result = (duplicate: boolean, copy?: StoredCopy): Earlier => {
+      if (copy && !proven.has(copy.id)) added.add(copy.id);
+      // A restore hid these copies because their object was missing. This delivery has it, so the next restore would show them again.
+      const hidden = duplicate ? all.filter(other => other.indexed === 2 && other.rawKey === rawKey && other.id !== copy?.id).map(({ id }) => id) : [];
+      return { duplicate, attKeys: copy ? JSON.parse(copy.attKeys) as string[] : [], hidden, proven: [...added].filter(id => !hidden.includes(id)) };
+    };
+    for (const copy of candidates) {
+      const equal = await same(copy);
+      if (equal) return result(true, copy);
+      // The key of an older version does not tell which message this was. Then the deletion stands.
+      if (equal === null && isProven(copy) && seen(copy)) deleted = false;
     }
-    const older = this.storedAs(oldKeys.body);
-    if (older && await same(older)) return found(older);
-    if (!bodyless) return null;
-    const compared = new Set<string>();
+    if (deleted || !bodyless) return result(deleted);
+
+    const compared = new Set(candidates.map(({ id }) => id));
     for (const search of [false, true]) {
       // A restored copy that was keyed by its bytes has no Message-ID until it is indexed. That can happen during the reads below.
       const unindexed = search && this.unindexed('', 1).length > 0;
       const next = search ? await this.recordCopies(messageId) : null;
-      const copies = this.sql.exec<StoredCopy>(`SELECT m.id, m.dedupe_key AS key, m.raw_key AS rawKey, m.att_keys AS attKeys, m.indexed
-        FROM mailbox_copy_keys k JOIN messages m ON m.id = k.id WHERE k.key = ? LIMIT ?`, keys.opaque, COPY_READS).toArray();
-      for (const copy of copies) {
-        if (compared.has(copy.id)) continue;
+      const found = this.sql.exec<StoredCopy>(`SELECT ${STORED_COPY} FROM messages
+        WHERE id IN (SELECT id FROM mailbox_copy_keys WHERE key = ? LIMIT ?)`, keys.opaque, COPY_READS).toArray();
+      for (const copy of found) {
+        if (!compared.has(copy.id) && await same(copy)) return result(true, copy);
         compared.add(copy.id);
-        if (await same(copy)) return found(copy);
-        this.sql.exec('DELETE FROM mailbox_copy_keys WHERE id = ?', copy.id);
+        // The recorded key came from the bytes, when they were still there.
+        this.storage.transactionSync(() => {
+          this.addNotes('same', keys.opaque, [copy.id]);
+          this.sql.exec('DELETE FROM mailbox_copy_keys WHERE id = ?', copy.id);
+        });
       }
-      if (copies.length === COPY_READS || next || unindexed) throw new IndexPending(next);
+      if (found.length === COPY_READS || next || unindexed) throw new IndexPending(next);
     }
-    return null;
-  }
-
-  // The user deleted the copy with this key. While one of these is left, which they still saw then or see now, the message is not deleted.
-  private leftAfter(key: string, taken: string[]) {
-    const notes = leftNote(key);
-    return this.sql.exec<StoredCopy & { note: number | null }>(`SELECT id, dedupe_key AS key, raw_key AS rawKey, att_keys AS attKeys, indexed,
-      (SELECT ham FROM bayes WHERE token = ?1 || id) AS note FROM messages
-      WHERE id IN (SELECT substr(token, ?2) FROM bayes WHERE token > ?1 AND token < ?1 || '~')
-        OR (indexed = 1 AND dedupe_key IN (SELECT value FROM json_each(?3))) ORDER BY id DESC LIMIT ?4`,
-    notes, notes.length + 1, JSON.stringify(taken), COPY_READS).toArray();
+    return result(false);
   }
 
   // A restore hides a message whose object is missing. The object can be back, for example because the sender sent the same bytes again.
   private async visible(id: string, rawKey: string): Promise<boolean> {
-    const hidden = () => this.sql.exec('SELECT 1 FROM messages WHERE id = ? AND indexed = 2', id).toArray().length > 0;
-    if (!hidden()) return true;
+    if (!this.hidden(id)) return true;
     this.sql.exec('UPDATE messages SET indexed = 0 WHERE id = ?', id);
     await this.reindex(id, rawKey);
-    return !hidden();
+    return !this.hidden(id);
+  }
+
+  private hidden(id: string): boolean {
+    return this.sql.exec('SELECT 1 FROM messages WHERE id = ? AND indexed <> 1', id).toArray().length > 0;
   }
 
   private async storedKey(messageId: string, rawKey: string): Promise<string | null> {
@@ -579,34 +592,51 @@ export class MailboxIndex {
 
   async emptyTrash(limit = 64): Promise<number> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('Invalid purge limit');
-    const inTrash = () => this.sql.exec<{ id: string; key: string; messageId: string | null }>(`SELECT m.id, m.dedupe_key AS key, m.message_id AS messageId
-      FROM message_labels l JOIN messages m ON m.id = l.message_id WHERE l.label_id = ? ORDER BY l.message_id LIMIT ?`, trashLabel, limit).toArray();
-    const later = new Map<string, string[]>();
-    for (const { id, key, messageId } of inTrash()) {
-      if (messageId) later.set(id, (await this.copiesAfter(messageId, copyKeys(messageId, key.slice(-64)))).taken);
+    const inTrash = () => this.sql.exec<{ id: string; rawKey: string; key: string; messageId: string | null }>(`SELECT m.id, m.raw_key AS rawKey,
+      m.dedupe_key AS key, m.message_id AS messageId FROM message_labels l JOIN messages m ON m.id = l.message_id WHERE l.label_id = ?
+      ORDER BY l.message_id LIMIT ?`, trashLabel, limit).toArray();
+    // The key of an older version does not lead to the copies that a restore hid. The bytes do.
+    if (this.sql.exec('SELECT 1 FROM messages WHERE indexed = 2 LIMIT 1').toArray().length) for (const { id, rawKey, key, messageId } of inTrash()) {
+      const same = messageId && !isCopyKey(key) ? await this.storedKey(messageId, rawKey) : null;
+      if (same) this.storage.transactionSync(() => this.addNotes('same', same, [id]));
     }
+    let emptied = 0;
     const releases = this.storage.transactionSync(() => {
-      const candidates = inTrash();
-      return candidates.map(({ id }) => {
-        const keys = this.messageObjectKeys(id);
-        const others = this.lookSame(id);
-        this.commitEvents([...others.map(({ key, other }) => ({ type: 'bayes' as const, token: leftNote(key, other), ham: LOOKS_SAME, spam: 0 })), { type: 'purge', id }]);
-        // The user saw no other copy, so the message goes for good, with the later copies that a restore hid.
-        if (!others.length) this.purgeHidden((later.get(id) ?? []).flatMap(key => this.storedAs(key) ?? [])
-          .filter(copy => copy.indexed === 2 && !candidates.some(candidate => candidate.id === copy.id)).map(copy => copy.id));
-        return { id, keys: new Set(keys) };
+      const trash = inTrash();
+      const batch = trash.map(({ id }) => id);
+      return trash.flatMap(({ id, key, messageId }) => {
+        const proven = this.sql.exec<{ token: string }>(`SELECT token FROM bayes WHERE substr(token, -26) = ? AND token > 'copy/' AND token < 'copy0'`, id)
+          .toArray().find(({ token }) => token.startsWith('copy/same/'))?.token.slice(0, -27) ?? key;
+        const others = this.copiesOf(messageId, proven, batch);
+        // After a restore, wait until it is clear which copies the user can see.
+        if (this.pendingReindex(id) || others.some(copy => copy.indexed === 0)) return [];
+        const listed = others.flatMap(copy => copy.indexed === 1 ? copy.id : []);
+        this.addNotes('left', this.newestKey(messageId, proven) ?? key, [...new Set([...listed, ...this.lookAlikes(id, key, batch)])]);
+        // The user saw no other copy, so the message goes for good, with the copies that a restore hid. The next call goes on if there are more.
+        const gone = listed.length ? [] : others.map(copy => copy.id);
+        if (gone.length < COPY_ROWS) {
+          gone.push(id);
+          emptied++;
+        }
+        return gone.map(each => {
+          const keys = this.messageObjectKeys(each);
+          this.commitEvents([{ type: 'purge', id: each }]);
+          return { id: each, keys };
+        });
       });
     });
     for (const { id, keys } of releases) for (const key of keys) await this.objects.release(key, this.referenceFor(id));
-    return releases.length;
+    return emptied;
   }
 
-  // Other copies in the list that look the same there. Nobody may be able to read them.
-  private lookSame(id: string) {
-    return this.sql.exec<{ key: string; other: string }>(`SELECT m.dedupe_key AS key, o.id AS other FROM messages m JOIN (SELECT * FROM messages
-        WHERE message_id = (SELECT message_id FROM messages WHERE id = ?1) ORDER BY internal_date DESC, id DESC LIMIT ?2) o ON o.id <> m.id AND o.indexed = 1
+  // Messages of older versions that look the same in the list. Each may be a copy of this message or another one.
+  private lookAlikes(id: string, key: string, except: string[]): string[] {
+    if (!isCopyKey(key)) return [];
+    return this.sql.exec<{ id: string }>(`SELECT o.id FROM messages m JOIN (SELECT * FROM messages
+        WHERE message_id = (SELECT message_id FROM messages WHERE id = ?1) AND substr(dedupe_key, -8) >= '00001000'
+        ORDER BY internal_date DESC, id DESC LIMIT ?2) o ON o.indexed = 1
         AND o.sent_date IS m.sent_date AND (o.sender, o.recipients, o.cc, o.subject, o.snippet) = (m.sender, m.recipients, m.cc, m.subject, m.snippet)
-      WHERE m.id = ?1 LIMIT ?3`, id, COPY_ROWS, COPY_READS).toArray();
+      WHERE m.id = ?1 AND o.id NOT IN (SELECT value FROM json_each(?3)) LIMIT ?4`, id, COPY_ROWS, JSON.stringify(except), COPY_READS).toArray().map(row => row.id);
   }
 
   async readObject(key: string): Promise<Uint8Array<ArrayBuffer>> { return this.objects.get(key); }

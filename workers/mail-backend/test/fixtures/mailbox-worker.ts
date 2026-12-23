@@ -64,6 +64,7 @@ export class FixtureSweeper extends DurableObject {
   async hold(key: string, holder: string, now = 100) { new SweepLedger(this.ctx.storage).hold(key, holder, now); }
   async release(key: string, holder: string, now = 100) { new SweepLedger(this.ctx.storage).release(key, holder, now); }
   async candidates(now: number) { return new SweepLedger(this.ctx.storage).candidates(now); }
+  async held(key: string) { return this.ctx.storage.sql.exec('SELECT 1 FROM generation_holders WHERE key = ?', key).toArray().length > 0; }
 }
 
 export function fixturePutStream(bucket: R2Bucket) {
@@ -291,10 +292,16 @@ export class FixtureMailbox extends DurableObject<Env> {
     });
   }
   async wipe() { await this.ctx.storage.deleteAll(); }
-  // A restore by a release from before the duplicate check leaves none of these.
-  async forgetCopies() {
+  // A restore by a release from before the duplicate check leaves none of these. Its purge leaves the link to a message.
+  async forgetCopies(link?: string) {
     this.ctx.storage.sql.exec(`DROP TRIGGER IF EXISTS mailbox_copy_added; DROP TRIGGER IF EXISTS mailbox_copy_named;
-      DROP TABLE IF EXISTS mailbox_copy_marks; DROP TABLE IF EXISTS mailbox_copy_keys; DROP INDEX IF EXISTS messages_by_key;`);
+      DROP TRIGGER IF EXISTS mailbox_note_added; DROP TRIGGER IF EXISTS mailbox_note_deleted; DROP INDEX IF EXISTS mailbox_notes;
+      DROP TABLE IF EXISTS mailbox_copy_marks; DROP TABLE IF EXISTS mailbox_copy_keys;
+      DROP INDEX IF EXISTS messages_by_key; DROP INDEX IF EXISTS messages_by_older_key; DROP INDEX IF EXISTS messages_hidden;`);
+    if (link) this.ctx.storage.sql.exec('INSERT INTO bayes VALUES (?, 1, 0)', link);
+  }
+  async visible() {
+    return JSON.stringify(this.ctx.storage.sql.exec('SELECT id FROM messages WHERE indexed = 1 ORDER BY id').toArray().map(row => row.id));
   }
   async emptyTrash() { return this.index().emptyTrash(); }
   async readIndexed(id: string) {
