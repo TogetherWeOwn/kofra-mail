@@ -220,11 +220,17 @@ test.describe('Drive attachment ownership', () => {
       const response = await route.fetch();
       await page.evaluate(() => {
         const digest = crypto.subtle.digest.bind(crypto.subtle);
+        const resumed = new Promise<void>(resolve => window.addEventListener('resume-save', () => resolve(), { once: true }));
+        let running = 0;
         crypto.subtle.digest = async (...args) => {
-          crypto.subtle.digest = digest;
+          running++;
           document.body.dataset.save = 'waiting';
-          await new Promise<void>(resolve => window.addEventListener('resume-save', () => resolve(), { once: true }));
-          return digest(...args);
+          await resumed;
+          const value = await digest(...args);
+          running--;
+          // The timer fires after the save has used its key, or has started the next digest.
+          setTimeout(() => { if (!running) document.body.dataset.save = 'finished'; });
+          return value;
         };
       });
       await route.fulfill({ response, headers: { ...response.headers(), 'idempotency-key': crypto.randomUUID() } });
@@ -236,9 +242,7 @@ test.describe('Drive attachment ownership', () => {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await expect(page.getByText('No conversations here.')).toBeVisible();
     await page.evaluate(() => window.dispatchEvent(new Event('resume-save')));
-    const refresh = page.getByRole('button', { name: 'Refresh mail' });
-    await refresh.click();
-    await expect(refresh).toBeEnabled();
+    await expect(page.locator('body')).toHaveAttribute('data-save', 'finished');
     await expect(page.getByText('floor-plan-notes.txt')).toHaveCount(0);
   });
 });
