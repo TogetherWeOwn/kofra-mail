@@ -62,7 +62,7 @@ before(async () => {
   journal = await mf.getR2Bucket('STATE');
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
   await migrateDirectory(db);
-  await seedDirectory(db, 'fixture', ['orchestrated', 'many-copies', 'body-kept', 'body-lost', 'headers-kept', 'headers-lost']);
+  await seedDirectory(db, 'fixture', ['orchestrated', 'many-copies', 'body-kept', 'body-lost', 'headers-kept', 'headers-lost', 'headers-damaged']);
   await db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('draft-deadline', 'workspace', 'user-draft-deadline', 'draft-deadline@other.test')").run();
 });
 after(async () => { await mf?.dispose(); });
@@ -590,9 +590,9 @@ test('the alarm finishes the search for the old copy of a deferred resend', asyn
   assert.deepEqual(JSON.parse(await box.restoreState()).messages, stored.map((_, i) => ({ id: deliveryId(i) })));
 });
 
-for (const [i, mailboxId] of ['body-kept', 'body-lost', 'headers-kept', 'headers-lost'].entries()) {
+for (const [i, mailboxId] of ['body-kept', 'body-lost', 'headers-kept', 'headers-lost', 'headers-damaged'].entries()) {
   test(`resends leave one readable copy until it is deleted for good: ${mailboxId}`, async () => {
-    const lost = mailboxId.endsWith('lost');
+    const lost = !mailboxId.endsWith('kept');
     const box = alarmApi.getByName(JSON.stringify(['fixture', mailboxId]));
     await box.setLabel('fixture', mailboxId, 'trash', 'Trash');
     const deliver = async (n: number) => {
@@ -603,7 +603,7 @@ for (const [i, mailboxId] of ['body-kept', 'body-lost', 'headers-kept', 'headers
       await new Outbox(db).insert({ id, rawKey, workspaceId: 'fixture', mailboxId, envelopeFrom: 'sender@example.test',
         envelopeTo: 'reader@example.test', authResults: null, createdAt: 100 + n });
       assert.equal(await box.deliver(id), 'indexed');
-      return { id, path: `/mail-fixture/${rawKey}` };
+      return { id, bytes, path: `/mail-fixture/${rawKey}` };
     };
     const restore = async () => {
       await box.publishNow();
@@ -614,7 +614,8 @@ for (const [i, mailboxId] of ['body-kept', 'body-lost', 'headers-kept', 'headers
     const visible = async () => JSON.parse(await box.visible()) as string[];
 
     const first = await deliver(1);
-    if (lost) kofraRaw.delete(first.path);
+    if (mailboxId.endsWith('lost')) kofraRaw.delete(first.path);
+    if (mailboxId.endsWith('damaged')) kofraRaw.set(first.path, first.bytes.map((byte, at) => at === 'Received: '.length ? byte ^ 1 : byte));
     const second = await deliver(2);
     await deliver(3);
     const kept = lost ? second : first;

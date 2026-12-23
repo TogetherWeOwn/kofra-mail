@@ -343,6 +343,7 @@ export class MailboxIndex {
       if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
       throw error;
     }
+    if (await sha256(raw) !== parseObjectKey(rawKey)?.digest) return null;
     return readCopyDigest(messageId, raw).then(digest => copyKeys(messageId, digest).opaque, () => null);
   }
 
