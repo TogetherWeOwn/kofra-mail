@@ -30,15 +30,21 @@ function headerIds(value: string | undefined): string[] {
   return value?.slice(0, 8192).match(/<[^<>\s]{1,512}>/g) ?? [];
 }
 
-// The headers Mail reads. A relay can change others, such as Received, when it sends the same message again.
-const AUTHORED_HEADERS = ['message-id', 'from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
-  'content-type', 'content-transfer-encoding', 'content-disposition'];
+// A relay adds its headers above the ones it got, so all headers below the last Received line count as the sender's. If a relay rewrites
+// one there, Mail keeps both copies, because nothing in the message tells that from a change by the sender. The headers Mail reads count everywhere.
+const READ_HEADERS = new Set(['message-id', 'from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
+  'content-type', 'content-transfer-encoding', 'content-disposition']);
+// Not the sender's, even there: a receiver writes its results under its own Received line, and a mailing list adds its headers at the end.
+const RELAY_HEADERS = /^(?:received|received-spf|return-path|delivered-to|authentication-results|arc-\S+|(?:dkim|domainkey)-signature|x-cf-\S+|x-spam\S*)$/;
+const LIST_HEADERS = /^(?:list-\S+|precedence|sender)$/;
 
 const BRACKETED = /<[^<>]*>/g;
 
+const trimmed = (bytes: string) => /[^ ](?:.*[^ ])?/s.exec(bytes)?.[0] ?? '';
+
 // PostalMime decodes every invalid byte to U+FFFD and every kind of space to ' ', so different messages can parse the same. This finds
-// the fields and the body where PostalMime does, but keeps each byte as one character. As in DKIM's relaxed form, only the case of
-// a name, folding, and runs of spaces and tabs count as equal, because a relay can change those.
+// the fields and the body where PostalMime does, but keeps each byte as one character. Only the case of a name, folding, tabs for
+// spaces, and spaces around a value count as equal.
 function authoredHeaders(raw: Uint8Array, messageId: string | null): { authored: string[][]; body: number } {
   const decoder = new TextDecoder();
   const fields: Array<{ text: string; bytes: string }> = [];
@@ -54,20 +60,26 @@ function authoredHeaders(raw: Uint8Array, messageId: string | null): { authored:
     const text = decoder.decode(raw.subarray(start, end));
     let bytes = '';
     for (let i = start; i < end; i += 4096) bytes += String.fromCharCode(...raw.subarray(i, Math.min(end, i + 4096)));
+    bytes = bytes.replaceAll('\t', ' ');
     const field = fields.at(-1);
     if (field && !/^\S/.test(text)) {
       field.text += `\n${text}`;
-      field.bytes += /^[ \t]/.test(bytes) ? bytes : `\n${bytes}`;
-    } else fields.push({ text, bytes });
+      field.bytes += `${bytes[0] === ' ' ? ' ' : '\n'}${trimmed(bytes)}`;
+    } else fields.push({ text, bytes: trimmed(bytes) });
   }
   const named = fields.map(({ text, bytes }) => {
     const name = text.split(':', 1)[0].trim().toLowerCase();
     // Text around the ID does not make another message.
     const id = messageId && name === 'message-id' ? text.match(BRACKETED)?.indexOf(messageId) ?? -1 : -1;
-    return { name, bytes: id < 0 ? bytes : `${name}:${bytes.match(BRACKETED)![id]}` };
+    if (id >= 0) return { name, bytes: [name, bytes.match(BRACKETED)![id]] };
+    const colon = bytes.indexOf(':');
+    const [written, ...value] = (colon < 0 ? [bytes] : [bytes.slice(0, colon), bytes.slice(colon + 1)]).map(trimmed);
+    return { name, bytes: [written.replace(/[A-Z]+/g, letters => letters.toLowerCase()), ...value] };
   });
-  const authored = AUTHORED_HEADERS.map(name => named.filter(field => field.name === name).map(({ bytes }) =>
-    bytes.replace(/[ \t]+/g, ' ').replace(/^ | $/g, '').replace(/ ?: ?/, ':').replace(/^[^:]*/, written => written.toLowerCase())));
+  const received = named.findLastIndex(({ name }) => name === 'received');
+  const list = named.some(({ name }) => name === 'list-id');
+  const authored = named.filter(({ name }, i) => READ_HEADERS.has(name) || (i > received && !RELAY_HEADERS.test(name) && !(list && LIST_HEADERS.test(name))))
+    .sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name)).map(({ bytes }) => bytes);
   return { authored, body: next };
 }
 

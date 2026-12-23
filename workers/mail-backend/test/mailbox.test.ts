@@ -124,18 +124,23 @@ test('keeps identical messages without a Message-ID apart and indexes each deliv
   assert.deepEqual(await messageIds(box), [ids[0], ids[1]]);
 });
 
+// A relay's own field above its Received line, and a receiver's results below it.
+const relayed = 'X-Relay: 1\r\nReceived: by relay.example.test\r\nARC-Seal: i=1; b=1\r\nX-CF-SpamH-Score: 1\r\n';
+
 test('keeps each message that reuses a Message-ID with another authored header and drops its resend', async () => {
   const box = api.getByName('reused-message-id');
   const lines = ['Subject: A report', 'Subject: Another report', 'From: other@example.test', 'Reply-To: other@example.test', 'To: other@example.test',
     'Cc: other@example.test', 'Date: Wed, 23 Dec 2026 10:00:00 +0000', 'In-Reply-To: <other@example.test>', 'References: <other@example.test>',
-    'Content-Type: text/plain; charset=windows-1251', 'Content-Transfer-Encoding: 8bit', 'Content-Disposition: inline'];
-  const deliveries = Array.from({ length: 2 * lines.length }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
+    'Content-Type: text/plain; charset=windows-1251', 'Content-Transfer-Encoding: 8bit', 'Content-Disposition: inline',
+    'Subject: A  report', 'Sender: other@example.test', 'X-Note: one', 'X-Note: two', 'X-Note: two\r\nX-Note: two', 'X-Other: two'];
+  const deliveries = Array.from({ length: 2 * lines.length + 1 }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
   for (const [i, line] of lines.entries()) await box.ingest(deliveries[i], await upload(withHeader(line)));
-  for (const [i, line] of lines.entries()) await box.ingest(deliveries[lines.length + i], await upload(withHeader(line, 'Received: by relay.example.test\r\n')));
+  for (const [i, line] of lines.entries()) await box.ingest(deliveries[lines.length + i], await upload(withHeader(line, relayed)));
+  const fromList = withHeader(`${lines[0]}\r\nList-Id: <team.example.test>\r\nPrecedence: list\r\nSender: team@example.test`, relayed);
+  await box.ingest(deliveries.at(-1)!, await upload(fromList));
   assert.deepEqual(await messageIds(box), deliveries.slice(0, lines.length));
 });
 
-const relayed = 'Received: by relay.example.test\r\n';
 const latin1 = (text: string) => new Uint8Array(Buffer.from(text, 'latin1'));
 const report = (subject: string, trace = '', body = 'Evidence for today', id = 'first') => latin1(
   `${trace}Message-ID: <${id}@example.test>\r\nFrom: sender@example.test\r\nSubject: ${subject}\r\n\r\n${body}\r\n`);
@@ -147,7 +152,7 @@ test('keeps messages that differ only in bytes that decoding loses and drops the
   const doubled = (body: string, trace = '') => latin1(Buffer.from(report('A d', trace, body)).toString('latin1').replaceAll('\r\n', '\r\r\n'));
   const withId = (id: string, trace = '') => report('A e', trace, undefined, id);
   const deliveries = [...subjects.map(subject => report(subject)), doubled('Yes'), doubled('No'), withId('\xe9'), withId('\xc9'),
-    ...subjects.map((subject, i) => report(subject.replace(/ b$/, i % 2 ? '\r\n\tb' : '  b'), relayed)), doubled('Yes', relayed), doubled('No', relayed),
+    ...subjects.map((subject, i) => report(subject.replace(/ b$/, i % 2 ? '\r\n\tb' : ' \r\n  b'), relayed)), doubled('Yes', relayed), doubled('No', relayed),
     withId('\xe9', relayed), withId('\xc9', relayed)];
   for (const [i, bytes] of deliveries.entries()) await box.ingest(deliveryId(i), await upload(bytes));
   assert.deepEqual(await messageIds(box), Array.from({ length: subjects.length + 4 }, (_, i) => deliveryId(i)));
