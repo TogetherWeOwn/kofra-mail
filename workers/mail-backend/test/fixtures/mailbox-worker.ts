@@ -276,12 +276,12 @@ export class FixtureMailbox extends DurableObject<Env> {
   async replayError(key: string) {
     try { await this.replay(key); return ''; } catch (error) { return error instanceof Error ? error.message : String(error); }
   }
-  async state() {
+  async state(after = '') {
     const index = this.index();
     // Return a scalar rather than a test-harness RPC proxy for deep comparison in Node.
     return JSON.stringify({
       modseq: index.journal.revision(),
-      messages: index.nonDerivedPage('messages', ''), labels: index.nonDerivedPage('labels', ''),
+      messages: index.nonDerivedPage('messages', after), labels: index.nonDerivedPage('labels', ''),
       drafts: index.nonDerivedPage('drafts', ''), bayes: index.nonDerivedPage('bayes', ''), settings: index.nonDerivedPage('settings', ''),
     });
   }

@@ -19,7 +19,7 @@ type Fixture = Pick<FixtureMailbox, 'ingest' | 'ingestError' | 'search' | 'label
   'readIndexed' | 'emptyTrash' | 'failSql' | 'labelError' | 'emptyTrashError'>;
 let sweep: Pick<FixtureSweeper, 'register' | 'hold' | 'release' | 'candidates' | 'deleteDue'>;
 let refNamespace: { getByName(name: string): typeof sweep };
-const state = async (box: Fixture) => JSON.parse(await box.state()) as {
+const state = async (box: Fixture, after = '') => JSON.parse(await box.state(after)) as {
   modseq: number; messages: Record<string, unknown>[]; labels: unknown[]; drafts: unknown[]; bayes: unknown[]; settings: unknown[];
 };
 let api: { getByName(name: string): Fixture };
@@ -62,7 +62,7 @@ before(async () => {
   journal = await mf.getR2Bucket('STATE');
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
   await migrateDirectory(db);
-  await seedDirectory(db, 'fixture', ['orchestrated']);
+  await seedDirectory(db, 'fixture', ['orchestrated', 'many-copies']);
   await db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('draft-deadline', 'workspace', 'user-draft-deadline', 'draft-deadline@other.test')").run();
 });
 after(async () => { await mf?.dispose(); });
@@ -110,7 +110,7 @@ test('dedupes wire-header variants but preserves distinct bodies and Message-IDs
   assert.deepEqual((await state(box)).messages.map(message => message.id), [ids[0], ids[2], ids[3]]);
 });
 
-const messageIds = async (box: Fixture) => (await state(box)).messages.map(message => message.id);
+const messageIds = async (box: Fixture, after = '') => (await state(box, after)).messages.map(message => message.id);
 const withHeader = (line: string, trace = '') => {
   const [head, body] = new TextDecoder().decode(mime(trace)).split('\r\n\r\n');
   const name = line.slice(0, line.indexOf(':') + 1);
@@ -140,19 +140,39 @@ const bodyless = (subject: string, trace = '') => new TextEncoder().encode(
   `${trace}Message-ID: <first@example.test>\r\nFrom: sender@example.test\r\nTo: reader@example.test\r\nSubject: ${subject}\r\n`);
 const allBytesKey = async (bytes: Uint8Array<ArrayBuffer>) => `raw/${await sha256(bytes)}`;
 
+const bodyKey = async (text: string) => `<first@example.test>:${await sha256(new TextEncoder().encode(`${text}\r\n`))}`;
+const deliveryId = (i: number) => `01KBN8ZJ7G${String(i).padStart(16, '0')}`;
+
+async function writeOldKeys(artifacts: string[], oldKeys: string[]) {
+  const old = new Map<string, string>();
+  for (const artifact of artifacts) {
+    const page = (await readArtifact(artifact)).bytes.toString();
+    await journal.put(artifact, page.replace(/<first@example\.test>:[a-f0-9]{64}/g, (key: string) => {
+      if (!old.has(key)) old.set(key, oldKeys[old.size]);
+      return old.get(key)!;
+    }));
+  }
+}
+
 async function rebuildWithOldKeys(box: Fixture, scope: string, oldKeys: string[]) {
-  const segment = await box.flush(scope);
-  assert.ok(segment);
-  const page = (await readArtifact(segment)).bytes.toString();
-  await journal.put(segment, page.replace(/<first@example\.test>:[a-f0-9]{64}/g, () => oldKeys.shift()!));
+  const segments: string[] = [];
+  for (let segment = await box.flush(scope); segment; segment = await box.flush(scope)) segments.push(segment);
+  await writeOldKeys(segments, oldKeys);
   await box.wipe();
-  await box.replay(segment);
+  for (const segment of segments) await box.replay(segment);
+}
+
+async function publishWithOldKeys(box: Fixture, scope: string, oldKeys: string[]) {
+  await box.publishBackup(scope, 100);
+  const head = (await readManifest(scope)).value.snapshot_key!;
+  const { pages } = JSON.parse((await readArtifact(head)).bytes.toString()) as { pages: number };
+  await writeOldKeys(Array.from({ length: pages }, (_, i) => head.replace(/head\.json$/, `${i + 1}.json`)), oldKeys);
 }
 
 test('tells a resend from a reused Message-ID when an older version stored the message', async () => {
   const box = api.getByName('old-dedupe-key');
   await box.ingest(ids[0], await upload());
-  await rebuildWithOldKeys(box, 'old-dedupe-key', [`<first@example.test>:${await sha256(new TextEncoder().encode('Evidence for tomorrow\r\n'))}`]);
+  await rebuildWithOldKeys(box, 'old-dedupe-key', [await bodyKey('Evidence for tomorrow')]);
   await box.ingest(ids[1], await upload(mime(relayed)));
   await box.ingest(ids[2], await upload(withHeader('Subject: Another report')));
   await box.ingest(ids[3], await upload(withHeader('Subject: Another report', relayed)));
@@ -175,10 +195,7 @@ test('waits for the restored old copy before it judges a resend without a body',
   const source = api.getByName('bodyless-source');
   const bytes = bodyless('A report');
   await source.ingest(ids[0], await upload(bytes));
-  await source.publishBackup('bodyless', 100);
-  const pageKey = (await readManifest('bodyless')).value.snapshot_key!.replace(/head\.json$/, '1.json');
-  const oldKey = await allBytesKey(bytes);
-  await journal.put(pageKey, (await readArtifact(pageKey)).bytes.toString().replace(/<first@example\.test>:[a-f0-9]{64}/g, oldKey));
+  await publishWithOldKeys(source, 'bodyless', [await allBytesKey(bytes)]);
   const resend = await upload(bodyless('A report', relayed));
 
   const replayed = api.getByName('bodyless-replayed');
@@ -192,6 +209,41 @@ test('waits for the restored old copy before it judges a resend without a body',
   await live.rebuildSearch();
   await live.ingest(ids[1], resend);
   assert.deepEqual(await messageIds(live), [ids[0]]);
+});
+
+const replyTo = (i: number, trace = '') => bodyless('A report', `${trace}Reply-To: team-${i}@example.test\r\n`);
+
+test('finds the old copy of a resend behind any number of messages with its Message-ID, in bounded attempts', async () => {
+  const box = api.getByName('many-old-copies');
+  const texts = Array.from({ length: 70 }, (_, i) => `Report ${i}`);
+  const stored = [...Array.from({ length: 20 }, (_, i) => replyTo(i)), ...texts.map(text => mime('', 'first', text))];
+  for (const [i, bytes] of stored.entries()) await box.ingest(deliveryId(i), await upload(bytes));
+  await rebuildWithOldKeys(box, 'many-old-copies', await Promise.all([...stored.slice(0, 20).map(allBytesKey), ...texts.map(bodyKey)]));
+  const deliveries = [replyTo(0, relayed), mime(relayed, 'first', texts[0]), replyTo(19, relayed), mime(relayed, 'first', texts[69]), replyTo(20), replyTo(20, relayed)];
+  for (const [i, bytes] of deliveries.entries()) {
+    const key = await upload(bytes);
+    for (let attempt = 0, error = 'first'; error; attempt++) {
+      const before = await box.rawGetCount();
+      error = await box.ingestError(deliveryId(90 + i), key);
+      assert.match(error, /^$|index is incomplete/);
+      assert.ok(await box.rawGetCount() - before <= 17 && attempt < 5);
+    }
+  }
+  assert.deepEqual([...await messageIds(box), ...await messageIds(box, deliveryId(63))], [...stored.keys(), 94].map(deliveryId));
+});
+
+test('searches again after a restored copy gets its Message-ID behind the point the search had reached', async () => {
+  const source = api.getByName('named-later-source');
+  await source.ingest(ids[0], await upload(bodyless('A report')));
+  await source.ingest(ids[1], await upload());
+  await publishWithOldKeys(source, 'named-later', [await allBytesKey(bodyless('A report')), await bodyKey('Evidence for tomorrow')]);
+  const box = api.getByName('named-later');
+  await box.beginRestore('named-later');
+  while (await box.advanceRestore([]) === 'restoring') {}
+  await box.ingest(ids[2], await upload(mime(relayed)));
+  await box.rebuildSearch();
+  await box.ingest(ids[3], await upload(bodyless('A report', relayed)));
+  assert.deepEqual(await messageIds(box), [ids[0], ids[1]]);
 });
 
 test('a content hash mismatch cannot create an index entry', async () => {
@@ -465,6 +517,32 @@ test('Mailbox.restoreFromBackup defers real delivery until the alarm finishes re
   assert.deepEqual(JSON.parse(await box.restoreState()), {
     labels: [{ id: 'triage', name: 'Triage' }], messages: [{ id }],
   });
+});
+
+test('the alarm finishes the search for the old copy of a deferred resend', async () => {
+  const name = JSON.stringify(['fixture', 'many-copies']);
+  const box = alarmApi.getByName(name);
+  const source = api.getByName('many-copies-source');
+  const stored = Array.from({ length: 24 }, (_, i) => replyTo(i));
+  for (const [i, bytes] of stored.entries()) {
+    const key = await upload(bytes);
+    kofraRaw.set(`/mail-fixture/${key}`, bytes);
+    await source.ingest(deliveryId(i), key);
+  }
+  await publishWithOldKeys(source, alarmApi.idFromName(name).toString(), await Promise.all(stored.map(allBytesKey)));
+  const id = deliveryId(24);
+  const resend = replyTo(23, relayed);
+  const rawKey = `raw/${await sha256(resend)}/${id}`;
+  kofraRaw.set(`/mail-fixture/${rawKey}`, resend);
+  await new Outbox(db).insert({ id, rawKey, workspaceId: 'fixture', mailboxId: 'many-copies',
+    envelopeFrom: 'sender@example.test', envelopeTo: 'reader@example.test', authResults: null, createdAt: 200 });
+
+  assert.equal(await box.restoreFromBackup('fixture', 'many-copies'), 'restoring');
+  for (let i = 0; i < 3; i++) await box.publishNow();
+  assert.equal(await box.deliver(id), 'deferred');
+  for (let i = 0; i < 2; i++) await box.publishNow();
+  assert.equal(await box.deliver(id), 'indexed');
+  assert.deepEqual(JSON.parse(await box.restoreState()).messages, stored.map((_, i) => ({ id: deliveryId(i) })));
 });
 
 test('one scheduled alarm publishes a draft behind 65 unflushed events by the settings deadline', async () => {

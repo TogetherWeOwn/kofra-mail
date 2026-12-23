@@ -34,12 +34,15 @@ function headerIds(value: string | undefined): string[] {
 const AUTHORED_HEADERS = ['from', 'reply-to', 'to', 'cc', 'subject', 'date', 'in-reply-to', 'references',
   'content-type', 'content-transfer-encoding', 'content-disposition'];
 
-export const authoredHeaders = (headers: Email['headers']): string =>
-  JSON.stringify(AUTHORED_HEADERS.map(name => headers.filter(header => header.key === name).map(header => header.value)));
+export async function dedupeKeyOf(messageId: string, headers: Email['headers'], bodyDigest: string): Promise<string> {
+  const authored = AUTHORED_HEADERS.map(name => headers.filter(header => header.key === name).map(header => header.value));
+  return `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${JSON.stringify(authored)}${bodyDigest}`)))}`;
+}
 
-export async function readAuthoredHeaders(raw: Uint8Array<ArrayBuffer>): Promise<string> {
-  const { parsed } = await boundedMime(raw.slice(0, bodyStart(raw) ?? raw.length));
-  return authoredHeaders(parsed.headers);
+export async function readDedupeKey(messageId: string, raw: Uint8Array<ArrayBuffer>): Promise<string> {
+  const part = bodyStart(raw) ?? raw.length;
+  const { parsed } = await boundedMime(raw.slice(0, part));
+  return dedupeKeyOf(messageId, parsed.headers, await sha256(raw.subarray(part)));
 }
 
 export type MessageDisplay = {
@@ -140,9 +143,8 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const singleFrom = fromMailboxes === 1;
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
-  const authored = authoredHeaders(parsed.headers);
   const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
-  const dedupeKey = messageId && `${messageId}:${await sha256(new Uint8Array(new TextEncoder().encode(`${authored}${bodyDigest}`)))}`;
+  const dedupeKey = messageId && await dedupeKeyOf(messageId, parsed.headers, bodyDigest);
   const oldKeys = { body: `${messageId}:${bodyDigest}`, bytes: `raw/${key.digest}` };
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
@@ -172,7 +174,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, oldKeys, bodyless: part === null || part === raw.length, authored, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, oldKeys, bodyless: part === null || part === raw.length, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }

@@ -20,7 +20,7 @@ import { caseDeadline } from './mailbox-cases.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { isDeliveryId } from './outbox.ts';
 import type { ReadyLife, RestoringLife } from './mailbox-recovery.ts';
-import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readAuthoredHeaders, type ParsedMail } from './parse-mail.ts';
+import { MAX_INDEXED_ATTACHMENTS, normalizeSearch, parseMail, partDigest, partStream, readDedupeKey, type ParsedMail } from './parse-mail.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 
 export type MailboxObjects = {
@@ -37,7 +37,10 @@ export type MailboxObjects = {
 export class PermanentMailError extends Error {}
 export class MissingMailError extends PermanentMailError {}
 export class LifecycleConflict extends Error {}
-export class IndexPending extends Error {}
+export class IndexPending extends Error {
+  // A message whose Message-ID still has unrecorded copies.
+  constructor(readonly next: string | null) { super('Mailbox index is incomplete; retry'); }
+}
 
 type MessageEvent = Extract<JournalEvent, { type: 'message' }>;
 type MessageSource = Pick<MessageEvent, 'id' | 'rawKey' | 'createdAt'>;
@@ -52,6 +55,8 @@ export type PendingConfirmation = ConfirmEntry & { seq: number; publishedAt: num
 export type HolderConfirmationCursor = [seq: number, key: string, holder: string];
 export const HOLDER_CONFIRM_BATCH = 64;
 const trashLabel = 'trash';
+const COPY_ROWS = 64;
+const COPY_READS = 8;
 
 const SUBJECT_KEY = /^[a-f0-9]{64}$/;
 const messageIdOf = (dedupeKey: string) => dedupeKey.startsWith('<') && /:[a-f0-9]{64}$/.test(dedupeKey) ? dedupeKey.slice(0, -65) : null;
@@ -215,9 +220,9 @@ export class MailboxIndex {
   }
 
   // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the indexed copy.
-  private duplicateKeys(rawKey: string, { messageId, dedupeKey }: ParsedMail): string[] {
-    const copy = this.sql.exec<{ attKeys: string }>('SELECT att_keys AS attKeys FROM messages WHERE message_id IS ? AND dedupe_key = ?',
-      messageId, dedupeKey).toArray()[0];
+  private duplicateKeys(rawKey: string, { dedupeKey }: ParsedMail): string[] {
+    const copy = this.sql.exec<{ attKeys: string }>(
+      'SELECT m.att_keys AS attKeys FROM mailbox_copy_keys k JOIN messages m ON m.id = k.id WHERE k.key = ? LIMIT 1', dedupeKey).toArray()[0];
     return [...new Set([rawKey, ...JSON.parse(copy?.attKeys ?? '[]') as string[]])];
   }
 
@@ -266,27 +271,72 @@ export class MailboxIndex {
   }
 
   // Older versions keyed a message by its Message-ID and body, or by all of its bytes when it had no body. The first key also
-  // matches a different message that reuses the ID, and the second misses a resend. So compare the stored headers. Once the
-  // stored message is gone, nothing tells a resend from a reused ID, and the new delivery is kept.
-  private async oldKeyOf({ messageId, dedupeKey, oldKeys, bodyless, authored, subject, sentDate }: ParsedMail): Promise<string | null> {
-    if (!messageId || this.known(dedupeKey)) return null;
+  // matches a different message that reuses the ID, and the second misses a resend. So compare the stored message. Once it is
+  // gone, nothing tells a resend from a reused ID, and the new delivery is kept.
+  private async oldKeyOf({ messageId, dedupeKey, oldKeys, bodyless }: ParsedMail): Promise<string | null> {
+    if (!messageId || !dedupeKey || this.known(dedupeKey)) return null;
     if (this.known(oldKeys.bytes)) return oldKeys.bytes;
     if (!bodyless && !this.known(oldKeys.body)) return null;
-    // One ID can be on any number of messages. Past these limits a resend is kept as a second copy.
-    const copies = this.sql.exec<{ rawKey: string; key: string }>(`SELECT rawKey, key FROM (
-      SELECT raw_key AS rawKey, dedupe_key AS key, subject, sent_date FROM messages WHERE message_id = ? ORDER BY internal_date DESC, id DESC LIMIT 64)
-      WHERE key = ? OR (? AND key GLOB 'raw/*' AND subject = ? AND sent_date IS ?) LIMIT 8`,
-    messageId, oldKeys.body, Number(bodyless), subject, sentDate).toArray();
-    for (const { rawKey, key } of copies) {
-      const raw = await this.objects.get(rawKey).catch((error: unknown) => {
-        if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
-        throw error;
-      });
-      if (raw && await readAuthoredHeaders(raw).catch(() => null) === authored) return key;
+    // A restored copy that was keyed by its bytes has no Message-ID until it is indexed. That can happen during the reads below.
+    const unindexed = bodyless && this.unindexed('', 1).length > 0;
+    const next = await this.recordCopies(messageId);
+    const copies = this.sql.exec<{ id: string; rawKey: string; key: string }>(`SELECT m.id, m.raw_key AS rawKey, m.dedupe_key AS key
+      FROM mailbox_copy_keys k JOIN messages m ON m.id = k.id WHERE k.key IN (?, ?) LIMIT ?`, dedupeKey, oldKeys.body, COPY_READS).toArray();
+    for (const copy of copies) {
+      const key = await this.storedKey(messageId, copy.rawKey);
+      if (key === dedupeKey) return copy.key;
+      if (!key) this.sql.exec('DELETE FROM mailbox_copy_keys WHERE id = ?', copy.id);
     }
-    // A restored copy that was keyed by its bytes has no Message-ID until it is indexed.
-    if (bodyless && this.unindexed('', 1).length) throw new IndexPending('Mailbox index is incomplete; retry');
+    if (next || unindexed || copies.length === COPY_READS) throw new IndexPending(next);
     return null;
+  }
+
+  private async storedKey(messageId: string, rawKey: string): Promise<string | null> {
+    let raw: Uint8Array<ArrayBuffer>;
+    try {
+      raw = await this.objects.get(rawKey);
+    } catch (error) {
+      if (error instanceof ObjectMissingError || error instanceof ObjectInvalidError) return null;
+      throw error;
+    }
+    return readDedupeKey(messageId, raw).catch(() => null);
+  }
+
+  // One bounded step. Returns a message with this ID while more are left, and null at the end.
+  async recordCopies(messageId: string): Promise<string | null> {
+    const page = this.unrecorded(messageId);
+    const recorded: Array<{ id: string; at: number; key: string | null }> = [];
+    let reads = 0;
+    for (const { id, at, key, rawKey } of page.slice(0, COPY_ROWS)) {
+      const byBytes = key.startsWith('raw/');
+      if (byBytes && ++reads > COPY_READS) break;
+      recorded.push({ id, at, key: byBytes ? await this.storedKey(messageId, rawKey) : key });
+    }
+    const last = recorded.at(-1);
+    if (!last) return null;
+    const saved = this.storage.transactionSync(() => {
+      // Indexing after a restore can add a message to this page during the reads.
+      const now = this.unrecorded(messageId);
+      if (recorded.some(({ id }, i) => now[i]?.id !== id)) return false;
+      for (const { id, key } of recorded) if (key) this.sql.exec('INSERT OR IGNORE INTO mailbox_copy_keys VALUES (?, ?)', id, key);
+      this.sql.exec(`INSERT INTO mailbox_copy_marks VALUES (?, ?, ?)
+        ON CONFLICT(message_id) DO UPDATE SET internal_date = excluded.internal_date, id = excluded.id`, messageId, last.at, last.id);
+      return true;
+    });
+    return saved && recorded.length === page.length ? null : last.id;
+  }
+
+  private unrecorded(messageId: string) {
+    const mark = this.sql.exec<{ at: number; id: string }>(
+      'SELECT internal_date AS at, id FROM mailbox_copy_marks WHERE message_id = ?', messageId).toArray()[0];
+    return this.sql.exec<{ id: string; at: number; rawKey: string; key: string }>(`SELECT m.id, m.internal_date AS at, m.raw_key AS rawKey,
+      coalesce(k.key, m.dedupe_key) AS key FROM messages m LEFT JOIN mailbox_copy_keys k ON k.id = m.id
+      WHERE m.message_id = ? AND (m.internal_date, m.id) > (?, ?) ORDER BY m.internal_date, m.id LIMIT ?`,
+    messageId, mark?.at ?? -1, mark?.id ?? '', COPY_ROWS + 1).toArray();
+  }
+
+  messageIdFor(id: string): string | null {
+    return this.sql.exec<{ messageId: string | null }>('SELECT message_id AS messageId FROM messages WHERE id = ?', id).toArray()[0]?.messageId ?? null;
   }
 
   private referenceFor(id: string): string { return `message:${this.holderScope}:${id}`; }

@@ -15,7 +15,7 @@ import { mailAlert, type MailboxAlertCode } from './alerts.ts';
 import { MailAlerts } from './mail-alerts.ts';
 import { isSendEventCode, sendAlertEnvironment, stageSendEvent, suppressionOccurrence, type SendEventCode } from './send-alert-events.ts';
 import { mailObjects } from './mail-objects.ts';
-import { filenameBatch, MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
+import { filenameBatch, IndexPending, MailboxIndex, PermanentMailError, reindexAttachmentNames, storedLifecycle } from './mailbox-index.ts';
 import {
   BackupConflict, FLAGS_FLUSH_MS, MailboxRecovery, PUBLISH_BUDGET_MS, readyLife, restoringLife, SETTINGS_FLUSH_MS, SNAPSHOT_INTERVAL_MS,
   type CleanupCursor, type Lifecycle, type ReadyLife, type RestoringLife, type Scope,
@@ -54,6 +54,7 @@ export type MailboxDeliveryResult = 'indexed' | 'deferred' | 'rejected';
 
 const HELD_RECHECK_MS = 15 * 60_000;
 const FILENAME_REINDEX = 'filename_reindex';
+const COPY_SEARCH = 'copy_search';
 type TimerClaim = TimerRow & { token: string; until: number; retained?: boolean };
 const thenable = (value: unknown): value is PromiseLike<unknown> => typeof (value as { then?: unknown } | null)?.then === 'function';
 const ALERT_COOLDOWN_MS = 24 * 60 * 60_000;
@@ -134,6 +135,19 @@ export class Mailbox extends DurableObject<Env> {
           else timers.delete(FILENAME_REINDEX, timer.ref);
         });
         pendingParts = undefined;
+      },
+    });
+    this.registerTimerKind(COPY_SEARCH, {
+      run: async timer => {
+        const next = await this.work.run(async () => {
+          const index = ports.ready()?.index;
+          const messageId = index?.messageIdFor(timer.ref);
+          return index && messageId ? index.recordCopies(messageId) : null;
+        });
+        await timer.local(timers => {
+          if (next) timers.set(COPY_SEARCH, timer.ref, timer.now);
+          else timers.delete(COPY_SEARCH, timer.ref);
+        });
       },
     });
     const sending = env.MAIL_SEND_ENABLED === 'on';
@@ -1072,6 +1086,11 @@ export class Mailbox extends DurableObject<Env> {
         else await index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
       } catch (error) {
         if (error instanceof PermanentMailError) return 'rejected';
+        if (error instanceof IndexPending) {
+          const { next } = error;
+          if (next) await this.rearm(() => this.timerTable().set(COPY_SEARCH, next, this.timerNow()));
+          return 'deferred';
+        }
         throw error;
       }
       return 'indexed';
