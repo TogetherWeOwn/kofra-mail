@@ -3,7 +3,8 @@ import { DatabaseSync } from 'node:sqlite';
 import type { LinkDatabase, LinkStatement } from '../src/store.ts';
 
 const migrations = new URL('../../../workers/mail-backend/migrations/', import.meta.url);
-const files = ['0001_directory.sql', '0008_local_mail_api.sql', '0010_link_storage.sql', '0017_drive_save_sweep.sql', '0018_drive_save_latest.sql'];
+const files = ['0001_directory.sql', '0008_local_mail_api.sql', '0010_link_storage.sql', '0017_drive_save_sweep.sql', '0018_drive_save_latest.sql',
+  '0019_link_probes.sql'];
 
 type Value = string | number | null;
 

@@ -13,7 +13,7 @@ export interface LinkCheckOptions {
   fetch?: Fetcher;
   /** Per request; default 10 s. */
   timeoutMs?: number;
-  /** Keeps what `recoverLinkProbe` needs after a stop. Without it, a stopped check can leave its probe behind. */
+  /** Stores what `recoverLinkProbe` needs after a stop. Without it, a stopped check can leave its probe behind. */
   journal?: LinkProbeJournal;
 }
 
