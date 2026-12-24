@@ -67,11 +67,15 @@ test.describe('with Drive', () => {
   test.use({ drive: true });
 
   test('a save whose reply was lost keeps its one Drive file when retried in a new tab after the browser cleared its storage', async ({ page }) => {
-    const thread = (tab: Page) => tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
+    const open = async (tab: Page) => {
+      await tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+      // The formatted body replaces the plain text and moves the attachments down, so an earlier click can land on it.
+      await expect(tab.locator('iframe')).toBeVisible();
+    };
     const save = (tab: Page) => tab.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
     const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive?bound=1'));
     await page.goto('/');
-    await thread(page).click();
+    await open(page);
     let lost: { driveFileId: string } | undefined;
     await page.route('**/save-to-drive?bound=1', async route => {
       lost = await (await route.fetch()).json();
@@ -82,7 +86,7 @@ test.describe('with Drive', () => {
     await page.evaluate(() => localStorage.clear());
     const tab = await page.context().newPage();
     await tab.goto('/');
-    await thread(tab).click();
+    await open(tab);
     const retry = saved(tab);
     await save(tab).click();
     expect(await (await retry).json()).toEqual(lost);
