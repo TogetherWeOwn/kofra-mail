@@ -483,17 +483,42 @@ test('an action on a conversation that changed during a search pause says so and
     .then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
   releaseStar();
   await (await rechecked).finished();
-  await service.updateThreads({ ids: [id], set: { starred: true } });
+  await service.updateThreads({ ids: [id], set: { folder: 'archive' } });
   const remove = page.getByRole('button', { name: 'Delete', exact: true });
-  const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
   await remove.click();
   await expect(page.getByRole('alert')).toContainText('changed before your action finished');
   expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toEqual([]);
-  await (await read).finished();
-  await expect(async () => {
-    await remove.click({ timeout: 1_000 });
-    await expect(page.getByText('Moved to Trash.')).toBeVisible({ timeout: 1_000 });
-  }).toPass({ timeout: 5_000 });
+  await remove.click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+});
+
+test('an action works on the first click while the conversation is being marked read', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const marked = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  let held = false;
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (held || route.request().postDataJSON().set.unread !== false) return route.fallback();
+    held = true;
+    const response = await route.fetch();
+    marked.resolve();
+    await reply.promise;
+    await route.fulfill({ response });
+  });
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await schedule.click();
+  await marked.promise;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  reply.resolve();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectStarAfterReload(page);
 });
 
 test('an action waiting for a delayed star is dropped when the user leaves the conversation', async ({ page, origins }) => {

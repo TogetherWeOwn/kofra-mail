@@ -640,7 +640,11 @@
     if (!filter.endsWith(':')) { query = searchText; void navigate('search'); }
     else document.getElementById('mail-search')?.focus();
   }
-  async function updateThreads(ids: string[], set: ThreadChange, conversation?: Conversation) {
+  function sameContents(a: Conversation, b: Conversation) {
+    const contents = ({ thread, messages }: Conversation) => JSON.stringify([thread.id, thread.folders, messages.map(({ id }) => id)]);
+    return contents(a) === contents(b);
+  }
+  async function updateThreads(ids: string[], set: ThreadChange, conversation?: Conversation, recheck = true): Promise<{ state: string; checkedState?: string } | undefined> {
     let checkedState: string | undefined;
     if (view === 'search') {
       const scope = access;
@@ -653,8 +657,9 @@
         if (ticket !== threadRequest) return;
         if (next.state !== conversation.state) {
           reconcileSearch(next.state);
-          void refreshOpenThread();
-          return;
+          await refreshOpenThread();
+          if (!recheck || !thread || ticket !== threadRequest || thread.state === conversation.state || !sameContents(thread, conversation)) return;
+          return updateThreads(ids, set, thread, false);
         }
       } else {
         const listChanged = listTicket !== request;
@@ -750,8 +755,7 @@
     const ticket = threadRequest;
     while (mutating) await pendingUpdate;
     if (!thread || ticket !== threadRequest) return;
-    const contents = ({ thread, messages }: Conversation) => JSON.stringify([thread.folders, messages.map(({ id }) => id)]);
-    if (contents(thread) === contents(shown)) return thread;
+    if (sameContents(thread, shown)) return thread;
     error = conversationChanged;
   }
   async function update(ids: string[], change: ThreadChange) {
