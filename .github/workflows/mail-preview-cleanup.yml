@@ -3,7 +3,7 @@ name: Clean up mail preview
 # This runs under pull_request_target, so the workflow and the preview tooling
 # come from the default branch. No PR code runs here, which is why it needs no
 # reviewer approval and why a PR cannot edit its own teardown to reach secrets.
-on:
+on: # zizmor: ignore[dangerous-triggers] checks out default branch only; never runs PR code
   pull_request_target:
     types: [unlabeled, closed]
   schedule:
@@ -41,8 +41,10 @@ jobs:
     steps:
       - name: Confirm the PR is still closed and labeled
         id: eligible
+        env:
+          EVENT_ACTION: ${{ github.event.action }}
         run: |
-          if [ "${{ github.event.action }}" != closed ]; then
+          if [ "$EVENT_ACTION" != closed ]; then
             echo "eligible=yes" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -58,6 +60,7 @@ jobs:
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
           sparse-checkout: |
             /*
             !/.repos/
@@ -83,12 +86,12 @@ jobs:
 
       - name: Clear the teardown marker
         if: github.event.action == 'closed' && steps.eligible.outputs.eligible == 'yes'
-        run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
+        run: gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label preview
 
       # Labels added with GITHUB_TOKEN do not start new runs, so this does not redeploy.
       - name: Restore the teardown marker after a failed destroy
         if: failure() && github.event.action == 'unlabeled'
-        run: gh pr edit "${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --add-label preview
+        run: gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --add-label preview
 
   list_closed_previews:
     name: List closed mail previews
@@ -139,17 +142,18 @@ jobs:
       - name: Confirm the PR is not open
         id: eligible
         run: |
-          state=$(gh pr view "${{ matrix.number }}" --repo "$GITHUB_REPOSITORY" \
+          state=$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
             --json state --jq 'if .state == "OPEN" then "no" else "yes" end') \
-            || { echo "Could not read PR ${{ matrix.number }}" >&2; exit 1; }
+            || { echo "Could not read PR $PR_NUMBER" >&2; exit 1; }
           echo "eligible=$state" >> "$GITHUB_OUTPUT"
-          [ "$state" = yes ] || echo "PR ${{ matrix.number }} is open again; leaving test site pr$PR_NUMBER alone."
+          [ "$state" = yes ] || echo "PR $PR_NUMBER is open again; leaving test site pr$PR_NUMBER alone."
 
       - name: Checkout default branch
         if: steps.eligible.outputs.eligible == 'yes'
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
           sparse-checkout: |
             /*
             !/.repos/
@@ -175,4 +179,4 @@ jobs:
 
       - name: Clear the teardown marker
         if: steps.eligible.outputs.eligible == 'yes'
-        run: gh pr edit "${{ matrix.number }}" --repo "$GITHUB_REPOSITORY" --remove-label preview
+        run: gh pr edit "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --remove-label preview
