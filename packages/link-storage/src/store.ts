@@ -309,8 +309,8 @@ export class LinkStorageStore {
   }
 
   /**
-   * Every KEK version still in use: by a stored credential, or by an idempotency
-   * fingerprint that may not have expired yet. An old version can be removed only
+   * Every KEK version still in use: by a stored credential, by a probe that waits for
+   * recovery, or by an idempotency fingerprint that may not have expired yet. An old version can be removed only
    * once it is not listed.
    */
   async keyVersionsInUse(now = Date.now()): Promise<number[]> {
@@ -318,6 +318,8 @@ export class LinkStorageStore {
     const { results } = await this.#db.prepare('SELECT key_version FROM link_fingerprint_versions WHERE used_until > ? LIMIT 255')
       .bind(now).all<{ key_version: number }>();
     for (const row of results) versions.add(row.key_version);
+    const probes = await this.#db.prepare('SELECT DISTINCT key_version FROM link_probes LIMIT 255').all<{ key_version: number }>();
+    for (const row of probes.results) versions.add(row.key_version);
     for (const column of ['read_key_version', 'write_key_version'] as const) {
       let after = 0;
       for (;;) {
