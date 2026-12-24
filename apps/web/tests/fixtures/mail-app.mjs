@@ -85,39 +85,41 @@ function terminate() { void close().finally(() => { if (process.connected) proce
 process.once('SIGTERM', terminate);
 process.once('SIGINT', terminate);
 try {
-  http = createHttpServer(async (req, res) => {
-    if (req.method === 'POST' && req.url === '/__fixture/sign-in-new-admin' && process.argv.includes('--draft-uploads') && backend) {
-      try {
-        await backend.signInNewAdmin();
-        res.writeHead(204).end();
-      } catch { res.writeHead(500).end(); }
-      return;
-    }
-    if (req.method === 'POST' && req.url === '/__fixture/release-send' && sending && backend) {
-      try {
-        const { id, outcome } = JSON.parse(await new Response(Readable.toWeb(req)).text());
-        const send = await releaseSend(backend, id, outcome);
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(send));
-      } catch (cause) {
-        res.writeHead(500).end(String(cause));
+  http = createHttpServer((req, res) => {
+    void (async () => {
+      if (req.method === 'POST' && req.url === '/__fixture/sign-in-new-admin' && process.argv.includes('--draft-uploads') && backend) {
+        try {
+          await backend.signInNewAdmin();
+          res.writeHead(204).end();
+        } catch { res.writeHead(500).end(); }
+        return;
       }
-      return;
-    }
-    if (req.method === 'POST' && req.url === '/__fixture/release-upload' && process.argv.includes('--file-links') && backend) {
-      try {
-        const mail = backend.as('demo');
-        const draft = (await mail.listDrafts({})).items.find(draft => draft.attachments.some(file => file.kind === 'file_link'));
-        if (!draft) { res.writeHead(404).end(); return; }
-        const send = await mail.sendDraft(draft.id, { idempotencyKey: 'playwright-uploaded-link', ifMatch: draft.revision });
-        await backend.advance(10_000, 'all-mailboxes');
-        const link = (await mail.listLinks({})).items.find(link => link.sendId === send.id);
-        if (link?.state !== 'live') { res.writeHead(409).end(); return; }
-        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ path: new URL(link.url).pathname }));
-      } catch { res.writeHead(500).end(); }
-      return;
-    }
-    if (server) server.middlewares(req, res);
-    else res.writeHead(503).end();
+      if (req.method === 'POST' && req.url === '/__fixture/release-send' && sending && backend) {
+        try {
+          const { id, outcome } = JSON.parse(await new Response(Readable.toWeb(req)).text());
+          const send = await releaseSend(backend, id, outcome);
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(send));
+        } catch (cause) {
+          res.writeHead(500).end(String(cause));
+        }
+        return;
+      }
+      if (req.method === 'POST' && req.url === '/__fixture/release-upload' && process.argv.includes('--file-links') && backend) {
+        try {
+          const mail = backend.as('demo');
+          const draft = (await mail.listDrafts({})).items.find(draft => draft.attachments.some(file => file.kind === 'file_link'));
+          if (!draft) { res.writeHead(404).end(); return; }
+          const send = await mail.sendDraft(draft.id, { idempotencyKey: 'playwright-uploaded-link', ifMatch: draft.revision });
+          await backend.advance(10_000, 'all-mailboxes');
+          const link = (await mail.listLinks({})).items.find(link => link.sendId === send.id);
+          if (link?.state !== 'live') { res.writeHead(409).end(); return; }
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ path: new URL(link.url).pathname }));
+        } catch { res.writeHead(500).end(); }
+        return;
+      }
+      if (server) server.middlewares(req, res);
+      else res.writeHead(503).end();
+    })();
   }).listen(0, '127.0.0.1');
   await once(http, 'listening');
   const address = http.address();
@@ -126,18 +128,20 @@ try {
   let realContent;
   const inlineCids = process.argv.includes('--inline-cids');
   if (process.argv.includes('--real-content')) {
-    contentHttp = createHttpServer(async (req, res) => {
-      try {
-        if (inlineCids && req.url === '/__fixture/raw-reads') {
-          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(backend?.contentRawReads()));
-          return;
-        }
-        const reply = await backend?.fetchContent?.(req.url, req.method);
-        if (!reply) { res.writeHead(503).end(); return; }
-        res.writeHead(reply.status, Object.fromEntries(reply.headers));
-        if (reply.body) await pipeline(Readable.fromWeb(reply.body), res);
-        else res.end();
-      } catch { res.destroy(); }
+    contentHttp = createHttpServer((req, res) => {
+      void (async () => {
+        try {
+          if (inlineCids && req.url === '/__fixture/raw-reads') {
+            res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(backend?.contentRawReads()));
+            return;
+          }
+          const reply = await backend?.fetchContent?.(req.url, req.method);
+          if (!reply) { res.writeHead(503).end(); return; }
+          res.writeHead(reply.status, Object.fromEntries(reply.headers));
+          if (reply.body) await pipeline(Readable.fromWeb(reply.body), res);
+          else res.end();
+        } catch { res.destroy(); }
+      })();
     }).listen(0, '127.0.0.1');
     await once(contentHttp, 'listening');
     const addr = contentHttp.address();
