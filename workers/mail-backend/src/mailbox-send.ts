@@ -702,6 +702,7 @@ export class SendDriver {
       ports.sql.exec('DELETE FROM mailbox_send_drivers WHERE send_id = ?', this.ref);
       ports.sql.exec('DELETE FROM mailbox_send_breaches WHERE send_id = ?', this.ref);
       ports.sql.exec('DELETE FROM mailbox_send_handoffs WHERE send_id = ?', this.ref);
+      ports.sql.exec('DELETE FROM mailbox_link_routes WHERE send_id = ?', this.ref);
       ports.journalDue(timers);
     });
   }
@@ -727,9 +728,10 @@ export class SendDriver {
   }
 
   private async breach(start: Start): Promise<void> {
-    await this.ports.local(() => {
+    await this.ports.local(timers => {
       if (!this.current(start)) return;
       this.ports.sql.exec('INSERT OR IGNORE INTO mailbox_send_breaches VALUES (?, ?)', this.ref, this.timer.now);
+      this.ports.journalDue(timers);
     });
     console.error({ code: 'send_invariant' });
   }
