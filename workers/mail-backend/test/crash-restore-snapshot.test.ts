@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { CrashLab, HOUR, MINUTE, type CrashSweepReport } from './fixtures/crash-lab.ts';
-import { makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
 
 let lab: CrashLab;
 const reports: CrashSweepReport[] = [];
@@ -9,7 +9,7 @@ const reports: CrashSweepReport[] = [];
 before(async () => {
   lab = new CrashLab();
   await lab.open();
-  await lab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await lab.setClock(CRASH_CLOCK_START);
 });
 
 after(async () => {
@@ -78,6 +78,7 @@ test('crash-restore: full restore across reset/fence/takeover/snapshot/deltas/de
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -139,10 +140,28 @@ test('crash-snapshot: snapshot capture, upload, manifest switch, prune and R2 cl
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   const baseSnap = await lab.snapshotState('ws-snapshot-base', 'mb-snapshot-base');
   assert.equal(baseSnap.storage.r2OrphanBackupCount, 0, 'Baseline snapshot must clean up superseded R2 backup objects');
-  const nonCleanupCounterexamples = report.counterexamples.filter((ce) => !ce.detail.includes('r2OrphanBackupCount'));
-  assert.deepEqual(nonCleanupCounterexamples, []);
+  // Known #114 gap: crash after manifest switch (`UPDATE state SET flushed` / `markBackedUp`) before `cleanup()`
+  // drops in-memory superseded keys and leaves exactly 1 orphan R2 backup object.
+  // Allows fixed outcomes (0 counterexamples when #114 is integrated) and rejects any other point or field diff.
+  const manifestPutIdx = report.baselineWrites.findIndex((w) => w.store === 'r2' && w.op === 'put' && w.detail.endsWith('/manifest.json')) + 1;
+  const flushedIdx = report.baselineWrites.findIndex((w, i) => i + 1 > manifestPutIdx && w.store === 'do_sql' && w.detail.includes('UPDATE state SET flushed')) + 1;
+  const markBackedUpIdx = report.baselineWrites.findIndex((w, i) => i + 1 > flushedIdx && w.store === 'd1' && w.detail.includes('UPDATE mailboxes SET backup_initialized')) + 1;
+  assert.ok(manifestPutIdx >= 1 && flushedIdx > manifestPutIdx && markBackedUpIdx > flushedIdx,
+    `Expected manifestPut/flushed/markBackedUp sequence in snapshot baseline, got ${manifestPutIdx}/${flushedIdx}/${markBackedUpIdx}`);
+  const allowedPoints = new Set([`k=${flushedIdx}`, `k=${markBackedUpIdx}`]);
+  const expectedOrphan = {
+    ...(report.baselineState as Record<string, unknown>),
+    r2OrphanBackupCount: 1,
+  };
+  for (const ce of report.counterexamples) {
+    assert.equal(ce.kind, 'state_diff', `Non-state counterexample at ${ce.point}: ${ce.detail}`);
+    const isExpectedPoint = allowedPoints.has(ce.point) || ce.point.startsWith(`k1=${manifestPutIdx},`);
+    assert.ok(isExpectedPoint, `Unexpected snapshot counterexample point ${ce.point} [${JSON.stringify(ce.write)}]`);
+    assert.deepEqual(ce.actualState, expectedOrphan, `Unexpected snapshot state diff at ${ce.point}: must differ only by r2OrphanBackupCount=1`);
+  }
   if (report.counterexamples.length > 0) {
     console.log(`[crash-lab] snapshot reproduced ${report.counterexamples.length} real R2 backupCleanup counterexample(s)!`);
   }
