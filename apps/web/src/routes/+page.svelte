@@ -67,6 +67,7 @@
   let query = $state('');
   let status = $state('');
   let error = $state('');
+  let updateErrors = $state<string[]>([]);
   let selected = $state<string[]>([]);
   let newLabel = $state('');
   let labelError = $state('');
@@ -100,6 +101,7 @@
   let request = 0;
   let access = 0;
   let threadRequest = 0;
+  const starUnconfirmed = 'The star change could not be confirmed. Check the star before you try again.';
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
   let pendingUpdate: Promise<void> | undefined;
@@ -127,7 +129,10 @@
     if (view === 'search') return { view: 'all', q: query, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
     return { view: view === 'drafts' ? 'inbox' : view };
   }
-  function showError(cause: unknown) { error = cause instanceof Error ? cause.message : 'This action did not complete.'; }
+  const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
+  function showError(cause: unknown) { error = errorMessage(cause); }
+  function clearErrors() { error = ''; updateErrors = []; }
+  function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
   function matchingDraft(current: Session | undefined): RetainedDraft | undefined {
     const saved = retainedDraft;
     return saved && current && current.user.id === saved.userId && current.workspace.id === saved.workspaceId &&
@@ -150,7 +155,7 @@
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
-      error = ''; status = ''; newLabel = ''; labelError = '';
+      clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
@@ -272,6 +277,7 @@
   async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto'): Promise<void> {
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
+    if (mode === 'manual') clearErrors();
     if (view === 'search') error = '';
     busy = true;
     moreBusy = false;
@@ -337,7 +343,7 @@
     const isDrafts = view === 'drafts';
     const existingIds = new Set((isDrafts ? drafts : rows).map(({ id }) => id));
     let focusId: string | undefined;
-    moreBusy = true; error = '';
+    moreBusy = true; clearErrors();
     try {
       if (isDrafts) {
         const next = await api.listDrafts({ cursor });
@@ -368,7 +374,7 @@
     finally { if (ticket === request) moreBusy = false; }
   }
   async function initialize() {
-    initializing = true; error = '';
+    initializing = true; clearErrors();
     const scope = access;
     try {
       const next = await api.getSession();
@@ -456,7 +462,7 @@
   function syncHash() {
     if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
-      settings = undefined; admin = true; navOpen = false; error = ''; void focusHeading();
+      settings = undefined; admin = true; navOpen = false; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
     }
@@ -472,7 +478,7 @@
   }
   async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
-    error = ''; undoFeedback = ''; navOpen = false;
+    clearErrors(); undoFeedback = ''; navOpen = false;
     openingCompose = true;
     const scope = access;
     try {
@@ -632,7 +638,7 @@
   async function navigate(next: UiView, id?: string) {
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++; latestOpen = undefined;
-    navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
+    navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
@@ -680,7 +686,7 @@
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    lastOpen = button; error = '';
+    lastOpen = button; clearErrors();
     latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
@@ -766,15 +772,16 @@
       await pendingUpdate;
     }
     if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
-    if (waited && shown && thread && !sameContents(thread, shown)) { error = conversationChanged; return; }
+    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
       if (ids.some(id => !rows.some(row => row.id === id))) return;
     }
+    if (!waited) clearErrors();
     const maximum = session?.limits.batchThreads;
-    if (maximum !== undefined && ids.length > maximum) { error = `Select no more than ${maximum} conversations at once.`; return; }
-    error = ''; mutating = true;
+    if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
+    mutating = true;
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
@@ -785,14 +792,14 @@
         if (!latest || scope !== access || ticket !== threadRequest) return;
         if (!sameContents(latest, shown)) {
           thread = latest;
-          error = conversationChanged;
+          showUpdateError(conversationChanged);
           return;
         }
       }
       const changed = await updateThreads(ids, change, conversation);
       if (scope !== access) return;
       if (!changed) {
-        if (conversation && ticket === threadRequest) error = conversationChanged;
+        if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
         return;
       }
       const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
@@ -813,7 +820,7 @@
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
-    } catch (cause) { if (scope === access) showError(cause); }
+    } catch (cause) { if (scope === access) showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed); }
     finally {
       if (scope === access) mutating = false;
       settle();
@@ -833,7 +840,7 @@
     finally { if (scope === access) labelSaving = false; }
   }
   async function download(messageId: string, file: MessageAttachment) {
-    error = '';
+    clearErrors();
     const scope = access;
     try {
       const link = await api.getAttachmentUrl(messageId, file.part);
@@ -848,7 +855,7 @@
     const ref = `${messageId}:${file.part}`;
     if (!session?.features.drive || savingToDrive.has(ref)) return;
     // A new save replaces the last save's notice, so a failure never shows beside an earlier "already in Drive".
-    error = ''; status = ''; savingToDrive.add(ref);
+    clearErrors(); status = ''; savingToDrive.add(ref);
     const scope = access;
     // Both keys are ready before the request leaves. Mail may answer with a later save of this attachment, and then the
     // next click follows that save.
@@ -909,6 +916,7 @@
   </nav>
   <main id="mail-content" class="card" bind:this={headingHost} tabindex="-1" aria-busy={initializing || busy}>
     {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
+    {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} />
     {:else if initializing}
