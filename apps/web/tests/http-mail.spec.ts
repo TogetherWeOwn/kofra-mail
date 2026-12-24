@@ -816,6 +816,167 @@ for (const action of ['Archive', 'Delete', 'label']) test(`${action} works on th
   await expectStarAfterReload(page);
 });
 
+async function searchMira(page: Page) {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+}
+
+async function starSurvivesReload(page: Page) {
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Star Project schedule' })).toBeVisible();
+}
+
+async function staysOpenAndUsable(page: Page, subject: string) {
+  const heading = page.getByRole('heading', { name: subject });
+  await expect(heading).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(async () => {
+    await expect(heading).toBeVisible({ timeout: 100 });
+    await page.getByRole('button', { name: 'Archive', exact: true }).last().click({ timeout: 1_000 });
+    await expect(page.getByText('Moved to Archive.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+}
+
+for (const unread of [true, false]) for (const read of ['before', 'after']) test(`a delayed star and one click on the same ${unread ? 'unread' : 'read'} result both take effect when its check is answered ${read} the open`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread } });
+  await searchMira(page);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    const response = read === 'before' ? await route.fetch() : undefined;
+    checking.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await expect.poll(async () => (await service.getThread(plan.id)).thread.unread).toBe(false);
+  release.resolve();
+  await expect.poll(async () => (await service.getThread(plan.id)).thread.starred).toBe(true);
+  await staysOpenAndUsable(page, 'Floor plan revisions');
+  await starSurvivesReload(page);
+});
+
+for (const unread of [true, false]) for (const held of ['write', 'reply']) for (const order of ['star first', 'open first']) test(`one click opens another ${unread ? 'unread' : 'read'} result while a star ${held} is delayed (${order})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread } });
+  await searchMira(page);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    const response = held === 'reply' ? await route.fetch() : undefined;
+    started.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  if (order === 'star first') {
+    const { reading, releaseOpen } = await holdConversation(page);
+    await schedule.click();
+    await reading;
+    const starred = page.waitForResponse(response => response.url().includes('/threads/update'));
+    release.resolve();
+    await (await starred).finished();
+    releaseOpen();
+  } else {
+    const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
+    const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+    await schedule.click();
+    await (await checkedAgain).finished();
+    if (held === 'write') await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+    release.resolve();
+  }
+  await expect.poll(async () => (await service.getThread(id)).thread.unread).toBe(false);
+  await staysOpenAndUsable(page, 'Project schedule');
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(['Floor plan revisions']);
+  await starSurvivesReload(page);
+});
+
+test('a delayed star does not reopen a result the user has closed', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread: false } });
+  await searchMira(page);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    checking.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  release.resolve();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+  await starSurvivesReload(page);
+});
+
+for (const delayed of ['check', 'write']) test(`a star with a delayed ${delayed} and an opened result stays out of both mailboxes after a switch`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread: false } });
+  await searchMira(page);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const star = (body: string | null) => !!body?.includes('starred');
+  const writes: { context?: string; status: number }[] = [];
+  page.on('response', response => {
+    if (star(response.request().postData())) writes.push({ context: response.request().headers()['x-mail-context'], status: response.status() });
+  });
+  let holding = true;
+  await page.route(delayed === 'check' ? '**/api/v1/session' : '**/api/v1/threads/update?bound=1', async route => {
+    if (!holding) return route.fallback();
+    holding = false;
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  release.resolve();
+  const context = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+  await expect.poll(() => writes).toEqual([{ context, status: 403 }]);
+  await expect(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText('No conversations here.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+  expect(writes).toHaveLength(1);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+  await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+  await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+});
+
 test.describe('Drive attachment ownership', () => {
   test.use({ drive: true });
 
