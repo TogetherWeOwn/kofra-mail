@@ -10,6 +10,7 @@ const scope = { workspaceId: 'workspace', mailboxId: 'mailbox' };
 export type CrashPoint = 'page' | 'manifest' | 'committed' | 'marked' | 'listed' | 'deleted';
 // Module state outlives the instance that a crash aborts.
 let crashAt: CrashPoint | null = null;
+const crashes: CrashPoint[] = [];
 let onMarked: (() => Promise<void>) | null = null;
 let beforeMark: (() => Promise<void>) | null = null;
 let afterMark: (() => Promise<void>) | null = null;
@@ -27,6 +28,7 @@ export class AlarmPlumbing extends Mailbox {
     const crash = async (point: CrashPoint) => {
       if (crashAt !== point) return;
       crashAt = null;
+      crashes.push(point);
       await ctx.storage.sync();
       ctx.abort('Synthetic crash');
       await new Promise(() => {});
@@ -46,6 +48,8 @@ export class AlarmPlumbing extends Mailbox {
         trace.held.resolve();
         await trace.release.promise;
       }
+      const replaced = crashAt === 'manifest' && key.endsWith('/manifest.json')
+        ? await (await state.get(key))?.json<MailboxManifest>() : undefined;
       const written = await state.put(key, body, options);
       if (key.includes('/snapshots/')) await crash('page');
       const switched = key.endsWith('/manifest.json') && (JSON.parse(body) as MailboxManifest).snapshot_key;
@@ -54,7 +58,7 @@ export class AlarmPlumbing extends Mailbox {
         await state.put(key, JSON.stringify({ ...manifest, incarnation: trace.takeover, rev: manifest.rev + 1 }));
         trace.takeover = '';
       }
-      if (switched) await crash('manifest');
+      if (written && replaced && switched && switched !== replaced.snapshot_key) await crash('manifest');
       return written;
     }) as R2Bucket['put'];
     super(ctx, { ...env, MAIL_STATE: { put, get: (async (key: string) => {
@@ -127,9 +131,11 @@ export class AlarmPlumbing extends Mailbox {
     return this.trace.failures;
   }
 
-  async crashNextAt(point: CrashPoint | null) { crashAt = point; }
+  private readonly instance = crypto.randomUUID();
 
-  async crashPending() { return crashAt !== null; }
+  async crashNextAt(point: CrashPoint) { crashAt = point; }
+
+  async crashState() { return JSON.stringify({ instance: this.instance, pending: crashAt, crashes }); }
 
   async freezeClock(at: number | null) { Date.now = at === null ? realNow : () => at; }
 

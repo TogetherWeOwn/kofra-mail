@@ -259,35 +259,51 @@ test('cleanup follows a snapshot that switched at the same timestamp as the last
   assert.deepEqual(JSON.parse(await restored.labels()), JSON.parse(await source.labels()));
 });
 
-for (const point of ['page', 'manifest', 'committed', 'marked', 'listed', 'deleted'] satisfies CrashPoint[]) {
-  for (const times of [1, 3]) {
-    test(`cleanup finishes after ${times} crash(es) at: ${point}`, async t => {
-      const { source, reconnect, restored, bucket, doId } = await setup(t);
-      await source.addLabel('first');
-      await source.run();
-      const first = (await backup(bucket, doId)).manifest.snapshot_key!;
-      await source.addLabel('second');
-      await source.setSnapshotDeadline(0);
-      let box = source;
-      let crashes = 0;
-      for (let i = 0; i < times; i++) {
-        await box.crashNextAt(point);
-        await assert.rejects(box.run().then(async () => {
-          if (await box.crashPending()) throw new Error('not reached');
-        }));
-        box = reconnect();
-        if (!await box.crashPending()) crashes++;
-        await box.crashNextAt(null);
-      }
-      assert.ok(crashes >= 1, 'the crash point was reached');
-      for (let i = 0; i < 3; i++) await box.run();
-      await assertOnlyActive(bucket, doId, first);
-      await box.run();
-      assert.equal(await box.listCalls(), 0, 'finished cleanup leaves no cursor');
-      await restored.restoreBackup(doId, []);
-      assert.deepEqual(JSON.parse(await restored.labels()), JSON.parse(await box.labels()));
-    });
-  }
+type CrashState = { instance: string; pending: CrashPoint | null; crashes: CrashPoint[] };
+
+async function crashRun(box: AlarmPlumbing, reconnect: () => AlarmPlumbing, point: CrashPoint) {
+  const before = JSON.parse(await box.crashState()) as CrashState;
+  await box.crashNextAt(point);
+  const error = await box.run().then(() => null, (reason: unknown) => reason);
+  const next = reconnect();
+  const after = JSON.parse(await next.crashState()) as CrashState;
+  assert.deepEqual(after.crashes, [...before.crashes, point], `the crash at ${point} happened`);
+  assert.equal(after.pending, null);
+  assert.ok(error, 'the interrupted alarm failed');
+  assert.notEqual(after.instance, before.instance, 'the mailbox restarted');
+  return next;
+}
+
+// A switch and a deletion each happen once per snapshot, so a repeat interrupts a later step of the recovery.
+for (const sequence of [
+  ['page'], ['manifest'], ['committed'], ['marked'], ['listed'], ['deleted'],
+  ['page', 'page', 'page'],
+  ['manifest', 'committed', 'marked'],
+  ['committed', 'committed', 'committed'],
+  ['marked', 'marked', 'marked'],
+  ['listed', 'listed', 'listed'],
+  ['deleted', 'listed', 'marked'],
+  ['page', 'manifest', 'committed', 'marked', 'listed', 'deleted'],
+] satisfies CrashPoint[][]) {
+  test(`cleanup finishes after a crash at each of: ${sequence.join(', ')}`, async t => {
+    const { source, reconnect, restored, bucket, doId } = await setup(t);
+    await source.addLabel('first');
+    await source.run();
+    const first = (await backup(bucket, doId)).manifest.snapshot_key!;
+    await source.addLabel('second');
+    await source.setSnapshotDeadline(0);
+    let box = source;
+    for (const point of sequence) box = await crashRun(box, reconnect, point);
+    const { crashes } = JSON.parse(await box.crashState()) as CrashState;
+    assert.deepEqual(crashes, sequence);
+    t.diagnostic(`crashed at: ${crashes.join(', ')}`);
+    for (let i = 0; i < 3; i++) await box.run();
+    await assertOnlyActive(bucket, doId, first);
+    await box.run();
+    assert.equal(await box.listCalls(), 0, 'finished cleanup leaves no cursor');
+    await restored.restoreBackup(doId, []);
+    assert.deepEqual(JSON.parse(await restored.labels()), JSON.parse(await box.labels()));
+  });
 }
 
 for (const at of ['mark', 'manifest read'] as const) {
@@ -317,9 +333,7 @@ test('a snapshot upload already under way without a cursor is still cleaned up a
   assert.equal(await source.listCalls(), 0, 'cleanup waits for the snapshot upload');
   assert.equal((await backup(bucket, doId)).manifest.snapshot_key, first, 'the upload is unfinished');
   await source.dropCleanupCursor();
-  await source.crashNextAt('committed');
-  await assert.rejects(source.run());
-  const box = reconnect();
+  const box = await crashRun(source, reconnect, 'committed');
   for (let i = 0; i < 3; i++) await box.run();
   await assertOnlyActive(bucket, doId, first);
 });
