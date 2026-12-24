@@ -1088,7 +1088,8 @@ export class MailboxIndex {
       DELETE FROM mailbox_send_marks; DELETE FROM mailbox_send_fences; DELETE FROM mailbox_send_release_list; DELETE FROM mailbox_send_dispatch;
       DELETE FROM mailbox_send_stalls; DELETE FROM mailbox_send_recipients; DELETE FROM mailbox_send_uploads; DELETE FROM mailbox_sends;
       DELETE FROM mailbox_send_drivers; DELETE FROM mailbox_send_breaches; DELETE FROM mailbox_send_handoffs;
-      DELETE FROM mailbox_send_links; DELETE FROM mailbox_link_routes; DELETE FROM mailbox_link_claims;
+      DELETE FROM mailbox_send_links; DELETE FROM mailbox_link_routes; DELETE FROM mailbox_link_claims; DELETE FROM mailbox_link_counters;
+      DELETE FROM mailbox_send_result_alerts; DELETE FROM mailbox_alerts WHERE code <> 'restore_blocked';
       DELETE FROM settings; DELETE FROM mailbox_api_settings; DELETE FROM mailbox_api_idempotency; DELETE FROM mailbox_api_in_progress;
       DELETE FROM journal; DELETE FROM backup_capture; UPDATE state SET modseq=0, flushed=0 WHERE id=1;`);
     this.sql.exec('DELETE FROM timers WHERE kind <> ?', JOURNAL_FLUSH);
