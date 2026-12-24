@@ -104,6 +104,7 @@
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
   let pendingUpdate: Promise<void> | undefined;
   let pendingRead: Promise<void> | undefined;
+  let newestRefresh: Promise<void> | undefined;
   let threadRefresh = 0;
   let loadedPages = 1;
   let listState: string | undefined;
@@ -599,20 +600,26 @@
     if (view === 'search' && !await checkMailbox()) return;
     return latest;
   }
-  async function refreshOpenThread() {
+  function refreshOpenThread() {
+    newestRefresh = readOpenThread();
+    return newestRefresh;
+  }
+  async function readOpenThread(): Promise<void> {
     const id = thread?.thread.id;
     if (!id) return;
     const ticket = threadRequest;
     const refreshTicket = ++threadRefresh;
     try {
       const latest = await readThread(id, ticket);
-      if (latest && ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
+      if (ticket === threadRequest && refreshTicket !== threadRefresh) return newestRefresh;
+      if (latest && ticket === threadRequest && thread?.thread.id === id) {
         thread = latest;
         reconcileSearch(latest.state);
         if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
       }
     } catch (cause) {
-      if (ticket !== threadRequest || refreshTicket !== threadRefresh) return;
+      if (ticket !== threadRequest) return;
+      if (refreshTicket !== threadRefresh) return newestRefresh;
       if (isMailApiError(cause, 'not_found')) await closeThread();
       else showError(cause);
     }
