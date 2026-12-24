@@ -908,6 +908,110 @@ for (const unread of [true, false]) for (const held of ['write', 'reply']) for (
   await starSurvivesReload(page);
 });
 
+type StarFailure = 'server rejection' | 'lost reply' | 'failed mailbox check';
+
+async function holdFailingStar(page: Page, failure: StarFailure) {
+  await searchMira(page);
+  const changes = recordChanges(page);
+  if (failure === 'failed mailbox check') {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route('**/api/v1/session', async route => {
+      checking.resolve();
+      await release.promise;
+      await route.fulfill(unavailable);
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+    await checking.promise;
+    // Opening a result checks the mailbox again, and that newer answer replaces the failed one.
+    return { changes, saved: true, warns: false, fail: release.resolve };
+  }
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (changeIn(route.request())?.starred === undefined) return route.fallback();
+    if (failure === 'lost reply') await route.fetch();
+    reached.resolve();
+    await release.promise;
+    if (failure === 'lost reply') await route.abort('connectionreset');
+    else await route.fulfill(unavailable);
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await reached.promise;
+  return { changes, saved: failure === 'lost reply', warns: true, fail: release.resolve };
+}
+
+async function expectStarFeedback(page: Page, warns: boolean) {
+  await expect(page.getByRole('alert')).toHaveCount(warns ? 1 : 0);
+  if (warns) await expect(starWarning(page)).toBeVisible();
+}
+
+async function expectSavedOnce(page: Page, service: ReturnType<typeof serviceAt>, changes: unknown[], starred: boolean) {
+  await page.reload();
+  await expect(page.getByRole('button', { name: `${starred ? 'Unstar' : 'Star'} Floor plan revisions` })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(starred ? ['Floor plan revisions'] : []);
+  expect((await service.listThreads({ view: 'all', q: 'subject:schedule' })).items[0].folders).toEqual(['archive']);
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+}
+
+async function archiveScheduleFromInbox(page: Page, whileWaiting = () => {}) {
+  await openView(page, 'Inbox');
+  await page.locator('button.open-mail').filter({ hasText: 'Project schedule' }).click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  whileWaiting();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+}
+
+for (const [target, subject] of [['the same', 'Floor plan revisions'], ['another', 'Project schedule']]) for (const failure of ['server rejection', 'lost reply', 'failed mailbox check'] as const) {
+  for (const order of ['star first', 'open first']) test(`one click opens ${target} result when a delayed star ends in a ${failure}, and Inbox works next (${order})`, async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { changes, saved, warns, fail } = await holdFailingStar(page, failure);
+    const result = page.locator('button.open-mail').filter({ hasText: subject });
+    const heading = page.getByRole('heading', { name: subject });
+    if (order === 'star first') {
+      const { reading, releaseOpen } = await holdConversation(page);
+      await result.click();
+      await reading;
+      fail();
+      if (warns) await expect(starWarning(page)).toBeVisible();
+      else await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items).toHaveLength(1);
+      releaseOpen();
+    } else {
+      const read = page.waitForResponse(response => /\/threads\/[^/]+$/.test(new URL(response.url()).pathname) && response.request().method() === 'GET');
+      const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+      await result.click();
+      await (await checkedAgain).finished();
+      if (failure !== 'lost reply') await expect(heading).toBeVisible();
+      fail();
+      if (!warns) await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items).toHaveLength(1);
+    }
+    await expect(heading).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await expectStarFeedback(page, warns);
+
+    await archiveScheduleFromInbox(page);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expectSavedOnce(page, service, changes, saved);
+  });
+
+  test(`a waiting Inbox Archive succeeds after one click on ${target} result when a delayed star ends in a ${failure}`, async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { changes, saved, warns, fail } = await holdFailingStar(page, failure);
+    const read = page.waitForResponse(response => /\/threads\/[^/]+$/.test(new URL(response.url()).pathname) && response.request().method() === 'GET');
+    await page.locator('button.open-mail').filter({ hasText: subject }).click();
+    await (await read).finished();
+    if (failure !== 'lost reply') await expect(page.getByRole('heading', { name: subject })).toBeVisible();
+    await archiveScheduleFromInbox(page, fail);
+    await expectStarFeedback(page, warns);
+    await expectSavedOnce(page, service, changes, saved);
+  });
+}
+
 test('a delayed star does not reopen a result the user has closed', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
