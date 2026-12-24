@@ -50,16 +50,31 @@ export default {
     }
     if (path === '/__attachment-waituntil') {
       const waits: Promise<unknown>[] = [];
+      let pending = 0;
       const response = await serveContent(
         new Request(new URL(await req.text(), req.url)),
         env,
         io,
-        { waitUntil: promise => { waits.push(promise); } },
+        {
+          waitUntil: promise => {
+            pending++;
+            waits.push(Promise.resolve(promise).finally(() => { pending--; }));
+          },
+        },
       );
+      await new Promise(resolve => setTimeout(resolve, 0));
+      const pendingBeforeBody = pending;
+      await fetch('https://probe.example/release');
       let bodyFailed = false;
       try { await response.arrayBuffer(); } catch { bodyFailed = true; }
       await Promise.all(waits);
-      return Response.json({ status: response.status, bodyFailed, waited: waits.length });
+      return Response.json({
+        status: response.status,
+        bodyFailed,
+        waited: waits.length,
+        pendingBeforeBody,
+        pendingAfterBody: pending,
+      });
     }
     if (req.headers.has('x-fixture-cancel-leader')) {
       const controller = new AbortController();
