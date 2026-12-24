@@ -32,7 +32,9 @@ Instead of a staging environment, add the `preview` label to a same-repository p
 
 ### Check a test site
 
-The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Inventory requires Workers Scripts Read and metadata read access for D1, Workers R2 Storage and Queues on the selected account.
+The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Keep R2 in the inventory. A web preview has no bucket, but `mail-backend` rejects mail without its `MAIL_STATE` binding, so a backend test site needs its own bucket.
+
+The scheduled sweep reads with the `production` environment's `CLOUDFLARE_API_TOKEN`, which also deploys. A complete inventory needs at least these permissions on the `CLOUDFLARE_ACCOUNT_ID` account: Workers Scripts Read, D1 Metadata Read, Workers R2 Storage Metadata Read and Queues Metadata Read. Deploys succeed without R2 access, so a token that deploys can still stop the sweep with `GET r2/buckets failed (HTTP 403, code 10000)`. In that case, add only Workers R2 Storage Metadata Read. Do not grant Workers R2 Storage Read, because it can also read the stored mail in `mail-state`.
 
 For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
 
