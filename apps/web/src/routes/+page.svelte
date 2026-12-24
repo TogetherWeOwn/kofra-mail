@@ -604,11 +604,9 @@
     if (!id) return;
     const ticket = threadRequest;
     const refreshTicket = ++threadRefresh;
-    const revision = thread?.state;
     try {
       const latest = await readThread(id, ticket);
       if (latest && ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
-        if (thread.state !== revision && thread.state !== latest.state) return refreshOpenThread();
         thread = latest;
         reconcileSearch(latest.state);
         if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
