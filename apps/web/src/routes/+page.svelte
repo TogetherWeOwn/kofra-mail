@@ -636,11 +636,15 @@
   }
   async function updateThreads(ids: string[], set: ThreadChange) {
     if (view === 'search') {
+      const scope = access;
       const listTicket = request;
       const ticket = threadRequest;
       const next = await checkMailbox();
-      if (!next || listTicket !== request || ticket !== threadRequest) return;
-      if (next.state !== listState) {
+      if (!next || scope !== access) return;
+      const listChanged = listTicket !== request;
+      // A star does not depend on the list it was clicked in.
+      if (listChanged ? set.starred === undefined : ticket !== threadRequest) return;
+      if (!listChanged && next.state !== listState) {
         reconcileSearch(next.state);
         return;
       }
