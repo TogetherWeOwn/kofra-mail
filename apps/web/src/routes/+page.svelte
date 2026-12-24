@@ -756,18 +756,18 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
-  async function conversationToUpdate(shown: Conversation) {
-    const ticket = threadRequest;
-    while (mutating) await pendingUpdate;
-    if (!thread || ticket !== threadRequest) return;
-    if (sameContents(thread, shown)) return thread;
-    error = conversationChanged;
-  }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
-    const shown = view === 'search' ? thread : undefined;
-    const conversation = shown && await conversationToUpdate(shown);
-    if (mutating || (shown ? !conversation : refreshingSearch)) return;
+    const shown = thread;
+    const ticket = threadRequest;
+    let waited = false;
+    while (shown && mutating) {
+      waited = true;
+      await pendingUpdate;
+    }
+    if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
+    if (waited && shown && thread && !sameContents(thread, shown)) { error = conversationChanged; return; }
+    const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
       if (ids.some(id => !rows.some(row => row.id === id))) return;
@@ -778,9 +778,17 @@
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
-    const ticket = threadRequest;
     const scope = access;
     try {
+      if (waited && shown && !conversation) {
+        const latest = await readThread(shown.thread.id, ticket);
+        if (!latest || scope !== access || ticket !== threadRequest) return;
+        if (!sameContents(latest, shown)) {
+          thread = latest;
+          error = conversationChanged;
+          return;
+        }
+      }
       const changed = await updateThreads(ids, change, conversation);
       if (scope !== access) return;
       if (!changed) {
