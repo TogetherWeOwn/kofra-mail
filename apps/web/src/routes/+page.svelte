@@ -105,6 +105,7 @@
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
   let pendingUpdate: Promise<void> | undefined;
+  let listMayMissStar = false;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
   let threadRefresh = 0;
@@ -152,7 +153,7 @@
       searchFailure = undefined;
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
-      cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
+      cursor = null; loadedPages = 1; listState = undefined; listMayMissStar = false; lastOpen = undefined;
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       clearErrors(); status = ''; newLabel = ''; labelError = '';
@@ -308,6 +309,7 @@
       const result = threadResult ?? draftResult;
       loadedPages = result?.pages ?? 1;
       listState = result?.firstState;
+      listMayMissStar = false;
       rows = threadResult?.next.items ?? [];
       drafts = draftResult?.next.items ?? [];
       const visible = new Set(rows.map((row) => row.id));
@@ -693,9 +695,12 @@
       if (view === 'search' && latest.state !== (revision ?? listState)) {
         await pendingUpdate;
         if (ticket !== threadRequest) return;
+        if (listMayMissStar && !pausedSearch) {
+          clearSearchResults();
+          return finishNewerOpen(target, latest.state, false);
+        }
         invalidateSearchPages();
-        // A failed update may still have saved, and unlike a confirmed one it does not reopen this result.
-        return updateErrors.length ? finishNewerOpen(target, latest.state, false) : refresh();
+        return refresh();
       }
       if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
       thread = latest;
@@ -821,7 +826,11 @@
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
-    } catch (cause) { if (scope === access) showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed); }
+    } catch (cause) {
+      if (scope !== access) return;
+      listMayMissStar ||= change.starred !== undefined;
+      showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed);
+    }
     finally {
       if (scope === access) mutating = false;
       settle();
