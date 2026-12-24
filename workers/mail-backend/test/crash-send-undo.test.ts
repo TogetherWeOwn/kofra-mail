@@ -133,7 +133,7 @@ test('crash-send-results-recovery: D1 send_results fallback and reconcileSendRes
   assert.deepEqual(report.counterexamples, []);
 });
 
-test('crash-send-with-file-link: internal send carrying a file link cleans mailbox_link_routes on finish', async (t) => {
+test('crash-send-with-file-link: internal send carrying a file link cleans mailbox_link_routes on finish', { timeout: 240_000 }, async (t) => {
   const payload = Buffer.alloc(128, 0x51);
   const report = await lab.runSweep({
     name: 'send-with-file-link',

@@ -28,6 +28,6 @@ Preconditions:
 
 ## Gotchas
 
-- `apps/web/tests/fixtures/mail-app.mjs` without flags seeds inbound mail only; pass `--flags "--sending --draft-uploads --file-links"` when verifying sending, draft uploads, or file links.
+- `apps/web/tests/fixtures/mail-app.mjs` without flags seeds inbound mail only; pass `--flags "--sending --draft-uploads --real-content --file-links"` when verifying sending, draft uploads, or file links.
 - State-changing `/api/v1/*` requests require both `origin` matching the loopback URL and `x-csrf-token` from `/api/v1/session`.
 - Leaving a stale `mail-app.mjs` process alive leaks a background workerd process; always run `cleanup --run-id <id>`.

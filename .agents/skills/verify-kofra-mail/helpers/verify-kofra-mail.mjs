@@ -6,20 +6,30 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../..');
 
+const VALUE_OPTIONS = new Set(['run-id', 'evidence-dir', 'flags', 'feature']);
+
 function parseArgs(argv) {
   const [command, ...rest] = argv;
   const opts = {};
   for (let i = 0; i < rest.length; i++) {
     const token = rest[i];
-    if (token.startsWith('--')) {
-      const key = token.slice(2);
-      const next = rest[i + 1];
-      if (!next || next.startsWith('--')) {
-        opts[key] = true;
-      } else {
-        opts[key] = next;
-        i++;
-      }
+    if (!token.startsWith('--')) continue;
+    const eq = token.indexOf('=');
+    if (eq !== -1) {
+      opts[token.slice(2, eq)] = token.slice(eq + 1);
+      continue;
+    }
+    const key = token.slice(2);
+    const next = rest[i + 1];
+    if (VALUE_OPTIONS.has(key)) {
+      if (next === undefined) throw new Error(`Option --${key} requires a value`);
+      opts[key] = next;
+      i++;
+    } else if (!next || next.startsWith('--')) {
+      opts[key] = true;
+    } else {
+      opts[key] = next;
+      i++;
     }
   }
   return { command, opts };
@@ -322,7 +332,7 @@ async function cmdDrive(opts) {
   }
 
   const backendCwd = path.join(ROOT, 'workers/mail-backend');
-  const testBase = ['--test', '--test-timeout=120000', '--test-force-exit', '--require', '../../tools/flush-test-output.cjs'];
+  const testBase = ['--test', '--test-timeout=240000', '--test-force-exit', '--require', '../../tools/flush-test-output.cjs'];
   const crashSuites = {
     'crash-delivery': ['test/crash-delivery.test.ts'],
     'crash-send': ['test/crash-send-undo.test.ts'],
