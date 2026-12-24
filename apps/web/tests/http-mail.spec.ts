@@ -1,11 +1,11 @@
 import AxeBuilder from '@axe-core/playwright';
 import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
-import type { Page } from '@playwright/test';
+import type { Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 function serviceAt(origin: string) {
   return createHttpMailService({ baseUrl: `${origin}/api/v1`, fetch: (input, init) => {
-    const request = new Request(input, init);
+    const request = new globalThis.Request(input, init);
     if (request.method !== 'GET') request.headers.set('Origin', origin);
     return fetch(request);
   } });
@@ -521,6 +521,119 @@ test('an action works on the first click while the conversation is being marked 
   await expectStarAfterReload(page);
 });
 
+function hold(matches: (request: Request) => boolean, { saveFirst = false } = {}) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  return {
+    reached: reached.promise,
+    release: release.resolve,
+    handle: async (route: Route) => {
+      if (held || !matches(route.request())) return route.fallback();
+      held = true;
+      const response = saveFirst ? await route.fetch() : undefined;
+      reached.resolve();
+      await release.promise;
+      await (response ? route.fulfill({ response }) : route.continue());
+    },
+  };
+}
+
+const changeIn = (request: Request) => request.url().includes('/threads/update') ? request.postDataJSON().set : undefined;
+
+function recordChanges(page: Page) {
+  const changes: unknown[] = [];
+  page.on('request', request => {
+    const set = changeIn(request);
+    if (set && set.unread === undefined) changes.push(set);
+  });
+  return changes;
+}
+
+async function openView(page: Page, name: string) {
+  const link = page.getByRole('button', { name, exact: true });
+  if (!(await link.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+  await link.click();
+}
+
+async function openInboxWhileStarWaits(page: Page, service: ReturnType<typeof serviceAt>, step: 'check' | 'reply' | 'reload') {
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  const changes = recordChanges(page);
+  const releaseCheck = await starThenSearch(page, 'from:mira@example.net');
+  await openView(page, 'Inbox');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (step === 'check') return { id, changes, releaseStar: releaseCheck };
+  const barrier = step === 'reply'
+    ? hold(request => changeIn(request)?.starred === true, { saveFirst: true })
+    : hold(request => new URL(request.url()).searchParams.get('view') === 'inbox');
+  await page.route('**/api/v1/threads**', barrier.handle);
+  releaseCheck();
+  await barrier.reached;
+  return { id, changes, releaseStar: barrier.release };
+}
+
+for (const step of ['check', 'reply', 'reload'] as const) test(`one Archive click in Inbox survives a star waiting for its ${step}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, step);
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  releaseStar();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
+  expect((await service.getThread(id)).thread).toMatchObject({ folders: ['archive'], starred: false });
+  expect(changes).toHaveLength(2);
+});
+
+test('actions clicked in Inbox during a delayed star run once each and in order', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'reload');
+  const finance = (await service.listLabels()).items.find(({ name }) => name === 'Finance')!;
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  releaseStar();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  expect(changes).toEqual([{ starred: true }, { addLabelIds: [finance.id] }, { folder: 'archive' }]);
+  expect((await service.getThread(id)).thread).toMatchObject({ folders: ['archive'], labelIds: [finance.id] });
+});
+
+for (const change of ['the user leaves', 'the conversation moves', 'the mailbox switches']) test(`an Inbox action waiting for a star is not sent when ${change}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'reload');
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  if (change === 'the user leaves') {
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await openView(page, 'All mail');
+    releaseStar();
+    await expect(page.getByRole('button', { name: 'Star Project schedule' })).toBeEnabled();
+  } else if (change === 'the conversation moves') {
+    await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+    releaseStar();
+    await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  } else {
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    releaseStar();
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: session.user.id });
+  }
+  expect(changes).toEqual([{ starred: true }]);
+  expect((await service.getThread(id)).thread.folders).toEqual([change === 'the conversation moves' ? 'trash' : 'inbox']);
+});
+
 test('an action waiting for a delayed star is dropped when the user leaves the conversation', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const { schedule, releaseStar } = await starThenSearchAgain(page);
@@ -1029,7 +1142,7 @@ test('outbound, upload and undo routes return typed 501 without removing a draft
   const api = createHttpMailService({
     baseUrl: `${origins.appOrigin}/api/v1`,
     fetch: (input, init) => {
-      const request = new Request(input, init);
+      const request = new globalThis.Request(input, init);
       if (request.method !== 'GET') request.headers.set('Origin', origins.appOrigin);
       return fetch(request);
     },
