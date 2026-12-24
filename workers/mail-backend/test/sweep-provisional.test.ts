@@ -369,6 +369,22 @@ test('a ledger written by the previous schema migrates its holders to held', asy
   assert.deepEqual(await ledger.sweep(130 + RETENTION), [key]);
 });
 
+test('releasing a deleted message frees every file it holds and nothing that anyone else holds', async () => {
+  const box = freshSweeper();
+  const [deleted, sibling, elsewhere, draft] = ['message:scope:1', 'message:scope:12', 'message:other:1', 'draft:scope:1:r1'];
+  const raw = await box.register('raw', digest('a'), deleted);
+  const file = await box.register('att', digest('b'), deleted);
+  for (const holder of [sibling, elsewhere, draft]) for (const key of [raw, file]) await box.hold(key, holder);
+  const holding = async () => (await box.holders()).map(({ key, holder }) => `${holder} ${key.slice(0, 3)}`).sort();
+  const others = [sibling, elsewhere, draft].flatMap(holder => [`${holder} att`, `${holder} raw`]).sort();
+  for (let repeat = 0; repeat < 2; repeat++) {
+    await box.release(raw, deleted);
+    assert.deepEqual(await holding(), others);
+  }
+  await box.release(raw, draft);
+  assert.deepEqual(await holding(), others.filter(entry => entry !== `${draft} raw`), 'a draft releases its objects one by one');
+});
+
 async function untilAlarm(box: ProvisionalSweeper, start: () => Promise<unknown>) {
   alarmDone = Promise.withResolvers();
   await start();

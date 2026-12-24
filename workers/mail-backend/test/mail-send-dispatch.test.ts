@@ -1464,3 +1464,130 @@ test('the settled lookahead reports the earliest effective time over all flagged
   await insert(99, now + minute, null);
   assert.deepEqual(await h.sendRpc<StoredAnswer>('recordStoredResults', id), { status: 'retry', recorded: 0, next: now + minute });
 }));
+
+const day = 24 * hour;
+const file = (fill: number) => new Uint8Array(300_000).fill(fill);
+const attachmentPath = /\/att\//;
+
+async function settle(h: Fixture, minutes = 6) {
+  for (let i = 0; i < minutes; i++) await h.advance(minute);
+}
+
+async function sentCopyInTrash(h: Fixture, mail: MailService, from: string, extra = 0) {
+  const inbound = (subject: string, bytes: Uint8Array<ArrayBuffer>, to: 'member' | 'other' = 'member') => h.deliver({
+    from: { name: 'Sender', email: 'sender@example.net' }, to: [{ name: '', email: from }], subject, text: subject,
+    attachments: [{ name: 'file.bin', type: 'application/octet-stream', bytes }] }, to);
+  const kept = [await inbound('Kept', file(8)), await inbound('Kept', file(8), 'other')];
+  const backlog = [];
+  for (let i = 0; i < extra; i++) backlog.push((await inbound(`Backlog ${i}`, file(i + 20))).threadId);
+  if (backlog.length) await mail.updateThreads({ ids: backlog, set: { folder: 'trash' } });
+  await h.advance(minute);
+
+  const attachments: DraftInput['attachments'] = [];
+  for (const fill of [7, 8]) {
+    const { id } = await mail.createUpload({ name: `${fill}.bin`, type: 'application/octet-stream', bytes: new Blob([file(fill)]) }, key(`upload-${fill}`));
+    attachments.push({ kind: 'upload', uploadId: id });
+  }
+  const id = await queued(h, mail, from, 'files', { attachments });
+  await attempt(h, id, { result: { kind: 'accepted', messageId: 'provider-1' } });
+  await settle(h);
+  await finished(h, id);
+  const { items: [thread] } = await mail.listThreads({ view: 'sent' });
+  await mail.updateThreads({ ids: [thread.id], set: { folder: 'trash' } });
+  await h.advance(31 * day);
+  await settle(h);
+  await h.forceSnapshot();
+
+  const stored = (fill: number) => [...h.objects].filter(([path, bytes]) => attachmentPath.test(path) && new Uint8Array(bytes)[0] === fill)
+    .map(([path]) => path.replace(`/mail-${WS}/`, ''));
+  const held = async () => {
+    const keys = [...h.objects.keys()].map(path => path.replace(`/mail-${WS}/`, ''));
+    const holders = await Promise.all(keys.map(async object => (await h.holders(object)).some(holder => holder.startsWith('message:') && holder.endsWith(id))));
+    return keys.filter((_, i) => holders[i]);
+  };
+  const gone = async () => {
+    assert.deepEqual(await held(), [], 'the deleted message holds nothing');
+    const now = await h.sends.now();
+    for (const days of [40, 42, 44]) for (let i = 0; i < extra + 10; i++) await h.sweepAt(now + days * day + i * second);
+    assert.deepEqual(stored(7), [], 'the file only the deleted message had is gone');
+    assert.equal(stored(8).length, 1, 'the shared file stays');
+    for (const [i, account] of (['member', 'other'] as const).entries()) {
+      const reader = h.as(account);
+      const { messages: [message] } = await reader.getThread(kept[i].threadId);
+      const { url } = await reader.getAttachmentUrl(message.id, message.attachments[0].part);
+      assert.deepEqual(new Uint8Array(await (await fetch(url)).arrayBuffer()), file(8), `${account} can still read the shared file`);
+    }
+    await h.restore();
+    await settle(h);
+    for (const view of ['sent', 'trash'] as const) assert.deepEqual((await mail.listThreads({ view })).items, [], `${view} stays empty after a restore`);
+  };
+  return { id, kept, held, stored, gone };
+}
+
+function refuseAttachments(h: Fixture) {
+  h.objects.set = function (path, bytes) {
+    if (attachmentPath.test(path)) throw new Error('store refused');
+    return Map.prototype.set.call(this, path, bytes) as typeof this;
+  };
+  return () => { delete (h.objects as { set?: unknown }).set; };
+}
+
+test('deleting a sent message frees files that a restore had held but not stored', { timeout: 60_000 }, () => withSend(async (h, mail, from) => {
+  const { held, stored, gone } = await sentCopyInTrash(h, mail, from);
+  await h.restore();
+  const accept = refuseAttachments(h);
+  await h.advance(second);
+  assert.deepEqual((await held()).filter(object => object.startsWith('att/')), stored(7), 'the cut-off reindex took a hold');
+  assert.equal(await h.purgeTrash(), 1);
+  accept();
+  await settle(h);
+  await gone();
+}));
+
+test('deleting a sent message frees files that a restore stored when the storage is lost before a snapshot lists them', { timeout: 60_000 },
+  () => withSend(async (h, mail, from) => {
+    const { held, gone } = await sentCopyInTrash(h, mail, from);
+    await h.restore();
+    await settle(h);
+    assert.equal((await held()).filter(object => object.startsWith('att/')).length, 2);
+    await h.releaseFailure(true);
+    assert.equal(await h.purgeTrash(), 1);
+    await settle(h, 2);
+    await h.restore();
+    await h.releaseFailure(false);
+    await settle(h);
+    await gone();
+  }));
+
+test('deleting a sent message frees its files when the storage is lost after the first batch of releases', { timeout: 120_000 },
+  () => withSend(async (h, mail, from) => {
+    const { id, held, gone } = await sentCopyInTrash(h, mail, from, 40);
+    await h.restore();
+    await settle(h);
+    assert.equal((await held()).filter(object => object.startsWith('att/')).length, 2);
+    assert.equal(await h.purgeTrash(), 41);
+    assert.ok((await h.pendingReleases()).some(({ holder }) => holder.endsWith(id)), 'the sent message waits for the second batch');
+    await h.restore();
+    await settle(h);
+    await gone();
+  }));
+
+for (const outcome of ['stored', 'refused'] as const) {
+  test(`deleting a sent message while a restore stores its file frees the file when the store ${outcome} it`, { timeout: 60_000 },
+    () => withSend(async (h, mail, from) => {
+      const { gone } = await sentCopyInTrash(h, mail, from);
+      await h.restore();
+      const gate = h.pauseNextPut();
+      const indexing = h.advance(second);
+      await gate.started;
+      const purged = h.purgeTrash();
+      while (!(await h.pendingReleases()).length) await new Promise(resolve => setTimeout(resolve, 5));
+      const accept = outcome === 'refused' ? refuseAttachments(h) : () => {};
+      gate.release();
+      await indexing;
+      assert.equal(await purged, 1);
+      accept();
+      await settle(h);
+      await gone();
+    }));
+}
