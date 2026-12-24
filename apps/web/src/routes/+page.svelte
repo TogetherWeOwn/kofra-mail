@@ -100,8 +100,10 @@
   let request = 0;
   let access = 0;
   let threadRequest = 0;
+  const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
   let pendingUpdate: Promise<void> | undefined;
+  let pendingRead: Promise<void> | undefined;
   let threadRefresh = 0;
   let loadedPages = 1;
   let listState: string | undefined;
@@ -602,9 +604,11 @@
     if (!id) return;
     const ticket = threadRequest;
     const refreshTicket = ++threadRefresh;
+    const revision = thread?.state;
     try {
       const latest = await readThread(id, ticket);
       if (latest && ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
+        if (thread.state !== revision && thread.state !== latest.state) return refreshOpenThread();
         thread = latest;
         reconcileSearch(latest.state);
         if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
@@ -622,7 +626,7 @@
   }
   async function navigate(next: UiView, id?: string) {
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
-    threadRequest++;
+    threadRequest++; latestOpen = undefined;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
@@ -636,56 +640,94 @@
     if (!filter.endsWith(':')) { query = searchText; void navigate('search'); }
     else document.getElementById('mail-search')?.focus();
   }
-  async function updateThreads(ids: string[], set: ThreadChange) {
+  async function updateThreads(ids: string[], set: ThreadChange, conversation?: Conversation) {
+    let checkedState: string | undefined;
     if (view === 'search') {
       const scope = access;
       const listTicket = request;
       const ticket = threadRequest;
       const next = await checkMailbox();
       if (!next || scope !== access) return;
-      const listChanged = listTicket !== request;
-      const starOutlivesList = listChanged && set.starred !== undefined;
-      if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
-      if (!listChanged && next.state !== listState) {
-        reconcileSearch(next.state);
-        return;
+      checkedState = next.state;
+      if (conversation) {
+        if (ticket !== threadRequest) return;
+        if (next.state !== conversation.state) {
+          reconcileSearch(next.state);
+          void refreshOpenThread();
+          return;
+        }
+      } else {
+        const listChanged = listTicket !== request;
+        const starOutlivesList = listChanged && set.starred !== undefined;
+        if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
+        if (!listChanged && next.state !== listState) {
+          reconcileSearch(next.state);
+          return;
+        }
       }
     }
-    return api.updateThreads({ ids, set });
+    return { ...await api.updateThreads({ ids, set }), checkedState };
   }
-  async function open(id: string, button: HTMLButtonElement) {
+  async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    const listTicket = request;
-    const scope = access;
     lastOpen = button; error = '';
     latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
-      if (view === 'search' && latest.state !== listState) {
+      if (view === 'search' && latest.state !== (revision ?? listState)) {
         await pendingUpdate;
         if (ticket !== threadRequest) return;
         invalidateSearchPages();
         return refresh();
       }
+      if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
       thread = latest;
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
-      if (ticket !== threadRequest || !latest.thread.unread) return;
-      const changed = await updateThreads([id], { unread: false });
-      if (!changed || scope !== access) return;
-      if (ticket === threadRequest && thread?.thread.id === id) {
-        thread = { ...thread, state: changed.state, thread: { ...thread.thread, unread: false } };
-      }
-      reconcileSearch(changed.state);
-      if (listTicket !== request) return;
-      rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
-      if (view === 'search') void refresh(true);
-      else void refreshViewCounts(listTicket);
+      if (ticket === threadRequest) await markRead();
     } catch (cause) {
       if (ticket !== threadRequest) return;
-      latestOpen = undefined;
+      if (thread?.thread.id !== id) latestOpen = undefined;
       showError(cause);
     }
+  }
+  function markRead() {
+    const read = markConversationRead();
+    pendingRead = read.catch(() => {});
+    return read;
+  }
+  async function markConversationRead() {
+    const conversation = thread;
+    if (!conversation?.thread.unread) return;
+    const { id } = conversation.thread;
+    const ticket = threadRequest;
+    const listTicket = request;
+    const scope = access;
+    const changed = await updateThreads([id], { unread: false }, conversation);
+    if (!changed || scope !== access) return;
+    if (ticket === threadRequest && thread?.thread.id === id) {
+      thread = { ...thread, state: changed.state, thread: { ...thread.thread, unread: false } };
+    }
+    reconcileSearch(changed.state);
+    if (listTicket !== request) return;
+    rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
+    if (view === 'search') void refresh(true);
+    else void refreshViewCounts(listTicket);
+  }
+  async function finishNewerOpen(target: NonNullable<typeof latestOpen>, revision: string, sameResults: boolean) {
+    const scope = access;
+    await refresh(true);
+    if (scope !== access || latestOpen !== target) return;
+    if (thread?.thread.id !== target.id) {
+      const listed = searchFailure ? sameResults : rows.some(row => row.id === target.id);
+      if (listed) void open(target.id, target.button, searchFailure && revision);
+      return;
+    }
+    await refreshOpenThread();
+    void pendingRead?.then(async () => {
+      if (scope !== access || latestOpen !== target || thread?.thread.id !== target.id) return;
+      try { await markRead(); } catch (cause) { if (scope === access && latestOpen === target) showError(cause); }
+    });
   }
   async function refreshViewCounts(ticket: number) {
     try {
@@ -696,7 +738,7 @@
     } catch (cause) { if (ticket === request) showError(cause); }
   }
   async function closeThread() {
-    threadRequest++;
+    threadRequest++; latestOpen = undefined;
     const id = thread?.thread.id;
     thread = undefined;
     await tick();
@@ -704,11 +746,22 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
+  async function conversationToUpdate(shown: Conversation) {
+    const ticket = threadRequest;
+    while (mutating) await pendingUpdate;
+    if (!thread || ticket !== threadRequest) return;
+    const contents = ({ thread, messages }: Conversation) => JSON.stringify([thread.folders, messages.map(({ id }) => id)]);
+    if (contents(thread) === contents(shown)) return thread;
+    error = conversationChanged;
+  }
   async function update(ids: string[], change: ThreadChange) {
-    if (mutating || !ids.length || refreshingSearch) return;
-    if (view === 'search') {
+    if (!ids.length) return;
+    const shown = view === 'search' ? thread : undefined;
+    const conversation = shown && await conversationToUpdate(shown);
+    if (mutating || (shown ? !conversation : refreshingSearch)) return;
+    if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
-      if (thread ? thread.state !== listState : ids.some(id => !rows.some(row => row.id === id))) return;
+      if (ids.some(id => !rows.some(row => row.id === id))) return;
     }
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { error = `Select no more than ${maximum} conversations at once.`; return; }
@@ -719,11 +772,16 @@
     const ticket = threadRequest;
     const scope = access;
     try {
-      const changed = await updateThreads(ids, change);
-      if (!changed || scope !== access) return;
+      const changed = await updateThreads(ids, change, conversation);
+      if (scope !== access) return;
+      if (!changed) {
+        if (conversation && ticket === threadRequest) error = conversationChanged;
+        return;
+      }
       const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
+      const sameResults = listState !== undefined && (listState === changed.checkedState || listState === changed.state);
       if (view === 'search') {
-        if (pausedSearch || change.folder || moreBusy) invalidateSearchPages();
+        if (pausedSearch || change.folder || (moreBusy && !newerOpen)) invalidateSearchPages();
         else if (changed.state !== listState) clearSearchResults();
       }
       if (change.folder) {
@@ -734,18 +792,14 @@
         await refresh();
         if (closeTicket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
       } else if (newerOpen) {
-        const reopenTicket = threadRequest;
-        await refresh(true);
-        if (reopenTicket !== threadRequest) return;
-        if (rows.some(row => row.id === newerOpen.id)) void open(newerOpen.id, newerOpen.button);
-        else if (thread) await refreshOpenThread();
+        await finishNewerOpen(newerOpen, changed.state, sameResults);
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
     } catch (cause) { if (scope === access) showError(cause); }
     finally {
-      settle();
       if (scope === access) mutating = false;
+      settle();
     }
   }
   async function createLabel(event: SubmitEvent) {

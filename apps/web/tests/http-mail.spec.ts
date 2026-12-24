@@ -210,7 +210,7 @@ for (const read of ['before', 'after']) test(`a delayed star stays out of both m
   expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
 });
 
-async function starThenSearchAgain(page: Page) {
+async function starThenSearch(page: Page, query: string) {
   await page.goto('/');
   const search = page.getByRole('searchbox');
   await search.fill('floor');
@@ -225,11 +225,16 @@ async function starThenSearchAgain(page: Page) {
   }, { times: 1 });
   await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
   await checking.promise;
-  await search.fill('from:mira@example.net');
+  await search.fill(query);
   await search.press('Enter');
+  return release.resolve;
+}
+
+async function starThenSearchAgain(page: Page) {
+  const releaseStar = await starThenSearch(page, 'from:mira@example.net');
   const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
   await expect(schedule).toBeVisible();
-  return { schedule, releaseStar: release.resolve };
+  return { schedule, releaseStar };
 }
 
 async function holdConversation(page: Page) {
@@ -337,6 +342,219 @@ for (const change of ['navigates away', 'moves the result to Trash']) test(`a de
   await expect(refresh).toBeEnabled();
   await expect(main.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
   await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+});
+
+async function loadScheduleOnSecondPage(page: Page) {
+  const recovery = { active: false };
+  const held = Promise.withResolvers<void>();
+  const releasePage = Promise.withResolvers<void>();
+  const searches: string[] = [];
+  let holdNext = false;
+  await page.route('**/api/v1/threads?*', async route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.get('q')?.startsWith('from:')) return route.fallback();
+    searches.push(url.search);
+    if (recovery.active) return route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 60,
+    } });
+    url.searchParams.set('limit', '1');
+    if (holdNext) {
+      holdNext = false;
+      held.resolve();
+      await releasePage.promise;
+    }
+    await route.continue({ url: url.href });
+  });
+  const releaseStar = await starThenSearch(page, 'from:mira@example.net');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expect(schedule).toHaveCount(0);
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(schedule).toBeVisible();
+  const holdLoadMore = async () => {
+    holdNext = true;
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await held.promise;
+  };
+  return { schedule, releaseStar, recovery, searches, holdLoadMore, releasePage: releasePage.resolve };
+}
+
+async function starRequest(page: Page) {
+  const response = await page.waitForResponse(response => response.url().includes('/threads/update') && response.request().postDataJSON().set.starred === true);
+  await response.finished();
+}
+
+async function expectStarAfterReload(page: Page) {
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+}
+
+for (const pause of ['before', 'after']) for (const opened of [false, true]) test(`a delayed star keeps a newer conversation usable when search pauses ${pause} it is saved (already open: ${opened})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery, searches } = await loadScheduleOnSecondPage(page);
+  const heading = page.getByRole('heading', { name: 'Project schedule' });
+  if (pause === 'before') {
+    recovery.active = true;
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(page.getByRole('button', { name: 'Retry loading more' })).toBeEnabled();
+  }
+  const { reading, releaseOpen } = opened ? { reading: Promise.resolve(), releaseOpen: () => {} } : await holdConversation(page);
+  await schedule.click();
+  await reading;
+  if (opened) await expect(heading).toBeVisible();
+  recovery.active = true;
+  const searched = searches.length;
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  await expect(heading).toBeVisible();
+  await expect.poll(async () => (await service.listThreads({ view: 'inbox', q: 'subject:schedule' })).items[0].unread).toBe(false);
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toHaveLength(1);
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  await expect(retry).toBeEnabled();
+  expect(searches.length - searched).toBeLessThanOrEqual(pause === 'before' ? 0 : 1);
+  recovery.active = false;
+  await retry.click();
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expectStarAfterReload(page);
+});
+
+test('a delayed star keeps the click on a later page while more results load', async ({ page }) => {
+  const { schedule, releaseStar, holdLoadMore, releasePage } = await loadScheduleOnSecondPage(page);
+  await holdLoadMore();
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  releasePage();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expectStarAfterReload(page);
+});
+
+test('a delayed star does not open a result moved to Trash while search is paused', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery } = await loadScheduleOnSecondPage(page);
+  recovery.active = true;
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(page.getByRole('button', { name: 'Retry loading more' })).toBeEnabled();
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  await expect(retry).toBeEnabled();
+  recovery.active = false;
+  await retry.click();
+  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expectStarAfterReload(page);
+});
+
+test('an action on a conversation that changed during a search pause says so and works when repeated', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery } = await loadScheduleOnSecondPage(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  recovery.active = true;
+  const rechecked = starRequest(page)
+    .then(() => page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`))
+    .then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+  releaseStar();
+  await (await rechecked).finished();
+  await service.updateThreads({ ids: [id], set: { starred: true } });
+  const remove = page.getByRole('button', { name: 'Delete', exact: true });
+  const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
+  await remove.click();
+  await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toEqual([]);
+  await (await read).finished();
+  await expect(async () => {
+    await remove.click({ timeout: 1_000 });
+    await expect(page.getByText('Moved to Trash.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+});
+
+test('an action waiting for a delayed star is dropped when the user leaves the conversation', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await expect(schedule).toBeVisible();
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(schedule).toBeVisible();
+  await expect(page.getByText('Moved to Trash.')).toHaveCount(0);
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toEqual([]);
+  await expectStarAfterReload(page);
+});
+
+for (const action of ['Archive', 'Delete', 'label']) test(`${action} works on the first click after a delayed star overlaps marking the conversation read`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const marking = Promise.withResolvers<void>();
+  const releaseMark = Promise.withResolvers<void>();
+  let held = false;
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (held || route.request().postDataJSON().set.unread !== false) return route.fallback();
+    held = true;
+    marking.resolve();
+    await releaseMark.promise;
+    await route.continue();
+  });
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await marking.promise;
+  const { reading, releaseOpen } = await holdConversation(page);
+  releaseStar();
+  await reading;
+  const reconciled = page.waitForResponse(response => response.url().includes('/threads/update'))
+    .then(() => page.waitForResponse(response => new URL(response.url()).searchParams.has('q')));
+  releaseMark.resolve();
+  await (await reconciled).finished();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  releaseOpen();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (action === 'label') {
+    await page.getByRole('button', { name: 'Manage labels' }).click();
+    await page.getByRole('checkbox', { name: 'Finance' }).click();
+    await expect.poll(async () => (await service.getThread(id)).thread.labelIds.length).toBe(1);
+  } else {
+    await page.getByRole('button', { name: action, exact: true }).last().click();
+    await expect(page.getByText(action === 'Archive' ? 'Moved to Archive.' : 'Moved to Trash.')).toBeVisible();
+  }
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await service.getThread(id)).thread.unread).toBe(false);
+  await expectStarAfterReload(page);
 });
 
 test.describe('Drive attachment ownership', () => {
