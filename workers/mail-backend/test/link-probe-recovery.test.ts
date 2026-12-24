@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import test, { after, before } from 'node:test';
 import { AwsClient } from 'aws4fetch';
 import { Miniflare } from 'miniflare';
@@ -71,42 +72,75 @@ after(() => mf.dispose());
 
 const realFetch = globalThis.fetch;
 const providers = new Map<string, (request: Request) => Promise<Response>>();
+/** The `step` of the killable process that is running, if any. It follows that process's async work, so a dead process stays cut off. */
+const processStep = new AsyncLocalStorage<Step>();
 before(() => {
   // Both Workers use the global fetch. Each lane has its own bucket, so lanes never share a provider.
   globalThis.fetch = (async (input: Request) => {
     const handler = providers.get(new URL(input.url).pathname.split('/')[1]);
     if (!handler) throw new TypeError('no such fake bucket');
-    return handler(input);
+    const step = processStep.getStore();
+    return step ? step(() => handler(input), input.method) : handler(input);
   }) as typeof fetch;
 });
 after(() => { globalThis.fetch = realFetch; });
 
-/** Counts every provider request and D1 call. At step `at` the process dies: the step may still be applied, but nothing after it happens. */
-function killSwitch(at = Infinity, applied = false) {
-  let steps = 0;
-  let kill!: () => void;
-  const killed = new Promise<'killed'>(resolve => { kill = () => resolve('killed'); });
-  const step = async <T>(work: () => Promise<T>): Promise<T> => {
-    if (++steps < at) return work();
-    if (steps === at && applied) await work();
-    kill();
-    return new Promise<T>(() => {});
+type Step = <T>(work: () => Promise<T>, call: string) => Promise<T>;
+
+/**
+ * Counts every provider request and D1 call. The process dies at step `at`, or at the first call whose text contains `at`:
+ * that call may still be applied, but no later one is. `killed` resolves once every call issued before the death has
+ * settled, so nothing of the dead process can land afterwards. Calls made after the death never settle and are not awaited.
+ */
+function killSwitch(at: number | string, applied: boolean) {
+  let steps = 0, dead = false;
+  let die!: () => void;
+  const issued: Promise<unknown>[] = [];
+  const death = new Promise<void>(resolve => { die = resolve; });
+  const killed = death.then(() => Promise.allSettled(issued)).then(() => 'killed' as const);
+  const step: Step = async <T>(work: () => Promise<T>, call: string): Promise<T> => {
+    steps++;
+    const last = !dead && (typeof at === 'number' ? steps === at : call.includes(at));
+    if (!dead && (!last || applied)) issued.push(work());
+    if (last) { dead = true; die(); }
+    return dead ? new Promise<T>(() => {}) : issued.at(-1) as Promise<T>;
   };
   return { killed, step };
 }
-type Step = ReturnType<typeof killSwitch>['step'];
 
+/** `db` with every call sent through `step`. */
 function stepped(db: D1Database, step: Step): D1Database {
   const inner = new WeakMap<object, D1PreparedStatement>();
-  const statement = (s: D1PreparedStatement): D1PreparedStatement => {
-    const wrapped = { bind: (...values: unknown[]) => statement(s.bind(...values)), first: (name?: string) => step(() => name ? s.first(name) : s.first()),
-      all: () => step(() => s.all()), run: () => step(() => s.run()) } as unknown as D1PreparedStatement;
+  const statement = (s: D1PreparedStatement, sql: string): D1PreparedStatement => {
+    const wrapped = { bind: (...values: unknown[]) => statement(s.bind(...values), sql), first: (name?: string) => step(() => name ? s.first(name) : s.first(), sql),
+      all: () => step(() => s.all(), sql), run: () => step(() => s.run(), sql) } as unknown as D1PreparedStatement;
     inner.set(wrapped, s);
     return wrapped;
   };
-  const over = (target: Pick<D1Database, 'prepare' | 'batch'>) => ({ prepare: (sql: string) => statement(target.prepare(sql)),
-    batch: (statements: D1PreparedStatement[]) => step(() => target.batch(statements.map(s => inner.get(s)!))) });
+  const over = (target: Pick<D1Database, 'prepare' | 'batch'>) => ({ prepare: (sql: string) => statement(target.prepare(sql), sql),
+    batch: (statements: D1PreparedStatement[]) => step(() => target.batch(statements.map(s => inner.get(s)!)), 'batch') });
   return { ...over(db), withSession: (constraint: string) => over(db.withSession(constraint)) } as unknown as D1Database;
+}
+
+const DUE = 'FROM link_probes WHERE next_attempt_at <= ?';
+const CLAIM = 'attempts = attempts + 1';
+
+/** `db` with the claim of a probe held on its way to D1. `arrived` resolves when it is held; `land` lets it apply. */
+function heldClaim(db: D1Database) {
+  const [arrived, released, applied] = Array.from({ length: 3 }, () => {
+    let resolve!: () => void;
+    return { promise: new Promise<void>(done => { resolve = done; }), resolve };
+  });
+  return {
+    arrived: arrived.promise,
+    land: () => { released.resolve(); return applied.promise; },
+    db: stepped(db, async (work, sql) => {
+      if (!sql.includes(CLAIM)) return work();
+      arrived.resolve();
+      await released.promise;
+      try { return await work(); } finally { applied.resolve(); }
+    }),
+  };
 }
 
 /** One isolated deployment: a D1 database and a provider. */
@@ -130,7 +164,7 @@ class Lab {
   }
   get bucket() { return `links-${lanes.indexOf(this.db)}`; }
 
-  route(step: Step = work => work(), fetch = this.s3.fetch) { providers.set(this.bucket, request => step(() => fetch(request))); }
+  route(fetch = this.s3.fetch) { providers.set(this.bucket, fetch); }
 
   /** The web Worker's real operation. */
   web(op: Op, db = this.db, env = webEnv) {
@@ -138,23 +172,20 @@ class Lab {
       params: { locationId: this.locationId }, idempotencyKey: 'create-1',
       input: op === 'createLinkLocation' ? { ...location, bucket: this.bucket, read: READ, write: WRITE } : { read: READ2, write: WRITE2 } });
   }
-  /** Runs `op` and kills the process at step `at`. False if it finished first. */
-  async killed(at: number, applied: boolean, work: (db: D1Database) => Promise<unknown>): Promise<boolean> {
+  /** Runs `work` as a process and kills it at `at`. Returns once no call of it is in flight; false if it finished first. */
+  async killed(at: number | string, applied: boolean, work: (db: D1Database) => Promise<unknown>, db = this.db): Promise<boolean> {
     const { killed, step } = killSwitch(at, applied);
-    this.route(step);
-    const outcome = await Promise.race([killed, work(stepped(this.db, step)).then(() => 'finished')]);
-    // Requests of the dead process never reach the provider again; the next caller gets a fresh route.
-    this.route();
-    return outcome === 'killed';
+    const finished = processStep.run(step, () => work(stepped(db, step))).then(() => 'finished');
+    return await Promise.race([killed, finished]) === 'killed';
   }
   async probes() { return (await this.db.prepare('SELECT * FROM link_probes ORDER BY nonce').all<LinkProbeRow>()).results; }
   /** Kills `op` right after the provider applied its CompleteMultipartUpload: an object, a multipart object and a row stay. */
   async stranded(op: Op, env = webEnv) {
     const before = this.s3.calls.length;
     const { killed, step } = killSwitch(1, true);
-    this.route(undefined, async request => {
+    this.route(async request => {
       const completes = request.method === 'POST' && new URL(request.url).searchParams.has('uploadId');
-      return completes ? step(() => this.s3.fetch(request)) : this.s3.fetch(request);
+      return completes ? step(() => this.s3.fetch(request), 'Complete') : this.s3.fetch(request);
     });
     assert.equal(await Promise.race([killed, this.web(op, this.db, env)]), 'killed');
     this.route();
@@ -246,6 +277,73 @@ test('a cron killed at any request or database call is finished by a later one',
       assert.ok(stops > 8, `only ${stops} stops`);
     }
   }
+});
+
+// The first death is at the claim itself, the second at a later call while the claim, issued before it, is still in flight.
+for (const [name, at, applied] of [['at its claim', CLAIM, true], ['just after its claim', 'SELECT 1', false]] as const) {
+  test(`a cron killed ${name} hands over only after the claim has landed`, async () => {
+    const lab = await Lab.open(0, { versioning: true }, 'createLinkLocation');
+    const clean = contents(lab.s3);
+    await lab.stranded('createLinkLocation');
+    let provider = 0;
+    lab.route(request => { provider++; return lab.s3.fetch(request); });
+    const now = Date.now() + HOUR;
+    const claim = heldClaim(lab.db);
+    let handedOver!: () => void, early = false;
+    const over = new Promise<void>(resolve => { handedOver = resolve; });
+    const killed = lab.killed(at, applied, db => Promise.all([
+      lab.scheduled(now, {}, db),
+      claim.arrived.then(() => db.prepare('SELECT 1').all()),
+      // The dead process still tries to reach its provider after the handover.
+      over.then(() => fetch(new Request(`https://${host}/${lab.bucket}/riaklo/after-death`, { method: 'PUT' }))),
+    ]), claim.db).finally(() => { early = true; handedOver(); });
+    await claim.arrived;
+    // A whole D1 round trip: a helper that does not wait for the claim has handed over by now.
+    await lab.probes();
+    const tooSoon = early;
+    if (!tooSoon) await claim.land();
+    assert.equal(await killed, true);
+    await lab.probes();
+    assert.equal(provider, 0, 'the dead cron never reaches the provider');
+    // If the claim is still in flight, it lands here, between the next cron's read and its claim.
+    await lab.scheduled(now + 5 * MINUTE, {}, stepped(lab.db, async (work, sql) => {
+      const result = await work();
+      if (sql.includes(DUE)) await claim.land();
+      return result;
+    }));
+    assert.deepEqual([contents(lab.s3), await lab.probes()], [clean, []], 'the first eligible cron removes the probe');
+    assert.equal(tooSoon, false);
+  });
+}
+
+test('a claim of a dead cron that lands between the next cron\'s read and claim delays recovery by one tick', async () => {
+  const lab = await Lab.open(0, { versioning: true }, 'createLinkLocation');
+  const clean = contents(lab.s3);
+  const row = await lab.stranded('createLinkLocation');
+  const left = contents(lab.s3), before = lab.s3.calls.length;
+  const now = Date.now() + HOUR;
+  const claim = heldClaim(lab.db);
+  const killed = lab.killed(CLAIM, true, db => lab.scheduled(now, {}, db), claim.db);
+  await claim.arrived;
+
+  const next = now + 5 * MINUTE;
+  let read = 0;
+  assert.equal(await lab.scheduled(next, {}, stepped(lab.db, async (work, sql) => {
+    const result = await work();
+    if (sql.includes(DUE)) {
+      read = (result as D1Result).results.length;
+      await claim.land();
+    }
+    return result;
+  })), 'ok');
+  assert.equal(read, 1, 'the next cron saw the row as due');
+  assert.equal(await killed, true);
+  // The late claim won: the next cron leaves the row and the bucket alone, and the row is due at the end of the dead cron's lease.
+  assert.deepEqual(await lab.probes(), [{ ...row, attempts: 1, next_attempt_at: now + 5 * MINUTE }]);
+  assert.deepEqual([contents(lab.s3), lab.s3.calls.length], [left, before]);
+
+  assert.equal(await lab.scheduled(next + MINUTE), 'ok');
+  assert.deepEqual([contents(lab.s3), await lab.probes()], [clean, []]);
 });
 
 test('two crons at once recover a probe once, and one cannot disturb the other', async () => {
@@ -355,7 +453,7 @@ test('a lost reply keeps the row, so a write that lands later is still removed',
     const clean = contents(lab.s3);
     let writes = 0;
     let late: Request | undefined;
-    lab.route(undefined, async request => {
+    lab.route(async request => {
       if ((request.method === 'PUT' || request.method === 'POST') && ++writes === target) { late = request; throw new TypeError('connection reset'); }
       return lab.s3.fetch(request);
     });
