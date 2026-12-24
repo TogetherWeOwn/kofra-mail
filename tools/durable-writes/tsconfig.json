@@ -1,0 +1,9 @@
+{
+  "extends": "../limiter-verify/tsconfig.json",
+  "compilerOptions": {
+    "erasableSyntaxOnly": true,
+    "skipLibCheck": true,
+    "moduleResolution": "NodeNext"
+  },
+  "include": ["*.ts"]
+}
