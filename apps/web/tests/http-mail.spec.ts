@@ -201,14 +201,142 @@ for (const read of ['before', 'after']) test(`a delayed star stays out of both m
   await expect(page.getByText('No conversations here.')).toBeVisible();
   await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
 
-  // The server refuses a write that still names the original mailbox.
-  const original = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
-  expect(writes).toEqual(read === 'before' ? [original] : []);
+  const originalMailboxContext = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+  expect(writes).toEqual(read === 'before' ? [originalMailboxContext] : []);
   expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
   await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
   await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
   expect((await service.getSession()).mailbox!.id).toBe(mailbox.id);
   expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+});
+
+async function starThenSearchAgain(page: Page) {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    checking.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await expect(schedule).toBeVisible();
+  return { schedule, releaseStar: release.resolve };
+}
+
+async function holdConversation(page: Page) {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  await page.route(/\/api\/v1\/threads\/[^/]+\?bound=1$/, async route => {
+    if (held || route.request().method() !== 'GET') return route.fallback();
+    held = true;
+    const response = await route.fetch();
+    reading.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  return { reading: reading.promise, releaseOpen: release.resolve };
+}
+
+for (const order of ['star first', 'open first', 'star reply last']) test(`a delayed star and one click in a newer search both take effect (${order})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const heading = page.getByRole('heading', { name: 'Project schedule' });
+  const unstar = page.getByRole('button', { name: 'Unstar Floor plan revisions' });
+  if (order === 'star first') {
+    const { reading, releaseOpen } = await holdConversation(page);
+    await schedule.click();
+    await reading;
+    const reconciled = page.waitForResponse(response => response.url().includes('/threads/update'))
+      .then(() => page.waitForResponse(response => new URL(response.url()).searchParams.has('q')));
+    releaseStar();
+    await (await reconciled).finished();
+    releaseOpen();
+  } else if (order === 'open first') {
+    await schedule.click();
+    await expect(heading).toBeVisible();
+    releaseStar();
+  } else {
+    const saved = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    await page.route('**/api/v1/threads/update?bound=1', async route => {
+      const response = await route.fetch();
+      saved.resolve();
+      await reply.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    releaseStar();
+    await saved.promise;
+    const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
+    const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+    await schedule.click();
+    await (await checkedAgain).finished();
+    reply.resolve();
+  }
+  await expect(heading).toBeVisible();
+  await expect.poll(async () => (await service.getThread(id)).thread).toMatchObject({ unread: false, starred: false });
+  await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(['Floor plan revisions']);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(heading).toBeVisible();
+  await expect(async () => {
+    await page.getByRole('button', { name: 'Archive', exact: true }).last().click({ timeout: 1_000 });
+    await expect(page.getByText('Moved to Archive.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(unstar).toBeVisible();
+});
+
+for (const change of ['navigates away', 'moves the result to Trash']) test(`a delayed star does not open a newer result after the user ${change}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  if (change === 'navigates away') {
+    const refreshing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route('**/api/v1/threads?*', async route => {
+      refreshing.resolve();
+      await release.promise;
+      await route.continue();
+    }, { times: 1 });
+    releaseStar();
+    await refreshing.promise;
+    const starred = page.getByRole('button', { name: 'Starred', exact: true });
+    if (!(await starred.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await starred.click();
+    release.resolve();
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
+  } else {
+    await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+    releaseStar();
+  }
+  const main = page.locator('#mail-content');
+  await expect(main.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  releaseOpen();
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/threads');
+  await refresh.click();
+  await (await refreshed).finished();
+  await expect(refresh).toBeEnabled();
+  await expect(main.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
 });
 
 test.describe('Drive attachment ownership', () => {

@@ -100,6 +100,8 @@
   let request = 0;
   let access = 0;
   let threadRequest = 0;
+  let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
+  let pendingUpdate: Promise<void> | undefined;
   let threadRefresh = 0;
   let loadedPages = 1;
   let listState: string | undefined;
@@ -642,8 +644,8 @@
       const next = await checkMailbox();
       if (!next || scope !== access) return;
       const listChanged = listTicket !== request;
-      // A star does not depend on the list it was clicked in.
-      if (listChanged ? set.starred === undefined : ticket !== threadRequest) return;
+      const starOutlivesList = listChanged && set.starred !== undefined;
+      if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
       if (!listChanged && next.state !== listState) {
         reconcileSearch(next.state);
         return;
@@ -656,10 +658,13 @@
     const listTicket = request;
     const scope = access;
     lastOpen = button; error = '';
+    latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
       if (view === 'search' && latest.state !== listState) {
+        await pendingUpdate;
+        if (ticket !== threadRequest) return;
         invalidateSearchPages();
         return refresh();
       }
@@ -676,7 +681,11 @@
       rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
       if (view === 'search') void refresh(true);
       else void refreshViewCounts(listTicket);
-    } catch (cause) { if (ticket === threadRequest) showError(cause); }
+    } catch (cause) {
+      if (ticket !== threadRequest) return;
+      latestOpen = undefined;
+      showError(cause);
+    }
   }
   async function refreshViewCounts(ticket: number) {
     try {
@@ -704,11 +713,15 @@
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { error = `Select no more than ${maximum} conversations at once.`; return; }
     error = ''; mutating = true;
+    let settle = () => {};
+    pendingUpdate = new Promise(resolve => { settle = resolve; });
+    const listTicket = request;
     const ticket = threadRequest;
     const scope = access;
     try {
       const changed = await updateThreads(ids, change);
       if (!changed || scope !== access) return;
+      const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
       if (view === 'search') {
         if (pausedSearch || change.folder || moreBusy) invalidateSearchPages();
         else if (changed.state !== listState) clearSearchResults();
@@ -720,11 +733,20 @@
         const closeTicket = view === 'search' ? threadRequest : ticket;
         await refresh();
         if (closeTicket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
+      } else if (newerOpen) {
+        const reopenTicket = threadRequest;
+        await refresh(true);
+        if (reopenTicket !== threadRequest) return;
+        if (rows.some(row => row.id === newerOpen.id)) void open(newerOpen.id, newerOpen.button);
+        else if (thread) await refreshOpenThread();
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
     } catch (cause) { if (scope === access) showError(cause); }
-    finally { if (scope === access) mutating = false; }
+    finally {
+      settle();
+      if (scope === access) mutating = false;
+    }
   }
   async function createLabel(event: SubmitEvent) {
     event.preventDefault();
