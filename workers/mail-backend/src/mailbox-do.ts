@@ -1466,7 +1466,6 @@ export class Mailbox extends DurableObject<Env> {
         now: Date.now,
         fence: () => outbox.bumpRecoveryEpoch(workspaceId, mailboxId),
         replayPage: after => outbox.replayPage(workspaceId, mailboxId, after),
-        release: (key, holder) => refs.release(key, holder),
         confirm: async entries => {
           const answers = await this.beforeDeadline(deadline, () => refs.confirm(entries));
           if (!answers) throw new Error('Holder confirmation exceeded restore slice');
