@@ -48,6 +48,19 @@ export default {
       void response.body?.cancel().catch(() => {});
       return Response.json({ status: response.status, before, after });
     }
+    if (path === '/__attachment-waituntil') {
+      const waits: Promise<unknown>[] = [];
+      const response = await serveContent(
+        new Request(new URL(await req.text(), req.url)),
+        env,
+        io,
+        { waitUntil: promise => { waits.push(promise); } },
+      );
+      let bodyFailed = false;
+      try { await response.arrayBuffer(); } catch { bodyFailed = true; }
+      await Promise.all(waits);
+      return Response.json({ status: response.status, bodyFailed, waited: waits.length });
+    }
     if (req.headers.has('x-fixture-cancel-leader')) {
       const controller = new AbortController();
       const { promise, resolve } = Promise.withResolvers<void>();

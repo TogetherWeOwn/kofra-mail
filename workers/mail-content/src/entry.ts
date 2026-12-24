@@ -106,7 +106,13 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
   if (prepared instanceof Uint8Array) return { response: new Response(prepared, { headers }), bytes: prepared.byteLength };
   const stream = await objects.attachment(prepared);
   const output = new FixedLengthStream(prepared.size);
-  void stream.pipeTo(output.writable).catch(() => {});
+  const pump = stream.pipeTo(output.writable).catch((error: unknown) => {
+    console.error(JSON.stringify({
+      code: 'mail_attachment_pipe_failed',
+      error: error instanceof Error ? error.name : 'unknown',
+    }));
+  });
+  if (ctx) ctx.waitUntil(pump); else void pump;
   return { response: new Response(output.readable, { headers }), bytes: prepared.size };
 }
 

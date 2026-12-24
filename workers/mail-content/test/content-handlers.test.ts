@@ -748,6 +748,30 @@ test('same-length corruption in external attachment storage is not downloaded', 
   assert.equal(delivered, false);
 });
 
+test('corrupted attachment pipe settles through waitUntil and logs a structured code without leaking secrets', async () => {
+  const clean = encode.encode('B'.repeat(256 * 1024));
+  const key = `att/${await sha(clean)}/${gen}`;
+  const corrupt = clean.slice();
+  corrupt[corrupt.length - 1]++;
+  await record(alpha, withParts(html, 'file', 'B'.repeat(clean.byteLength)), [parts[1], { part: 2, objectKey: key }]);
+  const path = await attUrl(2);
+  store.set(objectPath('alpha', key), corrupt);
+  const beforeLogs = logs.length;
+  const probe = await mf.dispatchFetch(`${origin}/__attachment-waituntil`, { method: 'POST', body: path });
+  assert.equal(probe.status, 200);
+  const result = await probe.json() as { status: number; bodyFailed: boolean; waited: number };
+  assert.equal(result.status, 200);
+  assert.equal(result.bodyFailed, true);
+  assert.ok(result.waited >= 1);
+  const added = logs.slice(beforeLogs).filter(({ level }) => level === 'error').map(({ message }) => message);
+  assert.ok(added.some(msg => {
+    try {
+      const parsed = JSON.parse(msg);
+      return parsed.code === 'mail_attachment_pipe_failed' && typeof parsed.error === 'string';
+    } catch { return false; }
+  }));
+});
+
 test('every verified image request fetches upstream; expired or MAC-flipped tokens return 404 first', async () => {
   await record(alpha, withParts(html), parts);
   const body = await get(await bodyUrl(true));
@@ -812,6 +836,11 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
       assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      continue;
+    }
+    if (parsed.code === 'mail_attachment_pipe_failed') {
+      assert.deepEqual(Object.keys(parsed).sort(), ['code', 'error']);
+      assert.equal(typeof parsed.error, 'string');
       continue;
     }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);
