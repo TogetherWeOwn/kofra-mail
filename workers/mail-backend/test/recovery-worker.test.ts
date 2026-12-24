@@ -1224,7 +1224,6 @@ test('a restore from deltas still releases what a duplicate delivery held', limi
   assert.deepEqual(await holding(attachment), [holder(resent)]);
 });
 
-// The deleted message shares its file with a kept message, and all of its objects with the same message in another mailbox.
 async function trashed(mailbox: string) {
   const target = box(mailbox);
   const sweeper = sweepers.getByName(workspace);

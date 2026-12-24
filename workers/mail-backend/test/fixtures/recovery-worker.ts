@@ -107,7 +107,6 @@ export class RecoveryMailbox extends Mailbox {
 
   async runAlarm() { await super.alarm(); }
 
-  // Nothing in the product empties the trash yet. Return the error, as restoreError does.
   async emptyTrash(ws: string, mb: string) {
     try { return await this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.emptyTrash()); }
     catch (error) { return error instanceof Error ? error.message : String(error); }

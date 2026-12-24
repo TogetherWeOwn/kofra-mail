@@ -376,14 +376,7 @@ export class MailboxIndex {
     this.storage.transactionSync(() => {
       const row = this.sql.exec<{ rowid: number; threadId: string; attKeys: string }>(
         'SELECT rowid, thread_id AS threadId, att_keys AS attKeys FROM messages WHERE id = ? AND indexed = 0', id).toArray()[0];
-      if (!row) {
-        if (this.sql.exec('SELECT 1 FROM messages WHERE id = ?', id).toArray().length) return;
-        // The message was deleted during the reads above, and they took its holds again.
-        for (const key of [rawKey, ...prepared.attachments.flatMap(a => a.key ?? [])]) {
-          this.enqueueRelease(this.journal.revision(), key, this.referenceFor(id));
-        }
-        return;
-      }
+      if (!row) return;
       const attKeys = new Set<string>(JSON.parse(row.attKeys) as string[]);
       for (const a of prepared.attachments) if (a.key) attKeys.add(a.key);
       this.sql.exec(`UPDATE messages SET size = ?, sent_date = ?, sender = ?, recipients = ?, cc = ?, subject = ?, snippet = ?,

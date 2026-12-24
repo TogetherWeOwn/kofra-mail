@@ -630,7 +630,6 @@ export class HttpMailbox extends Mailbox {
     index.changeMany([{ type: 'draft_delete', id, deferRelease: true }]);
     return holder;
   }
-  // Runs the alarm as well. It releases the holds once the deletion is published.
   async purgeTrash(ws: string) {
     const emptied = await this.workLane(async () => {
       const index = this.fixtureIndex(ws);

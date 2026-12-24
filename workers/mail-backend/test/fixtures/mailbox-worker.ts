@@ -286,7 +286,6 @@ export class FixtureMailbox extends DurableObject<Env> {
     });
   }
   async wipe() { await this.ctx.storage.deleteAll(); }
-  // The mailbox alarm releases the holds after it publishes the deletion. This fixture has no alarm.
   async emptyTrash() {
     const emptied = await this.index().emptyTrash();
     const refs = this.env.SWEEP.getByName('workspace');
