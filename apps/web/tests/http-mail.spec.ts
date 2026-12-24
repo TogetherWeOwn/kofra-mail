@@ -210,7 +210,11 @@ for (const read of ['before', 'after']) test(`a delayed star stays out of both m
   expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
 });
 
-async function starThenSearch(page: Page, query: string) {
+const unavailable = { status: 503, json: {
+  type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
+} };
+
+async function starWithDelayedCheck(page: Page, answerCheck = (route: Route) => route.continue()) {
   await page.goto('/');
   const search = page.getByRole('searchbox');
   await search.fill('floor');
@@ -221,13 +225,19 @@ async function starThenSearch(page: Page, query: string) {
   await page.route('**/api/v1/session', async route => {
     checking.resolve();
     await release.promise;
-    await route.continue();
+    await answerCheck(route);
   }, { times: 1 });
   await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
   await checking.promise;
+  return release.resolve;
+}
+
+async function starThenSearch(page: Page, query: string) {
+  const releaseCheck = await starWithDelayedCheck(page);
+  const search = page.getByRole('searchbox');
   await search.fill(query);
   await search.press('Enter');
-  return release.resolve;
+  return releaseCheck;
 }
 
 async function starThenSearchAgain(page: Page) {
@@ -556,17 +566,19 @@ async function openView(page: Page, name: string) {
   await link.click();
 }
 
-async function openInboxWhileStarWaits(page: Page, service: ReturnType<typeof serviceAt>, step: 'check' | 'reply' | 'reload') {
+async function openInboxWhileStarWaits(page: Page, service: ReturnType<typeof serviceAt>, step: 'check' | 'failed check' | 'reply' | 'reload') {
   const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
   await service.updateThreads({ ids: [id], set: { unread: false } });
   const changes = recordChanges(page);
-  const releaseCheck = await starThenSearch(page, 'from:mira@example.net');
+  const releaseCheck = step === 'failed check'
+    ? await starWithDelayedCheck(page, route => route.fulfill(unavailable))
+    : await starThenSearch(page, 'from:mira@example.net');
   await openView(page, 'Inbox');
   const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
   await schedule.click();
   await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  if (step === 'check') return { id, changes, releaseStar: releaseCheck };
+  if (step === 'check' || step === 'failed check') return { id, changes, releaseStar: releaseCheck };
   const barrier = step === 'reply'
     ? hold(request => changeIn(request)?.starred === true, { saveFirst: true })
     : hold(request => new URL(request.url()).searchParams.get('view') === 'inbox');
@@ -591,6 +603,112 @@ for (const step of ['check', 'reply', 'reload'] as const) test(`one Archive clic
   await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
   expect((await service.getThread(id)).thread).toMatchObject({ folders: ['archive'], starred: false });
   expect(changes).toHaveLength(2);
+});
+
+const starWarning = (page: Page) => page.getByRole('alert').filter({ hasText: 'The star change could not be confirmed' });
+
+async function failChange(page: Page, name: 'starred' | 'addLabelIds', fail: (route: Route) => Promise<void>) {
+  const sent = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (changeIn(route.request())[name] === undefined) return route.fallback();
+    sent.resolve();
+    await release.promise;
+    await fail(route);
+  });
+  return { sent: sent.promise, release: release.resolve };
+}
+
+for (const failure of ['server rejection', 'dropped request', 'lost reply', 'failed mailbox check']) test(`a star warning stays after a waiting Archive succeeds (${failure})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const checkFails = failure === 'failed mailbox check';
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, checkFails ? 'failed check' : 'check');
+  const star = await failChange(page, 'starred', async route => {
+    if (failure === 'server rejection') return route.fulfill(unavailable);
+    if (failure === 'lost reply') await route.fetch();
+    await route.abort('connectionreset');
+  });
+  if (!checkFails) {
+    releaseStar();
+    await star.sent;
+  }
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  if (checkFails) releaseStar();
+  else star.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(starWarning(page)).toBeVisible();
+  expect(changes).toEqual([...(checkFails ? [] : [{ starred: true }]), { folder: 'archive' }]);
+
+  await openView(page, 'All mail');
+  const saved = failure === 'lost reply';
+  await expect(page.getByRole('button', { name: `${saved ? 'Unstar' : 'Star'} Floor plan revisions` })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await service.getThread(id)).thread.folders).toEqual(['archive']);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(saved ? ['Floor plan revisions'] : []);
+  expect(changes).toHaveLength(checkFails ? 1 : 2);
+});
+
+test('a star warning stays when a waiting Archive reloads a newer search', async ({ page }) => {
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const star = await failChange(page, 'starred', route => route.fulfill(unavailable));
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  releaseStar();
+  await star.sent;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  star.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Star Floor plan revisions' })).toBeEnabled();
+  await expect(starWarning(page)).toBeVisible();
+  await page.unroute('**/api/v1/threads/update?bound=1');
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('a failed label change stays visible after a waiting Archive succeeds', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  await page.goto('/');
+  await page.locator('button.open-mail').filter({ hasText: 'Project schedule' }).click();
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  const label = await failChange(page, 'addLabelIds', route => route.fulfill(unavailable));
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await label.sent;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  label.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Unavailable');
+  const [{ folders, labelIds }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  expect({ folders, labelIds }).toEqual({ folders: ['archive'], labelIds: [] });
+});
+
+for (const order of ['before', 'after']) test(`a star that fails ${order} a mailbox switch leaves no warning in the new mailbox`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const { changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'check');
+  const star = await failChange(page, 'starred', route => route.fulfill(unavailable));
+  releaseStar();
+  await star.sent;
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  if (order === 'before') {
+    star.release();
+    await expect(starWarning(page)).toBeVisible();
+  }
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+  await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  await openView(page, 'Inbox');
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  star.release();
+  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(changes).toEqual([{ starred: true }]);
 });
 
 test('actions clicked in Inbox during a delayed star run once each and in order', async ({ page, origins }) => {
