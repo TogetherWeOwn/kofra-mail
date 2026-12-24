@@ -685,8 +685,8 @@
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    lastOpen = button; clearErrors();
-    latestOpen = { id, button, ticket };
+    lastOpen = button; error = '';
+    const target = latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
@@ -694,7 +694,8 @@
         await pendingUpdate;
         if (ticket !== threadRequest) return;
         invalidateSearchPages();
-        return refresh();
+        // A failed update may still have saved, and unlike a confirmed one it does not reopen this result.
+        return updateErrors.length ? finishNewerOpen(target, latest.state, false) : refresh();
       }
       if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
       thread = latest;
@@ -987,7 +988,7 @@
             <li class="mail-row" class:unread={row.unread} class:chosen={selected.includes(row.id)}>
               <input type="checkbox" class="row-check" disabled={refreshingSearch} aria-label={`Select ${row.subject}`} checked={selected.includes(row.id)} onchange={() => toggleSelect(row.id)} />
               <button class="icon star" aria-label={`${row.starred ? 'Unstar' : 'Star'} ${row.subject}`} aria-pressed={row.starred} disabled={mutating || refreshingSearch} onclick={() => update([row.id], { starred: !row.starred })}><Star size={17} fill={row.starred ? 'currentColor' : 'none'} /></button>
-              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => open(row.id, event.currentTarget)}>
+              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => { updateErrors = []; void open(row.id, event.currentTarget); }}>
                 <span class={`avatar row-avatar color-${index % 4}`} aria-hidden="true">{initials(row.from.name)}</span>
                 <span class="sender">{row.from.name || row.from.email}{#if row.count > 1} <small>{row.count}</small>{/if}</span>
                 <span class="snippet">{#each labels.filter((label) => row.labelIds.includes(label.id)) as label (label.id)}<span class="label-chip"><Tag size={11} />{label.name}</span>{/each}<span class="subject">{row.subject}</span><span class="preview"><span class="desktop"> – </span>{row.snippet}</span></span>
