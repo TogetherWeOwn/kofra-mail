@@ -13,7 +13,7 @@ import {
   WORKSPACE_LINK_LOC,
   type CrashSweepReport,
 } from './fixtures/crash-lab.ts';
-import { makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
 
 let lab: CrashLab;
 const reports: CrashSweepReport[] = [];
@@ -21,7 +21,7 @@ const reports: CrashSweepReport[] = [];
 before(async () => {
   lab = new CrashLab();
   await lab.open();
-  await lab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await lab.setClock(CRASH_CLOCK_START);
 });
 
 after(async () => {
@@ -67,6 +67,7 @@ test('crash-sweeper-outbox: Sweeper 2-pass sweep, reviewDeliveries, Outbox redri
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -76,6 +77,7 @@ test('crash-link-storage-locations: LinkStorageStore create, rotate, rewrap and 
     setup: async (id) => {
       const ws = `ws-${id}`;
       const locId = `loc${id.replace(/[^a-z0-9]/g, '').slice(0, 23).padEnd(23, 'a')}`;
+      await lab.db.prepare('DELETE FROM link_location_fingerprints').run();
       return { ws, locId };
     },
     execute: async ({ ws, locId }) => {
@@ -103,6 +105,7 @@ test('crash-link-storage-locations: LinkStorageStore create, rotate, rewrap and 
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -114,6 +117,8 @@ test('crash-link-storage-uploads-sweep: link upload create/part/complete/delete 
       const ws = `ws-${id}`;
       const mb = `mb-${id}`;
       const domain = `${id}.example.test`;
+      // Clear global deployment fingerprint cache so every trial runs the identical first-use INSERT path.
+      await lab.db.prepare('DELETE FROM link_location_fingerprints').run();
       await lab.seedWorkspace(ws, domain, [{ id: mb, userId: `u-${id}`, local: 'alice' }]);
       return { ws, mb, userId: `u-${id}`, id };
     },
@@ -166,6 +171,111 @@ test('crash-link-storage-uploads-sweep: link upload create/part/complete/delete 
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
+  assert.deepEqual(report.counterexamples, []);
+});
+
+test('crash-link-operator-revoke: revokeFileLink and Mailbox.operatorRevokeLink revoke route, publish backup, and sweep S3 across every write 1..N', { timeout: 180_000 }, async (t) => {
+  const payload = Buffer.alloc(128, 0x63);
+  const report = await lab.runSweep({
+    name: 'link-operator-revoke',
+    signal: t.signal,
+    setup: async (id) => {
+      const ws = `ws-${id}`;
+      const mbA = `mb-a-${id}`;
+      const mbB = `mb-b-${id}`;
+      const domain = `${id}.example.test`;
+      await lab.db.prepare('DELETE FROM link_location_fingerprints').run();
+      await lab.seedWorkspace(ws, domain, [
+        { id: mbA, userId: `ua-${id}`, local: 'alice' },
+        { id: mbB, userId: `ub-${id}`, local: 'bob' },
+      ]);
+      const created = await lab.mailApi(ws, `ua-${id}`, 'POST', '/link-uploads', {
+        idempotencyKey: `lu-${id}`,
+        body: { name: 'revoke-me.bin', size: payload.byteLength },
+      });
+      assert.equal(created.status, 201, JSON.stringify(created.body));
+      const up = created.body as { id: string };
+      assert.equal(
+        (await lab.mailApi(ws, `ua-${id}`, 'PUT', `/link-uploads/${up.id}/parts/1`, { rawBody: payload, contentType: 'application/octet-stream' })).status,
+        204,
+      );
+      assert.equal((await lab.mailApi(ws, `ua-${id}`, 'POST', `/link-uploads/${up.id}/complete`)).status, 200);
+      const draftRes = await lab.mailApi(ws, `ua-${id}`, 'POST', '/drafts', {
+        idempotencyKey: `draft-${id}`,
+        body: {
+          from: `alice@${domain}`,
+          to: [{ email: `bob@${domain}` }],
+          cc: [],
+          bcc: [],
+          subject: 'Revoke target',
+          body: 'See link',
+          attachments: [{ kind: 'file_link', linkUploadId: up.id, expiry: 7 }],
+        },
+      });
+      assert.equal(draftRes.status, 201, JSON.stringify(draftRes.body));
+      const draft = draftRes.body as { id: string; revision: string };
+      const sent = await lab.mailApi(ws, `ua-${id}`, 'POST', `/drafts/${draft.id}/send`, {
+        idempotencyKey: `send-${id}`,
+        ifMatch: draft.revision,
+      });
+      assert.equal(sent.status, 202, JSON.stringify(sent.body));
+      await lab.advanceClock(15_000);
+      await lab.settleSends(ws, mbA);
+      await lab.settleDeliveries(ws);
+      await lab.flushMailbox(ws, mbA);
+      await lab.flushMailbox(ws, mbB);
+      const route = await lab.db
+        .prepare('SELECT link_id FROM file_links WHERE workspace_id = ? LIMIT 1')
+        .bind(ws)
+        .first<{ link_id: string }>();
+      assert.ok(route?.link_id, 'file_links route must exist before operatorRevokeLink');
+      return { ws, mbA, linkId: route.link_id };
+    },
+    execute: async ({ linkId }) => {
+      const res = await lab.dispatch('/admin/revoke-link', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ linkId }),
+      });
+      if (res.status === 599 || lab.stopped) return;
+      await lab.dispatch('/sweep-links');
+    },
+    recover: async ({ ws, mbA, linkId }) => {
+      await lab.advanceClock(6 * MINUTE);
+      await lab.dispatch('/admin/revoke-link', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ linkId }),
+      });
+      await lab.flushMailbox(ws, mbA);
+      await lab.advanceClock(2 * DAY);
+      for (let i = 0; i < 4; i++) {
+        await lab.dispatch('/sweep-links');
+        await lab.advanceClock(10 * MINUTE);
+      }
+      // Advance past deleted-tombstone retention (max(idem_expires, now + 1d)) so deleted tombstones prune identically to baseline.
+      await lab.advanceClock(2 * DAY);
+      await lab.dispatch('/sweep-links');
+      await lab.flushMailbox(ws, mbA);
+    },
+    snapshot: async ({ ws, mbA }) => {
+      const s = await lab.snapshotState(ws, mbA);
+      return {
+        links: s.mailbox.links,
+        flushed: s.mailbox.flushed,
+        linkObjects: s.d1.linkObjects,
+        linkLiveBytes: s.d1.linkLiveBytes,
+        linkS3ObjectCount: s.storage.linkS3ObjectCount,
+        linkS3OpenUploads: s.storage.linkS3OpenUploads,
+      };
+    },
+  });
+  printReport(reports, report);
+  assertStopIntegrity(report);
+  const base = report.baselineState as { links: Array<{ revoked: boolean }>; linkS3ObjectCount: number };
+  assert.deepEqual(base.links.map((l) => l.revoked), [true], 'operatorRevokeLink baseline must mark link revoked');
+  assert.equal(base.linkS3ObjectCount, 0, 'operatorRevokeLink baseline must delete revoked link S3 object');
   assert.deepEqual(report.counterexamples, []);
 });
 

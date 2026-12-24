@@ -44,15 +44,90 @@ export type WriteRecord = {
   detail: string;
 };
 
+export type CrashCounterexampleKind =
+  | 'state_diff'
+  | 'missed_stop'
+  | 'write_after_stop'
+  | 'stop_mismatch'
+  | 'unexpected_exception';
+
+export type CrashCounterexample = {
+  point: string;
+  kind: CrashCounterexampleKind;
+  write: WriteRecord | null;
+  detail: string;
+  expectedState?: NormalizedState | Record<string, unknown>;
+  actualState?: NormalizedState | Record<string, unknown>;
+};
+
 export type CrashSweepReport = {
   operation: string;
   baselineWrites: WriteRecord[];
-  singleCrashPoints: number;
+  baselineState: NormalizedState | Record<string, unknown>;
+  singleCrashAttempted: number;
+  singleCrashStopped: number;
   singleCrashPassed: number;
-  doubleCrashPoints: number;
+  doubleCrashAttempted: number;
+  doubleCrashStopped: number;
   doubleCrashPassed: number;
-  counterexamples: Array<{ point: string; write: WriteRecord | null; detail: string }>;
+  probeAttempted: number;
+  probeStopped: number;
+  missedStops: number;
+  writesAfterStop: number;
+  stopMismatches: number;
+  unexpectedExceptions: number;
+  counterexamples: CrashCounterexample[];
 };
+
+const DEFAULT_START_CLOCK = Date.parse('2028-01-01T12:00:00Z');
+
+function isExpectedCrashStopError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes('CRASH_LAB_STOP:') ||
+    msg.includes('CrashLabStop') ||
+    msg.includes("Durable Object's code has been updated") ||
+    msg.includes('Durable Object reset because its code was updated') ||
+    msg.includes('Network connection lost') ||
+    msg.includes('broken')
+  );
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function normalizeWriteDetail(detail: string, trialId: string): string {
+  let out = detail;
+  if (trialId) {
+    out = out.replace(new RegExp(escapeRegExp(trialId), 'g'), '<TRIAL>');
+    const stripped = trialId.replace(/[^a-z0-9]/gi, '').slice(0, 23).padEnd(23, 'a');
+    if (stripped.length === 23) {
+      out = out.replace(new RegExp(escapeRegExp(stripped), 'g'), '<LOC>');
+    }
+  }
+  out = out
+    .replace(/\b[0-9a-f]{64}\b/gi, '<HEX64>')
+    .replace(/\b[0-9a-f]{32}\b/gi, '<HEX32>')
+    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, '<UUID>')
+    .replace(/\b[0-9A-HJKMNP-TV-Z]{26}\b/g, '<ULID>')
+    .replace(/\b[0-9a-f]{16,}\b/gi, '<HEX>')
+    .replace(/\b(ws|mb|mb-a|mb-b|u|ua|ub|d|s|send|draft|up|lu|loc|prov|provider|msg)-[a-z0-9_-]+\b/gi, '$1-<ID>')
+    .replace(/\b\d{10,}\b/g, '<NUM>')
+    .replace(/uploadId=[^&\s]+/g, 'uploadId=<UP>')
+    .replace(/partNumber=\d+/g, 'partNumber=<N>')
+    .replace(/versionId=[^&\s]+/g, 'versionId=<VER>');
+  return out;
+}
+
+function writesMatch(expected: WriteRecord, expectedId: string, actual: WriteRecord, actualId: string): boolean {
+  if (expected.store !== actual.store || expected.op !== actual.op) return false;
+  return normalizeWriteDetail(expected.detail, expectedId) === normalizeWriteDetail(actual.detail, actualId);
+}
+
+function formatWrite(w: WriteRecord | null): string {
+  return w ? `#${w.n} ${w.store}:${w.op}(${w.detail})` : 'none';
+}
 
 export type NormalizedState = {
   mailbox: {
@@ -149,12 +224,15 @@ export class CrashLab {
     };
   };
 
-  now = Date.parse('2026-12-01T12:00:00Z');
+  now = DEFAULT_START_CLOCK;
   mode: 'off' | 'trace' | 'stop' = 'off';
   stopAfter: number | null = null;
+  gateEpoch = 0;
   writeCount = 0;
   stopped = false;
+  writesAfterStop = 0;
   writes: WriteRecord[] = [];
+  postStopWrites: WriteRecord[] = [];
 
   kofraObjects = new Map<string, Uint8Array>();
   deployLinkS3 = fakeS3({
@@ -229,6 +307,11 @@ export class CrashLab {
 
   private recordWrite(store: string, op: string, detail: string): boolean {
     if (this.mode === 'off') return false;
+    if (this.stopped) {
+      this.writesAfterStop++;
+      this.postStopWrites.push({ n: this.writeCount + this.writesAfterStop, store, op, detail });
+      return true;
+    }
     this.writeCount++;
     const rec: WriteRecord = { n: this.writeCount, store, op, detail };
     this.writes.push(rec);
@@ -242,6 +325,7 @@ export class CrashLab {
   private gateReply(crash: boolean) {
     return {
       mode: this.mode,
+      epoch: this.gateEpoch,
       count: this.writeCount,
       stopAfter: this.stopAfter,
       stopped: this.stopped,
@@ -323,6 +407,9 @@ export class CrashLab {
           if (path === '/sync-crash') {
             this.stopped = true;
             return new MfResponse(JSON.stringify(this.gateReply(true)), { headers: { 'content-type': 'application/json' } });
+          }
+          if (path === '/check') {
+            return new MfResponse(JSON.stringify(this.gateReply(this.stopped)), { headers: { 'content-type': 'application/json' } });
           }
           if (path === '/after') {
             const crash = this.recordWrite(body.store ?? 'unknown', body.op ?? 'write', body.detail ?? '');
@@ -443,11 +530,14 @@ export class CrashLab {
   }
 
   setMode(mode: 'off' | 'trace' | 'stop', stopAfter: number | null = null): void {
+    this.gateEpoch++;
     this.mode = mode;
     this.stopAfter = stopAfter;
     this.writeCount = 0;
     this.stopped = false;
+    this.writesAfterStop = 0;
     this.writes = [];
+    this.postStopWrites = [];
   }
 
   async setClock(ts: number): Promise<void> {
@@ -863,8 +953,11 @@ export class CrashLab {
     const checkAborted = () => {
       if (spec.signal?.aborted) throw new Error(`${spec.name}: aborted`);
     };
+    const sweepStartNow = this.now;
+
     // 1. Never-stopped baseline run (with write tracing on)
     checkAborted();
+    await this.setClock(sweepStartNow);
     this.resetTransientSinks();
     const baseId = `${spec.name}-base`;
     this.setMode('off');
@@ -877,22 +970,109 @@ export class CrashLab {
     const baselineState = await spec.snapshot(baseCtx);
     assert.ok(baselineWrites.length > 0, `${spec.name}: baseline recorded 0 durable writes`);
 
-    const counterexamples: CrashSweepReport['counterexamples'] = [];
+    const counterexamples: CrashCounterexample[] = [];
+    let singleStopped = 0;
     let singlePassed = 0;
+    let probeAttempted = 0;
+    let probeStopped = 0;
+    let doubleAttempted = 0;
+    let doubleStopped = 0;
+    let doublePassed = 0;
+    let missedStops = 0;
+    let writesAfterStop = 0;
+    let stopMismatches = 0;
+    let unexpectedExceptions = 0;
+
+    // Verify stop integrity BEFORE calling setMode(...)!
+    const verifyStop = (
+      point: string,
+      expectedK: number,
+      expectedWrite: WriteRecord | null,
+      expectedId: string,
+      actualId: string,
+      caughtError: unknown,
+    ): boolean => {
+      const didStop = this.stopped;
+      const actualCount = this.writeCount;
+      const afterStop = this.writesAfterStop;
+      const postWrites = [...this.postStopWrites];
+      const lastWrite = this.writes[this.writes.length - 1] ?? null;
+
+      let ok = true;
+      if (caughtError !== undefined) {
+        if (!didStop || !isExpectedCrashStopError(caughtError)) {
+          unexpectedExceptions++;
+          ok = false;
+          const msg = caughtError instanceof Error ? caughtError.message : String(caughtError);
+          counterexamples.push({
+            point,
+            kind: 'unexpected_exception',
+            write: lastWrite ?? expectedWrite,
+            detail: `UNEXPECTED_EXCEPTION (stopped=${didStop}, count=${actualCount}/${expectedK}): ${msg}`,
+          });
+        }
+      }
+      if (!didStop) {
+        missedStops++;
+        ok = false;
+        counterexamples.push({
+          point,
+          kind: 'missed_stop',
+          write: expectedWrite,
+          detail: `MISSED_STOP: intended stop at write ${expectedK} (${formatWrite(expectedWrite)}) never fired (observed ${actualCount} write(s), last=${formatWrite(lastWrite)})`,
+        });
+        return false;
+      }
+      if (afterStop > 0 || actualCount > expectedK) {
+        const extra = Math.max(afterStop, actualCount - expectedK);
+        writesAfterStop += extra;
+        ok = false;
+        counterexamples.push({
+          point,
+          kind: 'write_after_stop',
+          write: postWrites[0] ?? lastWrite ?? expectedWrite,
+          detail: `WRITE_AFTER_STOP: expected stop at write ${expectedK}, observed count=${actualCount} writesAfterStop=${afterStop} extra=${JSON.stringify(postWrites)}`,
+        });
+      }
+      if (actualCount !== expectedK) {
+        stopMismatches++;
+        ok = false;
+        counterexamples.push({
+          point,
+          kind: 'stop_mismatch',
+          write: lastWrite,
+          detail: `STOP_COUNT_MISMATCH: expected write ${expectedK} (${formatWrite(expectedWrite)}), stopped at write ${actualCount} (${formatWrite(lastWrite)})`,
+        });
+      } else if (expectedWrite && (!lastWrite || !writesMatch(expectedWrite, expectedId, lastWrite, actualId))) {
+        stopMismatches++;
+        ok = false;
+        counterexamples.push({
+          point,
+          kind: 'stop_mismatch',
+          write: lastWrite,
+          detail: `STOP_WRITE_MISMATCH: expected ${formatWrite(expectedWrite)}, stopped at ${formatWrite(lastWrite)}`,
+        });
+      }
+      return ok;
+    };
 
     // 2. Single-crash after EVERY write k = 1..N
     for (let k = 1; k <= baselineWrites.length; k++) {
       checkAborted();
+      await this.setClock(sweepStartNow);
       this.resetTransientSinks();
       const trialId = `${spec.name}-k${k}`;
       this.setMode('off');
       const ctx = await spec.setup(trialId);
       this.setMode('stop', k);
+      let caught: unknown = undefined;
       try {
         await spec.execute(ctx);
-      } catch {
-        // Expected CrashStopError / DO abort
+      } catch (err) {
+        caught = err;
       }
+      const stopOk = verifyStop(`k=${k}`, k, baselineWrites[k - 1] ?? null, baseId, trialId, caught);
+      if (stopOk) singleStopped++;
       // Restart: clear stopped gate, retry & settle recovery!
       this.setMode('off');
       await spec.recover(ctx);
@@ -901,26 +1081,39 @@ export class CrashLab {
         ? spec.allowedDiff(baselineState, actualState, k)
         : deepDiff(baselineState, actualState);
       if (diff) {
-        counterexamples.push({ point: `k=${k}`, write: baselineWrites[k - 1] ?? null, detail: diff });
-      } else {
+        counterexamples.push({
+          point: `k=${k}`,
+          kind: 'state_diff',
+          write: baselineWrites[k - 1] ?? null,
+          detail: diff,
+          expectedState: baselineState,
+          actualState,
+        });
+      } else if (stopOk) {
         singlePassed++;
       }
     }
 
-    // 3. Double-crash: stop at k1, then trace recovery writes 1..M and stop a SECOND time after each recovery write k2!
-    let doublePoints = 0;
-    let doublePassed = 0;
+    // 3. Double-crash: stop at k1, then trace recovery writes 1..M and stop a SECOND time after sampled recovery writes k2!
     const k1List = spec.doubleCrashPoints ?? pickDoubleCrashPoints(baselineWrites.length);
     for (const k1 of k1List) {
       checkAborted();
       if (k1 < 1 || k1 > baselineWrites.length) continue;
-      // First trace how many writes recovery takes from k1
+      probeAttempted++;
+      await this.setClock(sweepStartNow);
       this.resetTransientSinks();
       const probeId = `${spec.name}-dprobe-${k1}`;
       this.setMode('off');
       const probeCtx = await spec.setup(probeId);
       this.setMode('stop', k1);
-      try { await spec.execute(probeCtx); } catch {}
+      let probeCaught: unknown = undefined;
+      try {
+        await spec.execute(probeCtx);
+      } catch (err) {
+        probeCaught = err;
+      }
+      const probeOk = verifyStop(`dprobe-k1=${k1}`, k1, baselineWrites[k1 - 1] ?? null, baseId, probeId, probeCaught);
+      if (probeOk) probeStopped++;
       this.setMode('trace');
       await spec.recover(probeCtx);
       const recoveryWrites = [...this.writes];
@@ -929,17 +1122,32 @@ export class CrashLab {
       const k2List = selectSpread(recoveryWrites.length, baselineWrites.length >= 40 ? 2 : 3);
       for (const k2 of k2List) {
         checkAborted();
-        doublePoints++;
+        doubleAttempted++;
+        await this.setClock(sweepStartNow);
         this.resetTransientSinks();
         const trialId = `${spec.name}-k${k1}-r${k2}`;
         this.setMode('off');
         const ctx = await spec.setup(trialId);
         // Crash 1
         this.setMode('stop', k1);
-        try { await spec.execute(ctx); } catch {}
+        let caught1: unknown = undefined;
+        try {
+          await spec.execute(ctx);
+        } catch (err) {
+          caught1 = err;
+        }
+        const stop1Ok = verifyStop(`k1=${k1},k2=${k2}:stop1`, k1, baselineWrites[k1 - 1] ?? null, baseId, trialId, caught1);
         // Crash 2 during recovery!
         this.setMode('stop', k2);
-        try { await spec.recover(ctx); } catch {}
+        let caught2: unknown = undefined;
+        try {
+          await spec.recover(ctx);
+        } catch (err) {
+          caught2 = err;
+        }
+        const stop2Ok = verifyStop(`k1=${k1},k2=${k2}:stop2`, k2, recoveryWrites[k2 - 1] ?? null, probeId, trialId, caught2);
+        const bothStopsOk = stop1Ok && stop2Ok;
+        if (bothStopsOk) doubleStopped++;
         // Final restart & recovery
         this.setMode('off');
         await spec.recover(ctx);
@@ -950,10 +1158,13 @@ export class CrashLab {
         if (diff) {
           counterexamples.push({
             point: `k1=${k1},k2=${k2}`,
+            kind: 'state_diff',
             write: recoveryWrites[k2 - 1] ?? null,
             detail: diff,
+            expectedState: baselineState,
+            actualState,
           });
-        } else {
+        } else if (bothStopsOk) {
           doublePassed++;
         }
       }
@@ -962,10 +1173,19 @@ export class CrashLab {
     return {
       operation: spec.name,
       baselineWrites,
-      singleCrashPoints: baselineWrites.length,
+      baselineState,
+      singleCrashAttempted: baselineWrites.length,
+      singleCrashStopped: singleStopped,
       singleCrashPassed: singlePassed,
-      doubleCrashPoints: doublePoints,
+      doubleCrashAttempted: doubleAttempted,
+      doubleCrashStopped: doubleStopped,
       doubleCrashPassed: doublePassed,
+      probeAttempted,
+      probeStopped,
+      missedStops,
+      writesAfterStop,
+      stopMismatches,
+      unexpectedExceptions,
       counterexamples,
     };
   }

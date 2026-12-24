@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict';
 import type { CrashSweepReport } from './crash-lab.ts';
 
 export const CRASH_TEST_IDS = [
@@ -7,6 +8,7 @@ export const CRASH_TEST_IDS = [
   'crash-delivery-inbound-no-msgid',
   'crash-delivery-internal-handoff',
   'crash-send-external',
+  'crash-send-quota-alarm',
   'crash-send-results-recovery',
   'crash-send-with-file-link',
   'crash-undo',
@@ -21,9 +23,12 @@ export const CRASH_TEST_IDS = [
   'crash-sweeper-outbox',
   'crash-link-storage-locations',
   'crash-link-storage-uploads-sweep',
+  'crash-link-operator-revoke',
   'crash-link-storage-check',
   'crash-link-sweep-starvation',
 ] as const;
+
+export const CRASH_CLOCK_START = Date.parse('2028-01-01T12:00:00Z');
 
 export type CrashTestId = (typeof CRASH_TEST_IDS)[number];
 
@@ -73,25 +78,54 @@ export function makeMime(options: {
   ].join(CRLF);
 }
 
+export function assertStopIntegrity(report: CrashSweepReport): void {
+  const stopErrors = report.counterexamples.filter((ce) => ce.kind !== 'state_diff');
+  assert.equal(report.missedStops, 0, `${report.operation}: missedStops=${report.missedStops}\n${stopErrors.map((e) => `${e.point}: ${e.detail}`).join('\n')}`);
+  assert.equal(report.writesAfterStop, 0, `${report.operation}: writesAfterStop=${report.writesAfterStop}\n${stopErrors.map((e) => `${e.point}: ${e.detail}`).join('\n')}`);
+  assert.equal(report.stopMismatches, 0, `${report.operation}: stopMismatches=${report.stopMismatches}\n${stopErrors.map((e) => `${e.point}: ${e.detail}`).join('\n')}`);
+  assert.equal(report.unexpectedExceptions, 0, `${report.operation}: unexpectedExceptions=${report.unexpectedExceptions}\n${stopErrors.map((e) => `${e.point}: ${e.detail}`).join('\n')}`);
+  assert.equal(report.singleCrashStopped, report.singleCrashAttempted, `${report.operation}: single stops ${report.singleCrashStopped}/${report.singleCrashAttempted}`);
+  assert.equal(report.probeStopped, report.probeAttempted, `${report.operation}: probe stops ${report.probeStopped}/${report.probeAttempted}`);
+  assert.equal(report.doubleCrashStopped, report.doubleCrashAttempted, `${report.operation}: double stops ${report.doubleCrashStopped}/${report.doubleCrashAttempted}`);
+  assert.deepEqual(stopErrors, [], `${report.operation}: unexpected non-state counterexamples`);
+}
+
 export function printReport(reports: CrashSweepReport[], report: CrashSweepReport): void {
   reports.push(report);
   console.log(
-    `[crash-lab] ${report.operation}: writes=${report.baselineWrites.length} single=${report.singleCrashPassed}/${report.singleCrashPoints} double=${report.doubleCrashPassed}/${report.doubleCrashPoints} counterexamples=${report.counterexamples.length}`,
+    `[crash-lab] ${report.operation}: writes=${report.baselineWrites.length} ` +
+      `single_stopped=${report.singleCrashStopped}/${report.singleCrashAttempted} single_passed=${report.singleCrashPassed}/${report.singleCrashAttempted} ` +
+      `probes_stopped=${report.probeStopped}/${report.probeAttempted} ` +
+      `double_stopped=${report.doubleCrashStopped}/${report.doubleCrashAttempted} double_passed=${report.doubleCrashPassed}/${report.doubleCrashAttempted} ` +
+      `missed=${report.missedStops} after_stop=${report.writesAfterStop} mismatch=${report.stopMismatches} unexp_err=${report.unexpectedExceptions} ` +
+      `counterexamples=${report.counterexamples.length}`,
   );
-  for (const ce of report.counterexamples.slice(0, 6)) {
+  for (const ce of report.counterexamples.slice(0, 8)) {
     const w = ce.write ? `${ce.write.store}:${ce.write.op}(${ce.write.detail})` : 'n/a';
-    console.log(`  counterexample @ ${ce.point} [${w}]: ${ce.detail.slice(0, 260)}`);
+    console.log(`  counterexample [${ce.kind}] @ ${ce.point} [${w}]: ${ce.detail.slice(0, 260)}`);
   }
 }
 
 export function printTotals(suite: string, reports: CrashSweepReport[]): void {
   const totalWrites = reports.reduce((s, r) => s + r.baselineWrites.length, 0);
-  const totalSingle = reports.reduce((s, r) => s + r.singleCrashPoints, 0);
+  const totalSingleAtt = reports.reduce((s, r) => s + r.singleCrashAttempted, 0);
+  const totalSingleStop = reports.reduce((s, r) => s + r.singleCrashStopped, 0);
   const totalSinglePass = reports.reduce((s, r) => s + r.singleCrashPassed, 0);
-  const totalDouble = reports.reduce((s, r) => s + r.doubleCrashPoints, 0);
+  const totalProbeAtt = reports.reduce((s, r) => s + r.probeAttempted, 0);
+  const totalProbeStop = reports.reduce((s, r) => s + r.probeStopped, 0);
+  const totalDoubleAtt = reports.reduce((s, r) => s + r.doubleCrashAttempted, 0);
+  const totalDoubleStop = reports.reduce((s, r) => s + r.doubleCrashStopped, 0);
   const totalDoublePass = reports.reduce((s, r) => s + r.doubleCrashPassed, 0);
+  const totalMissed = reports.reduce((s, r) => s + r.missedStops, 0);
+  const totalAfterStop = reports.reduce((s, r) => s + r.writesAfterStop, 0);
+  const totalMismatch = reports.reduce((s, r) => s + r.stopMismatches, 0);
+  const totalUnexp = reports.reduce((s, r) => s + r.unexpectedExceptions, 0);
   const totalCe = reports.reduce((s, r) => s + r.counterexamples.length, 0);
   console.log(
-    `[crash-lab:${suite}] TOTAL operations=${reports.length} baseline_writes=${totalWrites} single=${totalSinglePass}/${totalSingle} double=${totalDoublePass}/${totalDouble} counterexamples=${totalCe}`,
+    `[crash-lab:${suite}] TOTAL operations=${reports.length} baseline_writes=${totalWrites} ` +
+      `single_stopped=${totalSingleStop}/${totalSingleAtt} single_passed=${totalSinglePass}/${totalSingleAtt} ` +
+      `probes_stopped=${totalProbeStop}/${totalProbeAtt} ` +
+      `double_stopped=${totalDoubleStop}/${totalDoubleAtt} double_passed=${totalDoublePass}/${totalDoubleAtt} ` +
+      `missed=${totalMissed} after_stop=${totalAfterStop} mismatch=${totalMismatch} unexp_err=${totalUnexp} counterexamples=${totalCe}`,
   );
 }

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { CrashLab, SECOND, type CrashSweepReport } from './fixtures/crash-lab.ts';
-import { makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { CrashLab, HOUR, SECOND, type CrashSweepReport, type NormalizedState } from './fixtures/crash-lab.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
 
 let lab: CrashLab;
 const reports: CrashSweepReport[] = [];
@@ -9,7 +9,7 @@ const reports: CrashSweepReport[] = [];
 before(async () => {
   lab = new CrashLab();
   await lab.open();
-  await lab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await lab.setClock(CRASH_CLOCK_START);
 });
 
 after(async () => {
@@ -57,6 +57,7 @@ test('crash-delivery-inbound: stops after every write 1..N and double-crash duri
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -75,10 +76,12 @@ test('crash-delivery-98-abandoned-resend: interrupted delivery attempt followed 
       return { ws, mb, to: `alice@${domain}` };
     },
     execute: async ({ to }) => {
-      await lab.ingestEmail(to, raw1);
+      const ing = await lab.ingestEmail(to, raw1);
+      if (ing.crashed || lab.stopped) return;
       while (lab.deliverQueue.length) {
         const deliveryId = lab.deliverQueue.shift()!;
-        await lab.consumeDelivery(deliveryId);
+        const r = await lab.consumeDelivery(deliveryId);
+        if (r.crashed || lab.stopped) return;
       }
     },
     recover: async ({ ws, mb, to }) => {
@@ -106,6 +109,7 @@ test('crash-delivery-98-abandoned-resend: interrupted delivery attempt followed 
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -119,6 +123,7 @@ test('crash-delivery-98-late-duplicate-restore: late duplicate receipt restored 
   const bigAtt = 'B'.repeat(260 * 1024);
   const raw1 = makeMime({ messageId: msgId, subject: 'Bug 98 late dup', trace: 'late-1', attachment: { name: 'doc.bin', content: bigAtt } });
   const raw2 = makeMime({ messageId: msgId, subject: 'Bug 98 late dup', trace: 'late-2', attachment: { name: 'doc.bin', content: bigAtt } });
+  const boxDoId = await lab.boxDoId(ws, mb);
 
   lab.setMode('off');
   await lab.ingestEmail(to, raw1);
@@ -126,27 +131,59 @@ test('crash-delivery-98-late-duplicate-restore: late duplicate receipt restored 
   await lab.ingestEmail(to, raw2);
   const d2 = lab.deliverQueue.shift()!;
 
-  // Run attempt 1 stopping after hold(raw1) + register(att) + put(att) before SQLite commit.
-  lab.setMode('stop', 4);
-  await lab.consumeDelivery(d1);
-  lab.setMode('off');
+  const messageHoldsFor = async (deliveryId: string) => {
+    const sw = JSON.parse(await lab.sweeper(ws).inspectState()) as { holders: Array<{ key: string; holder: string; state: string }> };
+    const needle = `message:${boxDoId}:${deliveryId}`;
+    return sw.holders.filter((h) => h.holder === needle && h.state === 'held').map((h) => h.key).sort();
+  };
 
-  // Deliver attempt 2 cleanly.
+  // Run attempt 1 stopping right after Mailbox holds raw1 AND registers+puts the shared attachment,
+  // BEFORE MailboxIndex.ingest commits SQLite (leaves message:<doId>:d1 holds on both raw1 and att).
+  let stoppedAfterAttPut = false;
+  for (let stop = 1; stop <= 16; stop++) {
+    await lab.db.prepare("UPDATE deliveries SET state = 'pending', claimed = 0, claim_owner = NULL, next_attempt_at = 0 WHERE id = ?").bind(d1).run();
+    lab.setMode('stop', stop);
+    try { await lab.consumeDelivery(d1); } catch {}
+    const last = lab.writes[lab.writes.length - 1];
+    lab.setMode('off');
+    const holds = await messageHoldsFor(d1);
+    const msgs = await lab.box(ws, mb).listMessageIds();
+    if (holds.length === 2 && msgs.length === 0) {
+      stoppedAfterAttPut = true;
+      break;
+    }
+    assert.equal(msgs.length, 0, `d1 unexpectedly committed before holding raw+att (stop=${stop}, last=${JSON.stringify(last)})`);
+  }
+  assert.equal(stoppedAfterAttPut, true, 'd1 must hold both raw1 and shared attachment before SQLite commit');
+
+  // Deliver attempt 2 cleanly and take a full R2 snapshot so d2 lives in the snapshot and d1's receipt lands in a delta.
   await lab.consumeDelivery(d2);
   await lab.flushMailbox(ws, mb);
+  await lab.box(ws, mb).forceSnapshotDue();
+  await lab.advanceClock(HOUR);
+  await lab.flushMailbox(ws, mb, 20);
 
-  // Attempt 1 runs late -> commits duplicate receipt (with releases in #98).
-  await lab.db.prepare('UPDATE deliveries SET next_attempt_at = 0 WHERE id = ?').bind(d1).run();
+  // Attempt 1 runs late -> commits duplicate receipt (carrying `releases: [raw1, att]` in #98) without draining releases yet.
+  await lab.db.prepare("UPDATE deliveries SET state = 'pending', claimed = 0, claim_owner = NULL, next_attempt_at = 0 WHERE id = ?").bind(d1).run();
   await lab.consumeDelivery(d1);
 
-  // Flush journal delta to R2 while interrupting before pending releases drain.
-  for (let stop = 1; stop <= 8; stop++) {
-    const info = await lab.box(ws, mb).isSettled();
-    if (info.flushed) break;
+  // Flush the receipt delta + manifest.json to R2, stopping BEFORE releasePublishedHolders calls Sweeper.release!
+  let deltaPublishedBeforeRelease = false;
+  for (let stop = 1; stop <= 12; stop++) {
     lab.setMode('stop', stop);
-    try { await lab.box(ws, mb).runMailboxAlarm(); } catch {}
+    try { await lab.box(ws, mb).runMailboxAlarm(lab.now); } catch {}
+    const last = lab.writes[lab.writes.length - 1];
     lab.setMode('off');
+    if (last?.store === 'r2' && last.op === 'put' && last.detail.endsWith('/manifest.json')) {
+      deltaPublishedBeforeRelease = true;
+      break;
+    }
   }
+  assert.equal(deltaPublishedBeforeRelease, true, 'receipt delta manifest.json must publish to R2 before Sweeper.release runs');
+  assert.equal((await messageHoldsFor(d1)).length, 2, 'd1 message holds on raw1 and att must still be live right before wipeForRestore');
+
+  // Wipe mailbox and restore from snapshot + delta. With #98, replaying the receipt delta re-enqueues
+  // pending releases for d1's raw1 and att; without #98, both message:<doId>:d1 holds leak forever!
   await lab.box(ws, mb).wipeForRestore();
   await lab.box(ws, mb).restoreFromBackup(ws, mb);
   await lab.flushMailbox(ws, mb, 30);
@@ -156,6 +193,7 @@ test('crash-delivery-98-late-duplicate-restore: late duplicate receipt restored 
   assert.equal(state.mailbox.messages.length, 1);
   assert.equal(state.mailbox.pendingReleases, 0);
   assert.equal(state.sweeper.uncollectedGenerations, 0);
+  assert.deepEqual(await messageHoldsFor(d1), [], 'zero leaked d1 message holds remain after delta restore');
   assert.equal(state.storage.kofraObjectCount, 2, 'only winning raw + shared attachment survive');
   assert.equal(state.sweeper.liveHolders.length, 2, 'zero leaked delivery/duplicate holds remain');
 });
@@ -188,18 +226,37 @@ test('crash-delivery-inbound-no-msgid: exposes SMTP retry duplication when crash
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   // Known #97 tradeoff: stopping after Outbox.insert (k=5, 6 or double-crash from k1=5, 6) causes a duplicate
-  // no-Message-ID arrival on SMTP retry with a fresh Received trace header. Assert zero unexpected leaks elsewhere.
+  // no-Message-ID arrival on SMTP retry with a fresh Received trace header. Assert exact complete state diff only.
+  const base = report.baselineState as NormalizedState;
+  const insertIdx = report.baselineWrites.findIndex((w) => w.store === 'd1' && w.op === 'run' && w.detail.includes('INSERT INTO deliveries')) + 1;
+  const enqueueIdx = report.baselineWrites.findIndex((w) => w.store === 'queue' && w.op === 'deliver.send') + 1;
+  assert.ok(insertIdx >= 1 && enqueueIdx === insertIdx + 1, `Expected Outbox.insert + DELIVER.send in baseline, got ${insertIdx}, ${enqueueIdx}`);
+  const expectedDupArrival: NormalizedState = {
+    ...base,
+    mailbox: {
+      ...base.mailbox,
+      messages: [...base.mailbox.messages, ...base.mailbox.messages],
+    },
+    sweeper: {
+      ...base.sweeper,
+      liveHolders: [...base.sweeper.liveHolders, ...base.sweeper.liveHolders],
+    },
+    storage: {
+      ...base.storage,
+      kofraObjectCount: base.storage.kofraObjectCount + 1,
+    },
+  };
   for (const ce of report.counterexamples) {
+    assert.equal(ce.kind, 'state_diff', `Non-state counterexample at ${ce.point}: ${ce.detail}`);
     const isKnownPostInsertWindow =
-      ce.write?.store === 'd1' ||
-      ce.write?.store === 'queue' ||
-      ce.point.startsWith('k1=5,') ||
-      ce.point.startsWith('k1=6,');
-    assert.ok(
-      isKnownPostInsertWindow && ce.detail.includes('No Message-ID Mail'),
-      `Unexpected counterexample outside #97 post-insert SMTP window: ${ce.point} ${JSON.stringify(ce.write)} ${ce.detail}`,
-    );
+      ce.point === `k=${insertIdx}` ||
+      ce.point === `k=${enqueueIdx}` ||
+      ce.point.startsWith(`k1=${insertIdx},`) ||
+      ce.point.startsWith(`k1=${enqueueIdx},`);
+    assert.ok(isKnownPostInsertWindow, `Unexpected counterexample outside #97 post-insert window: ${ce.point} ${JSON.stringify(ce.write)}`);
+    assert.deepEqual(ce.actualState, expectedDupArrival, `Unexpected state diff at #97 window ${ce.point}: must match exact duplicate arrival only`);
   }
 });
 
@@ -265,5 +322,6 @@ test('crash-delivery-internal-handoff: internal send + NDN stops after every wri
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });

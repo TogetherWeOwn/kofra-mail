@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { CrashLab, MINUTE, SECOND, type CrashSweepReport } from './fixtures/crash-lab.ts';
-import { printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { validateExternalSendReport } from './fixtures/crash-validators.ts';
 
 let lab: CrashLab;
 const reports: CrashSweepReport[] = [];
@@ -9,7 +10,7 @@ const reports: CrashSweepReport[] = [];
 before(async () => {
   lab = new CrashLab();
   await lab.open();
-  await lab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await lab.setClock(CRASH_CLOCK_START);
 });
 
 after(async () => {
@@ -67,12 +68,60 @@ test('crash-send-external: external send through release, quota, dispatch, recor
   for (const ce of report.counterexamples) {
     console.log(`[crash-lab:send-external] counterexample @ ${ce.point} write=${JSON.stringify(ce.write)}`);
   }
-  // Known architectural gaps (tracked by GitHub issue):
-  // 1) Crash after authorizeDispatch commits authorized=true before RPC reply -> abandoned authorized quota charge (activeCharges=2).
-  // 2) Crash after provider email.send() before recordResult/storeSendResult -> duplicate provider send (sentCount=2, activeCharges=2).
-  for (const ce of report.counterexamples) {
-    const isKnownQuotaOrProviderGap = ce.detail.includes('activeCharges') || ce.detail.includes('sentCount');
-    assert.ok(isKnownQuotaOrProviderGap, `Unexpected counterexample outside authorizeDispatch/email.send window: ${ce.point} ${JSON.stringify(ce.write)} ${ce.detail}`);
+  // Known #115 architectural gaps (allows fixed outcomes where actual === base, rejects zero sends,
+  // unexpected crash points, and any mixed/additional state differences):
+  validateExternalSendReport(report);
+});
+
+test('crash-send-quota-alarm: quota gate hit queues alert and SendQuota.alarm delivers and marks sent_at across every write 1..N', { timeout: 120_000 }, async (t) => {
+  const quotaLab = new CrashLab({ MAIL_SEND_DAILY_QUOTA: '1' });
+  await quotaLab.open();
+  await quotaLab.setClock(CRASH_CLOCK_START);
+  try {
+    const report = await quotaLab.runSweep({
+      name: 'send-quota-alarm',
+      signal: t.signal,
+      setup: async (id) => {
+        const ws = `ws-${id}`;
+        const mb = `mb-${id}`;
+        await quotaLab.quota().resetWorkspace(ws);
+        return { ws, mb, sendId: '01J00000000000000000000001' };
+      },
+      execute: async ({ ws, mb, sendId }) => {
+        const scope = { workspaceId: ws, mailboxId: mb, sendId };
+        const ans = await quotaLab.quota().reserve(scope, { epoch: 1, attempt: 1 }, [0], [], quotaLab.now + 2 * MINUTE);
+        if (quotaLab.stopped) return;
+        assert.equal(ans.status, 'exhausted');
+        await quotaLab.advanceClock(2 * SECOND);
+        await quotaLab.quota().runQuotaAlarm();
+      },
+      recover: async ({ ws, mb, sendId }) => {
+        const scope = { workspaceId: ws, mailboxId: mb, sendId };
+        await quotaLab.quota().reserve(scope, { epoch: 1, attempt: 1 }, [0], [], quotaLab.now + 2 * MINUTE);
+        await quotaLab.advanceClock(2 * MINUTE);
+        await quotaLab.quota().runQuotaAlarm();
+      },
+      snapshot: async ({ ws }) => {
+        const quotaState = JSON.parse(await quotaLab.quota().inspectWorkspace(ws)) as {
+          charges: unknown[];
+          released: unknown[];
+        };
+        return {
+          charges: quotaState.charges.length,
+          released: quotaState.released.length,
+          alertsSent: quotaLab.alerts.length > 0,
+          alertSources: [...new Set(quotaLab.alerts.map((a) => String(a.source ?? '')))].sort(),
+        };
+      },
+    });
+    printReport(reports, report);
+    assertStopIntegrity(report);
+    const base = report.baselineState as { alertsSent: boolean; alertSources: string[] };
+    assert.equal(base.alertsSent, true, 'SendQuota.alarm must deliver quota gate alert');
+    assert.deepEqual(base.alertSources, ['mail:send_quota_gate_hit']);
+    assert.deepEqual(report.counterexamples, []);
+  } finally {
+    await quotaLab.close();
   }
 });
 
@@ -130,6 +179,7 @@ test('crash-send-results-recovery: D1 send_results fallback and reconcileSendRes
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -143,6 +193,7 @@ test('crash-send-with-file-link: internal send carrying a file link cleans mailb
       const mbA = `mb-a-${id}`;
       const mbB = `mb-b-${id}`;
       const domain = `${id}.example.test`;
+      await lab.db.prepare('DELETE FROM link_location_fingerprints').run();
       await lab.seedWorkspace(ws, domain, [
         { id: mbA, userId: `ua-${id}`, local: 'alice' },
         { id: mbB, userId: `ub-${id}`, local: 'bob' },
@@ -215,6 +266,7 @@ test('crash-send-with-file-link: internal send carrying a file link cleans mailb
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
   // Also assert zero leaked mailbox_link_routes rows after send finish!
   const finalSnap = await lab.snapshotState('ws-send-with-file-link-base', 'mb-a-send-with-file-link-base');
@@ -271,5 +323,6 @@ test('crash-undo: undoSend restores draft and releases sent-copy holds across ev
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });

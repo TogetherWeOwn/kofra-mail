@@ -1,11 +1,11 @@
 # Durable write gate
 
-The durable write gate uses the TypeScript compiler AST and TypeChecker to list every durable write across mailbox, sweeper, outbox, send consumer, and link storage, and rejects any new multi-step durable write that lacks a schema-verified recovery record or crash test.
+The durable write gate uses the TypeScript compiler AST and TypeChecker to enumerate statically detected durable writes across `workers/mail-backend/src`, `workers/mail-send/src`, and `packages/link-storage/src` (`apps/web` is outside `TARGET_DIRS`), and checks `tools/durable-writes/inventory.ts` for registration, `multiStep` classification, store coverage, schema table/column existence, closed `tracked_gap` allowlist, and valid `CRASH_TEST_IDS`.
 
 ## Sub-features
 
-- `inventory-completeness` fails when any durable write function is added or removed without updating `tools/durable-writes/inventory.ts`.
-- `recovery-record-schema` parses SQL DDL in `migrations/*.sql`, `mailbox-schema.ts`, `sweep-ledger.ts`, and `send-quota.ts` and fails if a declared recovery table or column does not exist (catches reverting `#98` `review_at` or `#112` `mailbox_pending_releases`).
+- `inventory-completeness` fails when any statically detected durable write function is added or removed without updating `tools/durable-writes/inventory.ts`.
+- `recovery-record-schema` parses SQL DDL in `migrations/*.sql`, `mailbox-schema.ts`, `sweep-ledger.ts`, and `send-quota.ts` and fails if a declared recovery table or column does not exist (catches reverting `#98` `review_at` or `#112` `mailbox_pending_releases`). It checks existence statically, not semantic recovery linkage.
 - `closed-gap-allowlist` rejects any new `tracked_gap` entry so unguarded multi-step writes cannot be added.
 - `structural-release-ban` rejects `RestorePorts.release` and direct post-commit `objects.release` calls (`#112`).
 

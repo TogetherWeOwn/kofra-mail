@@ -56,6 +56,7 @@ export function isCrashStop(error: unknown): boolean {
 
 type GateReply = {
   mode: 'off' | 'trace' | 'stop';
+  epoch: number;
   count: number;
   stopAfter: number | null;
   stopped: boolean;
@@ -82,17 +83,106 @@ type CrashEnv = Omit<BaseEnv, 'MAILBOX' | 'SWEEPER' | 'SEND_QUOTA'> & {
   LINK_REFUSED_ZONES?: string;
 };
 
-// Controllable simulated clock and mode flag shared across Worker and DO isolates.
+// Controllable simulated clock, mode flag, and active DO crash states shared within the isolate.
 const realDateNow = Date.now;
+const realFetch = globalThis.fetch.bind(globalThis);
 let simNow: number | null = null;
 let workerMode: 'off' | 'trace' | 'stop' = 'off';
+let s3StopTriggered = false;
+let activeGate: Fetcher | null = null;
+const activeDoStates = new Set<DoCrashState>();
 Date.now = () => simNow ?? realDateNow();
+
+const CRASH_S3_HOSTS = new Set(['kofra.crash.test', 'links.crash.test', 'ws-links.crash.test']);
+
+// Per-context FIFO write mutex used when mode !== 'off' so concurrent Promise.all / Promise.allSettled
+// writes (e.g. handleScheduled) execute deterministically and cannot slip past a crash stop.
+// Stored per-DoCrashState (so a DO ctx.abort() never blocks other DOs) and per-Worker (which never calls ctx.abort()).
+let workerWriteGateTail: Promise<void> = Promise.resolve();
+async function withWriteGate<T>(doState: DoCrashState | undefined, fn: () => Promise<T>): Promise<T> {
+  const active = doState ? doState.mode !== 'off' : workerMode !== 'off';
+  if (!active) return fn();
+  const prev = doState ? doState.writeGateTail : workerWriteGateTail;
+  let release!: () => void;
+  const next = new Promise<void>((resolve) => { release = resolve; });
+  if (doState) doState.writeGateTail = next;
+  else workerWriteGateTail = next;
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    // Yield a short microtask chain (pure V8 microtasks, no workerd timers) so the current caller's
+    // post-I/O async wrappers (e.g. kofra -> SweepLedger transactionSync) finish before the next
+    // concurrent Promise.all write enters, keeping trace and stop write orders identical.
+    void Promise.resolve()
+      .then(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined)
+      .then(() => undefined)
+      .then(release);
+  }
+}
+
+async function flushActiveDoStatesBeforeOutbound(): Promise<void> {
+  if (!activeGate || workerMode === 'off') return;
+  for (const state of activeDoStates) {
+    if (state.mode === 'off') continue;
+    if (state.stopped) throw new CrashStopError(0, 'already-stopped');
+    const reply = await syncDoGate(activeGate, state);
+    if (reply.stopped || state.stopped) {
+      state.stopped = true;
+      throw new CrashStopError(reply.count, 'already-stopped');
+    }
+  }
+}
+
+async function syncActiveDoStatesAfterOutbound(): Promise<void> {
+  if (!activeGate || workerMode === 'off') return;
+  for (const state of activeDoStates) {
+    if (state.mode === 'off') continue;
+    await syncDoGate(activeGate, state);
+  }
+}
+
+globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+  const reqUrl = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+  const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+  let host = '';
+  try { host = new URL(reqUrl).hostname; } catch { host = ''; }
+  const isCrashS3Write = CRASH_S3_HOSTS.has(host) && (method === 'PUT' || method === 'POST' || method === 'DELETE');
+  if (!isCrashS3Write || workerMode === 'off') {
+    return realFetch(input, init);
+  }
+  const activeDo = activeDoStates.size === 1 ? [...activeDoStates][0] : undefined;
+  let abortedText: string | null = null;
+  const res = await withWriteGate(activeDo, async () => {
+    await flushActiveDoStatesBeforeOutbound();
+    const response = await realFetch(input, init);
+    if (response.status === 599) {
+      s3StopTriggered = true;
+      abortedText = await response.text().catch(() => 'CRASH_LAB_STOP:s3');
+      for (const state of activeDoStates) {
+        if (state.mode !== 'off') state.stopped = true;
+      }
+      return response;
+    }
+    await syncActiveDoStatesAfterOutbound();
+    return response;
+  });
+  if (abortedText !== null) {
+    throw new CrashStopError(0, abortedText);
+  }
+  return res;
+}) as typeof globalThis.fetch;
 
 async function gateCall(
   gate: Fetcher,
   path: string,
   payload?: Record<string, unknown>,
 ): Promise<GateReply> {
+  activeGate = gate;
   const response = await gate.fetch(`https://crash-gate.test${path}`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
@@ -106,21 +196,33 @@ async function gateCall(
 
 type DoCrashState = {
   mode: 'off' | 'trace' | 'stop';
+  epoch: number;
   remaining: number | null;
   stopped: boolean;
   pendingSync: Array<{ store: string; op: string; detail: string }>;
   txDepth: number;
   inConstructor: boolean;
+  writeGateTail: Promise<void>;
   origSync: () => Promise<void>;
   origAbort: (reason?: string) => void;
 };
 
+function applyGateReplyToDo(state: DoCrashState, reply: GateReply): void {
+  state.mode = reply.mode;
+  if (state.epoch !== reply.epoch) {
+    state.epoch = reply.epoch;
+    state.stopped = reply.stopped;
+    state.pendingSync.length = 0;
+  } else {
+    state.stopped = reply.mode === 'stop' ? (state.stopped || reply.stopped) : reply.stopped;
+  }
+  state.remaining = reply.mode === 'stop' && reply.stopAfter !== null ? Math.max(0, reply.stopAfter - reply.count) : null;
+}
+
 async function syncDoGate(gate: Fetcher, state: DoCrashState, setNow?: number): Promise<GateReply> {
   const pending = state.pendingSync.splice(0, state.pendingSync.length);
   const reply = await gateCall(gate, '/sync', setNow !== undefined ? { pending, setNow } : { pending });
-  state.mode = reply.mode;
-  state.stopped = reply.stopped;
-  state.remaining = reply.mode === 'stop' && reply.stopAfter !== null ? Math.max(0, reply.stopAfter - reply.count) : null;
+  applyGateReplyToDo(state, reply);
   return reply;
 }
 
@@ -134,17 +236,9 @@ async function reportAsyncWrite(
   if (doState ? doState.mode === 'off' : workerMode === 'off') return;
   const pending = doState ? doState.pendingSync.splice(0, doState.pendingSync.length) : [];
   const reply = await gateCall(gate, '/after', { store, op, detail, pending });
-  if (doState) {
-    doState.mode = reply.mode;
-    doState.stopped = reply.stopped;
-    doState.remaining = reply.mode === 'stop' && reply.stopAfter !== null ? Math.max(0, reply.stopAfter - reply.count) : null;
-  }
+  if (doState) applyGateReplyToDo(doState, reply);
   if (reply.crash) {
-    if (doState) {
-      doState.stopped = true;
-      await doState.origSync();
-      doState.origAbort(`CrashLabStop:${reply.count}`);
-    }
+    if (doState) doState.stopped = true;
     throw new CrashStopError(reply.count, `${store}:${op}:${detail}`);
   }
 }
@@ -152,18 +246,11 @@ async function reportAsyncWrite(
 async function guardBeforeAsyncWrite(gate: Fetcher, doState?: DoCrashState): Promise<void> {
   if (doState ? doState.mode === 'off' : workerMode === 'off') return;
   if (doState?.stopped) throw new CrashStopError(0, 'already-stopped');
-  const reply = await gateCall(gate, '/check');
-  if (doState) {
-    doState.mode = reply.mode;
-    doState.stopped = reply.stopped;
-    doState.remaining = reply.mode === 'stop' && reply.stopAfter !== null ? Math.max(0, reply.stopAfter - reply.count) : null;
-  }
-  if (reply.stopped) {
-    if (doState) {
-      doState.stopped = true;
-      await doState.origSync();
-      doState.origAbort('CrashLabStop:already-stopped');
-    }
+  const pending = doState ? doState.pendingSync.splice(0, doState.pendingSync.length) : [];
+  const reply = await gateCall(gate, '/check', pending.length ? { pending } : undefined);
+  if (doState) applyGateReplyToDo(doState, reply);
+  if (reply.stopped || reply.crash || doState?.stopped) {
+    if (doState) doState.stopped = true;
     throw new CrashStopError(reply.count, 'already-stopped');
   }
 }
@@ -174,13 +261,15 @@ function wrapD1(db: D1Database, gate: Fetcher, doState?: DoCrashState): D1Databa
     const label = query.replace(/\s+/g, ' ').trim().slice(0, 64);
     const runChecked = async <T>(op: string, fn: () => Promise<T>): Promise<T> => {
       if (!mutating) return fn();
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await fn();
-      // Skip 0-change no-op D1 writes (e.g., pruning empty tables) so every crash point is a real mutation.
-      const changes = (res as { meta?: { changes?: number } } | null)?.meta?.changes;
-      if (op === 'run' && changes === 0) return res;
-      await reportAsyncWrite(gate, 'd1', op, label, doState);
-      return res;
+      return withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await fn();
+        // Skip 0-change no-op D1 writes (e.g., pruning empty tables) so every crash point is a real mutation.
+        const changes = (res as { meta?: { changes?: number } } | null)?.meta?.changes;
+        if (op === 'run' && changes === 0) return res;
+        await reportAsyncWrite(gate, 'd1', op, label, doState);
+        return res;
+      });
     };
     const proxy: D1PreparedStatement = {
       bind: (...values: unknown[]) => wrapStmt(stmt.bind(...values), query),
@@ -199,29 +288,32 @@ function wrapD1(db: D1Database, gate: Fetcher, doState?: DoCrashState): D1Databa
 
   const wrapSession = (session: D1DatabaseSession): D1DatabaseSession => ({
     prepare: (query: string) => wrapStmt(session.prepare(query), query),
-    batch: async <T = unknown>(stmts: D1PreparedStatement[]) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await session.batch<T>(stmts.map(unwrap));
-      await reportAsyncWrite(gate, 'd1', 'batch', `batch(${stmts.length})`, doState);
-      return res;
-    },
+    batch: async <T = unknown>(stmts: D1PreparedStatement[]) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await session.batch<T>(stmts.map(unwrap));
+        await reportAsyncWrite(gate, 'd1', 'batch', `batch(${stmts.length})`, doState);
+        return res;
+      }),
     getBookmark: () => session.getBookmark(),
   });
 
   return {
     prepare: (query: string) => wrapStmt(db.prepare(query), query),
-    batch: async <T = unknown>(stmts: D1PreparedStatement[]) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await db.batch<T>(stmts.map(unwrap));
-      await reportAsyncWrite(gate, 'd1', 'batch', `batch(${stmts.length})`, doState);
-      return res;
-    },
-    exec: async (query: string) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await db.exec(query);
-      await reportAsyncWrite(gate, 'd1', 'exec', query.slice(0, 48), doState);
-      return res;
-    },
+    batch: async <T = unknown>(stmts: D1PreparedStatement[]) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await db.batch<T>(stmts.map(unwrap));
+        await reportAsyncWrite(gate, 'd1', 'batch', `batch(${stmts.length})`, doState);
+        return res;
+      }),
+    exec: async (query: string) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await db.exec(query);
+        await reportAsyncWrite(gate, 'd1', 'exec', query.slice(0, 48), doState);
+        return res;
+      }),
     withSession: (constraintOrBookmark?: string) => wrapSession(db.withSession(constraintOrBookmark)),
     dump: () => db.dump(),
   };
@@ -232,24 +324,27 @@ function wrapR2(bucket: R2Bucket, gate: Fetcher, doState?: DoCrashState): R2Buck
     head: (key) => bucket.head(key),
     get: ((key: string, options?: R2GetOptions) => bucket.get(key, options)) as R2Bucket['get'],
     list: (options) => bucket.list(options),
-    put: (async (key: string, value: Parameters<R2Bucket['put']>[1], options?: R2PutOptions) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await bucket.put(key, value, options);
-      await reportAsyncWrite(gate, 'r2', 'put', key, doState);
-      return res;
-    }) as R2Bucket['put'],
-    delete: async (keys: string | string[]) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      await bucket.delete(keys);
-      const label = Array.isArray(keys) ? `${keys[0] ?? ''}(+${keys.length})` : keys;
-      await reportAsyncWrite(gate, 'r2', 'delete', label, doState);
-    },
-    createMultipartUpload: async (key, options) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await bucket.createMultipartUpload(key, options);
-      await reportAsyncWrite(gate, 'r2', 'createMultipartUpload', key, doState);
-      return res;
-    },
+    put: (async (key: string, value: Parameters<R2Bucket['put']>[1], options?: R2PutOptions) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await bucket.put(key, value, options);
+        await reportAsyncWrite(gate, 'r2', 'put', key, doState);
+        return res;
+      })) as R2Bucket['put'],
+    delete: async (keys: string | string[]) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        await bucket.delete(keys);
+        const label = Array.isArray(keys) ? `${keys[0] ?? ''}(+${keys.length})` : keys;
+        await reportAsyncWrite(gate, 'r2', 'delete', label, doState);
+      }),
+    createMultipartUpload: async (key, options) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await bucket.createMultipartUpload(key, options);
+        await reportAsyncWrite(gate, 'r2', 'createMultipartUpload', key, doState);
+        return res;
+      }),
     resumeMultipartUpload: (key, uploadId) => bucket.resumeMultipartUpload(key, uploadId),
   };
 }
@@ -257,12 +352,13 @@ function wrapR2(bucket: R2Bucket, gate: Fetcher, doState?: DoCrashState): R2Buck
 function wrapAlertBinding(orig: AlertBinding | undefined, gate: Fetcher, doState?: DoCrashState): AlertBinding | undefined {
   if (!orig) return undefined;
   return {
-    fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const res = await orig.fetch(input, init);
-      await reportAsyncWrite(gate, 'alerts', 'post', typeof input === 'string' ? input : 'alert', doState);
-      return res;
-    }) as AlertBinding['fetch'],
+    fetch: (async (input: RequestInfo | URL, init?: RequestInit) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const res = await orig.fetch(input, init);
+        await reportAsyncWrite(gate, 'alerts', 'post', typeof input === 'string' ? input : 'alert', doState);
+        return res;
+      })) as AlertBinding['fetch'],
   };
 }
 
@@ -286,11 +382,13 @@ function instrumentDoStorage(
 
   const state: DoCrashState = {
     mode: 'off',
+    epoch: -1,
     remaining: null,
     stopped: false,
     pendingSync: [],
     txDepth: 0,
     inConstructor: true,
+    writeGateTail: Promise.resolve(),
     origSync,
     origAbort,
   };
@@ -328,8 +426,45 @@ function instrumentDoStorage(
           const cursor = origExec<T>(query, ...bindings);
           if (mutating) {
             const hasReturning = /\bRETURNING\b/i.test(query);
-            if (!hasReturning && cursor.rowsWritten === 0) return cursor;
             const label = `${ownerLabel}:${query.replace(/\s+/g, ' ').trim().slice(0, 48)}`;
+            if (hasReturning && state.txDepth === 0) {
+              // SQLite RETURNING statements execute lazily when the cursor is consumed; defer commit
+              // accounting until .toArray() / .one() / iteration finishes so the cursor is never left open on abort.
+              let reported = false;
+              const finishReturning = () => {
+                if (reported) return;
+                reported = true;
+                if (cursor.rowsWritten > 0) onSyncWriteCommitted('sql_exec', label);
+              };
+              return new Proxy(cursor, {
+                get(cTarget, cProp) {
+                  if (cProp === 'toArray') {
+                    return () => {
+                      const rows = cTarget.toArray();
+                      finishReturning();
+                      return rows;
+                    };
+                  }
+                  if (cProp === 'one') {
+                    return () => {
+                      const row = cTarget.one();
+                      finishReturning();
+                      return row;
+                    };
+                  }
+                  if (cProp === 'next') {
+                    return () => {
+                      const step = cTarget.next();
+                      if (step.done) finishReturning();
+                      return step;
+                    };
+                  }
+                  const val = Reflect.get(cTarget, cProp);
+                  return typeof val === 'function' ? val.bind(cTarget) : val;
+                },
+              });
+            }
+            if (!hasReturning && cursor.rowsWritten === 0) return cursor;
             if (state.txDepth > 0) {
               txSawMutation = true;
               if (!txFirstSql) txFirstSql = label;
@@ -372,42 +507,52 @@ function instrumentDoStorage(
       if (prop === 'put') {
         return async (...args: unknown[]) => {
           if (state.inConstructor) return (origPut as (...a: unknown[]) => Promise<void>)(...args);
-          await guardBeforeAsyncWrite(gate, state);
-          await (origPut as (...a: unknown[]) => Promise<void>)(...args);
-          await reportAsyncWrite(gate, 'do_kv', 'put', `${ownerLabel}:${String(args[0])}`, state);
+          return withWriteGate(state, async () => {
+            await guardBeforeAsyncWrite(gate, state);
+            await (origPut as (...a: unknown[]) => Promise<void>)(...args);
+            await reportAsyncWrite(gate, 'do_kv', 'put', `${ownerLabel}:${String(args[0])}`, state);
+          });
         };
       }
       if (prop === 'delete') {
         return async (...args: unknown[]) => {
           if (state.inConstructor) return (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
-          await guardBeforeAsyncWrite(gate, state);
-          const res = await (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
-          await reportAsyncWrite(gate, 'do_kv', 'delete', `${ownerLabel}:${String(args[0])}`, state);
-          return res;
+          return withWriteGate(state, async () => {
+            await guardBeforeAsyncWrite(gate, state);
+            const res = await (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
+            await reportAsyncWrite(gate, 'do_kv', 'delete', `${ownerLabel}:${String(args[0])}`, state);
+            return res;
+          });
         };
       }
       if (prop === 'deleteAll') {
         return async (...args: unknown[]) => {
           if (state.inConstructor) return (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
-          await guardBeforeAsyncWrite(gate, state);
-          await (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
-          await reportAsyncWrite(gate, 'do_kv', 'deleteAll', ownerLabel, state);
+          return withWriteGate(state, async () => {
+            await guardBeforeAsyncWrite(gate, state);
+            await (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
+            await reportAsyncWrite(gate, 'do_kv', 'deleteAll', ownerLabel, state);
+          });
         };
       }
       if (prop === 'setAlarm') {
         return async (scheduledTime: number | Date, options?: DurableObjectSetAlarmOptions) => {
           if (state.inConstructor) return origSetAlarm(scheduledTime, options);
-          await guardBeforeAsyncWrite(gate, state);
-          await origSetAlarm(scheduledTime, options);
-          await reportAsyncWrite(gate, 'do_alarm', 'setAlarm', ownerLabel, state);
+          return withWriteGate(state, async () => {
+            await guardBeforeAsyncWrite(gate, state);
+            await origSetAlarm(scheduledTime, options);
+            await reportAsyncWrite(gate, 'do_alarm', 'setAlarm', ownerLabel, state);
+          });
         };
       }
       if (prop === 'deleteAlarm') {
         return async (options?: DurableObjectSetAlarmOptions) => {
           if (state.inConstructor) return origDeleteAlarm(options);
-          await guardBeforeAsyncWrite(gate, state);
-          await origDeleteAlarm(options);
-          await reportAsyncWrite(gate, 'do_alarm', 'deleteAlarm', ownerLabel, state);
+          return withWriteGate(state, async () => {
+            await guardBeforeAsyncWrite(gate, state);
+            await origDeleteAlarm(options);
+            await reportAsyncWrite(gate, 'do_alarm', 'deleteAlarm', ownerLabel, state);
+          });
         };
       }
       const val = Reflect.get(target, prop);
@@ -434,40 +579,61 @@ function instrumentDoStorage(
 
 async function runDoOp<T>(gate: Fetcher, state: DoCrashState, fn: () => Promise<T>, setNow?: number): Promise<T> {
   state.inConstructor = false;
+  activeDoStates.add(state);
   const reply = await syncDoGate(gate, state, setNow);
+  if (reply.stopped) {
+    state.stopped = true;
+    activeDoStates.delete(state);
+    throw new CrashStopError(reply.count, 'already-stopped');
+  }
   try {
     const res = await fn();
+    if (state.stopped) {
+      const pending = state.pendingSync.splice(0, state.pendingSync.length);
+      activeDoStates.delete(state);
+      await state.origSync();
+      await gateCall(gate, '/sync-crash', { pending, reason: 'stopped-during-op' });
+      state.origAbort('CrashLabStop');
+      throw new CrashStopError(0, 'stopped-during-op');
+    }
     if (reply.mode !== 'off' || state.pendingSync.length > 0) await syncDoGate(gate, state);
     return res;
   } catch (error) {
-    if (isCrashStop(error)) {
+    if (isCrashStop(error) || state.stopped || (s3StopTriggered && state.mode === 'stop')) {
+      state.stopped = true;
       const pending = state.pendingSync.splice(0, state.pendingSync.length);
+      activeDoStates.delete(state);
       await state.origSync();
       await gateCall(gate, '/sync-crash', { pending, reason: error instanceof Error ? error.message : String(error) });
       state.origAbort('CrashLabStop');
+      throw new CrashStopError(0, error instanceof Error ? error.message : String(error));
     } else if (reply.mode !== 'off' || state.pendingSync.length > 0) {
       await syncDoGate(gate, state);
     }
     throw error;
+  } finally {
+    activeDoStates.delete(state);
   }
 }
 
 // Per-isolate queue capture queues (pushed to CRASH_GATE via /enqueue so Node host sees all enqueued items across DO restarts!)
 function makeGateQueue<T>(name: string, gate: Fetcher, doState?: DoCrashState): Queue<T> {
   return {
-    send: async (body: T) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      await gateCall(gate, '/enqueue', { queue: name, items: [body] });
-      await reportAsyncWrite(gate, 'queue', `${name}.send`, JSON.stringify(body).slice(0, 80), doState);
-      return { messageId: `msg-${crypto.randomUUID()}`, metadata: {} } as unknown as QueueSendResponse;
-    },
-    sendBatch: async (messages: Iterable<MessageSendRequest<T>>) => {
-      await guardBeforeAsyncWrite(gate, doState);
-      const list = [...messages].map((m) => m.body);
-      await gateCall(gate, '/enqueue', { queue: name, items: list });
-      await reportAsyncWrite(gate, 'queue', `${name}.sendBatch`, `batch(${list.length})`, doState);
-      return { messageIds: list.map(() => `msg-${crypto.randomUUID()}`), metadata: {} } as unknown as QueueSendBatchResponse;
-    },
+    send: async (body: T) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        await gateCall(gate, '/enqueue', { queue: name, items: [body] });
+        await reportAsyncWrite(gate, 'queue', `${name}.send`, JSON.stringify(body).slice(0, 200), doState);
+        return { messageId: `msg-${crypto.randomUUID()}`, metadata: {} } as unknown as QueueSendResponse;
+      }),
+    sendBatch: async (messages: Iterable<MessageSendRequest<T>>) =>
+      withWriteGate(doState, async () => {
+        await guardBeforeAsyncWrite(gate, doState);
+        const list = [...messages].map((m) => m.body);
+        await gateCall(gate, '/enqueue', { queue: name, items: list });
+        await reportAsyncWrite(gate, 'queue', `${name}.sendBatch`, `batch(${list.length})`, doState);
+        return { messageIds: list.map(() => `msg-${crypto.randomUUID()}`), metadata: {} } as unknown as QueueSendBatchResponse;
+      }),
     metrics: async () => ({ backlogCount: 0, backlogBytes: 0, oldestMessageTimestamp: null }) as unknown as QueueMetrics,
   };
 }
@@ -489,11 +655,73 @@ function withEuJurisdiction<T extends object>(ns: T): T {
   });
 }
 
+function wrapCrossDoNamespace<T extends object>(ns: T, gate: Fetcher, doState: DoCrashState): T {
+  const wrapStub = <S extends object>(stub: S): S =>
+    new Proxy(stub, {
+      get(target, prop) {
+        if (typeof prop === 'symbol' || prop === 'then') return undefined;
+        if (prop === 'id' || prop === 'name') return Reflect.get(target, prop, target);
+        const fn = (target as Record<string, unknown>)[prop];
+        if (typeof fn !== 'function') return fn;
+        return async (...args: unknown[]) =>
+          withWriteGate(doState, async () => {
+            if (doState.mode !== 'off') {
+              if (doState.stopped) throw new CrashStopError(0, 'already-stopped');
+              const before = await syncDoGate(gate, doState);
+              if (before.stopped || doState.stopped) {
+                doState.stopped = true;
+                throw new CrashStopError(before.count, 'already-stopped');
+              }
+            }
+            try {
+              // Invoke directly on workerd's RPC stub property (Function.prototype.apply invokes an RPC method named "apply").
+              const res = await (target as Record<string, (...a: unknown[]) => Promise<unknown>>)[prop](...args);
+              if (doState.mode !== 'off') {
+                const after = await syncDoGate(gate, doState);
+                if (after.stopped || doState.stopped) {
+                  doState.stopped = true;
+                  throw new CrashStopError(after.count, 'cross-do-stopped');
+                }
+              }
+              return res;
+            } catch (error) {
+              if (doState.mode !== 'off') {
+                const after = await syncDoGate(gate, doState);
+                if (after.stopped || doState.stopped) {
+                  doState.stopped = true;
+                  throw new CrashStopError(after.count, error instanceof Error ? error.message : 'cross-do-stopped');
+                }
+              }
+              throw error;
+            }
+          });
+      },
+    });
+
+  return new Proxy(ns, {
+    get(target, prop, receiver) {
+      if (prop === 'jurisdiction') {
+        return (region: string) => {
+          if (region !== 'eu') throw new Error(`Unexpected jurisdiction: ${region}`);
+          return receiver;
+        };
+      }
+      if (prop === 'get' || prop === 'getByName') {
+        return (...args: unknown[]) =>
+          wrapStub((target as Record<string, (...a: unknown[]) => object>)[prop](...args));
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
 function wrapDoEnv(env: CrashEnv, doState: DoCrashState): CrashEnv {
   return {
     ...env,
-    MAILBOX: withEuJurisdiction(env.MAILBOX),
-    SWEEPER: withEuJurisdiction(env.SWEEPER),
+    MAILBOX: wrapCrossDoNamespace(env.MAILBOX, env.CRASH_GATE, doState),
+    SWEEPER: wrapCrossDoNamespace(env.SWEEPER, env.CRASH_GATE, doState),
+    SEND_QUOTA: wrapCrossDoNamespace(env.SEND_QUOTA, env.CRASH_GATE, doState),
     DIRECTORY: wrapD1(env.DIRECTORY, env.CRASH_GATE, doState),
     MAIL_STATE: wrapR2(env.MAIL_STATE, env.CRASH_GATE, doState),
     DELIVER: makeGateQueue<string>('deliver', env.CRASH_GATE, doState),
@@ -925,6 +1153,7 @@ function makeWorkerEnv(env: CrashEnv): CrashEnv {
 export default {
   async fetch(request: Request, env: CrashEnv): Promise<Response> {
     const url = new URL(request.url);
+    s3StopTriggered = false;
     const gateReply = await gateCall(env.CRASH_GATE, '/check');
     if (gateReply.now > 0) simNow = gateReply.now;
 
@@ -1019,22 +1248,23 @@ export default {
             ALERTS: wEnv.ALERTS!,
             SEND_QUOTA: wEnv.SEND_QUOTA as unknown as SendWorkerEnv['SEND_QUOTA'],
             EMAIL: {
-              send: async (msg: unknown) => {
-                await guardBeforeAsyncWrite(env.CRASH_GATE);
-                const reply = await env.EMAIL_SINK.fetch('https://email-sink.test/send', {
-                  method: 'POST',
-                  headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify(msg),
-                });
-                const json = (await reply.json()) as { ok: boolean; messageId?: string; error?: string; code?: string };
-                if (!json.ok) {
-                  const err = Object.assign(new Error(json.error ?? 'provider error'), { code: json.code });
-                  await reportAsyncWrite(env.CRASH_GATE, 'email', 'send-err', json.code ?? 'error');
-                  throw err;
-                }
-                await reportAsyncWrite(env.CRASH_GATE, 'email', 'send', json.messageId ?? 'ok');
-                return { messageId: json.messageId ?? 'provider-msg' };
-              },
+              send: async (msg: unknown) =>
+                withWriteGate(undefined, async () => {
+                  await guardBeforeAsyncWrite(env.CRASH_GATE);
+                  const reply = await env.EMAIL_SINK.fetch('https://email-sink.test/send', {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: JSON.stringify(msg),
+                  });
+                  const json = (await reply.json()) as { ok: boolean; messageId?: string; error?: string; code?: string };
+                  if (!json.ok) {
+                    const err = Object.assign(new Error(json.error ?? 'provider error'), { code: json.code });
+                    await reportAsyncWrite(env.CRASH_GATE, 'email', 'send-err', json.code ?? 'error');
+                    throw err;
+                  }
+                  await reportAsyncWrite(env.CRASH_GATE, 'email', 'send', json.messageId ?? 'ok');
+                  return { messageId: json.messageId ?? 'provider-msg' };
+                }),
             },
           };
           const outcome = await consumeBatch(
@@ -1183,7 +1413,7 @@ export default {
         }
       }
     } catch (error) {
-      if (isCrashStop(error)) {
+      if (isCrashStop(error) || s3StopTriggered) {
         return Response.json({ crashed: true, message: error instanceof Error ? error.message : String(error) }, { status: 599 });
       }
       throw error;

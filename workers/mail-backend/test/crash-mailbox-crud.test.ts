@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { CrashLab, DAY, HOUR, MINUTE, SECOND, type CrashSweepReport } from './fixtures/crash-lab.ts';
-import { makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, makeMime, printReport, printTotals } from './fixtures/crash-helpers.ts';
 
 let lab: CrashLab;
 const reports: CrashSweepReport[] = [];
@@ -9,7 +9,7 @@ const reports: CrashSweepReport[] = [];
 before(async () => {
   lab = new CrashLab();
   await lab.open();
-  await lab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await lab.setClock(CRASH_CLOCK_START);
 });
 
 after(async () => {
@@ -59,12 +59,14 @@ test('crash-draft: upload, createDraft, replaceDraft, deleteDraft and deleteUplo
         await lab.mailApi(ws, userId, 'DELETE', `/drafts/${item.id}`, { ifMatch: item.revision });
       }
       if (lab.now < startNow + 25 * HOUR) await lab.setClock(startNow + 25 * HOUR);
+      else await lab.advanceClock(6 * MINUTE);
       await lab.flushMailbox(ws, mb);
       await lab.runFullRetentionSweep(ws);
     },
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -103,6 +105,7 @@ test('crash-star: star and unstar survive crash after every write 1..N and resto
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -154,6 +157,7 @@ test('crash-move: label create/rename/delete, move across folders and settings s
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   assert.deepEqual(report.counterexamples, []);
 });
 
@@ -193,6 +197,7 @@ test('crash-delete-112-purge: interrupted emptyTrash releases all storage and ke
     snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   const baseSnap = await lab.snapshotState('ws-delete-112-purge-base', 'mb-delete-112-purge-base');
   assert.equal(baseSnap.mailbox.messages.length, 1, 'Baseline must purge Delete me and keep Keep me');
   assert.equal(baseSnap.storage.kofraObjectCount, 2, 'Baseline must retain only Keep me raw + shared attachment');
@@ -288,6 +293,7 @@ test('crash-delete-112-post-restore: deleting a restored message whose attachmen
     },
   });
   printReport(reports, report);
+  assertStopIntegrity(report);
   const baseSnap = await lab.snapshotState('ws-delete-112-post-restore-base', 'mb-delete-112-post-restore-base');
   assert.equal(baseSnap.mailbox.messages.length, 0, 'Restored sent copy must be purged');
   assert.equal(baseSnap.sweeper.liveHolders.length, 0, 'All sweeper holds (including forgotten attachment) must be freed');
@@ -298,7 +304,7 @@ test('crash-delete-112-post-restore: deleting a restored message whose attachmen
 test('crash-delete-case-retention: staff closed-case expiry purges immediately and keeps non-case mail', async (t) => {
   const staffLab = new CrashLab({ MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_MAILBOX_ID: 'mb-staff' });
   await staffLab.open();
-  await staffLab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+  await staffLab.setClock(CRASH_CLOCK_START);
   try {
     const ws = 'staff-ws';
     const mb = 'mb-staff';
@@ -323,7 +329,7 @@ test('crash-delete-case-retention: staff closed-case expiry purges immediately a
         }
         await staffLab.db.prepare('DELETE FROM deliveries WHERE workspace_id = ?').bind(ws).run();
         await staffLab.db.prepare('UPDATE mailboxes SET backup_initialized = 0, backup_done_at = 0 WHERE workspace_id = ?').bind(ws).run();
-        await staffLab.setClock(Date.parse('2026-12-01T12:00:00Z'));
+        await staffLab.setClock(CRASH_CLOCK_START);
 
         const ing1 = await staffLab.ingestEmail(`case@${domain}`, makeMime({ messageId: `<case-closed-${id}@example.test>`, subject: 'Closed Case' }));
         const ing2 = await staffLab.ingestEmail(`case@${domain}`, makeMime({ messageId: `<case-open-${id}@example.test>`, subject: 'Open Case' }));
