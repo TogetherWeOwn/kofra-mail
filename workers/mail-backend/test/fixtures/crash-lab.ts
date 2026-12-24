@@ -73,7 +73,11 @@ export type CrashSweepReport = {
   probeAttempted: number;
   probeStopped: number;
   missedStops: number;
+  /** Monitored durable writes observed after a stop fired (excludes DO constructor startup writes). */
   writesAfterStop: number;
+  /** Unmonitored DO constructor startup writes (e.g. Mailbox.adoptArmedAlarm setAlarm) observed after stop before gate reset. */
+  startupWritesAfterStop: number;
+  startupWritesAfterStopPoints: Array<{ point: string; write: WriteRecord }>;
   stopMismatches: number;
   unexpectedExceptions: number;
   counterexamples: CrashCounterexample[];
@@ -231,8 +235,10 @@ export class CrashLab {
   writeCount = 0;
   stopped = false;
   writesAfterStop = 0;
+  startupWritesAfterStop = 0;
   writes: WriteRecord[] = [];
   postStopWrites: WriteRecord[] = [];
+  startupPostStopWrites: WriteRecord[] = [];
 
   kofraObjects = new Map<string, Uint8Array>();
   deployLinkS3 = fakeS3({
@@ -408,6 +414,18 @@ export class CrashLab {
             this.stopped = true;
             return new MfResponse(JSON.stringify(this.gateReply(true)), { headers: { 'content-type': 'application/json' } });
           }
+          if (path === '/startup-write') {
+            if (this.mode === 'stop' && this.stopped) {
+              this.startupWritesAfterStop++;
+              this.startupPostStopWrites.push({
+                n: this.startupWritesAfterStop,
+                store: body.store ?? 'unknown',
+                op: body.op ?? 'startup',
+                detail: body.detail ?? '',
+              });
+            }
+            return new MfResponse(JSON.stringify(this.gateReply(false)), { headers: { 'content-type': 'application/json' } });
+          }
           if (path === '/check') {
             return new MfResponse(JSON.stringify(this.gateReply(this.stopped)), { headers: { 'content-type': 'application/json' } });
           }
@@ -536,8 +554,10 @@ export class CrashLab {
     this.writeCount = 0;
     this.stopped = false;
     this.writesAfterStop = 0;
+    this.startupWritesAfterStop = 0;
     this.writes = [];
     this.postStopWrites = [];
+    this.startupPostStopWrites = [];
   }
 
   async setClock(ts: number): Promise<void> {
@@ -980,6 +1000,8 @@ export class CrashLab {
     let doublePassed = 0;
     let missedStops = 0;
     let writesAfterStop = 0;
+    let startupWritesAfterStop = 0;
+    const startupWritesAfterStopPoints: Array<{ point: string; write: WriteRecord }> = [];
     let stopMismatches = 0;
     let unexpectedExceptions = 0;
 
@@ -996,7 +1018,16 @@ export class CrashLab {
       const actualCount = this.writeCount;
       const afterStop = this.writesAfterStop;
       const postWrites = [...this.postStopWrites];
+      const startupAfter = this.startupWritesAfterStop;
+      const startupWrites = [...this.startupPostStopWrites];
       const lastWrite = this.writes[this.writes.length - 1] ?? null;
+
+      if (startupAfter > 0) {
+        startupWritesAfterStop += startupAfter;
+        for (const w of startupWrites) {
+          startupWritesAfterStopPoints.push({ point, write: w });
+        }
+      }
 
       let ok = true;
       if (caughtError !== undefined) {
@@ -1184,6 +1215,8 @@ export class CrashLab {
       probeStopped,
       missedStops,
       writesAfterStop,
+      startupWritesAfterStop,
+      startupWritesAfterStopPoints,
       stopMismatches,
       unexpectedExceptions,
       counterexamples,

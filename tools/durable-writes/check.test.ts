@@ -228,6 +228,170 @@ test('negative gate fixtures: object property D1 DELETE, two D1 writes, and chai
   );
 });
 
+test('multi-step paged UPDATE RETURNING + conditional batch and mapped D1 executions are rejected as single-step, while a single atomic batch passes', () => {
+  const rel = 'workers/mail-backend/src/synthetic-mapped-and-paged-d1.ts';
+  const source = `
+    const TAKE_PAGE_SQL = 'UPDATE internal_handoffs SET expand_retry_at = ?1 WHERE key = ?2 RETURNING key, expand_attempts AS attempts';
+    const ALERT_SQL = "INSERT OR IGNORE INTO mail_alerts (key, source, created_at) VALUES (?1, 'mail:handoff_stuck', ?2)";
+    const DEL_SQL = 'DELETE FROM deliveries WHERE id = ?';
+
+    async function pagedTake(db: D1Database, statement: string, now: number): Promise<Array<{ key: string; attempts: number }>> {
+      const taken: Array<{ key: string; attempts: number }> = [];
+      for (let page = 0; page < 2; page++) {
+        const { results } = await db.prepare(statement).bind(now, 'k').all<{ key: string; attempts: number }>();
+        taken.push(...results);
+        if (results.length < 10) break;
+      }
+      if (taken.length) {
+        await db.batch(taken.map((row) => db.prepare(ALERT_SQL).bind(row.key, now)));
+      }
+      return taken;
+    }
+
+    export async function callPagedTake(db: D1Database, now: number): Promise<void> {
+      await pagedTake(db, TAKE_PAGE_SQL, now);
+    }
+
+    export async function mappedLoopRun(db: D1Database, ids: string[]): Promise<void> {
+      const stmts = ids.map((id) => db.prepare(DEL_SQL).bind(id));
+      for (const s of stmts) {
+        await s.run();
+      }
+    }
+
+    export async function mappedPromiseAllRun(db: D1Database, ids: string[]): Promise<void> {
+      const stmts = ids.map((id) => db.prepare(DEL_SQL).bind(id));
+      await Promise.all(stmts.map((s) => s.run()));
+    }
+
+    export function mappedDirectNoAsync(db: D1Database, ids: string[]): Promise<unknown> {
+      return Promise.all(ids.map((id) => db.prepare(DEL_SQL).bind(id).run()));
+    }
+
+    export async function singleAtomicBatch(db: D1Database, ids: string[]): Promise<void> {
+      await db.batch(ids.map((id) => db.prepare(DEL_SQL).bind(id)));
+    }
+
+    export async function singleAtomicLocalBatch(db: D1Database, ids: string[]): Promise<void> {
+      const stmts = ids.map((id) => db.prepare(DEL_SQL).bind(id));
+      await db.batch(stmts);
+    }
+  `;
+
+  // 1. All 4 multi-step functions must be flagged as unregistered MULTI-STEP writes.
+  const unreg = checkDurableWrites(ROOT, DURABLE_WRITE_INVENTORY, ALLOWLISTED_GAP_IDS, { [rel]: source });
+  assert.equal(unreg.ok, false);
+  for (const fn of ['pagedTake', 'mappedLoopRun', 'mappedPromiseAllRun', 'mappedDirectNoAsync']) {
+    assert.ok(
+      unreg.errors.some((e) => e.includes('Unregistered MULTI-STEP durable write') && e.includes(fn)),
+      `expected ${fn} to be flagged as unregistered MULTI-STEP:\n${unreg.errors.join('\n')}`,
+    );
+  }
+  for (const fn of ['singleAtomicBatch', 'singleAtomicLocalBatch']) {
+    assert.ok(
+      unreg.errors.some((e) => e.includes('Unregistered single-step durable write') && e.includes(fn)),
+      `expected ${fn} to be flagged as unregistered single-step:\n${unreg.errors.join('\n')}`,
+    );
+  }
+
+  // 2. Marking the 4 multi-step functions as single_atomic must fail, while both single atomic batch functions pass as single_atomic.
+  const allSingle: Record<string, DurableWriteEntry> = {
+    ...DURABLE_WRITE_INVENTORY,
+    [`${rel}#pagedTake`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'attempted bypass' },
+      crashTests: ['crash-delivery-internal-handoff'],
+    },
+    [`${rel}#mappedLoopRun`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'attempted bypass' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#mappedPromiseAllRun`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'attempted bypass' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#mappedDirectNoAsync`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'attempted bypass' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#singleAtomicBatch`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'single atomic D1 batch' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#singleAtomicLocalBatch`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: false,
+      recovery: { kind: 'single_atomic', note: 'single atomic D1 batch from local mapped array' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+  };
+  const singleRes = checkDurableWrites(ROOT, allSingle, ALLOWLISTED_GAP_IDS, { [rel]: source });
+  assert.equal(singleRes.ok, false);
+  for (const fn of ['pagedTake', 'mappedLoopRun', 'mappedPromiseAllRun', 'mappedDirectNoAsync']) {
+    assert.ok(
+      singleRes.errors.some((e) => e.includes(fn) && e.includes('multiStep=false')),
+      `expected ${fn} to fail when marked multiStep=false:\n${singleRes.errors.join('\n')}`,
+    );
+  }
+  for (const fn of ['singleAtomicBatch', 'singleAtomicLocalBatch']) {
+    assert.ok(
+      !singleRes.errors.some((e) => e.includes(fn)),
+      `expected ${fn} to pass as single_atomic, got:\n${singleRes.errors.join('\n')}`,
+    );
+  }
+
+  // 3. Registering the 4 multi-step functions truthfully with durable_record + keeping the 2 atomic batches as single_atomic passes completely.
+  const truthful: Record<string, DurableWriteEntry> = {
+    ...allSingle,
+    [`${rel}#pagedTake`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: true,
+      recovery: { kind: 'durable_record', table: 'internal_handoffs', column: 'expand_retry_at', schemaFile: 'workers/mail-backend/migrations', note: 'paged retry via expand_retry_at' },
+      crashTests: ['crash-delivery-internal-handoff'],
+    },
+    [`${rel}#mappedLoopRun`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: true,
+      recovery: { kind: 'durable_record', table: 'deliveries', column: 'state', schemaFile: 'workers/mail-backend/migrations', note: 'idempotent per-row delete' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#mappedPromiseAllRun`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: true,
+      recovery: { kind: 'durable_record', table: 'deliveries', column: 'state', schemaFile: 'workers/mail-backend/migrations', note: 'idempotent per-row delete' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+    [`${rel}#mappedDirectNoAsync`]: {
+      subsystem: 'outbox',
+      stores: ['d1'],
+      multiStep: true,
+      recovery: { kind: 'durable_record', table: 'deliveries', column: 'state', schemaFile: 'workers/mail-backend/migrations', note: 'idempotent per-row delete' },
+      crashTests: ['crash-delivery-inbound'],
+    },
+  };
+  const okRes = checkDurableWrites(ROOT, truthful, ALLOWLISTED_GAP_IDS, { [rel]: source });
+  assert.deepEqual(okRes.errors, []);
+  assert.equal(okRes.ok, true);
+});
+
 test('fails on real past mistake #98 when generation_holders.review_at is removed', () => {
   const rel = 'workers/mail-backend/src/sweep-ledger.ts';
   const original = fs.readFileSync(path.join(ROOT, rel), 'utf8');

@@ -261,32 +261,35 @@ function findObjectPropertyInit(
   return null;
 }
 
+type ParamStringMap = Map<ts.ParameterDeclaration, string[]>;
+
 function resolveStaticString(
   expr: ts.Expression,
   consts: Map<string, ts.Expression>,
   checker?: ts.TypeChecker,
   seen = new Set<string>(),
+  paramStrings?: ParamStringMap,
 ): string | null {
   const unwrapped = unwrapExpression(expr);
   if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) return unwrapped.text;
   if (ts.isTemplateExpression(unwrapped)) {
     let out = unwrapped.head.text;
     for (const span of unwrapped.templateSpans) {
-      const resolved = resolveStaticString(span.expression, consts, checker, seen);
+      const resolved = resolveStaticString(span.expression, consts, checker, seen, paramStrings);
       out += resolved ?? ' ? ';
       out += span.literal.text;
     }
     return out;
   }
   if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = resolveStaticString(unwrapped.left, consts, checker, seen);
-    const right = resolveStaticString(unwrapped.right, consts, checker, seen);
+    const left = resolveStaticString(unwrapped.left, consts, checker, seen, paramStrings);
+    const right = resolveStaticString(unwrapped.right, consts, checker, seen, paramStrings);
     if (left !== null || right !== null) return `${left ?? ' ? '}${right ?? ' ? '}`;
     return null;
   }
   if (ts.isConditionalExpression(unwrapped)) {
-    const t = resolveStaticString(unwrapped.whenTrue, consts, checker, seen);
-    const f = resolveStaticString(unwrapped.whenFalse, consts, checker, seen);
+    const t = resolveStaticString(unwrapped.whenTrue, consts, checker, seen, paramStrings);
+    const f = resolveStaticString(unwrapped.whenFalse, consts, checker, seen, paramStrings);
     if (isMutatingSqlText(t)) return t;
     if (isMutatingSqlText(f)) return f;
     return t ?? f;
@@ -297,12 +300,22 @@ function resolveStaticString(
     if (init) {
       const next = new Set(seen);
       next.add(unwrapped.text);
-      const resolved = resolveStaticString(init, consts, checker, next);
+      const resolved = resolveStaticString(init, consts, checker, next, paramStrings);
       if (resolved !== null) return resolved;
     }
     if (checker) {
       const t = checker.getTypeAtLocation(unwrapped);
       if (t.isStringLiteral()) return t.value;
+      if (paramStrings) {
+        const sym = checker.getSymbolAtLocation(unwrapped);
+        const decl = sym?.valueDeclaration;
+        if (decl && ts.isParameter(decl)) {
+          const vals = paramStrings.get(decl);
+          if (vals?.length) {
+            return vals.find((v) => isMutatingSqlText(v)) ?? vals[0];
+          }
+        }
+      }
     }
     return null;
   }
@@ -317,7 +330,7 @@ function resolveStaticString(
         if (!seen.has(guard)) {
           const next = new Set(seen);
           next.add(guard);
-          const resolved = resolveStaticString(decl.initializer, consts, checker, next);
+          const resolved = resolveStaticString(decl.initializer, consts, checker, next, paramStrings);
           if (resolved !== null) return resolved;
         }
       }
@@ -328,7 +341,7 @@ function resolveStaticString(
       if (!seen.has(guard)) {
         const next = new Set(seen);
         next.add(guard);
-        return resolveStaticString(propInit, consts, checker, next);
+        return resolveStaticString(propInit, consts, checker, next, paramStrings);
       }
     }
     return null;
@@ -338,7 +351,7 @@ function resolveStaticString(
       const t = checker.getTypeAtLocation(unwrapped);
       if (t.isStringLiteral()) return t.value;
     }
-    const propName = resolveStaticString(unwrapped.argumentExpression, consts, checker, seen);
+    const propName = resolveStaticString(unwrapped.argumentExpression, consts, checker, seen, paramStrings);
     if (propName !== null) {
       const propInit = findObjectPropertyInit(unwrapped.expression, propName, consts, seen);
       if (propInit) {
@@ -346,7 +359,7 @@ function resolveStaticString(
         if (!seen.has(guard)) {
           const next = new Set(seen);
           next.add(guard);
-          return resolveStaticString(propInit, consts, checker, next);
+          return resolveStaticString(propInit, consts, checker, next, paramStrings);
         }
       }
     }
@@ -382,25 +395,116 @@ function hasPropertyNames(type: ts.Type, required: readonly string[]): boolean {
   return required.every((name) => props.has(name));
 }
 
+function findPrepareSqlArgInCallback(
+  fn: ts.FunctionLikeDeclaration,
+  consts: Map<string, ts.Expression>,
+  checker: ts.TypeChecker | undefined,
+  seen: Set<string>,
+): ts.Expression | null {
+  if (!fn.body) return null;
+  if (!ts.isBlock(fn.body)) {
+    return findPrepareSqlArg(fn.body, consts, checker, seen);
+  }
+  let found: ts.Expression | null = null;
+  const walk = (n: ts.Node) => {
+    if (found) return;
+    if (ts.isReturnStatement(n) && n.expression) {
+      found = findPrepareSqlArg(n.expression, consts, checker, seen);
+      return;
+    }
+    if (ts.isFunctionLike(n) && n !== fn) return;
+    ts.forEachChild(n, walk);
+  };
+  walk(fn.body);
+  return found;
+}
+
+function findPrepareSqlArgInIterable(
+  iterExpr: ts.Expression,
+  consts: Map<string, ts.Expression>,
+  checker: ts.TypeChecker | undefined,
+  seen: Set<string>,
+): ts.Expression | null {
+  const unwrapped = unwrapExpression(iterExpr);
+  if (ts.isIdentifier(unwrapped)) {
+    const guard = `iter:${unwrapped.text}`;
+    if (seen.has(guard)) return null;
+    const init = consts.get(unwrapped.text);
+    if (!init) return null;
+    const next = new Set(seen);
+    next.add(guard);
+    return findPrepareSqlArgInIterable(init, consts, checker, next);
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    for (const elem of unwrapped.elements) {
+      if (ts.isSpreadElement(elem)) {
+        const found = findPrepareSqlArgInIterable(elem.expression, consts, checker, seen);
+        if (found) return found;
+      } else {
+        const found = findPrepareSqlArg(elem, consts, checker, seen);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
+    const m = unwrapped.expression.name.text;
+    if ((m === 'map' || m === 'flatMap') && unwrapped.arguments.length >= 1) {
+      const cb = unwrapExpression(unwrapped.arguments[0]);
+      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+        const found = findPrepareSqlArgInCallback(cb, consts, checker, seen);
+        if (found) return found;
+      }
+    }
+    if (m === 'filter' || m === 'slice' || m === 'concat') {
+      return findPrepareSqlArgInIterable(unwrapped.expression.expression, consts, checker, seen);
+    }
+  }
+  return null;
+}
+
 function findPrepareSqlArg(
   expr: ts.Expression,
   consts: Map<string, ts.Expression>,
+  checker?: ts.TypeChecker,
   seen = new Set<string>(),
 ): ts.Expression | null {
   const unwrapped = unwrapExpression(expr);
   if (ts.isIdentifier(unwrapped)) {
     if (seen.has(unwrapped.text)) return null;
     const init = consts.get(unwrapped.text);
-    if (!init) return null;
-    const next = new Set(seen);
-    next.add(unwrapped.text);
-    return findPrepareSqlArg(init, consts, next);
+    if (init) {
+      const next = new Set(seen);
+      next.add(unwrapped.text);
+      return findPrepareSqlArg(init, consts, checker, next);
+    }
+    if (checker) {
+      const sym = checker.getSymbolAtLocation(unwrapped);
+      const decl = sym?.valueDeclaration;
+      if (decl && ts.isVariableDeclaration(decl) && decl.parent && ts.isVariableDeclarationList(decl.parent) && ts.isForOfStatement(decl.parent.parent)) {
+        const next = new Set(seen);
+        next.add(unwrapped.text);
+        return findPrepareSqlArgInIterable(decl.parent.parent.expression, consts, checker, next);
+      }
+      if (decl && ts.isParameter(decl) && (ts.isArrowFunction(decl.parent) || ts.isFunctionExpression(decl.parent))) {
+        const cbCall = decl.parent.parent;
+        if (ts.isCallExpression(cbCall) && ts.isPropertyAccessExpression(cbCall.expression)) {
+          const m = cbCall.expression.name.text;
+          if (m === 'map' || m === 'forEach' || m === 'flatMap') {
+            const next = new Set(seen);
+            next.add(unwrapped.text);
+            return findPrepareSqlArgInIterable(cbCall.expression.expression, consts, checker, next);
+          }
+        }
+      }
+    }
+    return null;
   }
   if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
     if (unwrapped.expression.name.text === 'prepare' && unwrapped.arguments.length >= 1) {
       return unwrapped.arguments[0];
     }
-    return findPrepareSqlArg(unwrapped.expression.expression, consts, seen);
+    return findPrepareSqlArg(unwrapped.expression.expression, consts, checker, seen);
   }
   return null;
 }
@@ -637,6 +741,7 @@ function classifyWriteCall(
   consts: Map<string, ts.Expression>,
   relFile: string,
   boundary: ts.Node,
+  paramStrings?: ParamStringMap,
 ): { store: StoreKind; operation: string } | null {
   const expr = call.expression;
 
@@ -724,7 +829,7 @@ function classifyWriteCall(
     return { store: 'd1', operation: 'd1.batch' };
   }
   if (method === 'exec' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase']) || hasPropertyNames(recvType, ['prepare', 'exec']))) {
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker) : null;
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
     if (sqlText === null || isMutatingSqlText(sqlText)) {
       const verb = sqlText ? sqlText.trim().split(/\s+/, 2).join(' ').slice(0, 48) : 'dynamic';
       return { store: 'd1', operation: `d1.exec(${verb})` };
@@ -732,18 +837,18 @@ function classifyWriteCall(
     return null;
   }
   if (method === 'run' || method === 'all' || method === 'first') {
-    const sqlArg = findPrepareSqlArg(receiver, consts);
+    const sqlArg = findPrepareSqlArg(receiver, consts, checker);
     const isPreparedStmt =
       typeNameIncludes(checker, recvType, ['D1PreparedStatement', 'LinkStatement']) ||
       hasPropertyNames(recvType, ['run', 'bind']) ||
       sqlArg !== null;
     if (isPreparedStmt) {
-      const sqlText = sqlArg ? resolveStaticString(sqlArg, consts, checker) : null;
+      const sqlText = sqlArg ? resolveStaticString(sqlArg, consts, checker, new Set(), paramStrings) : null;
       if (isMutatingSqlText(sqlText)) {
         const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
         return { store: 'd1', operation: `d1.${method}(${verb})` };
       }
-      if (method === 'run' && sqlArg !== null && sqlText === null) {
+      if (method === 'run' && sqlText === null) {
         return { store: 'd1', operation: 'd1.run(dynamic)' };
       }
       return null;
@@ -759,7 +864,7 @@ function classifyWriteCall(
       cur = cur.parent;
     }
     if (isInsideBatchCall(call, boundary)) return null;
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker) : null;
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
     if (isMutatingSqlText(sqlText)) {
       const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
       return { store: 'd1', operation: `d1.prepare(${verb})` };
@@ -901,6 +1006,51 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry;
   };
 
+  // Pre-pass: collect resolved static string arguments passed to function parameters across target files
+  // so helper functions like internal-handoff.ts#takePages(ports, statement, now) resolve their SQL parameter.
+  const paramStrings: ParamStringMap = new Map();
+  for (const sf of program.getSourceFiles()) {
+    const rel = relPosix(root, sf.fileName);
+    if (!isTargetFile(rel)) continue;
+    const moduleConsts = collectModuleConsts(sf);
+    const scopeConstCache = new Map<ts.Node, Map<string, ts.Expression>>();
+    const getScopeConsts = (fnNode: ts.Node) => {
+      let cached = scopeConstCache.get(fnNode);
+      if (!cached) {
+        cached = collectScopeConsts(fnNode, moduleConsts);
+        scopeConstCache.set(fnNode, cached);
+      }
+      return cached;
+    };
+    const visitCalls = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && node.arguments.length > 0) {
+        const sig = checker.getResolvedSignature(node);
+        const decl = sig?.declaration;
+        if (decl && ts.isFunctionLike(decl)) {
+          const targetFile = relPosix(root, decl.getSourceFile().fileName);
+          if (isTargetFile(targetFile)) {
+            const owner = enclosingNamedFunction(node);
+            const callerConsts = owner ? getScopeConsts(owner.node) : moduleConsts;
+            for (let i = 0; i < Math.min(node.arguments.length, decl.parameters.length); i++) {
+              const resolved = resolveStaticString(node.arguments[i], callerConsts, checker);
+              if (resolved !== null) {
+                const param = decl.parameters[i];
+                let list = paramStrings.get(param);
+                if (!list) {
+                  list = [];
+                  paramStrings.set(param, list);
+                }
+                if (!list.includes(resolved)) list.push(resolved);
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visitCalls);
+    };
+    visitCalls(sf);
+  }
+
   for (const sf of program.getSourceFiles()) {
     const rel = relPosix(root, sf.fileName);
     if (!isTargetFile(rel)) continue;
@@ -955,7 +1105,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
             }
           }
 
-          const classified = classifyWriteCall(node, checker, consts, rel, owner.node);
+          const classified = classifyWriteCall(node, checker, consts, rel, owner.node, paramStrings);
           if (classified) {
             const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
             const atomicRegion = enclosingAtomicRegion(node, owner.node);
@@ -1099,7 +1249,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
       writingCallSites.length === 0;
 
-    const hasAwaitedLoopWrite = asyncControlFlow && effectiveSteps.some((s) => (s.awaited || s.asyncStore) && s.inLoop);
+    const hasAsyncExternalStep = effectiveSteps.some((s) => s.awaited || s.promiseChained || s.asyncStore);
+    const hasAwaitedLoopWrite =
+      (asyncControlFlow || hasAsyncExternalStep) &&
+      effectiveSteps.some((s) => (s.awaited || s.promiseChained || s.asyncStore) && s.inLoop);
 
     if (
       entry.writes.length === 0 &&
@@ -1132,7 +1285,6 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       invokedInsideTx.has(id) &&
       !invokedOutsideTx.has(id);
 
-    const hasAsyncExternalStep = effectiveSteps.some((s) => s.awaited || s.promiseChained || s.asyncStore);
     const reasons: string[] = [];
     if ((asyncControlFlow || hasAsyncExternalStep) && hasSequentialPair) {
       reasons.push(
