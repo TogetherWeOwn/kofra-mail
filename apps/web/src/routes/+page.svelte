@@ -673,10 +673,9 @@
           return updateThreads(ids, set, thread, false);
         }
       } else {
-        const listChanged = listTicket !== request;
-        const starOutlivesList = listChanged && set.starred !== undefined;
-        if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
-        if (!listChanged && next.state !== listState) {
+        const superseded = listTicket !== request || ticket !== threadRequest;
+        if (superseded && set.starred === undefined) return;
+        if (!superseded && next.state !== listState) {
           reconcileSearch(next.state);
           return;
         }
@@ -802,7 +801,8 @@
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
         return;
       }
-      const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
+      const superseded = listTicket !== request || ticket !== threadRequest;
+      const newerOpen = view === 'search' && superseded && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
       const sameResults = listState !== undefined && (listState === changed.checkedState || listState === changed.state);
       if (view === 'search') {
         if (pausedSearch || change.folder || (moreBusy && !newerOpen)) invalidateSearchPages();
