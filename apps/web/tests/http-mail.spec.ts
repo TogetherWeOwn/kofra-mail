@@ -163,6 +163,54 @@ test('a session switch cannot refill the new Inbox from the previous mailbox', a
   await expect(page.getByRole('checkbox', { name: 'Select all conversations' })).not.toBeChecked();
 });
 
+for (const read of ['before', 'after']) test(`a delayed star stays out of both mailboxes when its check is answered ${read} a mailbox switch`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const members = (await service.listMembers({})).items;
+  const next = members.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    const response = read === 'before' ? await route.fetch() : undefined;
+    started.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  const writes: (string | undefined)[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.endsWith('/threads/update')) writes.push(request.headers()['x-mail-context']);
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  const inbox = page.getByRole('button', { name: 'Inbox', exact: true });
+  if (!(await inbox.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+  await inbox.click();
+  await expect(page.locator('button.open-mail')).toHaveCount(2);
+  await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  release.resolve();
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
+
+  // The server refuses a write that still names the original mailbox.
+  const original = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+  expect(writes).toEqual(read === 'before' ? [original] : []);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+  await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+  await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+  expect((await service.getSession()).mailbox!.id).toBe(mailbox.id);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+});
+
 test.describe('Drive attachment ownership', () => {
   test.use({ drive: true });
 
