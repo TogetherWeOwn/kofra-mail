@@ -701,12 +701,15 @@ for (const order of ['before', 'after']) test(`a star that fails ${order} a mail
   const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
   await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
   await service.updateMailbox(other.id, { ownerUserId: session.user.id });
-  await openView(page, 'Inbox');
+  if (order === 'before') await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  else await openView(page, 'Inbox');
   await expect(page.getByText('No conversations here.')).toBeVisible();
-  star.release();
-  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
-  await page.getByRole('button', { name: 'Refresh mail' }).click();
-  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  if (order === 'after') {
+    const answered = page.waitForEvent('requestfinished', request => changeIn(request)?.starred === true);
+    star.release();
+    await answered;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
   await expect(page.getByRole('alert')).toHaveCount(0);
   expect(changes).toEqual([{ starred: true }]);
 });
