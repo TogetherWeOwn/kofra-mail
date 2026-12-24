@@ -4,6 +4,7 @@ import {
   CrashLab,
   DAY,
   DEPLOYMENT_LINK_LOC,
+  HOUR,
   LINK_KEK_V2,
   LINK_READ,
   LINK_READ_2,
@@ -312,6 +313,94 @@ test('crash-link-storage-check: checkLinkLocation probe writes expose orphan beh
     }
   }
   assert.equal(leakedAfterAmbiguousComplete, 0, 'ambiguous CompleteMultipartUpload leaked probe object in S3 (packages/link-storage/src/check.ts)');
+});
+
+/** What a location check left in the workspace bucket, and the rows that let the cron remove it. */
+async function linkProbes() {
+  const { objects, uploads } = lab.workspaceLinkS3;
+  const rows = (await lab.db.prepare('SELECT count(*) AS n FROM link_probes').first<{ n: number }>())!.n;
+  return { objects: [...objects.keys()].filter((key) => key.includes('link-probe-')).length, uploads: uploads.size, rows };
+}
+
+test('crash-link-storage-probes: web create and rotate stop after every write 1..N, and the scheduled job removes the probe', async () => {
+  for (const op of ['create', 'rotate'] as const) {
+    const [read, write] = op === 'create' ? [LINK_READ, LINK_WRITE] : [LINK_READ_2, LINK_WRITE_2];
+    const clean = { objects: 0, uploads: 0, rows: 0 };
+    let stranded = 0;
+    let last: Record<string, unknown> = {};
+    const report = await lab.runSweep({
+      name: `link-storage-probes-${op}`,
+      setup: async (id) => {
+        // Each trial starts clean, so a probe one trial leaves is not counted against the next.
+        lab.workspaceLinkS3.objects.clear();
+        lab.workspaceLinkS3.uploads.clear();
+        await lab.db.prepare('DELETE FROM link_probes').run();
+        const ws = `ws-${id}`;
+        const admin = (method: string, path: string, body: unknown) =>
+          lab.mailApi(ws, `u-${id}`, method, path, { role: 'admin', idempotencyKey: `loc-${id}`, body });
+        const create = () => admin('POST', '/admin/link-locations', { ...WORKSPACE_LINK_LOC, read: LINK_READ, write: LINK_WRITE });
+        let run = create;
+        if (op === 'rotate') {
+          const created = await create();
+          assert.equal(created.status, 201, JSON.stringify(created.body));
+          const { id: locationId } = created.body as { id: string };
+          run = () => admin('PUT', `/admin/link-locations/${locationId}/credentials`, { read, write });
+        }
+        return { ws, run, afterCron: null as Awaited<ReturnType<typeof linkProbes>> | null };
+      },
+      execute: async ({ run }) => {
+        await run();
+      },
+      recover: async (ctx) => {
+        const left = await linkProbes();
+        // Without its row, nothing could ever find a probe.
+        if (left.objects + left.uploads > 0) {
+          stranded++;
+          assert.equal(left.rows, 1, `a probe has no recovery row: ${JSON.stringify(left)}`);
+        }
+        await lab.advanceClock(HOUR);
+        await lab.dispatch('/scheduled');
+        ctx.afterCron = await linkProbes();
+        // The admin tries again, as the web app would after a failed request.
+        await ctx.run();
+      },
+      snapshot: async ({ ws, afterCron }) => (last = {
+        afterCron,
+        afterRetry: await linkProbes(),
+        locations: (await lab.db.prepare(`SELECT state, current, read_key_last4, write_key_last4 FROM link_storage_locations
+          WHERE workspace_id = ?`).bind(ws).all()).results,
+      }),
+    });
+    printReport(reports, report);
+    console.log(`[crash-lab] ${report.operation}: stranded_before_cron=${stranded}`);
+    assertStopIntegrity(report);
+    assert.deepEqual(report.counterexamples, []);
+    assert.ok(stranded > 0, 'at least one stop must leave a probe behind, or this test proves nothing');
+    // Every trial ended like the never-stopped one, so checking the last checks them all.
+    assert.deepEqual(last, { afterCron: clean, afterRetry: clean, locations: [{
+      state: 'active', current: 1, read_key_last4: read.accessKeyId.slice(-4), write_key_last4: write.accessKeyId.slice(-4),
+    }] });
+  }
+});
+
+test('crash-link-storage-cli-limit: a check without a journal, as the operator CLI runs it, still leaves its probe when killed', async () => {
+  lab.workspaceLinkS3.objects.clear();
+  lab.workspaceLinkS3.uploads.clear();
+  await lab.db.prepare('DELETE FROM link_probes').run();
+  lab.setMode('stop', 1);
+  await lab.dispatch('/link-store', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ op: 'check', ws: 'ws-check', fields: WORKSPACE_LINK_LOC, read: LINK_READ, write: LINK_WRITE }),
+  });
+  lab.setMode('off');
+  const left = { objects: 1, uploads: 0, rows: 0 };
+  assert.deepEqual(await linkProbes(), left);
+  await lab.advanceClock(HOUR);
+  await lab.dispatch('/scheduled');
+  // When this starts to fail because the probe is gone, the CLI limit is fixed: update the inventory notes and packages/link-storage/README.md.
+  assert.deepEqual(await linkProbes(), left, 'known limit: no row, so the scheduled job cannot find it');
+  lab.workspaceLinkS3.objects.clear();
 });
 
 test('crash-link-sweep-starvation: 12 actively leased due rows must not starve a 13th due link object', async () => {

@@ -25,6 +25,8 @@ export const CRASH_TEST_IDS = [
   'crash-link-storage-uploads-sweep',
   'crash-link-operator-revoke',
   'crash-link-storage-check',
+  'crash-link-storage-probes',
+  'crash-link-storage-cli-limit',
   'crash-link-sweep-starvation',
 ] as const;
 

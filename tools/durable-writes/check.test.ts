@@ -428,3 +428,35 @@ test('fails on real past mistake #112 when RestorePorts.release or post-commit o
     r2.errors.join('\n'),
   );
 });
+
+test('fails on #117 regression when the link_probes recovery columns are removed, or its gap is declared again', () => {
+  const rel = 'workers/mail-backend/migrations/0019_link_probes.sql';
+  const original = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+  for (const column of ['recover_after', 'next_attempt_at']) {
+    const without = original.replaceAll(column, 'removed_col');
+    const res = checkDurableWrites(ROOT, DURABLE_WRITE_INVENTORY, ALLOWLISTED_GAP_IDS, { [rel]: without });
+    assert.equal(res.ok, false);
+    assert.ok(
+      res.errors.some((e) => e.includes(`Declared recovery column 'link_probes.${column}' not found`)),
+      res.errors.join('\n'),
+    );
+  }
+
+  const id = 'packages/link-storage/src/check.ts#checkLinkLocation';
+  const asGap: Record<string, DurableWriteEntry> = {
+    ...DURABLE_WRITE_INVENTORY,
+    [id]: {
+      subsystem: 'link-storage',
+      stores: ['s3'],
+      multiStep: true,
+      recovery: { kind: 'tracked_gap', issue: '#117', note: 'reopened' },
+      crashTests: ['crash-link-storage-check'],
+    },
+  };
+  const gapRes = checkDurableWrites(ROOT, asGap, ALLOWLISTED_GAP_IDS);
+  assert.equal(gapRes.ok, false);
+  assert.ok(
+    gapRes.errors.some((e) => e.includes('checkLinkLocation') && e.includes("allowlisted as 'tracked_gap'")),
+    gapRes.errors.join('\n'),
+  );
+});
