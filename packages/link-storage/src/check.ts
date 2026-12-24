@@ -1,5 +1,6 @@
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
+import { LINK_PROBE_WRITE_MS, linkProbeKeys, newLinkProbe, removeLinkProbe, type LinkProbeJournal } from './probe.ts';
 import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
 import { xmlText } from './xml-text.ts';
 
@@ -12,11 +13,17 @@ export interface LinkCheckOptions {
   fetch?: Fetcher;
   /** Per request; default 10 s. */
   timeoutMs?: number;
+  /** Keeps what `recoverLinkProbe` needs after a stop. Without it, a stopped check can leave its probe behind. */
+  journal?: LinkProbeJournal;
 }
 
 class CheckFailure extends Error {
   readonly reason: LinkCheckReason;
   constructor(reason: LinkCheckReason) { super(reason); this.reason = reason; }
+}
+
+class JournalFailure extends Error {
+  constructor(cause: unknown) { super('Link probe journal failed', { cause }); }
 }
 
 const PROBE_BYTES = 'k';
@@ -27,6 +34,7 @@ const idPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
  * Runs the check for `fields` with the read-only and read-write credentials.
  * `zones` are the refused zones for this caller (the override refuses our own
  * domains; the operator's deployment config refuses only the required zones).
+ * Rejects only if `options.journal` cannot record the probe; nothing was written then.
  */
 export async function checkLinkLocation(fields: LinkLocationFields, credentials: { read: S3Credentials; write: S3Credentials },
   zones: readonly string[] | undefined, options: LinkCheckOptions = {}): Promise<LinkCheckResult> {
@@ -35,10 +43,13 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   const location = valid.fields;
   const fetcher: Fetcher = options.fetch ?? (request => fetch(request));
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
-  const probeKey = `${location.prefix}link-probe-${nonce}`;
-  const multipartKey = `${location.prefix}link-probe-${nonce}-mp`;
-  const cleanup: (() => Promise<unknown>)[] = [];
+  const probe = newLinkProbe(location, timeoutMs);
+  const writeUntil = Date.now() + LINK_PROBE_WRITE_MS;
+  const { object: probeKey, readKey, multipart: multipartKey } = linkProbeKeys(probe);
+  let recorded = false;
+  // True while the outcome of a write is unknown.
+  let unsettled = false;
+  const cleanup: (() => Promise<Response>)[] = [];
 
   const call = async (as: S3Credentials | undefined, method: 'GET' | 'HEAD' | 'PUT' | 'POST' | 'DELETE', url: URL,
     body?: string | Uint8Array<ArrayBuffer>, headers?: Record<string, string>): Promise<Response> => {
@@ -52,6 +63,14 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
       discard(response);
       throw new CheckFailure('redirect');
     }
+    return response;
+  };
+  /** Sends a request that can leave something in the bucket. Only a refusal settles it here; a success settles once its cleanup is known. */
+  const write = async (...args: Parameters<typeof call>): Promise<Response> => {
+    if (Date.now() > writeUntil) throw new CheckFailure('network');
+    unsettled = true;
+    const response = await call(...args);
+    if (response.status >= 400 && response.status < 500 && response.status !== 408) unsettled = false;
     return response;
   };
   const expect = (response: Response, ok: number[], denied: LinkCheckReason, other: LinkCheckReason): Response => {
@@ -81,21 +100,24 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const bucket = bucketUrl(location);
     discard(expect(await call(credentials.write, 'HEAD', bucket), [200], 'auth', 'bucket'));
 
-    const put = expect(await call(credentials.write, 'PUT', objectAt(probeKey), PROBE_BYTES,
+    await options.journal?.record(probe).catch(cause => { throw new JournalFailure(cause); });
+    recorded = true;
+    const put = expect(await write(credentials.write, 'PUT', objectAt(probeKey), PROBE_BYTES,
       { 'content-type': 'application/octet-stream' }), [200], 'auth', 'bucket');
     discard(put);
     const probeVersion = versionOf(put);
-    cleanup.push(() => deleteProbe(probeKey, probeVersion).then(discard));
+    cleanup.push(() => deleteProbe(probeKey, probeVersion));
+    unsettled = false;
     const got = expect(await call(credentials.read, 'GET', objectAt(probeKey)), [200], 'auth', 'bucket');
     if (await boundedText(got, 1024) !== PROBE_BYTES) throw new CheckFailure('bucket');
     discard(expect(await call(credentials.write, 'HEAD', objectAt(probeKey)), [200], 'auth', 'bucket'));
 
-    const readKey = `${probeKey}-r`;
-    const readPut = await call(credentials.read, 'PUT', objectAt(readKey), PROBE_BYTES, { 'content-type': 'application/octet-stream' });
+    const readPut = await write(credentials.read, 'PUT', objectAt(readKey), PROBE_BYTES, { 'content-type': 'application/octet-stream' });
     discard(readPut);
     if (readPut.ok) {
       const written = versionOf(readPut);
-      cleanup.push(() => deleteProbe(readKey, written).then(discard));
+      cleanup.push(() => deleteProbe(readKey, written));
+      unsettled = false;
       throw new CheckFailure('read_key_writable');
     }
     if (readPut.status !== 401 && readPut.status !== 403) throw new CheckFailure('bucket');
@@ -103,11 +125,12 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     // DELETE of the probe: S3 grants the two separately, and either could hide or remove link files.
     const readDeletes = [objectAt(readKey), ...(probeVersion === undefined ? [] : [removal(probeKey, probeVersion)])];
     for (const url of readDeletes) {
-      const readDelete = await call(credentials.read, 'DELETE', url);
+      const readDelete = await (url.search === '' ? write : call)(credentials.read, 'DELETE', url);
       if (readDelete.ok) {
         const marker = versionOf(readDelete);
         discard(readDelete);
-        if (url.search === '' && marker !== undefined) cleanup.push(() => deleteProbe(readKey, marker).then(discard));
+        if (url.search === '' && marker !== undefined) cleanup.push(() => deleteProbe(readKey, marker));
+        unsettled = false;
         throw new CheckFailure('read_key_writable');
       }
       if (url.search !== '' && await versionDeleteUnsupported(readDelete)) continue;
@@ -128,51 +151,41 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     list.search = new URLSearchParams({ 'list-type': '2', prefix: probeKey }).toString();
     refusedAnonymously(await call(undefined, 'GET', list));
 
-    const created = expect(await call(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
+    const created = expect(await write(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const uploadId = uploadIdPattern.exec(await boundedText(created) ?? '')?.[1];
     if (!uploadId) throw new CheckFailure('multipart');
     let completed: { versionId: string | undefined } | undefined;
-    let completeAttempted = false;
-    cleanup.push(async () => {
-      if (completed) {
-        discard(await deleteProbe(multipartKey, completed.versionId));
-        return;
-      }
-      await call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()))
-        .then(discard).catch(() => {});
-      if (!completeAttempted) return;
-      const head = await call(credentials.write, 'HEAD', objectAt(multipartKey)).catch(() => null);
-      if (!head) return;
-      const headVersion = versionOf(head);
-      discard(head);
-      if (head.status === 200) discard(await deleteProbe(multipartKey, headVersion));
-    });
+    cleanup.push(() => completed ? deleteProbe(multipartKey, completed.versionId)
+      : call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString())));
+    unsettled = false;
     // A string body makes fetch add a Content-Type after signing.
-    const part = expect(await call(credentials.write, 'PUT', objectAt(multipartKey, new URLSearchParams({ partNumber: '1', uploadId }).toString()),
+    const part = expect(await write(credentials.write, 'PUT', objectAt(multipartKey, new URLSearchParams({ partNumber: '1', uploadId }).toString()),
       Uint8Array.of(PROBE_BYTES.charCodeAt(0))), [200], 'multipart', 'multipart');
     discard(part);
+    unsettled = false;
     const etag = part.headers.get('etag');
     if (!etag || !/^"?[\x21\x23-\x7e]{1,128}"?$/.test(etag)) throw new CheckFailure('multipart');
     const parts = expect(await call(credentials.write, 'GET', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString())),
       [200], 'multipart', 'multipart');
     if (!/<PartNumber>1<\/PartNumber>/.test(await boundedText(parts) ?? '')) throw new CheckFailure('multipart');
     const completion = `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag.replace(/[<>&]/g, '')}</ETag></Part></CompleteMultipartUpload>`;
-    completeAttempted = true;
-    const complete = expect(await call(credentials.write, 'POST', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()),
+    const complete = expect(await write(credentials.write, 'POST', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()),
       completion, { 'content-type': 'application/xml' }), [200], 'multipart', 'multipart');
     const completeVersion = versionOf(complete);
     // S3 can answer 200 with an error document to a Complete.
     const result = await boundedText(complete);
     if (!result || !result.includes('<CompleteMultipartUploadResult') || result.includes('<Error>')) throw new CheckFailure('multipart');
     completed = { versionId: completeVersion };
+    unsettled = false;
     discard(expect(await deleteProbe(multipartKey, completeVersion), [200, 204], 'multipart', 'multipart'));
     cleanup.pop();
 
-    const second = expect(await call(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
+    const second = expect(await write(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const secondId = uploadIdPattern.exec(await boundedText(second) ?? '')?.[1];
     if (!secondId) throw new CheckFailure('multipart');
     const sessionUrl = (id: string) => objectAt(multipartKey, new URLSearchParams({ uploadId: id }).toString());
-    cleanup.push(() => call(credentials.write, 'DELETE', sessionUrl(secondId)).then(discard));
+    cleanup.push(() => call(credentials.write, 'DELETE', sessionUrl(secondId)));
+    unsettled = false;
     const sessions = new URL(bucket);
     sessions.search = new URLSearchParams({ uploads: '', prefix: multipartKey, 'max-uploads': '32' }).toString();
     const listing = await boundedText(expect(await call(credentials.write, 'GET', sessions), [200], 'multipart', 'multipart')) ?? '';
@@ -193,8 +206,17 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     cleanup.length = 0;
     return { ok: true };
   } catch (error) {
+    if (error instanceof JournalFailure) throw error.cause;
     return { ok: false, reason: error instanceof CheckFailure ? error.reason : 'network' };
   } finally {
-    for (const step of cleanup.reverse()) await step().catch(() => {});
+    let clean = !unsettled;
+    for (const step of cleanup.reverse()) {
+      const response = await step().catch(() => undefined);
+      if (response) discard(response);
+      if (!response?.ok && response?.status !== 404) clean = false;
+    }
+    // A lost reply can still be applied after this removal, so the record then stays for recovery.
+    if (clean && recorded) await options.journal?.clear(probe).catch(() => {});
+    else if (!clean) await removeLinkProbe(probe, credentials.write, fetcher, timeoutMs);
   }
 }

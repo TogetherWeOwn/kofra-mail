@@ -13,6 +13,16 @@ Where file links keep their files: any S3-compatible bucket, with no built-in pr
 
 The check only sees the probe key on the S3 endpoint, so a bucket policy that makes other keys public goes unnoticed: a location must be private as a whole. **Cloudflare R2** answers 400 to every unsigned S3 request and is made public only through an r2.dev address or a custom domain. Before using an R2 bucket, confirm in the dashboard that r2.dev access is off and it has no public custom domain.
 
+## Cleaning up after a stopped check
+
+`checkLinkLocation` writes probe objects and multipart uploads named `link-probe-<nonce>`. If its process is stopped, only a stored record can find them. A caller that passes `journal` must:
+
+1. In `record`, store the probe and the write credential, sealed for that nonce, and resolve only once both are durable. The check writes nothing before that. If `record` fails, the check rejects with that error.
+2. In `clear`, delete the row. The check calls it only when it knows nothing is left. After a lost reply it keeps the row, because the provider can still apply that write.
+3. After `recoverAfter`, call `recoverLinkProbe` for each stored row from a scheduled job, and delete the row only when it returns `true`. It can be stopped and repeated. It touches only that probe's three keys.
+
+Keep the row, and the KEK version that sealed it, until then. If the credential is revoked first, recovery keeps returning `false` and an operator must remove the probe. No caller passes `journal` yet, so a stopped check can still leave its probe behind.
+
 ## Writing references to a location
 
 Every writer of a reference to a location (links, pending deletes, draft attachments, unfinished uploads) must require `state = 'active'` in the same statement, or a delete can race it.
