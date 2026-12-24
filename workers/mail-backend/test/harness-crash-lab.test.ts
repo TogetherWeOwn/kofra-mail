@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { CrashLab, type CrashSweepReport, type NormalizedState } from './fixtures/crash-lab.ts';
-import { assertStopIntegrity, CRASH_CLOCK_START } from './fixtures/crash-helpers.ts';
+import { assertStopIntegrity, CRASH_CLOCK_START, makeMime } from './fixtures/crash-helpers.ts';
 import { validateExternalSendReport } from './fixtures/crash-validators.ts';
 
 let lab: CrashLab;
@@ -142,10 +142,60 @@ test('runSweep detects a write occurring after stop and fails stop integrity', a
   });
 
   assert.equal(report.writesAfterStop, 1);
+  assert.equal(report.startupWritesAfterStop, 0);
   assert.equal(report.singleCrashStopped, 0);
   assert.equal(report.singleCrashPassed, 0);
   assert.ok(report.counterexamples.some((ce) => ce.kind === 'write_after_stop'));
   assert.throws(() => assertStopIntegrity(report), /writesAfterStop/);
+});
+
+test('runSweep distinguishes unmonitored DO constructor startup alarm writes before reset from monitored post-stop writes', async () => {
+  const report = await lab.runSweep({
+    name: 'constructor-startup-alarm-distinction',
+    doubleCrashPoints: [],
+    setup: async (id) => {
+      const ws = `ws-${id}`;
+      const mb = `mb-${id}`;
+      const domain = `${id}.example.test`;
+      await lab.seedWorkspace(ws, domain, [{ id: mb, userId: `u-${id}`, local: 'alice' }]);
+      await lab.ingestEmail(`alice@${domain}`, makeMime({ messageId: `<ctor-${id}@example.test>`, subject: 'Startup alarm target' }));
+      await lab.settleDeliveries(ws);
+      await lab.flushMailbox(ws, mb);
+      const list = await lab.mailApi(ws, `u-${id}`, 'GET', '/threads?view=inbox');
+      const threadId = ((list.body as { items: Array<{ id: string }> }).items)[0].id;
+      return { ws, mb, userId: `u-${id}`, threadId };
+    },
+    execute: async ({ ws, userId, threadId }) => {
+      const r1 = await lab.mailApi(ws, userId, 'POST', '/threads/update', { body: { ids: [threadId], set: { starred: true } } });
+      if (r1.crashed || lab.stopped) {
+        // Trigger DO reconstruction before runSweep resets the gate: Mailbox.constructor runs
+        // adoptArmedAlarm() -> ctx.storage.setAlarm while inConstructor is true, then runDoOp aborts
+        // before any monitored write can run.
+        await lab.mailApi(ws, userId, 'GET', '/threads?view=inbox');
+      }
+    },
+    recover: async ({ ws, mb, userId, threadId }) => {
+      await lab.flushMailbox(ws, mb, 30);
+      await lab.mailApi(ws, userId, 'POST', '/threads/update', { body: { ids: [threadId], set: { starred: true } } });
+      await lab.flushMailbox(ws, mb);
+    },
+    snapshot: ({ ws, mb }) => lab.snapshotState(ws, mb),
+  });
+
+  assert.ok(report.baselineWrites.length >= 2, `expected >= 2 writes, got ${report.baselineWrites.length}`);
+  assert.ok(
+    report.startupWritesAfterStop >= 1,
+    `expected >= 1 constructor startup alarm write before reset, got ${report.startupWritesAfterStop}`,
+  );
+  assert.ok(
+    report.startupWritesAfterStopPoints.some(
+      (p) => p.write.store === 'do_alarm' && p.write.op === 'setAlarm' && p.write.detail === 'mailbox:constructor',
+    ),
+    `expected mailbox:constructor do_alarm:setAlarm startup write, got ${JSON.stringify(report.startupWritesAfterStopPoints)}`,
+  );
+  assert.equal(report.writesAfterStop, 0, 'monitored writesAfterStop must stay 0');
+  assert.doesNotThrow(() => assertStopIntegrity(report));
+  assert.deepEqual(report.counterexamples, []);
 });
 
 function makeSyntheticExternalSendBase(): NormalizedState {
@@ -206,6 +256,8 @@ function makeExternalSendReport(counterexamples: CrashSweepReport['counterexampl
     probeStopped: 3,
     missedStops: 0,
     writesAfterStop: 0,
+    startupWritesAfterStop: 0,
+    startupWritesAfterStopPoints: [],
     stopMismatches: 0,
     unexpectedExceptions: 0,
     counterexamples,

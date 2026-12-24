@@ -97,8 +97,8 @@ export function printReport(reports: CrashSweepReport[], report: CrashSweepRepor
       `single_stopped=${report.singleCrashStopped}/${report.singleCrashAttempted} single_passed=${report.singleCrashPassed}/${report.singleCrashAttempted} ` +
       `probes_stopped=${report.probeStopped}/${report.probeAttempted} ` +
       `double_stopped=${report.doubleCrashStopped}/${report.doubleCrashAttempted} double_passed=${report.doubleCrashPassed}/${report.doubleCrashAttempted} ` +
-      `missed=${report.missedStops} after_stop=${report.writesAfterStop} mismatch=${report.stopMismatches} unexp_err=${report.unexpectedExceptions} ` +
-      `counterexamples=${report.counterexamples.length}`,
+      `missed=${report.missedStops} monitored_after_stop=${report.writesAfterStop} startup_after_stop=${report.startupWritesAfterStop} ` +
+      `mismatch=${report.stopMismatches} unexp_err=${report.unexpectedExceptions} counterexamples=${report.counterexamples.length}`,
   );
   for (const ce of report.counterexamples.slice(0, 8)) {
     const w = ce.write ? `${ce.write.store}:${ce.write.op}(${ce.write.detail})` : 'n/a';
@@ -118,6 +118,7 @@ export function printTotals(suite: string, reports: CrashSweepReport[]): void {
   const totalDoublePass = reports.reduce((s, r) => s + r.doubleCrashPassed, 0);
   const totalMissed = reports.reduce((s, r) => s + r.missedStops, 0);
   const totalAfterStop = reports.reduce((s, r) => s + r.writesAfterStop, 0);
+  const totalStartupAfterStop = reports.reduce((s, r) => s + r.startupWritesAfterStop, 0);
   const totalMismatch = reports.reduce((s, r) => s + r.stopMismatches, 0);
   const totalUnexp = reports.reduce((s, r) => s + r.unexpectedExceptions, 0);
   const totalCe = reports.reduce((s, r) => s + r.counterexamples.length, 0);
@@ -126,6 +127,7 @@ export function printTotals(suite: string, reports: CrashSweepReport[]): void {
       `single_stopped=${totalSingleStop}/${totalSingleAtt} single_passed=${totalSinglePass}/${totalSingleAtt} ` +
       `probes_stopped=${totalProbeStop}/${totalProbeAtt} ` +
       `double_stopped=${totalDoubleStop}/${totalDoubleAtt} double_passed=${totalDoublePass}/${totalDoubleAtt} ` +
-      `missed=${totalMissed} after_stop=${totalAfterStop} mismatch=${totalMismatch} unexp_err=${totalUnexp} counterexamples=${totalCe}`,
+      `missed=${totalMissed} monitored_after_stop=${totalAfterStop} startup_after_stop=${totalStartupAfterStop} ` +
+      `mismatch=${totalMismatch} unexp_err=${totalUnexp} counterexamples=${totalCe}`,
   );
 }

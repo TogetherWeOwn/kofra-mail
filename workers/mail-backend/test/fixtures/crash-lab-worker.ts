@@ -177,6 +177,22 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit): Promis
   return res;
 }) as typeof globalThis.fetch;
 
+async function reportStartupWrite(
+  gate: Fetcher,
+  store: string,
+  op: string,
+  detail: string,
+): Promise<void> {
+  // Observe constructor-time writes (e.g. Mailbox.adoptArmedAlarm setAlarm on DO restart) without
+  // blocking or altering production startup behavior, so CrashLab can distinguish startup writes
+  // before gate reset from monitored post-stop writes.
+  await gate.fetch('https://crash-gate.test/startup-write', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ store, op, detail }),
+  }).catch(() => undefined);
+}
+
 async function gateCall(
   gate: Fetcher,
   path: string,
@@ -506,7 +522,11 @@ function instrumentDoStorage(
       }
       if (prop === 'put') {
         return async (...args: unknown[]) => {
-          if (state.inConstructor) return (origPut as (...a: unknown[]) => Promise<void>)(...args);
+          if (state.inConstructor) {
+            await (origPut as (...a: unknown[]) => Promise<void>)(...args);
+            await reportStartupWrite(gate, 'do_kv', 'put', `${ownerLabel}:constructor:${String(args[0])}`);
+            return;
+          }
           return withWriteGate(state, async () => {
             await guardBeforeAsyncWrite(gate, state);
             await (origPut as (...a: unknown[]) => Promise<void>)(...args);
@@ -516,7 +536,11 @@ function instrumentDoStorage(
       }
       if (prop === 'delete') {
         return async (...args: unknown[]) => {
-          if (state.inConstructor) return (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
+          if (state.inConstructor) {
+            const res = await (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
+            await reportStartupWrite(gate, 'do_kv', 'delete', `${ownerLabel}:constructor:${String(args[0])}`);
+            return res;
+          }
           return withWriteGate(state, async () => {
             await guardBeforeAsyncWrite(gate, state);
             const res = await (origDelete as (...a: unknown[]) => Promise<unknown>)(...args);
@@ -527,7 +551,11 @@ function instrumentDoStorage(
       }
       if (prop === 'deleteAll') {
         return async (...args: unknown[]) => {
-          if (state.inConstructor) return (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
+          if (state.inConstructor) {
+            await (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
+            await reportStartupWrite(gate, 'do_kv', 'deleteAll', `${ownerLabel}:constructor`);
+            return;
+          }
           return withWriteGate(state, async () => {
             await guardBeforeAsyncWrite(gate, state);
             await (origDeleteAll as (...a: unknown[]) => Promise<void>)(...args);
@@ -537,7 +565,11 @@ function instrumentDoStorage(
       }
       if (prop === 'setAlarm') {
         return async (scheduledTime: number | Date, options?: DurableObjectSetAlarmOptions) => {
-          if (state.inConstructor) return origSetAlarm(scheduledTime, options);
+          if (state.inConstructor) {
+            await origSetAlarm(scheduledTime, options);
+            await reportStartupWrite(gate, 'do_alarm', 'setAlarm', `${ownerLabel}:constructor`);
+            return;
+          }
           return withWriteGate(state, async () => {
             await guardBeforeAsyncWrite(gate, state);
             await origSetAlarm(scheduledTime, options);
@@ -547,7 +579,11 @@ function instrumentDoStorage(
       }
       if (prop === 'deleteAlarm') {
         return async (options?: DurableObjectSetAlarmOptions) => {
-          if (state.inConstructor) return origDeleteAlarm(options);
+          if (state.inConstructor) {
+            await origDeleteAlarm(options);
+            await reportStartupWrite(gate, 'do_alarm', 'deleteAlarm', `${ownerLabel}:constructor`);
+            return;
+          }
           return withWriteGate(state, async () => {
             await guardBeforeAsyncWrite(gate, state);
             await origDeleteAlarm(options);

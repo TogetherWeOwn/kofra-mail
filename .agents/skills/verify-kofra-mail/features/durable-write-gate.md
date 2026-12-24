@@ -1,6 +1,6 @@
 # Durable write gate
 
-The durable write gate uses the TypeScript compiler AST and TypeChecker to enumerate statically detected durable writes across `workers/mail-backend/src`, `workers/mail-send/src`, and `packages/link-storage/src` (`apps/web` is outside `TARGET_DIRS`), and checks `tools/durable-writes/inventory.ts` for registration, `multiStep` classification, store coverage, schema table/column existence, closed `tracked_gap` allowlist, and valid `CRASH_TEST_IDS`.
+The durable write gate uses the TypeScript compiler AST and TypeChecker to enumerate statically detected durable writes across `workers/mail-backend/src`, `workers/mail-send/src`, and `packages/link-storage/src` (`apps/web` is outside `TARGET_DIRS`; Cloudflare `KVNamespace` writes and generic service-binding `Fetcher.fetch` posts outside `AlertBinding` are not modeled in `analyzer.ts`), and checks `tools/durable-writes/inventory.ts` for registration, `multiStep` classification, store coverage, schema table/column existence, closed `tracked_gap` allowlist, and valid `CRASH_TEST_IDS`.
 
 ## Sub-features
 

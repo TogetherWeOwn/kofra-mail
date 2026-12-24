@@ -1,6 +1,6 @@
 # Crash recovery
 
-Crash recovery verifies that stopping Kofra Mail after every durable write `1..N` (and stopping a second time at sampled `(k1, k2)` recovery points) verifies each intended stop fired with zero writes after stop and converges to the exact state of a never-stopped baseline with zero lost mail, duplicate sends, leaked holds, or orphaned objects.
+Crash recovery verifies that stopping Kofra Mail after every durable write `1..N` (and stopping a second time at sampled `(k1, k2)` recovery points) verifies each intended stop fired with zero monitored writes after stop (`monitored_after_stop=0`, reporting unmonitored DO constructor startup alarm writes before gate reset separately as `startup_after_stop`) and converges to the exact state of a never-stopped baseline with zero lost mail, duplicate sends, leaked holds, or orphaned objects.
 
 ## Sub-features
 
