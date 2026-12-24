@@ -1,12 +1,13 @@
 # Link storage recovery
 
-Link storage recovery verifies that interrupting workspace link location changes, multipart link uploads, link object sweeping, or bucket capability checks leaves zero leaked S3 probe objects, open multipart uploads, or starved sweep queues.
+Link storage recovery verifies that interrupting workspace link location changes, multipart link uploads, link object sweeping, or the bucket checks of web create and rotate leaves zero leaked S3 probe objects, open multipart uploads, or starved sweep queues.
 
 ## Sub-features
 
 - `link-locations` covers `LinkStorageStore` create, credential rotation, KEK rewrap, and 2-phase delete claim healing.
 - `link-uploads-sweep` covers `createLinkUpload`, `putLinkPart`, `completeLinkUpload`, `deleteLinkUpload`, and `sweepLinkObjects` across every write 1..N and double-crash.
 - `link-check-cleanup` covers `checkLinkLocation` probe cleanup including ambiguous `CompleteMultipartUpload` failure.
+- `link-probe-recovery` covers web create and rotate stopped after every write 1..N, then recovered from `link_probes` by the scheduled job.
 - `link-sweep-fairness` verifies actively leased due rows cannot starve unleased due link objects.
 
 ## How to get to it (user POV)
@@ -26,4 +27,4 @@ Preconditions:
 ## Gotchas
 
 - `link-storage-uploads-sweep` creates a `'deleted'` tombstone row whose retention lasts `max(idem_expires, now + 1 day)`; recovery sweeps must advance simulated time past tombstone expiry before comparing `link_objects` counts.
-- `checkLinkLocation` runs in stateless operator checks without D1, so an abrupt process crash mid-check still cannot persist a recovery record; only in-process ambiguous S3 errors are cleaned up in `finally`.
+- Web create and rotate save a `link_probes` row before the first bucket write, so the scheduled job removes a killed check's probe. The operator CLI (`tools/link-storage-check/cli.ts`) has no D1 and saves no row: a killed CLI run still leaves its probe, and `crash-link-storage-cli-limit` records that. See `packages/link-storage/README.md`.
