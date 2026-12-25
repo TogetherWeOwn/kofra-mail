@@ -190,11 +190,14 @@ const unavailable = { status: 503, json: {
 async function failNextRead(page: Page) {
   const reading = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  let failed = false;
   await page.route(/\/api\/v1\/threads\/[^/]+\?bound=1$/, async route => {
+    if (failed || route.request().method() !== 'GET') return route.fallback();
+    failed = true;
     reading.resolve();
     await release.promise;
     await route.fulfill(unavailable);
-  }, { times: 1 });
+  });
   return { reached: reading.promise, fail: release.resolve };
 }
 
@@ -209,6 +212,7 @@ test('the search results stay when a result fails to load after a cancelled Dele
   await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
   await requestsToStop(page);
   await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(0);
   await expect(notice(page, 'Delete')).toBeVisible();
   await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
   expect(moves).toEqual([]);
@@ -226,16 +230,20 @@ test('the search results are cleared when a result fails to load after a label c
   await search.fill('from:mira@example.net');
   await search.press('Enter');
   await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
   await row(page, target).click();
   await expect(page.getByRole('heading', { name: target })).toBeVisible();
   const saved = Promise.withResolvers<void>();
   const lose = Promise.withResolvers<void>();
+  let lost = false;
   await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (lost) return route.fallback();
+    lost = true;
     await route.fetch();
     saved.resolve();
     await lose.promise;
     await route.abort('connectionreset');
-  }, { times: 1 });
+  });
   await page.getByRole('button', { name: 'Manage labels' }).click();
   await page.getByRole('checkbox', { name: 'Finance' }).click();
   await saved.promise;
@@ -247,6 +255,43 @@ test('the search results are cleared when a result fails to load after a label c
   await expect(page.getByRole('alert')).toHaveCount(1);
   read.fail();
   await expect(page.getByRole('alert')).toHaveCount(2);
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await expect(page.getByText('Refresh mail to try the search again.')).toBeVisible();
+  await expect(page.locator('button.open-mail')).toHaveCount(0);
+});
+
+test('the search results are cleared when a result fails to load after an Archive loses its reply', oncePerLayout, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  await service.updateThreads({ ids: items.map(item => item.id), set: { unread: false } });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const saved = Promise.withResolvers<void>();
+  const lose = Promise.withResolvers<void>();
+  let lost = false;
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (lost) return route.fallback();
+    lost = true;
+    await route.fetch();
+    saved.resolve();
+    await lose.promise;
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('checkbox', { name: `Select ${target}` }).check();
+  await page.getByRole('button', { name: 'Archive selected', exact: true }).click();
+  await saved.promise;
+  const read = await failNextRead(page);
+  await row(page, other).click();
+  await read.reached;
+  lose.resolve();
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  read.fail();
+  await expect(page.getByRole('alert')).toHaveCount(2);
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
   await expect(page.getByText('Refresh mail to try the search again.')).toBeVisible();
   await expect(page.locator('button.open-mail')).toHaveCount(0);
 });
