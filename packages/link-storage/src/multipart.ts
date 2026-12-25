@@ -42,6 +42,11 @@ function length(raw: string | undefined | null): number | undefined {
   return Number.isSafeInteger(n) ? n : undefined;
 }
 
+/** The provider says that the bucket itself does not exist, so nothing in it does. */
+export class LinkBucketGone extends Error {
+  constructor() { super('Link storage bucket does not exist'); }
+}
+
 /** A multipart provider call never preserves caller headers or retries a streamed body. */
 export class LinkMultipart {
   private readonly fields: LinkLocationFields;
@@ -209,7 +214,10 @@ export class LinkMultipart {
   }
 
   async sessions(): Promise<{ ids: string[]; truncated: boolean }> {
-    const xml = await this.xml(await this.call('GET', { uploads: '', prefix: this.key, 'max-uploads': '32' }, undefined, undefined, true), 'ListMultipartUploadsResult');
+    const response = await this.call('GET', { uploads: '', prefix: this.key, 'max-uploads': '32' }, undefined, undefined, true);
+    // Any other 404 can come from something in front of the provider.
+    if (response.status === 404 && tag(root(await boundedText(response) ?? '', 'Error') ?? '', 'Code') === 'NoSuchBucket') throw new LinkBucketGone();
+    const xml = await this.xml(response, 'ListMultipartUploadsResult');
     const ids = [];
     for (const [, part] of xml.matchAll(/<Upload>([\s\S]*?)<\/Upload>/g)) {
       if (tag(part, 'Key') !== this.key) continue;

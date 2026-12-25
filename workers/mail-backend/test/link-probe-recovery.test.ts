@@ -466,6 +466,32 @@ test('a lost reply keeps the row, so a write that lands later is still removed',
   }));
 });
 
+test('a Complete that was applied but answered 404 keeps the row until the cron has looked', async () => {
+  for (const op of OPS) {
+    const lab = await Lab.open(0, { versioning: true }, op);
+    const clean = contents(lab.s3);
+    lab.s3.loseNextComplete(404);
+    await assert.rejects(lab.web(op), (error: { problem?: { code: string } }) => error.problem?.code === 'storage_check_failed');
+    assert.deepEqual([contents(lab.s3), (await lab.probes()).length], [clean, 1], op);
+    await lab.scheduled(Date.now() + HOUR);
+    assert.deepEqual([contents(lab.s3), await lab.probes()], [clean, []], op);
+  }
+});
+
+test('a deleted bucket ends recovery without an alert, even a day later', async () => {
+  for (const op of OPS) {
+    for (const wait of [48 * HOUR, HOUR]) {
+      const lab = await Lab.open(0, { versioning: true }, op);
+      await lab.stranded(op);
+      lab.s3.deleteBucket();
+      const now = Date.now() + wait;
+      assert.equal(await lab.scheduled(now), 'ok');
+      const { results: alerts } = await lab.db.prepare('SELECT key FROM mail_alerts').all();
+      assert.deepEqual([await lab.probes(), alerts], [[], []], `${op}, ${wait / HOUR} h`);
+    }
+  }
+});
+
 test('a finished check leaves no row, and a stopped one stores its credential only sealed', async () => {
   for (const op of OPS) {
     const lab = await Lab.open(0, {}, op);

@@ -30,6 +30,12 @@ const PROBE_BYTES = 'k';
 const uploadIdPattern = /<UploadId>([A-Za-z0-9._~+/=-]{1,1024})<\/UploadId>/;
 const idPattern = /^[A-Za-z0-9._~+/=-]{1,1024}$/;
 
+/** `fetcher` until `deadline` aborts: that ends the running request, and no later one is sent. */
+const until = (deadline: AbortSignal, fetcher: Fetcher): Fetcher => async request => {
+  deadline.throwIfAborted();
+  return fetcher(new Request(request, { signal: AbortSignal.any([request.signal, deadline]) }));
+};
+
 /**
  * Runs the check for `fields` with the read-only and read-write credentials.
  * `zones` are the refused zones for this caller (the override refuses our own
@@ -41,7 +47,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   const valid = locationFields(fields, zones);
   if (!valid.ok) return { ok: false, reason: 'endpoint' };
   const location = valid.fields;
-  const fetcher: Fetcher = options.fetch ?? (request => fetch(request));
+  let fetcher: Fetcher = options.fetch ?? (request => fetch(request));
   const timeoutMs = options.timeoutMs ?? 10_000;
   const probe = newLinkProbe(location, timeoutMs);
   const writeUntil = Date.now() + LINK_PROBE_WRITE_MS;
@@ -169,8 +175,11 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
       [200], 'multipart', 'multipart');
     if (!/<PartNumber>1<\/PartNumber>/.test(await boundedText(parts) ?? '')) throw new CheckFailure('multipart');
     const completion = `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag.replace(/[<>&]/g, '')}</ETag></Part></CompleteMultipartUpload>`;
-    const complete = expect(await write(credentials.write, 'POST', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()),
-      completion, { 'content-type': 'application/xml' }), [200], 'multipart', 'multipart');
+    const completeReply = await write(credentials.write, 'POST', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()),
+      completion, { 'content-type': 'application/xml' });
+    // The upload was there a moment ago. It can be gone because this Complete was applied and then repeated on the way.
+    if (completeReply.status === 404) unsettled = true;
+    const complete = expect(completeReply, [200], 'multipart', 'multipart');
     const completeVersion = versionOf(complete);
     // S3 can answer 200 with an error document to a Complete.
     const result = await boundedText(complete);
@@ -210,6 +219,8 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     return { ok: false, reason: error instanceof CheckFailure ? error.reason : 'network' };
   } finally {
     let clean = !unsettled;
+    // A caller waits for this. With a record, recovery finishes what is left, so the whole cleanup gets the time of one request.
+    if (options.journal) fetcher = until(AbortSignal.timeout(timeoutMs), fetcher);
     for (const step of cleanup.reverse()) {
       const response = await step().catch(() => undefined);
       if (response) discard(response);

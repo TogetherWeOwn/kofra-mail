@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import test, { type TestContext } from 'node:test';
 import {
   checkLinkLocation, linkKek, openCredential, recoverLinkProbe, refusedZones, S3Credentials, sealCredential,
   type Fetcher, type LinkKek, type LinkLocationFields, type LinkProbe, type LinkProbeJournal,
@@ -196,6 +196,136 @@ test('an error reply to a write that was applied keeps the record', async () => 
     assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch, journal: kept.journal }), { ok: false, reason: 'multipart' });
     assert.deepEqual(contents(s3), contents(provider()), lose);
     assert.equal(kept.rows().length, 1, lose);
+  }
+});
+
+test('a Complete that was applied but answered 404 is removed at once and keeps its record', async () => {
+  for (const [name, options] of Object.entries({ unversioned: {}, versioned: { versioning: true }, 'R2-like': r2 })) {
+    for (const journaled of [true, false]) {
+      const s3 = provider(options);
+      const kept = journalIn(testDatabase(), kek);
+      s3.loseNextComplete(404);
+      assert.deepEqual(await checkLinkLocation(fields, credentials, zones, { fetch: s3.fetch, ...(journaled && { journal: kept.journal }) }),
+        { ok: false, reason: 'multipart' });
+      assert.deepEqual(contents(s3), contents(provider()), `${name}, journal ${journaled}: removed in process`);
+      assert.equal(kept.rows().length, journaled ? 1 : 0, `${name}: outcome unknown, record kept`);
+      await kept.recover(s3.fetch);
+      assert.equal(kept.rows().length, 0);
+    }
+  }
+});
+
+/** Replaces AbortSignal.timeout with a clock that moves only while `silent` holds a request, so waits are exact and cost no time. */
+function virtualTimeouts(t: TestContext) {
+  const clock = { now: 0 };
+  let timers: { at: number; controller: AbortController }[] = [];
+  t.mock.method(AbortSignal, 'timeout', (ms: number) => {
+    const controller = new AbortController();
+    timers.push({ at: clock.now + ms, controller });
+    return controller.signal;
+  });
+  /** A provider that never answers: the request ends with the first timeout that covers it. */
+  const silent: Fetcher = async request => {
+    while (!request.signal.aborted) {
+      timers.sort((a, b) => a.at - b.at);
+      const [next] = timers.splice(0, 1);
+      clock.now = Math.max(clock.now, next.at);
+      next.controller.abort(new DOMException('No reply', 'TimeoutError'));
+    }
+    throw request.signal.reason;
+  };
+  return { clock, silent, reset() { clock.now = 0; timers = []; } };
+}
+
+test('a provider that goes silent at any request holds a recorded check for at most 20 seconds, and recovery finishes', async t => {
+  const { clock, silent, reset } = virtualTimeouts(t);
+  const waits: number[] = [];
+  for (const options of [{}, { versioning: true }, r2]) {
+    for (let at = 1; ; at++) {
+      reset();
+      const s3 = provider(options);
+      const kept = journalIn(testDatabase(), kek);
+      let sent = 0;
+      const result = await checkLinkLocation(fields, credentials, zones, { journal: kept.journal, fetch: async request => {
+        if (++sent < at) return s3.fetch(request);
+        // The provider applies the request that it stops answering at.
+        if (sent === at) await s3.fetch(request);
+        return silent(request);
+      } });
+      if (sent < at) { assert.deepEqual(result, { ok: true }); break; }
+      waits.push(clock.now);
+      if (kept.rows().length === 0) assert.deepEqual(contents(s3), contents(provider()), `request ${at}: nothing is left without a record`);
+      await kept.recover(s3.fetch);
+      assert.deepEqual(contents(s3), contents(provider()), `request ${at}`);
+      assert.equal(kept.rows().length, 0, `request ${at}`);
+    }
+  }
+  t.diagnostic(`waits in seconds: ${[...new Set(waits)].sort((a, b) => a - b).map(ms => ms / 1000).join(', ')}`);
+  assert.ok(waits.length > 40);
+  assert.equal(Math.max(...waits), 20_000);
+});
+
+test('without a journal the whole cleanup still runs after a slow request, because nothing else would do it', async t => {
+  const { silent, reset } = virtualTimeouts(t);
+  for (const journaled of [false, true]) {
+    reset();
+    const s3 = provider({ versioning: true });
+    const kept = journalIn(testDatabase(), kek);
+    let silentFor = 0;
+    await checkLinkLocation(fields, credentials, zones, { ...(journaled && { journal: kept.journal }), fetch: async request => {
+      const completes = request.method === 'POST' && new URL(request.url).searchParams.has('uploadId');
+      if (completes) { await s3.fetch(request); silentFor = 2; }
+      return silentFor-- > 0 ? silent(request) : s3.fetch(request);
+    } });
+    if (journaled) {
+      assert.equal(kept.rows().length, 1);
+      await kept.recover(s3.fetch);
+    }
+    assert.deepEqual(contents(s3), contents(provider()), `journal ${journaled}`);
+    assert.equal(kept.rows().length, 0);
+  }
+});
+
+test('recovery is finished when the provider says that the bucket is gone, and only then', async () => {
+  const stranded = async (options: Partial<FakeS3Options>, at: number) => {
+    const s3 = provider(options);
+    const kept = journalIn(testDatabase(), kek);
+    const stopped = await killedAt(at, true, s3, fetch => checkLinkLocation(fields, credentials, zones, { fetch, journal: kept.journal }));
+    return { s3, kept, stopped };
+  };
+  for (const [name, options] of Object.entries({ unversioned: {}, versioned: { versioning: true }, 'R2-like': r2 })) {
+    for (let at = 2; ; at++) {
+      const { s3, kept, stopped } = await stranded(options, at);
+      if (!stopped) break;
+      assert.equal(kept.rows().length, 1);
+      s3.deleteBucket();
+      await kept.recover(s3.fetch);
+      assert.equal(kept.rows().length, 0, `${name}, stopped at ${at}`);
+    }
+    // The bucket can also go while the check runs.
+    for (let at = 1; ; at++) {
+      const s3 = provider(options);
+      const kept = journalIn(testDatabase(), kek);
+      let sent = 0;
+      const result = await checkLinkLocation(fields, credentials, zones, { journal: kept.journal, fetch: async request => {
+        if (++sent === at) s3.deleteBucket();
+        return s3.fetch(request);
+      } });
+      if (sent < at) { assert.deepEqual(result, { ok: true }); break; }
+      await kept.recover(s3.fetch);
+      assert.equal(kept.rows().length, 0, `${name}, deleted at ${at}`);
+    }
+  }
+  const replies: [number, string | null][] = [[404, null], [404, 'NoSuchBucket'], [404, '<html><body>NoSuchBucket</body></html>'],
+    [404, '<Error><Code>NoSuchKey</Code><Message>NoSuchBucket</Message></Error>'], [404, '<Error><Code>NoSuchUpload</Code></Error>'],
+    [403, '<Error><Code>NoSuchBucket</Code></Error>'], [503, '<Error><Code>NoSuchBucket</Code></Error>']];
+  for (const [status, body] of replies) {
+    const { s3, kept } = await stranded({}, 2);
+    // Every other request answers as if the probe were gone.
+    await kept.recover(async request => new URL(request.url).searchParams.has('uploads') ? new Response(body, { status }) : new Response(null, { status: 404 }));
+    assert.equal(kept.rows().length, 1, `${status} ${body}`);
+    await kept.recover(s3.fetch);
+    assert.deepEqual([contents(s3), kept.rows()], [contents(provider()), []]);
   }
 });
 

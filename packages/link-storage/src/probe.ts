@@ -1,6 +1,6 @@
 import type { S3Credentials } from './credentials.ts';
 import type { LinkLocationFields } from './location.ts';
-import { LinkMultipart } from './multipart.ts';
+import { LinkBucketGone, LinkMultipart } from './multipart.ts';
 import { deleteS3Object, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
 
 /** No probe write starts later than this after the check starts. */
@@ -69,10 +69,15 @@ async function removeObject(probe: LinkProbe, key: string, write: S3Credentials,
   return false;
 }
 
-/** Removes one probe's exact keys and uploads. True only if the provider then showed none of them. */
+/** Removes one probe's exact keys and uploads. True only if the provider then showed none of them, or says that the bucket is gone. */
 export async function removeLinkProbe(probe: LinkProbe, write: S3Credentials, fetcher: Fetcher, timeoutMs: number): Promise<boolean> {
   const keys = linkProbeKeys(probe);
-  let clean = await abortUploads(new LinkMultipart(probe.fields, write, keys.multipart, fetcher)).catch(() => false);
+  let clean = false;
+  try {
+    clean = await abortUploads(new LinkMultipart(probe.fields, write, keys.multipart, fetcher));
+  } catch (error) {
+    if (error instanceof LinkBucketGone) return true;
+  }
   for (const key of Object.values(keys)) {
     clean = await removeObject(probe, key, write, fetcher, timeoutMs).catch(() => false) && clean;
   }
