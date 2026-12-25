@@ -1,3 +1,5 @@
+export const DELIVERY_HOLDER = 'delivery:';
+
 export type NewDelivery = {
   id: string;
   workspaceId: string;
@@ -86,6 +88,12 @@ export class Outbox {
     const row = await this.db.withSession('first-primary').prepare(`SELECT ${FIELDS} FROM deliveries WHERE id = ?`)
       .bind(id).first<Row>();
     return decode(row);
+  }
+
+  async open(ids: string[]): Promise<Set<string>> {
+    const { results } = await this.db.withSession('first-primary').prepare(`SELECT id FROM deliveries
+      WHERE state <> 'done' AND id IN (SELECT value FROM json_each(?))`).bind(JSON.stringify(ids)).all<{ id: string }>();
+    return new Set(results.map(({ id }) => id));
   }
 
   async claim(id: string, now: number, owner: string): Promise<Delivery | null> {

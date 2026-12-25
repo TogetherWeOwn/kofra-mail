@@ -10,7 +10,7 @@ Owner decision (2026-12-05): Riaklo Mail is part of the Riaklo suite, so its bac
 - **Data stays where it is.** The script `mail-backend`, the classes `Mailbox`, `Sweeper` and `SendQuota`, and the migration tags never change. No slice changes a stored schema. Rust reads and writes the tables `mailbox-schema.ts` already defines.
 - **Names.** Crates are `riaklo-mail-*` and packages `@riaklo/mail-*`. Nothing new is named after the old product.
 - **Synthetic mail only** in fixtures, fuzz corpora and test sites.
-- **Privacy.** Rust touches member mail only while a flag is `on`. A flag that moves member data through Rust (`MAIL_RUST_PARSE`, `MAIL_RUST_SEND_MIME`, `MAIL_RUST_CONTENT`, `MAIL_RUST_INDEX`) needs a data and member-content check from the Privacy and Legal Officer before it is turned on in production.
+- **Privacy.** Rust touches member mail only while a flag is `on`. A flag that moves member data through Rust (`MAIL_RUST_PARSE`, `MAIL_RUST_SEND_MIME`, `MAIL_RUST_CONTENT`, `MAIL_RUST_INDEX`) needs evidence before it is turned on in production. The PR that turns it on must show that the published text describes what the feature does with data, that promised deletion works, and that platform terms are met. It must include proof of who receives the data, where it is stored, what is logged, and which permissions are used. The Release Reviewer checks this evidence.
 
 ## How Rust runs in Workers
 

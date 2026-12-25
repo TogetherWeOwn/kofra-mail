@@ -36,7 +36,7 @@ export type SentCopy = { id: string; rawKey: string; createdAt: number; threadId
 export type JournalEvent =
   | { type: 'message'; id: string; rawKey: string; createdAt: number; threadId: string; dedupeKey: string;
       subjectKey: string; auth: string; attKeys: string[] }
-  | { type: 'receipt'; id: string }
+  | { type: 'receipt'; id: string; releases?: string[] }
   | { type: 'file_sent'; id: string; messageId: string; folderRev: number }
   | { type: 'flags'; id: string; flags: number; labels: string[]; expiresAt?: number | null }
   | { type: 'label'; id: string; name: string }

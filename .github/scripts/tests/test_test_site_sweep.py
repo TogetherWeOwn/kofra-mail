@@ -178,7 +178,7 @@ class SyntheticAccount:
         if self.override.get(path):
             replies = self.override[path]
             reply = replies.pop(0) if len(replies) > 1 else replies[0]
-            if isinstance(reply, OSError):
+            if isinstance(reply, Exception):
                 raise reply
             return reply if isinstance(reply, tuple) else (200, reply)
         if method == "DELETE":
@@ -236,6 +236,22 @@ def account_run(account, *args, prs=None, pr_lookup=None):
 
 def page(rows, **info):
     return success(rows, result_info=info)
+
+NULL_DIAGNOSTICS = {"errors": None, "messages": None}
+NULLABLE = ("workers/domains", "queues")
+
+def with_nulls(reply):
+    """The same reply as Cloudflare sends it when it has no diagnostics to list."""
+    if isinstance(reply, dict) and reply.get("errors") == [] and reply.get("messages") == []:
+        return {**reply, **NULL_DIAGNOSTICS}
+    return reply
+
+class NullDiagnosticsAccount(SyntheticAccount):
+    """An account whose domain and queue listings send null for both diagnostics."""
+    def http(self, method, url, token, body=None, ctype=None):
+        status, reply = super().http(method, url, token, body, ctype)
+        path = url.split("/accounts/acct/", 1)[1].partition("?")[0]
+        return status, with_nulls(reply) if method == "GET" and path in NULLABLE else reply
 
 D1_ROW = {"name": "ts-kofra-mail-pr90-db", "uuid": "u-pr90", "created_at": iso(1)}
 BUCKET = {"name": "ts-kofra-mail-pr90-files", "creation_date": iso(1)}
@@ -756,10 +772,10 @@ class Inventory(unittest.TestCase):
             "d1 resets its total past the end": ("d1/database", [page([D1_ROW], page=1, per_page=100, count=1, total_count=1),
                                                                  page([], page=2, per_page=100, count=0, total_count=0)], "changed its totals"),
         }
-        for name, (path, reply, message) in cases.items():
+        for (name, (path, reply, message)), kind in itertools.product(cases.items(), (SyntheticAccount, NullDiagnosticsAccount)):
             for args in ((), ("--apply",), ("--only", "ts-kofra-mail-recovery")):
-                with self.subTest(name, args=args):
-                    account = SyntheticAccount(override={path: reply}, page_size=1)
+                with self.subTest(name, args=args, account=kind.__name__):
+                    account = kind(override={path: reply}, page_size=1)
                     account.teardown("ts-kofra-mail-recovery")
                     rc, out, err = account_run(account, *args, prs={90: "merged"})
                     self.assertEqual(rc, 1)
@@ -925,6 +941,163 @@ class Inventory(unittest.TestCase):
                     self.assertEqual(out, "")
                     self.assertEqual(account.mutations(), [])
 
+class NullDiagnostics(unittest.TestCase):
+    """Successful workers/domains and queues listings can send errors and messages as explicit nulls (#100)."""
+
+    def test_empty_listing_completes(self):
+        info = {"count": 0, "total_count": 0, "page": 1, "per_page": 100}
+        for path in NULLABLE:
+            with self.subTest(path=path):
+                replies = [page([], **{**info, "page": number}) for number in (1, 2)]
+                account = SyntheticAccount(override={path: [with_nulls(reply) for reply in replies]})
+                self.assertEqual(S.Cloudflare("tok", "acct", http=account.http).get_all(path), [])
+
+    def test_populated_listing_completes(self):
+        for path, size, ending in itertools.product(NULLABLE, (1, 100), ("totals repeated", "totals zeroed")):
+            with self.subTest(path=path, size=size, ending=ending):
+                account = NullDiagnosticsAccount(page_size=size, queue_ending=ending)
+                self.assertEqual(S.Cloudflare("tok", "acct", http=account.http).get_all(path), account.lists[path])
+
+    def test_sweep_plans_and_deletes_the_same_resources(self):
+        for args in ((), ("--apply",), ("--only", "ts-kofra-mail-recovery")):
+            with self.subTest(args=args):
+                listed, nulls = SyntheticAccount(page_size=1), NullDiagnosticsAccount(page_size=1)
+                expected = account_run(listed, *args, prs={90: "closed"})
+                self.assertEqual(expected[0], 0)
+                self.assertEqual(account_run(nulls, *args, prs={90: "closed"}), expected)
+                self.assertEqual(nulls.calls, listed.calls)
+                self.assertEqual(len(nulls.mutations()), 1 if args == ("--apply",) else 0)
+
+    def test_custom_domain_on_a_test_worker_blocks_every_write(self):
+        account = NullDiagnosticsAccount()
+        account.lists["workers/domains"].append({"id": "dom2", "service": "ts-kofra-mail-pr90-web", "hostname": "private.example.test"})
+        rc, out, err = account_run(account, "--apply", prs={90: "closed"})
+        self.assertEqual((rc, out, err), (2, "A test Worker has a custom domain. Sweep stopped before cleanup.\n", ""))
+        self.assertEqual(account.mutations(), [])
+
+    def test_only_a_successful_reply_with_both_nulls_is_accepted(self):
+        absent = object()
+        values = (None, [], absent, "", "null", 0, False, {}, [None], [{"code": 10000, "message": "private-value"}])
+        pairs = [(errors, messages) for errors, messages in itertools.product(values, repeat=2)
+                 if (errors is None) != (messages is None)]
+        for path in NULLABLE:
+            valid = with_nulls(page([], total_count=0))
+            bad = [(200, {k: v for k, v in {**valid, "errors": errors, "messages": messages}.items() if v is not absent})
+                   for errors, messages in pairs]
+            bad += [(200, {**valid, "success": value}) for value in (False, None, 1, "true")]
+            bad += [(200, {k: v for k, v in valid.items() if k != "success"})]
+            bad += [(status, valid) for status in (201, 202, 204, 403, 404, 500)]
+            bad += [raw_reply(200, b'{"success":true,"errors":[{"code":10000}],"errors":null,"messages":null,"result":[]}'),
+                    (200, None), (200, [])]
+            for reply in bad:
+                with self.subTest(path=path, reply=reply):
+                    account = SyntheticAccount(override={path: reply})
+                    rc, out, err = account_run(account, "--apply", prs={90: "closed"})
+                    self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                    self.assertIn(f"GET {path} failed (HTTP {reply[0]}", err)
+                    self.assertNotIn("private-value", err)
+
+    def test_other_listings_still_require_arrays(self):
+        for path in set(S.LISTINGS) - set(NULLABLE):
+            with self.subTest(path=path):
+                rows = {"buckets": []} if path == "r2/buckets" else []
+                account = NullDiagnosticsAccount(override={path: with_nulls(page(rows, total_count=0))})
+                rc, out, err = account_run(account, "--apply", prs={90: "closed"})
+                self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                self.assertIn(f"GET {path} failed (HTTP 200)", err)
+
+    def test_queue_details_and_detachment_still_require_arrays(self):
+        site, worker = "ts-kofra-mail-recovery", "ts-kofra-mail-recovery-api"
+        detail_path, consumer_path = f"queues/{QUEUE_ONE}", f"queues/{QUEUE_ONE}/consumers/{CONSUMER}"
+        detail = success(dict(RECOVERY_QUEUE, consumers_total_count=1, consumers=[worker_consumer(RECOVERY_QUEUE["queue_name"], worker)]))
+        for path, attempted in ((detail_path, []), (consumer_path, [("DELETE", f"{S.CF}/accounts/acct/{consumer_path}")])):
+            with self.subTest(path=path):
+                account = NullDiagnosticsAccount(override={detail_path: detail, consumer_path: success({})})
+                account.override[path] = [with_nulls(account.override[path][0])]
+                rc, out, _ = account_run(account, "--only", site, "--max-hours", "1", "--apply")
+                self.assertEqual((rc, account.mutations()), (1, attempted))
+                self.assertIn("FAILED to verify and detach", out)
+
+    def test_ownership_identity_and_pull_request_checks_still_stop_every_write(self):
+        def queue(**change):
+            return lambda account: account.lists["queues"][-1].update(change)
+        def lookup_fails(n):
+            raise S.SweepError("GitHub PR lookup failed (HTTP 403)")
+        foreign = [worker_consumer(RECOVERY_QUEUE["queue_name"], "ts-kofra-mail-pr90-web")]
+        def foreign_consumer(account):
+            queue(consumers=foreign, consumers_total_count=1)(account)
+            account.override[f"queues/{QUEUE_ONE}"] = [success(account.lists["queues"][-1])]
+        cases = {
+            "queue ID": (queue(queue_id="short"), None, "invalid test queue identity"),
+            "queue name": (queue(queue_name="ts-kofra-mail-recovery-bad/path"), None, "invalid test queue identity"),
+            "Worker name": (lambda account: account.lists["workers/scripts"].append({"id": "ts-kofra-mail-pr90-web/other"}), None, "invalid test Worker name"),
+            "bucket name": (lambda account: account.lists["r2/buckets"].append({"name": "ts-kofra-mail-pr90-files/other"}), None, "invalid test bucket name"),
+            "domain without a Worker": (lambda account: account.lists["workers/domains"].append({"id": "dom2", "service": None}), None, "without its name or identifier"),
+            "pull request lookup": (lambda account: None, lookup_fails, "GitHub PR lookup failed (HTTP 403)"),
+            "pull request state": (lambda account: None, lambda n: None, "Cannot verify pull request state"),
+            "another site's Worker consumes the queue": (foreign_consumer, None, "FAILED to verify and detach"),
+        }
+        for name, (change, lookup, message) in cases.items():
+            with self.subTest(name):
+                account = NullDiagnosticsAccount()
+                change(account)
+                args = ("--only", "ts-kofra-mail-recovery", "--max-hours", "1") if "consumes" in name else ()
+                rc, out, err = account_run(account, "--apply", *args, prs={90: "closed"}, pr_lookup=lookup)
+                self.assertEqual((rc, account.mutations()), (1, []))
+                self.assertIn(message, out + err)
+
+class InventoryCheck(unittest.TestCase):
+    def test_reports_totals_with_get_requests_only(self):
+        account = NullDiagnosticsAccount(page_size=1, queue_ending="totals zeroed")
+        rc, out, err = account_run(account, "--inventory-check", pr_lookup=lambda n: self.fail("looked up a pull request"))
+        self.assertEqual((rc, err), (0, ""))
+        self.assertEqual({method for method, _ in account.calls}, {"GET"})
+        self.assertEqual(json.loads(out), {
+            "inventory": "complete", "get_requests": 12,
+            "listings": {
+                "workers/domains": {"requests": 1, "rows": 1, "reported_total": 1, "null_diagnostics": 1},
+                "workers/scripts": {"requests": 1, "rows": 4, "reported_total": None, "null_diagnostics": 0},
+                "d1/database": {"requests": 4, "rows": 3, "reported_total": 3, "null_diagnostics": 0},
+                "r2/buckets": {"requests": 3, "rows": 3, "reported_total": 3, "null_diagnostics": 0},
+                "queues": {"requests": 3, "rows": 2, "reported_total": 2, "null_diagnostics": 3}},
+            "test_sites": 3, "test_resources": {"worker": 2, "queue": 1, "d1": 2, "r2": 2},
+            "test_worker_custom_domains": 0})
+
+    def test_counts_a_test_worker_custom_domain_without_naming_it(self):
+        account = NullDiagnosticsAccount()
+        account.lists["workers/domains"].append({"id": "dom2", "service": "ts-kofra-mail-pr90-web", "hostname": "private.example.test"})
+        rc, out, err = account_run(account, "--inventory-check")
+        self.assertEqual((rc, err, account.mutations()), (2, "", []))
+        self.assertEqual(json.loads(out)["test_worker_custom_domains"], 1)
+        self.assertNotRegex(out, "pr90|dom2|example")
+
+    def test_failed_listing_prints_no_totals(self):
+        for path, reply in itertools.product(NAMES, ((403, {"success": False, "errors": [{"code": 10000, "message": "private-value"}]}),
+                                                     {"success": True, **NULL_DIAGNOSTICS, "result": None},
+                                                     TimeoutError("private-value"), ValueError("private-value"))):
+            with self.subTest(path=path, reply=reply):
+                account = NullDiagnosticsAccount(override={path: reply})
+                rc, out, err = account_run(account, "--inventory-check")
+                self.assertEqual((rc, out, account.mutations()), (1, "", []))
+                self.assertIn("Sweep stopped before any change", err)
+                self.assertNotIn("private-value", err)
+
+    def test_client_refuses_every_write_before_sending_it(self):
+        account = SyntheticAccount()
+        client = S.InventoryCheck(S.Cloudflare("tok", "acct", http=account.http))
+        for write in (lambda: client.delete("workers/scripts/ts-kofra-mail-pr90-web"),
+                      *(lambda method=method: client.http(method, f"{S.CF}/accounts/acct/queues", "tok") for method in ("POST", "PUT", "PATCH", "DELETE"))):
+            with self.assertRaises(S.SweepError):
+                write()
+        self.assertEqual(account.calls, [])
+
+    def test_cannot_be_combined_with_apply_or_a_selector(self):
+        for extra in (("--apply",), ("--only", "ts-kofra-mail-pr90")):
+            account = SyntheticAccount()
+            with self.assertRaises(SystemExit):
+                account_run(account, "--inventory-check", *extra)
+            self.assertEqual(account.calls, [])
+
 class QueueConsumers(unittest.TestCase):
     site = "ts-kofra-mail-recovery"
     worker = site + "-api"
@@ -1026,7 +1199,7 @@ class ResourceDeletion(unittest.TestCase):
         for kind in self.paths:
             valid = {"success": True} if kind == "queue" else success(None)
             for reply in [
-                (200, dict(valid, success=False)), (200, dict(valid, errors=None)),
+                (200, dict(valid, success=False)), (200, dict(valid, errors=None)), (200, {**valid, **NULL_DIAGNOSTICS}),
                 (200, dict(valid, success=False, errors=[error])), (200, dict(valid, errors=[error])),
                 (200, dict(valid, success=1)), (200, dict(valid, messages=[42])),
                 (200, dict(valid, result={"deleted": False})), (200, {}), (200, None),

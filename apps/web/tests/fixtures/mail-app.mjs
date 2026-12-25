@@ -86,6 +86,13 @@ process.once('SIGTERM', terminate);
 process.once('SIGINT', terminate);
 try {
   http = createHttpServer(async (req, res) => {
+    if (req.method === 'POST' && req.url === '/__fixture/sign-in-new-admin' && process.argv.includes('--draft-uploads') && backend) {
+      try {
+        await backend.signInNewAdmin();
+        res.writeHead(204).end();
+      } catch { res.writeHead(500).end(); }
+      return;
+    }
     if (req.method === 'POST' && req.url === '/__fixture/release-send' && sending && backend) {
       try {
         const { id, outcome } = JSON.parse(await new Response(Readable.toWeb(req)).text());
