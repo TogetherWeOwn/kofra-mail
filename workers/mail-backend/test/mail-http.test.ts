@@ -48,6 +48,19 @@ test('search phrases match within a filename, not across filenames', async () =>
   } finally { await fixture.close(); }
 });
 
+test('the interactive demo mints fresh content URLs after its initial clock expires', async () => {
+  const fixture = await startMailHttpFixture({ demo: true, startedAt: Date.now() - 660_000 });
+  try {
+    const mail = fixture.as('demo');
+    const plan = (await mail.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions');
+    assert.ok(plan);
+    const { messages: [message] } = await mail.getThread(plan.id);
+    const body = await mail.getBodyUrl(message.id, { remoteImages: false });
+    assert.ok(Date.parse(body.expiresAt) > Date.now());
+    assert.equal((await fetch(body.url)).status, 200);
+  } finally { await fixture.close(); }
+});
+
 test('a received file with a very long name keeps its extension in the list, the search and the download', async () => {
   const contentOrigin = 'http://localhost:41998';
   const fixture = await startMailHttpFixture({ realContent: { appOrigin: 'http://127.0.0.1:41999', contentOrigin } });
@@ -65,19 +78,6 @@ test('a received file with a very long name keeps its extension in the list, the
     assert.equal(download.status, 200);
     assert.equal(decodeURIComponent(download.headers.get('content-disposition')!.split("filename*=UTF-8''")[1]), file.name);
     assert.deepEqual(new Uint8Array(await download.arrayBuffer()), new Uint8Array([42]));
-  } finally { await fixture.close(); }
-});
-
-test('the interactive demo mints fresh content URLs after its initial clock expires', async () => {
-  const fixture = await startMailHttpFixture({ demo: true, startedAt: Date.now() - 660_000 });
-  try {
-    const mail = fixture.as('demo');
-    const plan = (await mail.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions');
-    assert.ok(plan);
-    const { messages: [message] } = await mail.getThread(plan.id);
-    const body = await mail.getBodyUrl(message.id, { remoteImages: false });
-    assert.ok(Date.parse(body.expiresAt) > Date.now());
-    assert.equal((await fetch(body.url)).status, 200);
   } finally { await fixture.close(); }
 });
 

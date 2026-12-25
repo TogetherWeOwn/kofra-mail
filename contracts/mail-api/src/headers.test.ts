@@ -68,6 +68,9 @@ test('a received attachment name that is too long keeps its extension', () => {
   assert.equal(shortenedAttachmentName(`${report}.pdf`), `${report.slice(0, 83)}.pdf`);
   assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}.tar.gz`), `${'x'.repeat(252)}.gz`);
   assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}.e\u202exe/`), `${'x'.repeat(251)}.exe`);
+  // A dot or a space before the extension does not hide it.
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}....pdf`), `${'x'.repeat(251)}.pdf`);
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)} .pdf`), `${'x'.repeat(251)}.pdf`);
   for (const name of [`${report}.pdf`, `${'😀'.repeat(80)}.docx`, `a${'é'.repeat(200)}.xlsx`]) {
     const short = shortenedAttachmentName(name);
     assert.ok(Buffer.byteLength(short) <= 255 && Buffer.byteLength(short) > 250);
