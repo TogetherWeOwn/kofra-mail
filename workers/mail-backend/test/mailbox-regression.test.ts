@@ -11,7 +11,7 @@ import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY, MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 
 const scope = ['workspace', 'mailbox'] as const;
@@ -27,7 +27,7 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   const alerts: unknown[] = [];
   const draftObjects = new Map<string, ArrayBuffer>();
-  const runtime = new Miniflare({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
+  const runtime = new Miniflare(withDirectorySetup({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
     compatibilityDate: '2025-06-01', durableObjects: { MAILBOX: { className: 'RegressionMailbox', useSQLite: true },
       SWEEPER: { className: 'Sweeper', useSQLite: true } },
     bindings: { MAIL_BACKEND_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on', MAIL_LOCAL_API: 'on', KOFRA_S3_ENDPOINT: 'https://object-store.example.test',
@@ -54,11 +54,12 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
       draftObjects.set(pathname, bytes);
       return new Response(null, { status: 201 });
     },
-  });
+  }));
   t.after(() => runtime.dispose());
   const db = await runtime.getD1Database('DIRECTORY');
-  await migrateDirectory(db);
-  await seedDirectory(db, scope[0], [scope[1]]);
+  const directory = directorySetup(runtime);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, scope[0], [scope[1]]);
   const boxes = await runtime.getDurableObjectNamespace('MAILBOX');
   const objectId = boxes.idFromName(mailboxName(...scope));
   const stub = () => boxes.get(objectId) as unknown as RegressionMailbox;

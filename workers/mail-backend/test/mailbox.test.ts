@@ -8,7 +8,7 @@ import { sha256 } from '../src/bytes.ts';
 import type { JournalEvent } from '../src/mail-journal.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup, type SetupDatabase } from './fixtures/directory-db.ts';
 import type { AlarmMailbox, FixtureMailbox, FixtureSweeper } from './fixtures/mailbox-worker.ts';
 
 const mime = (header = '', messageId = 'first', body = 'Evidence for tomorrow') => new TextEncoder().encode(`${header}Message-ID: <${messageId}@example.test>\r\nFrom: sender@example.test\r\nTo: reader@example.test\r\nSubject: A report\r\nContent-Type: text/plain\r\n\r\n${body}\r\n`);
@@ -32,7 +32,7 @@ let journal: Awaited<ReturnType<Miniflare['getR2Bucket']>>;
 before(async () => {
   const compiled = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/mailbox-worker.ts', import.meta.url))],
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
-  mf = new Miniflare({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: compiled.outputFiles[0].text }],
+  mf = new Miniflare(withDirectorySetup({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: compiled.outputFiles[0].text }],
     compatibilityDate: '2025-06-01', durableObjects: {
       BOX: { className: 'FixtureMailbox', useSQLite: true },
       SWEEP: { className: 'FixtureSweeper', useSQLite: true },
@@ -53,7 +53,7 @@ before(async () => {
       await request.arrayBuffer();
       return new Response(null, { status: 201 });
     },
-  });
+  }));
   api = await mf.getDurableObjectNamespace('BOX') as unknown as typeof api;
   alarmApi = await mf.getDurableObjectNamespace('MAILBOX') as unknown as typeof alarmApi;
   raw = await mf.getR2Bucket('RAW');
@@ -61,10 +61,13 @@ before(async () => {
   sweep = refNamespace.getByName('workspace');
   journal = await mf.getR2Bucket('STATE');
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
+  await fillDirectory(directorySetup(mf));
+});
+async function fillDirectory(db: SetupDatabase) {
   await migrateDirectory(db);
   await seedDirectory(db, 'fixture', ['orchestrated']);
   await db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('draft-deadline', 'workspace', 'user-draft-deadline', 'draft-deadline@other.test')").run();
-});
+}
 after(async () => { await mf?.dispose(); });
 
 async function upload(bytes = mime()) {

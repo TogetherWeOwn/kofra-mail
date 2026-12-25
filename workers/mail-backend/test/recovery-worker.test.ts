@@ -5,7 +5,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import type { RecoveryMailbox, RecoverySweeper } from './fixtures/recovery-worker.ts';
 
 const workspace = 'workspace';
@@ -50,7 +50,7 @@ before(async () => {
     entryPoints: [fileURLToPath(new URL('./fixtures/recovery-worker.ts', import.meta.url))],
     bundle: true, loader: { '.wasm': 'empty' }, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false,
   });
-  mf = new Miniflare({
+  mf = new Miniflare(withDirectorySetup({
     name: 'recovery-fixture', compatibilityDate: '2025-06-01',
     modules: [{ type: 'ESModule', path: 'recovery-fixture.mjs', contents: compiled.outputFiles[0].text }],
     bindings: {
@@ -111,10 +111,11 @@ before(async () => {
         // The bridge answers a missing key with an S3 NoSuchKey error document.
         : new Response('<?xml version="1.0" encoding="UTF-8"?><Error><Code>NoSuchKey</Code></Error>', { status: 404 });
     },
-  });
+  }));
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
-  await seedDirectory(db, workspace, mailboxes);
+  const directory = directorySetup(mf);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, workspace, mailboxes);
   boxes = await mf.getDurableObjectNamespace('MAILBOX') as unknown as typeof boxes;
   sweepers = await mf.getDurableObjectNamespace('SWEEPER') as unknown as typeof sweepers;
   state = await mf.getR2Bucket('MAIL_STATE');
