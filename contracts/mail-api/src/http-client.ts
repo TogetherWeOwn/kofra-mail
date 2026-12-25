@@ -28,12 +28,17 @@ function unexpected(response: Response): MailApiError {
   return new MailApiError({ ...problem('internal', { title: 'Unexpected mail API response', ...(requestId && { requestId }) }), status: response.status });
 }
 
+function contextOf(session: Session | undefined): string | undefined {
+  return session?.mailbox && mailboxContext(session.user.id, session.workspace.id, session.mailbox.id);
+}
+
 /** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
 export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   expectedMailbox?: () => Session | undefined;
-  onProblem?: (error: MailApiError, operation: Operation) => void;
+  /** `late`: a newer session check started after this mailbox-bound request was sent. That check may have read the session before the server refused the request. */
+  onProblem?: (error: MailApiError, operation: Operation, late: boolean) => void;
 } = {}): MailService {
   let end = baseUrl.length;
   while (end > 0 && baseUrl[end - 1] === '/') end--;
@@ -76,18 +81,18 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       if (value !== undefined) query.set(name, String(value));
     }
     const binding = route.query.includes('bound') ? expectedMailbox : undefined;
-    const owner = binding?.();
+    const context = contextOf(binding?.());
     const headers = new Headers({ Accept: 'application/json, application/problem+json' });
     if (binding) {
-      if (!owner?.mailbox) throw new MailApiError(problem('forbidden'));
+      if (!context) throw new MailApiError(problem('forbidden'));
       query.set('bound', '1');
-      headers.set('X-Mail-Context', mailboxContext(owner.user.id, owner.workspace.id, owner.mailbox.id));
+      headers.set('X-Mail-Context', context);
     }
     const search = query.size ? `?${query}` : '';
     let token = csrfToken;
     if (route.method !== 'GET' && (pending || !token)) {
       const next = await (pending ? latestSession : getSession());
-      if (owner && (!next.mailbox || headers.get('X-Mail-Context') !== mailboxContext(next.user.id, next.workspace.id, next.mailbox.id))) {
+      if (context && context !== contextOf(next)) {
         throw new MailApiError(problem('forbidden'));
       }
       token = next.csrfToken;
@@ -124,7 +129,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     if (response.status !== route.success) {
       const error = isProblem(value, response.status) ? new MailApiError(value) : unexpected(response);
       if (current && isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
-      if (current || (!owner && operation !== 'getSession')) onProblem?.(error, operation);
+      if (current || (!context && operation !== 'getSession')) onProblem?.(error, operation, false);
+      else if (context && context === contextOf(binding?.())) onProblem?.(error, operation, true);
       throw error;
     }
     if (!isObject(value)) throw unexpected(response);
