@@ -27,4 +27,4 @@ Preconditions:
 ## Gotchas
 
 - `link-storage-uploads-sweep` creates a `'deleted'` tombstone row whose retention lasts `max(idem_expires, now + 1 day)`; recovery sweeps must advance simulated time past tombstone expiry before comparing `link_objects` counts.
-- Web create and rotate save a `link_probes` row before the first bucket write, so the scheduled job removes a killed check's probe. The operator CLI (`tools/link-storage-check/cli.ts`) has no D1 and saves no row: a killed CLI run still leaves its probe, and `crash-link-storage-cli-limit` records that. See `packages/link-storage/README.md`.
+- Web create and rotate save a `link_probes` row before the first bucket write, so the scheduled job removes a killed check's probe. The operator CLI (`tools/link-storage-check/cli.ts`) has no D1 and saves no row. It removes its probe on SIGINT, SIGTERM and SIGHUP. After SIGKILL its next run does, because its probe names are fixed (`crash-link-storage-cli`). See `packages/link-storage/README.md`.

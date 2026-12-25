@@ -1,5 +1,5 @@
 import type { S3Credentials } from './credentials.ts';
-import type { LinkLocationFields } from './location.ts';
+import { locationFingerprint, type LinkLocationFields } from './location.ts';
 import { LinkBucketGone, LinkMultipart } from './multipart.ts';
 import { deleteS3Object, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
 
@@ -25,10 +25,15 @@ export interface LinkProbeJournal {
   clear(probe: LinkProbe): Promise<void>;
 }
 
-export function newLinkProbe(fields: LinkLocationFields, timeoutMs: number): LinkProbe {
-  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
+export const randomNonce = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
+
+export function newLinkProbe(fields: LinkLocationFields, timeoutMs: number, nonce = randomNonce()): LinkProbe {
   return { fields, nonce, recoverAfter: Date.now() + LINK_PROBE_WRITE_MS + timeoutMs + SETTLE_MS };
 }
+
+/** The nonce of `fixedProbe` checks: the same for a location on every run, so the next run can find what a stopped one left. */
+export const fixedNonce = async (fields: LinkLocationFields) => (await locationFingerprint(fields)).slice(0, 24);
 
 export function linkProbeKeys({ fields, nonce }: LinkProbe) {
   if (!/^[0-9a-f]{24}$/.test(nonce)) throw new Error('Invalid link probe');
@@ -69,14 +74,19 @@ async function removeObject(probe: LinkProbe, key: string, write: S3Credentials,
   return false;
 }
 
-/** Removes one probe's exact keys and uploads. True only if the provider then showed none of them, or says that the bucket is gone. */
-export async function removeLinkProbe(probe: LinkProbe, write: S3Credentials, fetcher: Fetcher, timeoutMs: number): Promise<boolean> {
+/**
+ * Removes one probe's exact keys and uploads. True only if the provider then showed none of them, or says that the
+ * bucket is gone. A caller that needs the bucket passes `goneIsClean` false: that answer is then a failure, and the
+ * keys are still tried.
+ */
+export async function removeLinkProbe(probe: LinkProbe, write: S3Credentials, fetcher: Fetcher, timeoutMs: number,
+  goneIsClean = true): Promise<boolean> {
   const keys = linkProbeKeys(probe);
   let clean = false;
   try {
     clean = await abortUploads(new LinkMultipart(probe.fields, write, keys.multipart, fetcher));
   } catch (error) {
-    if (error instanceof LinkBucketGone) return true;
+    if (goneIsClean && error instanceof LinkBucketGone) return true;
   }
   for (const key of Object.values(keys)) {
     clean = await removeObject(probe, key, write, fetcher, timeoutMs).catch(() => false) && clean;
