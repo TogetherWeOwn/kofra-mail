@@ -268,26 +268,49 @@ test.describe('real outbound compose', () => {
   }
   /** Lets the server act on the next matching write and keeps its reply back. */
   async function holdReply(page: Page, url: string) {
-    let stored = () => {};
-    let release = () => {};
-    const reached = new Promise<void>(resolve => { stored = resolve; });
-    const released = new Promise<void>(resolve => { release = resolve; });
+    let held = false;
+    const reached = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    const settled = Promise.withResolvers<void>();
+    // Keep this route registered until the test ends: expiring a `{ times: 1 }` route
+    // lets Playwright disable interception and auto-continue the held request.
     await page.route(url, async route => {
+      if (held || route.request().method() !== 'POST') return route.fallback();
+      held = true;
       const response = await route.fetch();
       expect(response.ok()).toBe(true);
-      stored();
-      await released;
-      await route.fulfill({ response });
-    }, { times: 1 });
-    return { reached, release };
+      reached.resolve();
+      await released.promise;
+      try { await route.fulfill({ response }); }
+      finally { settled.resolve(); }
+    });
+    return {
+      reached: reached.promise,
+      release: async () => {
+        released.resolve();
+        await settled.promise;
+      },
+    };
   }
   /** The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose. */
   const reopened = (compose: ReturnType<Page['getByRole']>) => expect(compose.getByLabel('Subject')).toBeEnabled();
   async function interrupt(page: Page, compose: ReturnType<Page['getByRole']>, status: 401 | 403) {
-    if (status === 403) await page.route('**/api/v1/views*', route => route.fulfill(forbidden), { times: 1 });
-    else await page.route('**/api/v1/session', route => route.fulfill({ status, json: {
-      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status, code: 'unauthenticated',
-    } }), { times: 1 });
+    let blocked = false;
+    if (status === 403) {
+      await page.route('**/api/v1/views*', route => {
+        if (blocked) return route.fallback();
+        blocked = true;
+        return route.fulfill(forbidden);
+      });
+    } else {
+      await page.route('**/api/v1/session', route => {
+        if (blocked) return route.fallback();
+        blocked = true;
+        return route.fulfill({ status, json: {
+          type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status, code: 'unauthenticated',
+        } });
+      });
+    }
     await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     if (status === 401) await page.getByRole('button', { name: 'Try again' }).click();
@@ -305,7 +328,7 @@ test.describe('real outbound compose', () => {
       await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
       await reply.reached;
       await interrupt(page, compose, status);
-      reply.release();
+      await reply.release();
       await expect(compose.getByLabel('Subject')).toHaveValue('Saved once');
       expect(writes).toEqual(['POST']);
       if (edited) await compose.getByLabel('Message body').fill('Added after Compose reopened.');
@@ -327,7 +350,7 @@ test.describe('real outbound compose', () => {
       await compose.getByRole('button', { name: 'Send', exact: true }).click();
       await reply.reached;
       await interrupt(page, compose, status);
-      reply.release();
+      await reply.release();
       await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
       expect(writes).toEqual(['POST', 'POST send']);
       await compose.getByRole('button', { name: 'Retry send' }).click();
@@ -347,7 +370,7 @@ test.describe('real outbound compose', () => {
     await reply.reached;
     await interrupt(page, compose, 403);
     const answered = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/v1/drafts');
-    reply.release();
+    await reply.release();
     await (await answered).finished();
     await page.waitForTimeout(250);
     expect(writes).toEqual(['POST']);
@@ -363,14 +386,22 @@ test.describe('real outbound compose', () => {
     await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
     await compose.getByLabel('Subject').fill('Refused');
     if (lost) {
+      let aborted = false;
       await page.route('**/api/v1/drafts/*/send', async route => {
+        if (aborted) return route.fallback();
+        aborted = true;
         expect((await route.fetch()).status()).toBe(202);
         await route.abort();
-      }, { times: 1 });
+      });
       await compose.getByRole('button', { name: 'Send', exact: true }).click();
       await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
     }
-    await page.route('**/api/v1/drafts/*/send', route => route.fulfill(forbidden), { times: 1 });
+    let refused = false;
+    await page.route('**/api/v1/drafts/*/send', route => {
+      if (refused) return route.fallback();
+      refused = true;
+      return route.fulfill(forbidden);
+    });
     const rechecked = page.waitForResponse('**/api/v1/session');
     await compose.getByRole('button', { name: lost ? 'Retry send' : 'Send', exact: true }).click();
     await rechecked;
