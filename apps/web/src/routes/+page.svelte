@@ -111,6 +111,7 @@
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
+  let lastSaved: { ticket: number; change: string } | undefined;
   let pendingUpdate: Promise<void> | undefined;
   let listMayMissChange = false;
   let pendingRead: Promise<void> | undefined;
@@ -842,13 +843,21 @@
     const shown = thread;
     const ticket = threadRequest;
     const scope = access;
+    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
+    const requested = JSON.stringify(change);
+    function reportClosed() {
+      // A second click on the same action waits behind the first. Once that one is saved, nothing was cancelled.
+      if (scope !== access || (lastSaved?.ticket === ticket && lastSaved.change === requested)) return;
+      showUpdateError(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
+    }
     let waited = false;
     while (shown && mutating) {
       waited = true;
       await pendingUpdate;
     }
     if (waited && scope === access && discardedTicket === ticket) { showUpdateError(conversationChanged); return; }
-    if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
+    if (waited && ticket !== threadRequest) { reportClosed(); return; }
+    if (mutating || (!shown && refreshingSearch)) return;
     if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
@@ -863,14 +872,13 @@
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
-    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
     pendingChanges.add(pending);
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
-        if (!latest || scope !== access || ticket !== threadRequest) return;
+        if (!latest || scope !== access || ticket !== threadRequest) { reportClosed(); return; }
         if (!sameContents(latest, shown)) {
           thread = latest;
           showUpdateError(conversationChanged);
@@ -883,8 +891,10 @@
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
         else if (change.folder) showUpdateError(`The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (conversation) reportClosed();
         return;
       }
+      if (shown) lastSaved = { ticket, change: requested };
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
       const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
