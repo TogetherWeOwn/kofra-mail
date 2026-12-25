@@ -342,6 +342,8 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   await page.route('**/api/v1/drafts', (route) => route.continue({
     headers: { ...route.request().headers(), 'x-csrf-token': 'invalid-fixture-token' },
   }), { times: 1 });
+  // This route stays. When the one-time route above ends, Playwright turns interception off and can miss the session read that follows.
+  await page.route('**/api/v1/session', (route) => route.continue());
   const denied = page.waitForResponse((response) => response.url().endsWith('/api/v1/drafts') && response.status() === 403);
   const renewed = page.waitForResponse((response) => response.url().endsWith('/api/v1/session') && response.ok(), { timeout: 5_000 }).catch(() => null);
   await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
