@@ -603,6 +603,89 @@ const SPLIT_SHAPES: typeof UNSEEN_SHAPES = {
     export async function mappedByName(ids: string[]): Promise<void> { await Promise.all(ids.map(saveOne)); }`,
     multiStep: ['notAwaited', 'awaited', 'localCallbacks', 'mappedByName'],
   },
+  // The gate from #155 already rejects these. Rules for helper calls must not let them through.
+  'direct-writes-in-a-function-that-is-not-async': {
+    source: `declare const bucket: R2Bucket;
+    declare const ctx: ExecutionContext;
+    async function withRetry<T>(run: () => Promise<T>): Promise<T> { try { return await run(); } catch { return run(); } }
+    export function sqlThenRetry(sql: SqlStorage) { sql.exec('DELETE FROM deliveries'); return withRetry(() => bucket.put('b', '1')); }
+    export function databaseThenRetry(db: D1Database) { void db.prepare('DELETE FROM deliveries').run(); return withRetry(() => bucket.put('b', '1')); }
+    export function bucketThenRetry() { void bucket.put('a', '1'); return withRetry(() => bucket.put('b', '1')); }
+    export function waitUntilThenPut() { ctx.waitUntil((async () => { await bucket.put('a', '1'); })()); return bucket.put('b', '1'); }
+    export function mappedRetry(ids: string[]) { return Promise.all(ids.map((id) => withRetry(() => bucket.put(id, '1')))); }
+    export function loopedRetry(ids: string[]) {
+      const tasks = [];
+      for (const id of ids) tasks.push(withRetry(() => bucket.put(id, '1')));
+      return Promise.all(tasks);
+    }
+    export function directAndClosure() { const save = () => bucket.put('b', '1'); return Promise.all([bucket.put('a', '1'), save()]); }
+    export function twoClosures() { const a = () => bucket.put('a', '1'); const b = () => bucket.put('b', '1'); void a(); void b(); }`,
+    multiStep: ['sqlThenRetry', 'databaseThenRetry', 'bucketThenRetry', 'waitUntilThenPut', 'mappedRetry', 'loopedRetry', 'directAndClosure', 'twoClosures'],
+  },
+  'async-callback-in-a-function-that-is-not-async': {
+    source: `declare function wait(): Promise<void>;
+    declare const work: { run<T>(f: () => Promise<T>): Promise<T> };
+    export function mappedWait(sql: SqlStorage, ids: string[]) {
+      return Promise.all(ids.map(async (id) => { await wait(); sql.exec('DELETE FROM deliveries WHERE id = ?', id); }));
+    }
+    export function runWork(sql: SqlStorage) {
+      return work.run(async () => { sql.exec('DELETE FROM deliveries'); await wait(); sql.exec('DELETE FROM deliveries'); });
+    }
+    export function loopedWork(sql: SqlStorage, ids: string[]) {
+      const tasks = [];
+      for (const id of ids) tasks.push(work.run(async () => { await wait(); sql.exec('DELETE FROM deliveries WHERE id = ?', id); }));
+      return Promise.all(tasks);
+    }`,
+    multiStep: ['mappedWait', 'runWork', 'loopedWork'],
+  },
+  'aliased-callbacks': {
+    source: `declare const bucket: R2Bucket;
+    async function one(txn: DurableObjectTransaction): Promise<void> { await txn.put('a', 1); }
+    async function two(txn: DurableObjectTransaction): Promise<void> { await txn.delete('b'); }
+    async function saveOne(id: string): Promise<void> { await bucket.put(id, '1'); }
+    export async function constAlias(storage: DurableObjectStorage) { const a = one; const b = two; await storage.transaction(a); await storage.transaction(b); }
+    export async function shorthandAlias(storage: DurableObjectStorage) { const ops = { one, two }; await storage.transaction(ops.one); await storage.transaction(ops.two); }
+    export async function propertyAlias(storage: DurableObjectStorage) { const ops = { a: one, b: two }; await storage.transaction(ops.a); await storage.transaction(ops.b); }
+    export async function mappedAlias(ids: string[]) { const saveAlias = saveOne; await Promise.all(ids.map(saveAlias)); }
+    export async function chosen(storage: DurableObjectStorage, f: boolean) { await storage.transaction(f ? one : two); await storage.transaction(two); }
+    export function localNotAsync(storage: DurableObjectStorage) {
+      const first = async (txn: DurableObjectTransaction) => { await txn.put('a', 1); };
+      const second = async (txn: DurableObjectTransaction) => { await txn.delete('b'); };
+      storage.transaction(first);
+      storage.transaction(second);
+    }`,
+    multiStep: ['constAlias', 'shorthandAlias', 'propertyAlias', 'mappedAlias', 'chosen', 'localNotAsync'],
+  },
+  'rewritten-sql': {
+    source: `export async function selfPrefix(sql: SqlStorage, bucket: R2Bucket, build: () => string) {
+      let query = 'SELECT 1'; query = build() + query; sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function selfOrBuilt(sql: SqlStorage, bucket: R2Bucket, build: () => string, f: boolean) {
+      let query = 'SELECT 1'; query = f ? query + ' LIMIT 1' : build(); sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function selfWrite(sql: SqlStorage, bucket: R2Bucket) {
+      let query = 'DELETE FROM deliveries'; query = query + ' RETURNING id'; sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function emptyStart(sql: SqlStorage, bucket: R2Bucket, f: boolean) {
+      let query = ''; if (f) query += 'SELECT 1'; else query += 'DELETE FROM deliveries'; sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function comment(sql: SqlStorage, bucket: R2Bucket, build: () => string) {
+      sql.exec('/* tag */ ' + build()); await bucket.put('a', '1');
+    }
+    export async function parenthesized(sql: SqlStorage, bucket: R2Bucket, build: () => string) {
+      let query = 'SELECT 1'; (query) = build(); sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function loopTarget(sql: SqlStorage, bucket: R2Bucket, rows: string[][]) {
+      let query = 'SELECT 1'; for ([query] of rows) sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function objectTarget(sql: SqlStorage, bucket: R2Bucket, row: { text: string; query: string }) {
+      let query = 'SELECT 1'; ({ text: query } = row); sql.exec(query); await bucket.put('a', '1');
+    }
+    export async function shorthandTarget(sql: SqlStorage, bucket: R2Bucket, row: { query: string }) {
+      let query = 'SELECT 1'; ({ query } = row); sql.exec(query); await bucket.put('a', '1');
+    }`,
+    multiStep: ['selfPrefix', 'selfOrBuilt', 'selfWrite', 'emptyStart', 'comment', 'parenthesized', 'loopTarget', 'objectTarget', 'shorthandTarget'],
+  },
 };
 
 const shapeFile = (name: string) => `workers/mail-backend/src/synthetic-${name}.ts`;
@@ -630,6 +713,26 @@ test('#186 SQL that is only a read, also through two helpers, and one-step helpe
       let query = f ? 'SELECT 1' : 'SELECT 2 FROM ' + table;
       if (f) query += ' LIMIT 1';
       sql.exec(query);
+    }
+    export function extended(sql: SqlStorage, f: boolean): void {
+      let query = 'SELECT 1 FROM messages';
+      if (f) query = query + ' LIMIT 1';
+      if (!f) query = \`\${query} LIMIT 2\`;
+      sql.exec(query);
+    }
+    export function extendedDatabase(db: D1Database, f: boolean) {
+      let query = 'SELECT 1';
+      if (f) query = query + ' LIMIT 1';
+      return db.prepare(query).run();
+    }
+    function runRead(sql: SqlStorage, query: string) { sql.exec(query); }
+    export function plainRead(sql: SqlStorage) { let query = 'SELECT 1'; sql.exec(query); runRead(sql, 'SELECT 2'); }
+    export function otherTargets(obj: { query: string }, arr: string[]) {
+      let out = '';
+      let query = '';
+      ({ query: out } = obj);
+      [query] = arr;
+      return out + query;
     }
     export function oneCall(db: D1Database): Promise<boolean> { return reportLink(db, 'h', 'l', 1); }
     function insert(db: D1Database): D1PreparedStatement { return db.prepare("INSERT INTO deliveries (id) VALUES ('a')"); }
@@ -660,9 +763,19 @@ test('#155 writes that commit together, or are only one write, still pass as sin
     export async function resumeAndComplete(bucket: R2Bucket): Promise<void> {
       await bucket.resumeMultipartUpload('key', 'upload').complete([]);
     }
+    export function awaitInOtherClosure(sql: SqlStorage, wait: () => Promise<void>) {
+      sql.exec('DELETE FROM deliveries');
+      const later = async () => { await wait(); };
+      sql.exec('DELETE FROM messages');
+      return later;
+    }
     export async function loopWithoutAwait(storage: DurableObjectStorage, list: () => Promise<string[]>): Promise<void> {
       for (const id of await list()) storage.sql.exec('DELETE FROM deliveries WHERE id = ?', id);
     }
+    declare const bucket: R2Bucket;
+    async function store(): Promise<void> { await bucket.put('a', '1'); }
+    async function storeError(): Promise<void> { await bucket.put('b', '1'); }
+    export function eitherResult(p: Promise<void>) { return p.then(store, storeError); }
   `;
   const entry = (stores: DurableWriteEntry['stores']): DurableWriteEntry => ({
     subsystem: 'outbox',
@@ -678,6 +791,10 @@ test('#155 writes that commit together, or are only one write, still pass as sin
     [`${rel}#kvPair`]: entry(['do_sync_kv']),
     [`${rel}#resumeAndComplete`]: entry(['r2']),
     [`${rel}#loopWithoutAwait`]: entry(['do_sql']),
+    [`${rel}#awaitInOtherClosure`]: entry(['do_sql']),
+    [`${rel}#store`]: entry(['r2']),
+    [`${rel}#storeError`]: entry(['r2']),
+    [`${rel}#eitherResult`]: entry(['r2']),
   };
   assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, { [rel]: source }).errors, []);
 });

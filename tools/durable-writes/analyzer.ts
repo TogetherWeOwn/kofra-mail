@@ -54,6 +54,7 @@ const TARGET_DIRS = [
 ] as const;
 
 const MUTATING_SQL = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
+const STARTS_WITH_WRITE = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
 const DO_KV_METHODS = new Set(['put', 'delete', 'deleteAll']);
 const DO_ALARM_METHODS = new Set(['setAlarm', 'deleteAlarm']);
 const DO_SYNC_KV_METHODS = new Set(['put', 'delete']);
@@ -273,7 +274,7 @@ type ParamStringMap = Map<ts.ParameterDeclaration, { values: string[]; open: boo
 /** Stands for a part of the text that we cannot read. */
 const UNREADABLE = ' ? ';
 
-/** `value: null` is an assignment that we cannot read, such as destructuring. */
+/** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
 type Reassignment = { value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
 
@@ -284,12 +285,24 @@ function reassignedValues(decl: ts.ParameterDeclaration | ts.VariableDeclaration
   const found: Reassignment[] = [];
   const isTarget = (n: ts.Node): boolean =>
     ts.isIdentifier(n) && n.text === id.text && checker.getSymbolAtLocation(n)?.valueDeclaration === decl;
-  const names = (n: ts.Node): boolean => (ts.isIdentifier(n) && n.text === id.text) || (ts.forEachChild(n, names) ?? false);
+  // The `[query]` or `{ sql: query }` side of a destructuring assignment. A property key alone is not a target.
+  const destructures = (n: ts.Node): boolean => {
+    const target = ts.isExpression(n) ? unwrapExpression(n) : n;
+    if (ts.isArrayLiteralExpression(target)) return target.elements.some(destructures);
+    if (ts.isObjectLiteralExpression(target)) return target.properties.some(destructures);
+    if (ts.isPropertyAssignment(target)) return destructures(target.initializer);
+    if (ts.isShorthandPropertyAssignment(target)) {
+      return target.name.text === id.text && checker.getShorthandAssignmentValueSymbol(target)?.valueDeclaration === decl;
+    }
+    if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return destructures(target.expression);
+    if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) return destructures(target.left);
+    return isTarget(target);
+  };
   const visit = (n: ts.Node): void => {
     if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      if (isTarget(n.left)) found.push({ value: n.right, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
-      else if ((ts.isArrayLiteralExpression(n.left) || ts.isObjectLiteralExpression(n.left)) && names(n.left)) found.push({ value: null, appends: false });
-    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && isTarget(n.initializer)) {
+      if (isTarget(unwrapExpression(n.left))) found.push({ value: n.right, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
+      else if (destructures(n.left)) found.push({ value: null, appends: false });
+    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && destructures(n.initializer)) {
       found.push({ value: null, appends: false });
     }
     ts.forEachChild(n, visit);
@@ -336,19 +349,34 @@ function resolveStaticString(
     return pickSqlText([unwrapped.whenTrue, unwrapped.whenFalse].map((e) => resolveStaticString(e, consts, checker, seen, paramStrings)));
   }
   if (ts.isIdentifier(unwrapped)) {
+    const variable = checker?.getSymbolAtLocation(unwrapped)?.valueDeclaration;
+    // Stands for the earlier text of a variable inside its own new value: `query = query + ' LIMIT 1'`.
+    const earlier = `\0${variable?.getStart()}\0`;
+    if (seen.has(earlier)) return earlier;
     if (seen.has(unwrapped.text)) return null;
     const init = consts.get(unwrapped.text);
-    const variable = checker?.getSymbolAtLocation(unwrapped)?.valueDeclaration;
     if (checker && variable && (ts.isParameter(variable) || (ts.isVariableDeclaration(variable) && !(variable.parent.flags & ts.NodeFlags.Const)))) {
       const assigned = reassignedValues(variable, unwrapped, checker);
       if (assigned.length > 0) {
         const next = new Set(seen);
         next.add(unwrapped.text);
-        const read = (e: ts.Expression | null | undefined) => (e ? resolveStaticString(e, consts, checker, next, paramStrings) : null);
-        const first = ts.isParameter(variable) ? passedText(paramStrings?.get(variable)) : read(variable.initializer);
-        const starts = [first, ...assigned.filter((a) => !a.appends).map((a) => read(a.value))];
-        const appended = assigned.filter((a) => a.appends).map((a) => read(a.value) ?? UNREADABLE);
-        return pickSqlText(starts.map((start) => (start === null ? UNREADABLE : start) + appended.join('')));
+        const read = (e: ts.Expression | null | undefined, scope: Set<string>) => (e ? resolveStaticString(e, consts, checker, scope, paramStrings) : null);
+        const starts = [ts.isParameter(variable) ? passedText(paramStrings?.get(variable)) : read(variable.initializer, next)];
+        const wraps: string[] = [];
+        const appended: string[] = [];
+        const self = new Set(next).add(earlier);
+        for (const { value, appends } of assigned) {
+          const text = read(value, self);
+          if (appends) appended.push((text ?? UNREADABLE).replaceAll(earlier, ''));
+          else if (text?.startsWith(earlier)) appended.push(text.slice(earlier.length).replaceAll(earlier, ''));
+          else if (text?.includes(earlier)) wraps.push(text);
+          else starts.push(text);
+        }
+        const start = pickSqlText(starts) ?? UNREADABLE;
+        const texts = [...starts, ...wraps.map((text) => text.replaceAll(earlier, () => start))].map((text) => (text ?? UNREADABLE) + appended.join(''));
+        // An empty text gets its verb from any one of the parts that are added to it.
+        const verbs = starts.some((text) => text?.trim() === '') ? appended.filter((text) => STARTS_WITH_WRITE.test(text)) : [];
+        return pickSqlText([...texts, ...verbs]);
       }
     }
     if (init) {
@@ -431,9 +459,9 @@ function isMutatingSqlText(sql: string | null): boolean {
   return MUTATING_SQL.test(stripped);
 }
 
-/** The verb is missing, so this can be a write: `build() + ' RETURNING id'`. */
+/** The verb is missing, so this can be a write: `build() + ' RETURNING id'`, also after a comment. */
 function isUnreadableSqlText(sql: string | null): boolean {
-  return sql === null || sql.replace(/--[^\n]*/g, ' ').trimStart().startsWith(UNREADABLE.trim());
+  return sql === null || /^[\s;]*\?/.test(sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' '));
 }
 
 function typeNameIncludes(checker: ts.TypeChecker, type: ts.Type, names: readonly string[]): boolean {
@@ -755,18 +783,29 @@ function usedClassAccessor(node: ts.PropertyAccessExpression, checker: ts.TypeCh
   return used && ts.isClassLike(used.parent) ? used : null;
 }
 
-/** The function that a name passed as a callback refers to. */
-function namedFunction(arg: ts.Expression, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
+/** The function that a name refers to, also through `const save = saveOne` or `{ save: saveOne }`. */
+function namedFunction(arg: ts.Expression, checker: ts.TypeChecker, seen = new Set<ts.Node>()): ts.SignatureDeclaration | null {
   const name = unwrapExpression(arg);
+  if (ts.isConditionalExpression(name)) return namedFunction(name.whenTrue, checker, seen) ?? namedFunction(name.whenFalse, checker, seen);
   if (!ts.isIdentifier(name) && !ts.isPropertyAccessExpression(name)) return null;
   let symbol = checker.getSymbolAtLocation(name);
+  if (symbol?.valueDeclaration && ts.isShorthandPropertyAssignment(symbol.valueDeclaration)) {
+    symbol = checker.getShorthandAssignmentValueSymbol(symbol.valueDeclaration);
+  }
   if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
   const decl = symbol?.valueDeclaration;
-  if (!decl) return null;
+  if (!decl || seen.has(decl)) return null;
+  seen.add(decl);
   if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) return decl;
   if (!(ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) || !decl.initializer) return null;
   const init = unwrapExpression(decl.initializer);
-  return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : null;
+  return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : namedFunction(init, checker, seen);
+}
+
+/** The possible callbacks of one argument. Only one side of `f ? one : two` runs. */
+function callbackChoices(arg: ts.Expression): ts.Expression[] {
+  const choice = unwrapExpression(arg);
+  return ts.isConditionalExpression(choice) ? [choice.whenTrue, choice.whenFalse].flatMap(callbackChoices) : [arg];
 }
 
 /** The call starts work that goes on after it returns, whether or not the caller awaits it there. */
@@ -783,6 +822,24 @@ function awaitBetween(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
   const visit = (n: ts.Node): boolean =>
     (ts.isAwaitExpression(n) && n.getEnd() > from && n.getEnd() <= to) || (ts.forEachChild(n, visit) ?? false);
   return visit(boundary);
+}
+
+/** An await that suspends one function around both nodes. An await in some other closure between them does not count. */
+function suspendsBetween(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
+  const [from, to] = a.getEnd() <= b.getStart() ? [a.getEnd(), b.getStart()] : [b.getEnd(), a.getStart()];
+  const visit = (n: ts.Node, fn: ts.Node): boolean => {
+    if (ts.isAwaitExpression(n) && n.getEnd() > from && n.getEnd() <= to && fn.pos <= Math.min(a.pos, b.pos) && fn.end >= Math.max(a.end, b.end)) return true;
+    return ts.forEachChild(n, (child) => visit(child, ts.isFunctionLike(n) ? n : fn)) ?? false;
+  };
+  return visit(boundary, boundary);
+}
+
+/** The node is in an async callback, although the named function around it is not async: `return work.run(async () => ...)`. */
+function isInAsyncCallback(node: ts.Node, boundary: ts.Node): boolean {
+  for (let cur = node.parent; cur && cur !== boundary; cur = cur.parent) {
+    if ((ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && cur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return true;
+  }
+  return false;
 }
 
 function isInsideBatchCall(node: ts.Node, boundary: ts.Node): boolean {
@@ -838,15 +895,18 @@ function isInLoopWithAwait(node: ts.Node, boundary: ts.Node): boolean {
   const awaits = (n: ts.Node | undefined): boolean =>
     !!n && !ts.isFunctionLike(n) && (ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier) || (ts.forEachChild(n, awaits) ?? false));
   let found = false;
+  let suspends = false; // The write is in a callback that awaits, so a loop around the callback starts separate commits.
   let prev = node;
   for (let cur: ts.Node | undefined = node.parent; cur && prev !== boundary; prev = cur, cur = cur.parent) {
+    if (prev !== node && (ts.isArrowFunction(prev) || ts.isFunctionExpression(prev))) suspends ||= awaits(prev.body);
+    if (suspends && ts.isIterationStatement(cur, false)) found = true;
     if (ts.isForStatement(cur)) found ||= prev !== cur.initializer && [cur.condition, cur.incrementor, cur.statement].some(awaits);
     else if (ts.isForOfStatement(cur) || ts.isForInStatement(cur)) found ||= prev === cur.statement && (awaits(cur.statement) || (ts.isForOfStatement(cur) && !!cur.awaitModifier));
     else if (ts.isWhileStatement(cur) || ts.isDoStatement(cur)) found ||= awaits(cur.expression) || awaits(cur.statement);
     else if (ts.isCallExpression(cur) && (ts.isArrowFunction(prev) || ts.isFunctionExpression(prev))) {
       const name = calledName(cur);
-      if (ATOMIC_WRAPPER_NAMES.has(name)) found = false;
-      else if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= awaits(prev.body);
+      if (ATOMIC_WRAPPER_NAMES.has(name)) found = suspends = false;
+      else if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= suspends;
     }
   }
   return found;
@@ -1168,7 +1228,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression }>;
       callees: Set<string>;
-      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; atomicRegion: string | null }>;
+      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; atomicRegion: string | null }>;
       hasBannedPostCommitRelease: boolean;
     }
   >();
@@ -1278,7 +1338,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       });
     }
 
-    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.Node, node: ts.Node, owner: WriteOwner) => {
+    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.Node, node: ts.Node, owner: WriteOwner, asCallback = false) => {
       const targetFile = relPosix(root, decl.getSourceFile().fileName);
       if (!isTargetFile(targetFile)) return;
       const targetOwner = enclosingNamedFunction(decl);
@@ -1291,6 +1351,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         callNode: node,
         awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
         returnsPromise: returnsPromise(node, decl, checker),
+        asCallback,
         atomicRegion: enclosingAtomicRegion(node, owner.node),
       });
     };
@@ -1313,9 +1374,9 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         if (decl && ts.isFunctionLike(decl)) addCallSite(entry, decl, node, owner);
         // `storage.transaction(save)` and `ids.map(save)` run `save`, like an inline callback.
         if (INLINE_CALLBACK_WRAPPERS.has(calledName(node))) {
-          for (const arg of node.arguments) {
+          for (const arg of node.arguments.flatMap(callbackChoices)) {
             const callback = namedFunction(arg, checker);
-            if (callback) addCallSite(entry, callback, arg, owner);
+            if (callback) addCallSite(entry, callback, arg, owner, true);
           }
         }
 
@@ -1407,13 +1468,23 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         executesWrite(cs.targetId) &&
         (cs.returnsPromise || [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
     );
-    const asyncControlFlow = entry.isAsync || hasPromiseChain || startsWork;
-    // Without a direct write or an awaited helper call, the order of the steps is less certain. Then two steps count only
-    // when they are different calls in one running function, and neither is a callback of the other or only prepares a statement.
-    const directFlow = (entry.isAsync || hasPromiseChain) && (entry.writes.length > 0 || hasAwaitedWritingCall);
-    const areSeparate = (a: ts.Node, b: ts.Node): boolean =>
+    const asyncBody = entry.isAsync || hasPromiseChain;
+    const asyncControlFlow =
+      asyncBody || startsWork || [...entry.writes, ...writingCallSites].some((s) => isInAsyncCallback(s.callNode, entry.node));
+    // In a function that is not async, or that awaits no writing helper, the order of helper calls is less certain. There a
+    // helper call and another step count only when they are different calls in one running function, and neither is a
+    // callback of the other or only prepares a statement. Two direct writes always count.
+    const directFlow = asyncBody && (entry.writes.length > 0 || hasAwaitedWritingCall);
+    const areSeparate = (a: Step, b: Step): boolean =>
       directFlow ||
-      (a !== b && runningFunction(a, entry.node) === runningFunction(b, entry.node) && !isInCallbackOf(a, b) && !isInCallbackOf(b, a));
+      (a.direct && b.direct) ||
+      (a.node !== b.node &&
+        runningFunction(a.node, entry.node) === runningFunction(b.node, entry.node) &&
+        !isInCallbackOf(a.node, b.node) &&
+        !isInCallbackOf(b.node, a.node));
+    // `p.then(onOk, onError)` runs only one of the two.
+    const areThenBranches = (a: Step, b: Step): boolean =>
+      a.asCallback && b.asCallback && a.node !== b.node && a.node.parent === b.node.parent && ts.isCallExpression(a.node.parent) && calledName(a.node.parent) === 'then';
     // Include functions with direct durable writes, OR async/promise-chained functions combining >= 2 writing steps or looping a write.
     type Step = {
       key: string;
@@ -1424,6 +1495,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       inLoop: boolean;
       storeOnlyPrepare: boolean;
       buildsStatement?: boolean;
+      direct: boolean;
+      asCallback: boolean;
     };
     const steps: Step[] = [];
     const seenRegions = new Set<string>();
@@ -1432,6 +1505,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         if (seenRegions.has(w.site.atomicRegion)) continue;
         seenRegions.add(w.site.atomicRegion);
         steps.push({
+          direct: true,
+          asCallback: false,
           key: w.site.atomicRegion,
           node: w.callNode,
           awaited: w.site.awaited,
@@ -1442,6 +1517,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         });
       } else {
         steps.push({
+          direct: true,
+          asCallback: false,
           key: `direct@${w.site.line}:${w.callNode.getStart()}:${w.site.operation}`,
           node: w.callNode,
           awaited: w.site.awaited,
@@ -1460,6 +1537,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           if (seenRegions.has(atomicRegion)) continue;
           seenRegions.add(atomicRegion);
           steps.push({
+            direct: false,
+            asCallback: cs.asCallback,
             key: atomicRegion,
             node: cs.callNode,
             awaited: cs.awaited || cs.returnsPromise,
@@ -1470,6 +1549,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           });
         } else {
           steps.push({
+            direct: false,
+            asCallback: cs.asCallback,
             key: `call@${cs.callNode.getStart()}:${cs.targetId}`,
             node: cs.callNode,
             awaited: cs.awaited || cs.returnsPromise,
@@ -1494,8 +1575,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       (asyncControlFlow || hasAsyncExternalStep) &&
       effectiveSteps.some(
         (s) =>
-          ((s.awaited || s.promiseChained || s.asyncStore) && (directFlow ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
-          isInLoopWithAwait(s.node, runningFunction(s.node, entry.node)),
+          ((s.awaited || s.promiseChained || s.asyncStore) && (directFlow || s.direct ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
+          isInLoopWithAwait(s.node, s.direct ? entry.node : runningFunction(s.node, entry.node)),
       );
 
     if (
@@ -1510,14 +1591,15 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       for (let j = i + 1; j < effectiveSteps.length; j++) {
         if (
           !areMutuallyExclusive(effectiveSteps[i].node, effectiveSteps[j].node, entry.node) &&
-          areSeparate(effectiveSteps[i].node, effectiveSteps[j].node) &&
+          !areThenBranches(effectiveSteps[i], effectiveSteps[j]) &&
+          areSeparate(effectiveSteps[i], effectiveSteps[j]) &&
           (effectiveSteps[i].awaited ||
             effectiveSteps[j].awaited ||
             effectiveSteps[i].promiseChained ||
             effectiveSteps[j].promiseChained ||
             effectiveSteps[i].asyncStore ||
             effectiveSteps[j].asyncStore ||
-            awaitBetween(effectiveSteps[i].node, effectiveSteps[j].node, entry.node))
+            (asyncBody ? awaitBetween : suspendsBetween)(effectiveSteps[i].node, effectiveSteps[j].node, entry.node))
         ) {
           hasSequentialPair = true;
           break;
@@ -1552,7 +1634,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     if (entry.writes.length === 0 && !hasAwaitedWritingCall && !multiStep) continue;
 
     const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
-    if (entry.isAsync || hasPromiseChain || multiStep) {
+    if (asyncBody || multiStep) {
       for (const cs of writingCallSites) {
         for (const s of getStores(cs.targetId)) stores.add(s);
       }
