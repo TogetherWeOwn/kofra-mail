@@ -631,7 +631,7 @@ export class SendDispatcher {
           if (reset !== null) {
             outcome = 'delayed';
             m.state = 'delayed';
-            const refusedToday = row.leaseUntil >= reset - QUOTA_DAY_MS;
+            const refusedToday = row.leaseUntil - LEASE_MS >= reset - QUOTA_DAY_MS;
             next = m.d.delayedUntil = refusedToday ? Math.max(ctx.now, reset + ctx.skew) : ctx.now;
             this.stalls.release(id, ctx.now, false, next);
             break;
