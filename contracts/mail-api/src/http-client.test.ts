@@ -242,3 +242,31 @@ test('a bound write cannot use a different mailbox discovered while obtaining CS
   await assert.rejects(mail.updateThreads({ ids: ['one'], set: { unread: false } }), error => isMailApiError(error, 'forbidden'));
   assert.equal(requests.length, 1);
 });
+
+test('a bound refusal that follows a newer session check is reported as late only for the mailbox it was sent to', async () => {
+  const refusals = [
+    { type: 'about:blank', title: 'Forbidden', status: 403, code: 'forbidden' },
+    { type: 'about:blank', title: 'Expired', status: 401, code: 'unauthenticated' },
+  ];
+  for (const refusal of refusals) for (const later of ['no check', 'the same mailbox', 'another mailbox', 'no mailbox'] as const) {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let current: Session = session;
+    const reports: unknown[] = [];
+    const { requests, fetch } = recording(
+      () => json(session),
+      async () => { await held; return json(refusal, refusal.status); },
+      () => json(session),
+    );
+    const mail = createHttpMailService({ fetch, expectedMailbox: () => current, onProblem: (error, operation, late) => reports.push([error.code, operation, late]) });
+    await mail.getSession();
+    const update = mail.updateThreads({ ids: ['one'], set: { folder: 'archive' } });
+    if (later !== 'no check') await mail.getSession();
+    if (later === 'another mailbox') current = { ...session, mailbox: { ...session.mailbox!, id: 'other' } };
+    if (later === 'no mailbox') current = { ...session, mailbox: undefined };
+    release();
+    await assert.rejects(update, error => isMailApiError(error, refusal.code as 'forbidden'));
+    assert.deepEqual(reports, later === 'no check' || later === 'the same mailbox' ? [[refusal.code, 'updateThreads', later !== 'no check']] : []);
+    assert.equal(requests.length, later === 'no check' ? 2 : 3);
+  }
+});
