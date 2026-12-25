@@ -470,8 +470,10 @@
     if (!session || session.mailbox || session.user.id !== ownerUserId) return;
     // A changed mailbox closes Mail admin, so set the known one before the session is read again.
     session = { ...session, mailbox: { id, primaryAddress } };
-    try { if (await checkMailbox()) await refresh(); }
-    catch (cause) { showError(cause); }
+    const scope = access;
+    // A failed check must not leave an inbox that never loaded. The refresh shows its own error.
+    await checkMailbox().catch(() => undefined);
+    if (scope === access) await refresh();
   }
   async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;

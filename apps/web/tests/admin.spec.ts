@@ -50,7 +50,7 @@ test('admin adds a domain, assigns a mailbox to a workspace member and creates a
 test.describe('an administrator without a mailbox', () => {
   test.use({ draftUploads: true });
 
-  test('can use Mail right after creating their own mailbox', async ({ page }) => {
+  for (const check of ['succeeds', 'fails']) test(`can use Mail right after creating their own mailbox when the session check ${check}`, async ({ page }) => {
     expect((await page.request.post('/__fixture/sign-in-new-admin')).status()).toBe(204);
     await page.goto('/');
     const unassigned = page.getByRole('heading', { name: 'No mailbox assigned' });
@@ -63,9 +63,14 @@ test.describe('an administrator without a mailbox', () => {
     await page.getByLabel('Display name').fill('New admin');
     await page.getByLabel('Mailbox address').fill('first-admin@example.com');
     await page.getByRole('combobox', { name: 'Workspace member' }).selectOption('new-admin');
-    const checked = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/v1/session', { timeout: 5_000 }).catch(() => null);
+    if (check === 'fails') await page.route('**/api/v1/session', (route) => route.abort(), { times: 1 });
+    const checked = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/v1/session');
+    const loaded = ['threads', 'labels', 'views'].map((name) => page.waitForResponse((res) => new URL(res.url()).pathname === `/api/v1/${name}`));
     await page.getByRole('button', { name: 'Save mailbox' }).click();
-    await checked;
+    const session = await (await checked).response();
+    if (check === 'succeeds') expect((await session!.json()).mailbox.primaryAddress).toBe('first-admin@example.com');
+    else expect(session).toBeNull();
+    for (const response of await Promise.all(loaded)) expect(response.status()).toBe(200);
     await expect(page.getByRole('row', { name: /New admin.*first-admin@example\.com/ })).toBeVisible();
     await page.getByRole('button', { name: 'Back to mail' }).click();
     await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
