@@ -137,9 +137,10 @@ export class MailboxApi {
         return { body: getThread(this.sql, params.threadId, this.now, this.state()) };
       }
       case 'updateThreads': {
-        const { ids, set } = object(input, ['ids', 'set']);
+        const { ids, set, ifFolders } = object(input, ['ids', 'set', 'ifFolders']);
         if (set && typeof set === 'object' && 'caseClosed' in set) {
           if (!this.caseRetention || !this.timers) return fail('not_implemented');
+          if (ifFolders !== undefined) return invalid('/ifFolders');
           const change = object(set, ['caseClosed'], '/set');
           const events = changeCase(this.sql, ids, change.caseClosed, this.now);
           this.index.changeMany(events, () => events.forEach(event => scheduleCase(this.timers!, event)));

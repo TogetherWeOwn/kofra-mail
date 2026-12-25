@@ -129,6 +129,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 **`updateThreads`:**
 - It applies `set` to every message of each listed thread, and to all threads or none.
 - An unknown thread id fails the whole call with 404 `not_found`.
+- `ifFolders` is optional and gives, for every listed thread, the `folders` the client last saw. The whole call fails with 412 `revision_mismatch` if a thread has left one of those folders, or has messages in Spam or Trash that the client did not list. Messages added to Inbox or Archive, such as a sent reply, do not count as a move. A call that finds every listed thread already entirely in `set.folder` passes, so repeating it still succeeds.
 - An unknown label id fails with 400 `invalid_request`.
 - Moving messages into `spam` or out of it also trains the mailbox's spam filter ("Report spam" and "Not spam").
 
