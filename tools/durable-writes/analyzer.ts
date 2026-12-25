@@ -692,6 +692,26 @@ function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
   return null;
 }
 
+/** The innermost function that holds the node. A callback of `map`, `then`, `transaction` and the like runs as part of the function around it. */
+function runningFunction(node: ts.Node, boundary: ts.Node): ts.Node {
+  let cur = node.parent;
+  while (cur && cur !== boundary) {
+    const inline = ts.isCallExpression(cur.parent) && cur.parent.expression !== cur && INLINE_CALLBACK_WRAPPERS.has(calledName(cur.parent));
+    if (ts.isFunctionLike(cur) && !inline) return cur;
+    cur = cur.parent;
+  }
+  return boundary;
+}
+
+/** The second node is in a callback that the first call receives, so the called helper decides when it runs. */
+function isInCallbackOf(call: ts.Node, node: ts.Node): boolean {
+  if (!ts.isCallExpression(call)) return false;
+  for (let cur = node; cur.parent; cur = cur.parent) {
+    if (cur.parent === call) return (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && call.expression !== cur;
+  }
+  return false;
+}
+
 function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): string | null {
   let cur: ts.Node | undefined = node.parent;
   while (cur && cur !== boundary) {
@@ -1383,11 +1403,17 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // A helper call that returns a promise, or that starts an R2, D1, S3, queue or RPC write, is a step even when it is
     // returned, kept in a variable or dropped, and not awaited where it is called.
     const startsWork = writingCallSites.some(
-      (cs) => executesWrite(cs.targetId) && (cs.returnsPromise || [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s))),
+      (cs) =>
+        executesWrite(cs.targetId) &&
+        (cs.returnsPromise || [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
     );
     const asyncControlFlow = entry.isAsync || hasPromiseChain || startsWork;
-    // A helper that only prepares a D1 statement writes nothing until the statement runs.
-    const weighsBuilders = (entry.isAsync || hasPromiseChain) && (entry.writes.length > 0 || hasAwaitedWritingCall);
+    // Without a direct write or an awaited helper call, the order of the steps is less certain. Then two steps count only
+    // when they are different calls in one running function, and neither is a callback of the other or only prepares a statement.
+    const directFlow = (entry.isAsync || hasPromiseChain) && (entry.writes.length > 0 || hasAwaitedWritingCall);
+    const areSeparate = (a: ts.Node, b: ts.Node): boolean =>
+      directFlow ||
+      (a !== b && runningFunction(a, entry.node) === runningFunction(b, entry.node) && !isInCallbackOf(a, b) && !isInCallbackOf(b, a));
     // Include functions with direct durable writes, OR async/promise-chained functions combining >= 2 writing steps or looping a write.
     type Step = {
       key: string;
@@ -1457,7 +1483,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       }
     }
 
-    const effectiveSteps = steps.filter((s) => !s.storeOnlyPrepare && !(s.buildsStatement && !weighsBuilders));
+    const effectiveSteps = steps.filter((s) => !s.storeOnlyPrepare && !(s.buildsStatement && !directFlow));
     const isStatementBuilderOnly =
       entry.writes.length > 0 &&
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
@@ -1466,7 +1492,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const hasAsyncExternalStep = effectiveSteps.some((s) => s.awaited || s.promiseChained || s.asyncStore);
     const hasAwaitedLoopWrite =
       (asyncControlFlow || hasAsyncExternalStep) &&
-      effectiveSteps.some((s) => ((s.awaited || s.promiseChained || s.asyncStore) && s.inLoop) || isInLoopWithAwait(s.node, entry.node));
+      effectiveSteps.some(
+        (s) =>
+          ((s.awaited || s.promiseChained || s.asyncStore) && (directFlow ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
+          isInLoopWithAwait(s.node, runningFunction(s.node, entry.node)),
+      );
 
     if (
       entry.writes.length === 0 &&
@@ -1480,6 +1510,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       for (let j = i + 1; j < effectiveSteps.length; j++) {
         if (
           !areMutuallyExclusive(effectiveSteps[i].node, effectiveSteps[j].node, entry.node) &&
+          areSeparate(effectiveSteps[i].node, effectiveSteps[j].node) &&
           (effectiveSteps[i].awaited ||
             effectiveSteps[j].awaited ||
             effectiveSteps[i].promiseChained ||
@@ -1518,8 +1549,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       !isPureTxSubHelper &&
       !isStatementBuilderOnly;
 
+    if (entry.writes.length === 0 && !hasAwaitedWritingCall && !multiStep) continue;
+
     const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
-    if (asyncControlFlow) {
+    if (entry.isAsync || hasPromiseChain || multiStep) {
       for (const cs of writingCallSites) {
         for (const s of getStores(cs.targetId)) stores.add(s);
       }

@@ -635,6 +635,8 @@ test('#186 SQL that is only a read, also through two helpers, and one-step helpe
     function insert(db: D1Database): D1PreparedStatement { return db.prepare("INSERT INTO deliveries (id) VALUES ('a')"); }
     function remove(db: D1Database): D1PreparedStatement { return db.prepare('DELETE FROM deliveries'); }
     export function statements(db: D1Database): D1PreparedStatement[] { return [insert(db), remove(db)]; }
+    export function either(db: D1Database, f: boolean): Promise<unknown> { return f ? oneCall(db) : reportLink(db, 'h', 'l', 1); }
+    export function handlers(db: D1Database) { return [() => oneCall(db), () => reportLink(db, 'h', 'l', 1)]; }
   `;
   const { errors } = checkDurableWrites(ROOT, DURABLE_WRITE_INVENTORY, ALLOWLISTED_GAP_IDS, { [rel]: source });
   const listed = errors.map((e) => /\((\S+)\): Unregistered (\S+)/.exec(e)?.slice(1).join(' ') ?? e);
