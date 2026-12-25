@@ -58,25 +58,41 @@ if [ ! -e .git ] && [ ! -L .git ]; then
     fi
   done
 
-  meta_dirs=()
-  for d in .github scripts; do
-    [ -d "$d" ] && [ ! -L "$d" ] && meta_dirs+=("$d")
-  done
-  if [ "${#meta_dirs[@]}" -gt 0 ]; then
-    find "${meta_dirs[@]}" \
-      \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .svelte-kit -o -name .wrangler -o -name .t3 -o -name __pycache__ -o -name playwright-report -o -name test-results -o -name .logs -o -name .plans -o -name .idea \) -prune \) \
-      -o \( -type f ! -name .DS_Store ! -name '.env' ! -name '.env.*' ! -name '.dev.vars' ! -name '.dev.vars.*' ! -name '*.pem' ! -name '*.key' ! -name '*.p12' ! -name '*.pfx' ! -name .npmrc ! -name .netrc ! -name '*.log' ! -name 'wrangler.*.generated.json' -print0 \) \
+  if [ -d .github ] && [ ! -L .github ]; then
+    for rel in .github/zizmor.yml .github/zizmor.yaml .github/actionlint.yml .github/actionlint.yaml .github/dependabot.yml .github/dependabot.yaml .github/TRIAGE_EXEMPTIONS.td .github/VOUCHED.td; do
+      if [ -f "$rel" ] && [ ! -L "$rel" ]; then
+        printf '%s\0' "$rel" >> "$raw_list" || exit 126
+      fi
+    done
+    if [ -d .github/workflows ] && [ ! -L .github/workflows ]; then
+      find .github/workflows -maxdepth 1 -type f ! -name '.*' \( -name '*.yml' -o -name '*.yaml' \) -print0 >> "$raw_list" || exit 126
+    fi
+    find .github \
+      \( -type d \( -name .git -o -name node_modules -o -name __pycache__ -o -name .t3 -o -name .wrangler \) -prune \) \
+      -o \( -type f \( -name action.yml -o -name action.yaml -o -name Dockerfile \) -print0 \) \
       >> "$raw_list" || exit 126
+    if [ -d .github/scripts ] && [ ! -L .github/scripts ]; then
+      find .github/scripts \
+        \( -type d \( -name .git -o -name node_modules -o -name __pycache__ -o -name .t3 -o -name .wrangler \) -prune \) \
+        -o \( -type f ! -name '.*' \( -name '*.cjs' -o -name '*.mjs' -o -name '*.js' -o -name '*.ts' -o -path '*/tests/test_*.py' \) -print0 \) \
+        >> "$raw_list" || exit 126
+    fi
+  fi
+
+  if [ -d scripts ] && [ ! -L scripts ] && [ -f scripts/lint-workflows.sh ] && [ ! -L scripts/lint-workflows.sh ]; then
+    printf '%s\0' scripts/lint-workflows.sh >> "$raw_list" || exit 126
   fi
 
   src_dirs=()
-  for d in apps contracts crates packages tools workers; do
-    [ -d "$d" ] && [ ! -L "$d" ] && src_dirs+=("$d")
+  for d in apps contracts crates packages tools workers scripts; do
+    if [ -d "$d" ] && [ ! -L "$d" ]; then
+      src_dirs+=("$d")
+    fi
   done
   if [ "${#src_dirs[@]}" -gt 0 ]; then
     find "${src_dirs[@]}" \
       \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .svelte-kit -o -name .wrangler -o -name .t3 -o -name __pycache__ -o -name playwright-report -o -name test-results -o -name .logs -o -name .plans -o -name .idea \) -prune \) \
-      -o \( -type f \( -name package.json -o -name '*.ts' -o -name '*.svelte' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name action.yml -o -name action.yaml -o -name Dockerfile -o -path '*/tests/test_*.py' \) ! -name '.env' ! -name '.env.*' ! -name '.dev.vars' ! -name '.dev.vars.*' ! -name '*.pem' ! -name '*.key' ! -name '*.p12' ! -name '*.pfx' ! -name .npmrc ! -name .netrc ! -name '*.log' ! -name 'wrangler.*.generated.json' -print0 \) \
+      -o \( -type f ! -name '.*' \( -name package.json -o -name '*.ts' -o -name '*.svelte' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name action.yml -o -name action.yaml -o -name Dockerfile -o -path '*/tests/test_*.py' \) -print0 \) \
       >> "$raw_list" || exit 126
   fi
 
@@ -85,6 +101,9 @@ if [ ! -e .git ] && [ ! -L .git ]; then
       continue
     fi
     dest="$export_copy/$rel"
+    if [ -e "$dest" ]; then
+      continue
+    fi
     mkdir -p "$(dirname "$dest")" || exit 126
     cp -p "$rel" "$dest" || exit 126
     printf '%s\0' "$rel" >> "$file_list" || exit 126
