@@ -167,7 +167,15 @@ try {
           if (id === '\0mail-fixture-cloudflare-bindings') return 'export const env = {}; export function waitUntil() {}';
         },
       },
-      sveltekit({ preprocess: vitePreprocess(), outDir: join(scratch, 'svelte-kit') }),
+      sveltekit({
+        preprocess: vitePreprocess(),
+        outDir: join(scratch, 'svelte-kit'),
+        // SvelteKit writes outDir into node_modules/$app/tsconfig.json, which every parallel mail app shares and reads.
+        // Keep the value `svelte-kit sync` writes, so that no start rewrites the file while another app reads it.
+        typescript: {
+          config: config => ({ ...config, compilerOptions: { ...config.compilerOptions, rootDirs: ['../..', '../../.svelte-kit/types'] } }),
+        },
+      }),
     ],
     cacheDir: join(scratch, 'vite'),
     server: {

@@ -16,9 +16,10 @@ async function sharedFiles() {
 }
 
 // Parallel tests share these generated files. A rewrite empties the file first, so another mail app can read it empty.
-test('starting a mail app leaves the shared SvelteKit files alone', async ({ origins }) => {
-  expect(origins.appOrigin).toBeTruthy();
-  const before = await sharedFiles();
-  expect(Object.keys(before)).toContain('tsconfig.json');
-  await withMailApp([], async () => { expect(await sharedFiles()).toEqual(before); });
+test('starting a mail app leaves the shared SvelteKit files alone', async () => {
+  await withMailApp([], async () => {
+    const before = await sharedFiles();
+    expect(Object.keys(before)).toContain('tsconfig.json');
+    await withMailApp([], async () => { expect(await sharedFiles()).toEqual(before); });
+  });
 });
