@@ -84,15 +84,15 @@ if [ ! -e .git ] && [ ! -L .git ]; then
   fi
 
   src_dirs=()
-  for d in apps contracts crates packages tools workers scripts; do
-    if [ -d "$d" ] && [ ! -L "$d" ]; then
+  for d in apps contracts crates packages tools workers scripts .agents/skills; do
+    if [ -d "$d" ] && [ ! -L "$d" ] && [ ! -L "${d%%/*}" ]; then
       src_dirs+=("$d")
     fi
   done
   if [ "${#src_dirs[@]}" -gt 0 ]; then
     find "${src_dirs[@]}" \
       \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .svelte-kit -o -name .wrangler -o -name .t3 -o -name __pycache__ -o -name playwright-report -o -name test-results -o -name .logs -o -name .plans -o -name .idea \) -prune \) \
-      -o \( -type f ! -name '.*' \( -name package.json -o -name '*.ts' -o -name '*.svelte' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name action.yml -o -name action.yaml -o -name Dockerfile -o -path '*/tests/test_*.py' \) -print0 \) \
+      -o \( -type f ! -name '.*' \( -name package.json -o -name '*.ts' -o -name '*.svelte' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name action.yml -o -name action.yaml -o -name Dockerfile -o -path '*/tests/test_*.py' -o -path workers/mail-backend/tsconfig.json -o -path 'workers/mail-backend/migrations/*.sql' \) -print0 \) \
       >> "$raw_list" || exit 126
   fi
 
@@ -117,6 +117,7 @@ if [ ! -e .git ] && [ ! -L .git ]; then
   # The rules in .github/scripts search every tracked file with these names, so one missing from the copy would go unchecked.
   git --git-dir="$export_copy/.git" --work-tree="$repo_root" ls-files -z --others --exclude-per-directory=.gitignore -- \
     '*.ts' '*.svelte' '*.js' '*.mjs' '*.cjs' '*/tests/test_*.py' package.json '*/package.json' '.github/workflows/*.y*ml' \
+    'apps/web/src/*.mts' 'apps/web/src/*.tsx' ':(glob)**/action.yml' ':(glob)**/action.yaml' \
     > "$raw_list" 9>&- || exit 126
   unchecked=()
   while IFS= read -r -d '' rel; do
