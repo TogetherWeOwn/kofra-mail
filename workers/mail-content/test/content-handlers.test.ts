@@ -32,6 +32,7 @@ const reads: string[] = [];
 const logs: { level: string; message: string }[] = [];
 const tokenValues: string[] = [];
 let upstreamReads = 0;
+let releaseAttachmentProbe: (() => void) | undefined;
 let mf: Miniflare;
 const control = crypto.randomUUID();
 const bundle = (name: string) => build({
@@ -58,6 +59,10 @@ before(async () => {
         MINT: { name: 'content', entrypoint: 'ContentMint' },
       },
       outboundService(request: Request) {
+        if (request.url === 'https://probe.example/release') {
+          releaseAttachmentProbe?.();
+          return new Response(null, { status: 204 });
+        }
         if (request.url === remote || request.url === closeImage || request.url === deadlineImage) {
           upstreamReads++;
           const bytes = request.url === deadlineImage ? new Uint8Array(deadlineImageBytes) : png;
@@ -748,6 +753,65 @@ test('same-length corruption in external attachment storage is not downloaded', 
   assert.equal(delivered, false);
 });
 
+test('corrupted attachment pipe settles through waitUntil and logs a structured code without leaking secrets', async () => {
+  const clean = encode.encode('B'.repeat(256 * 1024));
+  const key = `att/${await sha(clean)}/${gen}`;
+  const corrupt = clean.slice();
+  corrupt[corrupt.length - 1]++;
+  await record(alpha, withParts(html, 'file', 'B'.repeat(clean.byteLength)), [parts[1], { part: 2, objectKey: key }]);
+  const path = await attUrl(2);
+  const attPath = objectPath('alpha', key);
+  store.set(attPath, corrupt);
+  const releaseBody = Promise.withResolvers<void>();
+  releaseAttachmentProbe = releaseBody.resolve;
+  objectResponses.set(attPath, () => {
+    let cancelled = false;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(corrupt.slice(0, 64 * 1024));
+        void releaseBody.promise.then(() => {
+          if (cancelled) return;
+          try {
+            controller.enqueue(corrupt.slice(64 * 1024));
+            controller.close();
+          } catch {}
+        }).catch(() => {});
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { 'content-length': String(corrupt.length) } });
+  });
+  const beforeLogs = logs.length;
+  try {
+    const probe = await mf.dispatchFetch(`${origin}/__attachment-waituntil`, { method: 'POST', body: path });
+    assert.equal(probe.status, 200);
+    const result = await probe.json() as {
+      status: number;
+      bodyFailed: boolean;
+      waited: number;
+      pendingBeforeBody: number;
+      pendingAfterBody: number;
+    };
+    assert.equal(result.status, 200);
+    assert.equal(result.bodyFailed, true);
+    assert.equal(result.pendingBeforeBody, 1, 'attachment pump itself must remain pending in ctx.waitUntil while body stream is open');
+    assert.equal(result.pendingAfterBody, 0);
+    assert.ok(result.waited >= 1);
+    const added = logs.slice(beforeLogs).filter(({ level }) => level === 'error').map(({ message }) => message);
+    assert.ok(added.some(msg => {
+      try {
+        const parsed = JSON.parse(msg);
+        return parsed.code === 'mail_attachment_pipe_failed' && typeof parsed.error === 'string'
+          && !msg.includes(key) && !msg.includes(path);
+      } catch { return false; }
+    }));
+  } finally {
+    releaseAttachmentProbe = undefined;
+    releaseBody.resolve();
+    objectResponses.delete(attPath);
+    store.delete(attPath);
+  }
+});
+
 test('every verified image request fetches upstream; expired or MAC-flipped tokens return 404 first', async () => {
   await record(alpha, withParts(html), parts);
   const body = await get(await bodyUrl(true));
@@ -812,6 +876,11 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
       assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      continue;
+    }
+    if (parsed.code === 'mail_attachment_pipe_failed') {
+      assert.deepEqual(Object.keys(parsed).sort(), ['code', 'error']);
+      assert.equal(typeof parsed.error, 'string');
       continue;
     }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);

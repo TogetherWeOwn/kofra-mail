@@ -12,14 +12,16 @@ const mib = 1024 * 1024;
 
 await installBuiltModule();
 
-const rustTest = (name: string, body: (t: test.TestContext) => Promise<void>) => test(name, async t => {
-  enableRustContent('on');
-  resetRustMimeBudgetForTests();
-  try {
-    await body(t);
-    assert.ok(rustMimeBudget.usage(), 'the Rust core must be the latched implementation');
-  } finally { resetRustMimeBudgetForTests(); enableRustContent(undefined); }
-});
+const rustTest = (name: string, body: (t: test.TestContext) => Promise<void>): void => {
+  void test(name, async t => {
+    enableRustContent('on');
+    resetRustMimeBudgetForTests();
+    try {
+      await body(t);
+      assert.ok(rustMimeBudget.usage(), 'the Rust core must be the latched implementation');
+    } finally { resetRustMimeBudgetForTests(); enableRustContent(undefined); }
+  });
+};
 
 rustTest('the module is given WORKING_SET_BYTES by the Worker, not a copy of its own', async () => {
   const before = rustStats.calls;
@@ -91,11 +93,13 @@ rustTest('a cancelled waiter never takes capacity and cannot strand the next wai
 });
 
 const trapSharedModule = () => assert.equal(withRust(() => { throw new Error('a trap in another caller'); }), undefined);
-const afterLoss = (name: string, body: (t: test.TestContext) => Promise<void>) => test(name, async t => {
-  enableRustContent('on');
-  resetRustMimeBudgetForTests();
-  try { await body(t); } finally { resetRustMimeBudgetForTests(); enableRustContent(undefined); delete rustStats.failure; }
-});
+const afterLoss = (name: string, body: (t: test.TestContext) => Promise<void>): void => {
+  void test(name, async t => {
+    enableRustContent('on');
+    resetRustMimeBudgetForTests();
+    try { await body(t); } finally { resetRustMimeBudgetForTests(); enableRustContent(undefined); delete rustStats.failure; }
+  });
+};
 
 afterLoss('a trap in another caller of the module fails the queued waiters and hands the budget to the TypeScript', async () => {
   const signal = new AbortController().signal;

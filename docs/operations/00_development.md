@@ -14,7 +14,7 @@ Run the local demo with the commands in the [README](../../README.md#run-locally
 
 ## Commands
 
-The targets are in the [Makefile](../../Makefile). `make fmt` and `make lint` cover only Rust (`cargo fmt`, clippy); TypeScript and Svelte have no formatter or linter. `make test` runs the whole suite, about ten minutes; run one file with `make test TEST_ARGS=<file>`.
+The targets are in the [Makefile](../../Makefile). `make fmt` and `make lint` cover only Rust (`cargo fmt` and `cargo clippy`). TypeScript and Svelte have no formatter. Type-aware Oxlint runs through `npm run check` and `make typecheck` using [`.oxlintrc.json`](../../.oxlintrc.json). Oxlint checks TypeScript and JavaScript files and does not inspect `<script>` blocks inside `.svelte` files. On a fresh checkout, run `svelte-kit sync` in `apps/web` or run `npm run check` before calling `npm run lint:types` standalone. `svelte-kit sync` creates the generated config that `apps/web/tsconfig.json` extends through `$app/tsconfig`. `make test` runs the whole suite, about ten minutes. Run one file with `make test TEST_ARGS=<file>`.
 
 ## Rust parser and wasm
 
