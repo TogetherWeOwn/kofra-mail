@@ -112,6 +112,10 @@ export class RecoveryMailbox extends Mailbox {
     catch (error) { return error instanceof Error ? error.message : String(error); }
   }
 
+  async purge(ws: string, mb: string, id: string) {
+    await this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.changeMany([{ type: 'purge', id }]));
+  }
+
   async restart() {
     await this.ctx.storage.sync();
     this.ctx.abort();
