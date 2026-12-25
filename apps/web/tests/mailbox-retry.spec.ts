@@ -172,3 +172,47 @@ test('a refused settings read does not claim that no mailbox is assigned until a
   await retryMailbox(page).click();
   await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeFocused();
 });
+
+const settingsLink = (page: Page) => page.getByRole('link', { name: 'Mail settings' });
+
+for (const refusal of [
+  { status: 403, code: 'forbidden', title: 'Refused' },
+  { status: 500, code: 'internal', title: 'Internal error' },
+]) {
+  test(`one click opens settings after a settings read failed with ${refusal.status}`, async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await page.route('**/api/v1/settings', route => route.fulfill({ status: refusal.status, json: { type: 'about:blank', ...refusal } }), { times: 1 });
+    const sessionRead = page.waitForResponse('**/api/v1/session');
+    const refused = page.waitForResponse('**/api/v1/settings');
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    await settingsLink(page).click();
+    expect((await refused).status()).toBe(refusal.status);
+    if (refusal.status === 403) await sessionRead;
+    else {
+      sessionRead.catch(() => {});
+      await expect(page.getByRole('alert')).toBeVisible();
+    }
+    await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    await expect(page.getByRole('searchbox')).toBeEnabled();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+
+    const release = Promise.withResolvers<void>();
+    let reads = 0;
+    await page.route('**/api/v1/settings', async route => {
+      reads++;
+      await release.promise;
+      await route.continue();
+    });
+    // The account menu is still open from the first click.
+    await settingsLink(page).click();
+    await expect.poll(() => reads).toBe(1);
+    // Clicking again while settings load must not read them twice.
+    await settingsLink(page).click();
+    release.resolve();
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(reads).toBe(1);
+  });
+}

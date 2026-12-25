@@ -94,6 +94,7 @@
   let retainedDraft: RetainedDraft | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
+  let openingSettings: number | undefined;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
@@ -428,7 +429,15 @@
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
-      if (!(event.target instanceof Element) || !event.target.closest('a[href="#mail"]')) return;
+      if (!(event.target instanceof Element)) return;
+      // A link to the current hash fires no hashchange, so a failed settings
+      // read would leave the link dead.
+      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings && openingSettings !== access) {
+        error = '';
+        syncHash();
+        return;
+      }
+      if (!event.target.closest('a[href="#mail"]')) return;
       event.preventDefault();
       if ((settings || admin) && location.hash !== '#mail') pushState('#mail', page.state);
       void navigate('inbox');
@@ -450,6 +459,7 @@
   async function openSettings() {
     if (staffInbox) return;
     const scope = access;
+    openingSettings = scope;
     try {
       const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
       if (scope !== access || location.hash !== '#mail-settings') return;
@@ -458,6 +468,7 @@
       admin = false;
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
+    finally { if (openingSettings === scope) openingSettings = undefined; }
   }
   function syncHash() {
     if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
