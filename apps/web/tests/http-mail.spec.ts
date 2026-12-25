@@ -2627,6 +2627,131 @@ for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search resul
   });
 });
 
+// The client leaves a refusal to any session check that started after the refused request.
+// So the Archive hides the mailbox itself only if it was sent after the click's own check.
+const refusedOrders = ['while the Archive checks its mailbox', 'after the Archive is sent'] as const;
+
+for (const clicks of refusedOrders) test.describe(`a search Archive refused with its mailbox when another result is clicked ${clicks}`, oncePerLayout, () => {
+  test.slow();
+  async function refuseArchive(page: Page, origin: string) {
+    const service = serviceAt(origin);
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const giveBack = () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    const [archived, clicked] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+    await service.updateThreads({ ids: [archived.id], set: { folder: 'inbox', unread: false } });
+    await service.updateThreads({ ids: [clicked.id], set: { unread: true } });
+    const { rows } = await searchTwoOfThreeMiraPages(page);
+    const changes = recordChanges(page);
+    const opens = recordOpens(page, clicked.id);
+    const checksFirst = clicks === 'while the Archive checks its mailbox';
+    const check = hold(request => request.url().endsWith('/api/v1/session'));
+    if (checksFirst) await page.route('**/api/v1/session', check.handle);
+    const archive = await holdArchive(page);
+    const read = hold(isConversationRead);
+    await page.route('**/api/v1/threads/*', read.handle);
+    await archiveFromSearch(page, 'result', archived.subject);
+    await (checksFirst ? check : archive).reached;
+    await rows.filter({ hasText: clicked.subject }).click();
+    await read.reached;
+    check.release();
+    await archive.reached;
+
+    const heading = page.getByRole('heading', { name: clicked.subject });
+    const archiveAlert = page.getByRole('alert').filter({ hasText: 'forbidden' });
+    const retry = page.getByRole('button', { name: 'Try again', exact: true });
+    async function expectUnconfirmed() {
+      await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+      await expectRequestsToStop(page);
+      await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+      await expect(page.getByRole('searchbox')).toBeDisabled();
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+      await expect(rows).toHaveCount(0);
+      await expect(heading).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(opens).toEqual([]);
+    }
+    async function failNextRead() {
+      const failed = Promise.withResolvers<void>();
+      await page.route('**/api/v1/session', async route => {
+        await route.fulfill(sessionFailure);
+        failed.resolve();
+      }, { times: 1 });
+      return { failed: failed.promise };
+    }
+    await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+    const { failed } = await failNextRead();
+    const refused = page.waitForResponse(response => changeIn(response.request())?.folder === 'archive');
+    archive.release();
+    expect((await refused).status()).toBe(403);
+    if (checksFirst) await failed;
+    else await expect(archiveAlert).toBeVisible();
+    read.release();
+    await failed;
+    await expectUnconfirmed();
+
+    async function expectNotArchived() {
+      expect(changes).toEqual([{ folder: 'archive' }]);
+      await page.reload();
+      await expect(rows.filter({ hasText: archived.subject })).toBeVisible();
+      expect((await service.getThread(archived.id)).thread.folders).toEqual(['inbox']);
+      expect(changes).toEqual([{ folder: 'archive' }]);
+    }
+    return { service, session, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived };
+  }
+
+  for (const failsAgain of [false, true]) test(`opens the click once and shows the Archive error when Try again finds the same mailbox (first retry fails: ${failsAgain})`, async ({ page, origins }) => {
+    const { service, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
+    if (failsAgain) {
+      const { failed } = await failNextRead();
+      await retry.click();
+      await failed;
+      await expectUnconfirmed();
+    }
+    await giveBack();
+    await retry.click();
+    await expect(heading).toBeVisible();
+    await expect.poll(async () => (await service.getThread(clicked.id)).thread.unread).toBe(false);
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(1);
+    await expect(archiveAlert).toBeVisible();
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+    await expect(page.getByRole('searchbox')).toHaveValue('from:mira@example.net');
+    expect(opens).toHaveLength(1);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(rows).toHaveCount(2);
+    await expectNotArchived();
+  });
+
+  for (const outcome of ['another mailbox', 'no mailbox']) test(`drops the click and the error when Try again finds ${outcome}`, async ({ page, origins }) => {
+    const { service, session, rows, heading, retry, opens, giveBack, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
+    const other = (await service.listMailboxes({})).items.find(box => box.ownerUserId !== session.user.id && box.id !== session.mailbox!.id)!;
+    if (outcome === 'another mailbox') await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    await retry.click();
+    await expect(page.getByRole('heading', { name: outcome === 'no mailbox' ? 'No mailbox assigned' : 'Inbox' })).toBeVisible();
+    if (outcome === 'another mailbox') await expect(page.getByText('No conversations here.')).toBeVisible();
+    async function expectDropped() {
+      await expectRequestsToStop(page);
+      await expect(heading).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+      expect(opens).toEqual([]);
+    }
+    await expectDropped();
+    await expect(rows).toHaveCount(0);
+
+    if (outcome === 'another mailbox') await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await giveBack();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(rows.first()).toBeVisible();
+    await expectDropped();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expectNotArchived();
+  });
+});
+
 test('a click on the search result being archived does not reopen it', oncePerLayout, async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   await searchMira(page);
