@@ -1070,3 +1070,165 @@ test.describe('retrying a move after part of the conversation went to Trash', ()
     expect(await folders(plan)).toEqual(['inbox']);
   });
 });
+
+// These views lay out the same in both colours, so each case runs once on desktop and once on a phone.
+test.describe('a delayed move from a label, Sent, Spam or Trash', { tag: '@once-per-layout' }, () => {
+  test.use({ sending: true });
+
+  const planMail = (page: Page) => page.locator('button.open-mail').filter({ hasText: 'Floor plan revisions' });
+  const planTitle = (page: Page) => page.getByRole('heading', { name: /Floor plan revisions/ });
+  const anyMoveNotice = (page: Page) => page.getByText(/^Moved to /);
+
+  async function show(page: Page, view: string) {
+    await expect(page.getByRole('searchbox')).toBeEnabled();
+    await openView(page, view);
+    await expect(page.getByRole('heading', { name: view, exact: true })).toBeFocused();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  }
+
+  async function openPlanIn(page: Page, origin: string, view: string) {
+    const mail = await openInbox(page, origin);
+    const { service, plan } = mail;
+    if (view === 'Projects') {
+      const label = (await service.listLabels()).items.find(({ name }) => name === view)!;
+      await service.updateThreads({ ids: [plan], set: { addLabelIds: [label.id] } });
+    } else if (view === 'Sent') {
+      await replyToPlan(page);
+      const [{ id }] = (await service.listSends({})).items;
+      const released = await fetch(`${origin}/__fixture/release-send`, { method: 'POST', body: JSON.stringify({ id, outcome: 'sent' }) });
+      expect(released.ok).toBe(true);
+    } else await service.updateThreads({ ids: [plan], set: { folder: view === 'Spam' ? 'spam' : 'trash' } });
+    await show(page, view);
+    await expect(planMail(page)).toBeVisible();
+    return mail;
+  }
+
+  async function act(page: Page, action: string) {
+    if (action.includes('selected')) await page.getByRole('checkbox', { name: /Select .*Floor plan revisions/ }).check();
+    else {
+      await planMail(page).click();
+      await expect(planTitle(page)).toBeVisible();
+    }
+    await page.getByRole('button', { name: action, exact: true }).click();
+  }
+
+  async function notSpamInAnotherClient(browser: Browser, origin: string) {
+    const context = await browser.newContext({ baseURL: origin });
+    try {
+      const page = await context.newPage();
+      await page.goto('/');
+      await show(page, 'Spam');
+      await act(page, 'Not spam');
+      await expect(page.getByText('Moved to Inbox.')).toBeVisible();
+    } finally { await context.close(); }
+  }
+
+  const moves = [
+    ['Projects', 'Archive selected', 'archive'], ['Projects', 'Archive', 'archive'],
+    ['Sent', 'Archive selected', 'archive'], ['Sent', 'Archive', 'archive'],
+    ['Spam', 'Move selected to Inbox', 'inbox'], ['Spam', 'Move to Inbox', 'inbox'], ['Spam', 'Not spam', 'inbox'],
+  ] as const;
+
+  for (const [view, action, folder] of moves) {
+    test(`${action} from ${view} leaves a conversation in Trash when another client moved it first`, async ({ page, browser, origins }) => {
+      const { plan, writes, folders } = await openPlanIn(page, origins.appOrigin, view);
+      const update = await holdUpdate(page);
+      await act(page, action);
+      await update.arrived;
+      if (view === 'Spam') await notSpamInAnotherClient(browser, origins.appOrigin);
+      await trashInAnotherClient(browser, origins.appOrigin);
+      expect(await folders(plan)).toEqual(['trash']);
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/threads/update'));
+      update.release();
+      await (await answered).finished();
+      expect(await folders(plan)).toEqual(['trash']);
+      await expect(movedAlert(page)).toBeVisible();
+      await expect(anyMoveNotice(page)).toHaveCount(0);
+      await expect(planTitle(page)).toHaveCount(0);
+      await expect(planMail(page)).toHaveCount(0);
+      await page.reload();
+      await show(page, 'Trash');
+      await expect(planMail(page)).toBeVisible();
+      expect(await folders(plan)).toEqual(['trash']);
+      expect(writes.filter(Boolean)).toEqual([folder]);
+    });
+
+    test(`${action} from ${view} still works when nothing else changes`, async ({ page, origins }) => {
+      const { plan, writes, folders } = await openPlanIn(page, origins.appOrigin, view);
+      await act(page, action);
+      await expect(page.getByText(folder === 'inbox' ? 'Moved to Inbox.' : 'Moved to Archive.')).toBeVisible();
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(await folders(plan)).toEqual([folder]);
+      expect(writes.filter(Boolean)).toEqual([folder]);
+    });
+  }
+
+  test('Not spam succeeds when another client already did it', async ({ page, browser, origins }) => {
+    const { plan, folders } = await openPlanIn(page, origins.appOrigin, 'Spam');
+    const update = await holdUpdate(page);
+    await act(page, 'Not spam');
+    await update.arrived;
+    await notSpamInAnotherClient(browser, origins.appOrigin);
+    update.release();
+    await expect(page.getByText('Moved to Inbox.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    expect(await folders(plan)).toEqual(['inbox']);
+  });
+
+  for (const action of ['Move selected to Inbox', 'Move to Inbox']) {
+    test(`${action} from Trash leaves the rest of the conversation in Trash when another client moved it there`, async ({ page, origins }) => {
+      const { service, plan, folders } = await openPlanIn(page, origins.appOrigin, 'Trash');
+      const [original] = (await service.getThread(plan)).messages;
+      const delivered = await fetch(`${origins.appOrigin}/__fixture/deliver-reply`, { method: 'POST', body: JSON.stringify({ inReplyTo: original.id }) });
+      expect(delivered.ok).toBe(true);
+      // Opening unread mail sends its own update, which would be held in place of the move.
+      await service.updateThreads({ ids: [plan], set: { unread: false } });
+      expect(await folders(plan)).toEqual(['inbox', 'trash']);
+      await page.reload();
+      await show(page, 'Trash');
+      const update = await holdUpdate(page);
+      await act(page, action);
+      await update.arrived;
+      await service.updateThreads({ ids: [plan], set: { folder: 'trash' } });
+      const answered = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/threads/update'));
+      update.release();
+      await (await answered).finished();
+      expect(await folders(plan)).toEqual(['trash']);
+      await expect(movedAlert(page)).toBeVisible();
+      await expect(anyMoveNotice(page)).toHaveCount(0);
+
+      await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      await page.getByRole('button', { name: action, exact: true }).click();
+      await expect(page.getByText('Moved to Inbox.')).toBeVisible();
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(await folders(plan)).toEqual(['inbox']);
+    });
+  }
+
+  for (const [view, folder, place] of [['Projects', 'trash', 'Trash'], ['Projects', 'spam', 'Spam'], ['Sent', 'trash', 'Trash'], ['Spam', 'trash', 'Trash']] as const) {
+    test(`a ${view} row that has moved to ${place} does not open`, async ({ page, origins }) => {
+      const { service, plan, writes, folders } = await openPlanIn(page, origins.appOrigin, view);
+      await service.updateThreads({ ids: [plan], set: { folder } });
+      await planMail(page).click();
+      await expect(discardedAlert(page, place)).toBeVisible();
+      await expect(planTitle(page)).toHaveCount(0);
+      await expect(planMail(page)).toHaveCount(0);
+      expect(await folders(plan)).toEqual([folder]);
+      expect(writes.filter(Boolean)).toEqual([]);
+    });
+  }
+
+  for (const [view, closes] of [['Projects', true], ['Sent', true], ['Spam', true], ['Trash', false]] as const) {
+    test(`an open ${view} conversation ${closes ? 'closes once it is found in Trash' : 'stays open when it is starred elsewhere'}`, async ({ page, origins }) => {
+      const { service, plan } = await openPlanIn(page, origins.appOrigin, view);
+      await planMail(page).click();
+      await expect(planTitle(page)).toBeVisible();
+      await service.updateThreads({ ids: [plan], set: closes ? { folder: 'trash' } : { starred: true } });
+      const read = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith(`/threads/${plan}`));
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await (await read).finished();
+      await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      await expect(planTitle(page)).toHaveCount(closes ? 0 : 1);
+    });
+  }
+});
