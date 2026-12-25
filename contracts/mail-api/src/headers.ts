@@ -53,6 +53,25 @@ export function indexedAttachmentName(name: string): string {
   return clean || 'attachment';
 }
 
+/**
+ * A received attachment name that `indexedAttachmentName` would cut, shortened
+ * before its extension instead, so the file still opens. Any other name is
+ * returned as it is.
+ */
+export function shortenedAttachmentName(name: string): string {
+  const clean = name.replace(/[\p{Cc}\p{Bidi_Control}/\\]/gu, '');
+  const extension = /[^. ]\.[^. ]{1,16}$/u.exec(clean)?.[0].replace(/^[^.]+/u, '');
+  if (!extension || utf8Bytes(clean) <= 255) return name;
+  let stem = '';
+  let size = utf8Bytes(extension);
+  for (const character of clean.slice(0, -extension.length)) {
+    size += utf8Bytes(character);
+    if (size > 255) break;
+    stem += character;
+  }
+  return stem + extension;
+}
+
 /** How many of the most recent ids `References` keeps after the first one. */
 export const REFERENCES_RECENT = 10;
 

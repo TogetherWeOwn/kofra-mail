@@ -4,7 +4,7 @@ import { boundedMime, MailParseRefused, sourceBlocks, viewMime, type PartSource,
 import { sha256 } from './bytes.ts';
 import { bodyFromChunks } from './mail-text.ts';
 import { parseObjectKey } from './object-key.ts';
-import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
+import { indexedAttachmentName, isSafeMessageId, shortenedAttachmentName, threadingHeaders, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../contracts/mail-api/src/wire.ts';
 
@@ -140,7 +140,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     const size = sizeOf(contents[index]);
     return {
       part: index + 1,
-      name: mailApiEnabled ? indexedAttachmentName(attachment.filename ?? '') : (attachment.filename ?? '').slice(0, 512),
+      name: mailApiEnabled ? indexedAttachmentName(shortenedAttachmentName(attachment.filename ?? '')) : (attachment.filename ?? '').slice(0, 512),
       mimeType: attachment.mimeType.slice(0, 255),
       size,
       external: size >= EXTERNAL_ATTACHMENT_BYTES ? contents[index] : null,
