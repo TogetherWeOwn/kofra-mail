@@ -1,11 +1,11 @@
 import AxeBuilder from '@axe-core/playwright';
 import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
-import type { Page } from '@playwright/test';
+import type { Browser, Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 function serviceAt(origin: string) {
   return createHttpMailService({ baseUrl: `${origin}/api/v1`, fetch: (input, init) => {
-    const request = new Request(input, init);
+    const request = new globalThis.Request(input, init);
     if (request.method !== 'GET') request.headers.set('Origin', origin);
     return fetch(request);
   } });
@@ -161,6 +161,1098 @@ test('a session switch cannot refill the new Inbox from the previous mailbox', a
   recover.resolve();
   await expect(page.getByRole('button', { name: planRow })).toBeVisible();
   await expect(page.getByRole('checkbox', { name: 'Select all conversations' })).not.toBeChecked();
+});
+
+for (const read of ['before', 'after']) test(`a delayed star stays out of both mailboxes when its check is answered ${read} a mailbox switch`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const members = (await service.listMembers({})).items;
+  const next = members.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    const response = read === 'before' ? await route.fetch() : undefined;
+    started.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  const writes: (string | undefined)[] = [];
+  page.on('request', request => {
+    if (new URL(request.url()).pathname.endsWith('/threads/update')) writes.push(request.headers()['x-mail-context']);
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  const inbox = page.getByRole('button', { name: 'Inbox', exact: true });
+  if (!(await inbox.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+  await inbox.click();
+  await expect(page.locator('button.open-mail')).toHaveCount(2);
+  await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  release.resolve();
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
+
+  const originalMailboxContext = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+  expect(writes).toEqual(read === 'before' ? [originalMailboxContext] : []);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+  await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+  await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+  expect((await service.getSession()).mailbox!.id).toBe(mailbox.id);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+});
+
+const unavailable = { status: 503, json: {
+  type: 'urn:kofra-mail:problem:unavailable', title: 'Unavailable', status: 503, code: 'unavailable',
+} };
+
+async function starWithDelayedCheck(page: Page, answerCheck = (route: Route) => route.continue()) {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    checking.resolve();
+    await release.promise;
+    await answerCheck(route);
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  return release.resolve;
+}
+
+async function starThenSearch(page: Page, query: string) {
+  const releaseCheck = await starWithDelayedCheck(page);
+  const search = page.getByRole('searchbox');
+  await search.fill(query);
+  await search.press('Enter');
+  return releaseCheck;
+}
+
+async function starThenSearchAgain(page: Page) {
+  const releaseStar = await starThenSearch(page, 'from:mira@example.net');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await expect(schedule).toBeVisible();
+  return { schedule, releaseStar };
+}
+
+async function holdConversation(page: Page) {
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  await page.route(/\/api\/v1\/threads\/[^/]+\?bound=1$/, async route => {
+    if (held || route.request().method() !== 'GET') return route.fallback();
+    held = true;
+    const response = await route.fetch();
+    reading.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  return { reading: reading.promise, releaseOpen: release.resolve };
+}
+
+for (const order of ['star first', 'open first', 'star reply last']) test(`a delayed star and one click in a newer search both take effect (${order})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const heading = page.getByRole('heading', { name: 'Project schedule' });
+  const unstar = page.getByRole('button', { name: 'Unstar Floor plan revisions' });
+  if (order === 'star first') {
+    const { reading, releaseOpen } = await holdConversation(page);
+    await schedule.click();
+    await reading;
+    const reconciled = page.waitForResponse(response => response.url().includes('/threads/update'))
+      .then(() => page.waitForResponse(response => new URL(response.url()).searchParams.has('q')));
+    releaseStar();
+    await (await reconciled).finished();
+    releaseOpen();
+  } else if (order === 'open first') {
+    await schedule.click();
+    await expect(heading).toBeVisible();
+    releaseStar();
+  } else {
+    const saved = Promise.withResolvers<void>();
+    const reply = Promise.withResolvers<void>();
+    await page.route('**/api/v1/threads/update?bound=1', async route => {
+      const response = await route.fetch();
+      saved.resolve();
+      await reply.promise;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    releaseStar();
+    await saved.promise;
+    const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
+    const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+    await schedule.click();
+    await (await checkedAgain).finished();
+    reply.resolve();
+  }
+  await expect(heading).toBeVisible();
+  await expect.poll(async () => (await service.getThread(id)).thread).toMatchObject({ unread: false, starred: false });
+  await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(['Floor plan revisions']);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(heading).toBeVisible();
+  await expect(async () => {
+    await page.getByRole('button', { name: 'Archive', exact: true }).last().click({ timeout: 1_000 });
+    await expect(page.getByText('Moved to Archive.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(unstar).toBeVisible();
+});
+
+for (const change of ['navigates away', 'moves the result to Trash']) test(`a delayed star does not open a newer result after the user ${change}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  if (change === 'navigates away') {
+    const refreshing = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route('**/api/v1/threads?*', async route => {
+      refreshing.resolve();
+      await release.promise;
+      await route.continue();
+    }, { times: 1 });
+    releaseStar();
+    await refreshing.promise;
+    const starred = page.getByRole('button', { name: 'Starred', exact: true });
+    if (!(await starred.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await starred.click();
+    release.resolve();
+    await expect(page.getByRole('heading', { name: 'Starred' })).toBeVisible();
+  } else {
+    await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+    releaseStar();
+  }
+  const main = page.locator('#mail-content');
+  await expect(main.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  releaseOpen();
+  const refresh = page.getByRole('button', { name: 'Refresh mail' });
+  const refreshed = page.waitForResponse(response => new URL(response.url()).pathname === '/api/v1/threads');
+  await refresh.click();
+  await (await refreshed).finished();
+  await expect(refresh).toBeEnabled();
+  await expect(main.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+});
+
+async function loadScheduleOnSecondPage(page: Page) {
+  const recovery = { active: false };
+  const held = Promise.withResolvers<void>();
+  const releasePage = Promise.withResolvers<void>();
+  const searches: string[] = [];
+  let holdNext = false;
+  await page.route('**/api/v1/threads?*', async route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.get('q')?.startsWith('from:')) return route.fallback();
+    searches.push(url.search);
+    if (recovery.active) return route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 60,
+    } });
+    url.searchParams.set('limit', '1');
+    if (holdNext) {
+      holdNext = false;
+      held.resolve();
+      await releasePage.promise;
+    }
+    await route.continue({ url: url.href });
+  });
+  const releaseStar = await starThenSearch(page, 'from:mira@example.net');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expect(schedule).toHaveCount(0);
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(schedule).toBeVisible();
+  const holdLoadMore = async () => {
+    holdNext = true;
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await held.promise;
+  };
+  return { schedule, releaseStar, recovery, searches, holdLoadMore, releasePage: releasePage.resolve };
+}
+
+async function starRequest(page: Page) {
+  const response = await page.waitForResponse(response => response.url().includes('/threads/update') && response.request().postDataJSON().set.starred === true);
+  await response.finished();
+}
+
+async function expectStarAfterReload(page: Page) {
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+}
+
+for (const pause of ['before', 'after']) for (const opened of [false, true]) test(`a delayed star keeps a newer conversation usable when search pauses ${pause} it is saved (already open: ${opened})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery, searches } = await loadScheduleOnSecondPage(page);
+  const heading = page.getByRole('heading', { name: 'Project schedule' });
+  if (pause === 'before') {
+    recovery.active = true;
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(page.getByRole('button', { name: 'Retry loading more' })).toBeEnabled();
+  }
+  const { reading, releaseOpen } = opened ? { reading: Promise.resolve(), releaseOpen: () => {} } : await holdConversation(page);
+  await schedule.click();
+  await reading;
+  if (opened) await expect(heading).toBeVisible();
+  recovery.active = true;
+  const searched = searches.length;
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  await expect(heading).toBeVisible();
+  await expect.poll(async () => (await service.listThreads({ view: 'inbox', q: 'subject:schedule' })).items[0].unread).toBe(false);
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toHaveLength(1);
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  await expect(retry).toBeEnabled();
+  expect(searches.length - searched).toBeLessThanOrEqual(pause === 'before' ? 0 : 1);
+  recovery.active = false;
+  await retry.click();
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expectStarAfterReload(page);
+});
+
+test('a delayed star keeps the click on a later page while more results load', async ({ page }) => {
+  const { schedule, releaseStar, holdLoadMore, releasePage } = await loadScheduleOnSecondPage(page);
+  await holdLoadMore();
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  releasePage();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expectStarAfterReload(page);
+});
+
+test('a delayed star does not open a result moved to Trash while search is paused', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery } = await loadScheduleOnSecondPage(page);
+  recovery.active = true;
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(page.getByRole('button', { name: 'Retry loading more' })).toBeEnabled();
+  const { reading, releaseOpen } = await holdConversation(page);
+  await schedule.click();
+  await reading;
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  releaseOpen();
+  const retry = page.getByRole('button', { name: 'Retry search' });
+  await expect(retry).toBeEnabled();
+  recovery.active = false;
+  await retry.click();
+  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  await expect(page.locator('button.open-mail')).toHaveCount(1);
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expectStarAfterReload(page);
+});
+
+test('an action on a conversation that changed during a search pause says so and works when repeated', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar, recovery } = await loadScheduleOnSecondPage(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  recovery.active = true;
+  const rechecked = starRequest(page)
+    .then(() => page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`))
+    .then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+  releaseStar();
+  await (await rechecked).finished();
+  await service.updateThreads({ ids: [id], set: { folder: 'archive' } });
+  const remove = page.getByRole('button', { name: 'Delete', exact: true });
+  await remove.click();
+  await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toEqual([]);
+  await remove.click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+});
+
+test('an action works on the first click while the conversation is being marked read', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const marked = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  let held = false;
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (held || route.request().postDataJSON().set.unread !== false) return route.fallback();
+    held = true;
+    const response = await route.fetch();
+    marked.resolve();
+    await reply.promise;
+    await route.fulfill({ response });
+  });
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await schedule.click();
+  await marked.promise;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  reply.resolve();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectStarAfterReload(page);
+});
+
+function hold(matches: (request: Request) => boolean, { saveFirst = false } = {}) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let held = false;
+  return {
+    reached: reached.promise,
+    release: release.resolve,
+    handle: async (route: Route) => {
+      if (held || !matches(route.request())) return route.fallback();
+      held = true;
+      const response = saveFirst ? await route.fetch() : undefined;
+      reached.resolve();
+      await release.promise;
+      await (response ? route.fulfill({ response }) : route.continue());
+    },
+  };
+}
+
+const changeIn = (request: Request) => request.url().includes('/threads/update') ? request.postDataJSON().set : undefined;
+
+function recordChanges(page: Page) {
+  const changes: unknown[] = [];
+  page.on('request', request => {
+    const set = changeIn(request);
+    if (set && set.unread === undefined) changes.push(set);
+  });
+  return changes;
+}
+
+async function openView(page: Page, name: string) {
+  const link = page.getByRole('button', { name, exact: true });
+  if (!(await link.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+  await link.click();
+}
+
+async function openInboxWhileStarWaits(page: Page, service: ReturnType<typeof serviceAt>, step: 'check' | 'failed check' | 'reply' | 'reload') {
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  const changes = recordChanges(page);
+  const releaseCheck = step === 'failed check'
+    ? await starWithDelayedCheck(page, route => route.fulfill(unavailable))
+    : await starThenSearch(page, 'from:mira@example.net');
+  await openView(page, 'Inbox');
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (step === 'check' || step === 'failed check') return { id, changes, releaseStar: releaseCheck };
+  const barrier = step === 'reply'
+    ? hold(request => changeIn(request)?.starred === true, { saveFirst: true })
+    : hold(request => new URL(request.url()).searchParams.get('view') === 'inbox');
+  await page.route('**/api/v1/threads**', barrier.handle);
+  releaseCheck();
+  await barrier.reached;
+  return { id, changes, releaseStar: barrier.release };
+}
+
+for (const step of ['check', 'reply', 'reload'] as const) test(`one Archive click in Inbox survives a star waiting for its ${step}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, step);
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  releaseStar();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
+  expect((await service.getThread(id)).thread).toMatchObject({ folders: ['archive'], starred: false });
+  expect(changes).toHaveLength(2);
+});
+
+const starWarning = (page: Page) => page.getByRole('alert').filter({ hasText: 'The star change could not be confirmed' });
+
+async function failChange(page: Page, name: 'starred' | 'addLabelIds', fail: (route: Route) => Promise<void>) {
+  const sent = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (changeIn(route.request())[name] === undefined) return route.fallback();
+    sent.resolve();
+    await release.promise;
+    await fail(route);
+  });
+  return { sent: sent.promise, release: release.resolve };
+}
+
+for (const failure of ['server rejection', 'dropped request', 'lost reply', 'failed mailbox check']) test(`a star warning stays after a waiting Archive succeeds (${failure})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const checkFails = failure === 'failed mailbox check';
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, checkFails ? 'failed check' : 'check');
+  const star = await failChange(page, 'starred', async route => {
+    if (failure === 'server rejection') return route.fulfill(unavailable);
+    if (failure === 'lost reply') await route.fetch();
+    await route.abort('connectionreset');
+  });
+  if (!checkFails) {
+    releaseStar();
+    await star.sent;
+  }
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  if (checkFails) releaseStar();
+  else star.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(starWarning(page)).toBeVisible();
+  expect(changes).toEqual([...(checkFails ? [] : [{ starred: true }]), { folder: 'archive' }]);
+
+  await openView(page, 'All mail');
+  const saved = failure === 'lost reply';
+  await expect(page.getByRole('button', { name: `${saved ? 'Unstar' : 'Star'} Floor plan revisions` })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await service.getThread(id)).thread.folders).toEqual(['archive']);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(saved ? ['Floor plan revisions'] : []);
+  expect(changes).toHaveLength(checkFails ? 1 : 2);
+});
+
+test('a star warning stays when a waiting Archive reloads a newer search', async ({ page }) => {
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const star = await failChange(page, 'starred', route => route.fulfill(unavailable));
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  releaseStar();
+  await star.sent;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  star.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Star Floor plan revisions' })).toBeEnabled();
+  await expect(starWarning(page)).toBeVisible();
+  await page.unroute('**/api/v1/threads/update?bound=1');
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+});
+
+test('a failed label change stays visible after a waiting Archive succeeds', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  await page.goto('/');
+  await page.locator('button.open-mail').filter({ hasText: 'Project schedule' }).click();
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  const label = await failChange(page, 'addLabelIds', route => route.fulfill(unavailable));
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await label.sent;
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  label.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.getByRole('alert')).toContainText('Unavailable');
+  const [{ folders, labelIds }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  expect({ folders, labelIds }).toEqual({ folders: ['archive'], labelIds: [] });
+});
+
+for (const order of ['before', 'after']) test(`a star that fails ${order} a mailbox switch leaves no warning in the new mailbox`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const { changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'check');
+  const star = await failChange(page, 'starred', route => route.fulfill(unavailable));
+  releaseStar();
+  await star.sent;
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  if (order === 'before') {
+    star.release();
+    await expect(starWarning(page)).toBeVisible();
+  }
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+  await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  if (order === 'before') await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  else await openView(page, 'Inbox');
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  if (order === 'after') {
+    const answered = page.waitForEvent('requestfinished', request => changeIn(request)?.starred === true);
+    star.release();
+    await answered;
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  }
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(changes).toEqual([{ starred: true }]);
+});
+
+test('actions clicked in Inbox during a delayed star run once each and in order', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'reload');
+  const finance = (await service.listLabels()).items.find(({ name }) => name === 'Finance')!;
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  releaseStar();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  expect(changes).toEqual([{ starred: true }, { addLabelIds: [finance.id] }, { folder: 'archive' }]);
+  expect((await service.getThread(id)).thread).toMatchObject({ folders: ['archive'], labelIds: [finance.id] });
+});
+
+for (const change of ['the user leaves', 'the conversation moves', 'the mailbox switches']) test(`an Inbox action waiting for a star is not sent when ${change}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'reload');
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  if (change === 'the user leaves') {
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await openView(page, 'All mail');
+    releaseStar();
+    await expect(page.getByRole('button', { name: 'Star Project schedule' })).toBeEnabled();
+  } else if (change === 'the conversation moves') {
+    await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+    releaseStar();
+    await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  } else {
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    releaseStar();
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: session.user.id });
+  }
+  expect(changes).toEqual([{ starred: true }]);
+  expect((await service.getThread(id)).thread.folders).toEqual([change === 'the conversation moves' ? 'trash' : 'inbox']);
+});
+
+test('an action waiting for a delayed star is dropped when the user leaves the conversation', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await expect(schedule).toBeVisible();
+  const saved = starRequest(page);
+  releaseStar();
+  await saved;
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(schedule).toBeVisible();
+  await expect(page.getByText('Moved to Trash.')).toHaveCount(0);
+  expect((await service.listThreads({ view: 'trash', q: 'subject:schedule' })).items).toEqual([]);
+  await expectStarAfterReload(page);
+});
+
+for (const action of ['Archive', 'Delete', 'label']) test(`${action} works on the first click after a delayed star overlaps marking the conversation read`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { schedule, releaseStar } = await starThenSearchAgain(page);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: true } });
+  const marking = Promise.withResolvers<void>();
+  const releaseMark = Promise.withResolvers<void>();
+  let held = false;
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (held || route.request().postDataJSON().set.unread !== false) return route.fallback();
+    held = true;
+    marking.resolve();
+    await releaseMark.promise;
+    await route.continue();
+  });
+  await schedule.click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await marking.promise;
+  const { reading, releaseOpen } = await holdConversation(page);
+  releaseStar();
+  await reading;
+  const reconciled = page.waitForResponse(response => response.url().includes('/threads/update'))
+    .then(() => page.waitForResponse(response => new URL(response.url()).searchParams.has('q')));
+  releaseMark.resolve();
+  await (await reconciled).finished();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  releaseOpen();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (action === 'label') {
+    await page.getByRole('button', { name: 'Manage labels' }).click();
+    await page.getByRole('checkbox', { name: 'Finance' }).click();
+    await expect.poll(async () => (await service.getThread(id)).thread.labelIds.length).toBe(1);
+  } else {
+    await page.getByRole('button', { name: action, exact: true }).last().click();
+    await expect(page.getByText(action === 'Archive' ? 'Moved to Archive.' : 'Moved to Trash.')).toBeVisible();
+  }
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await service.getThread(id)).thread.unread).toBe(false);
+  await expectStarAfterReload(page);
+});
+
+async function searchMira(page: Page) {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+}
+
+async function starSurvivesReload(page: Page) {
+  await page.reload();
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Star Project schedule' })).toBeVisible();
+}
+
+async function staysOpenAndUsable(page: Page, subject: string) {
+  const heading = page.getByRole('heading', { name: subject });
+  await expect(heading).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(async () => {
+    await expect(heading).toBeVisible({ timeout: 100 });
+    await page.getByRole('button', { name: 'Archive', exact: true }).last().click({ timeout: 1_000 });
+    await expect(page.getByText('Moved to Archive.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+}
+
+for (const unread of [true, false]) for (const read of ['before', 'after']) test(`a delayed star and one click on the same ${unread ? 'unread' : 'read'} result both take effect when its check is answered ${read} the open`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread } });
+  await searchMira(page);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    const response = read === 'before' ? await route.fetch() : undefined;
+    checking.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await expect.poll(async () => (await service.getThread(plan.id)).thread.unread).toBe(false);
+  release.resolve();
+  await expect.poll(async () => (await service.getThread(plan.id)).thread.starred).toBe(true);
+  await staysOpenAndUsable(page, 'Floor plan revisions');
+  await starSurvivesReload(page);
+});
+
+for (const unread of [true, false]) for (const held of ['write', 'reply']) for (const order of ['star first', 'open first']) test(`one click opens another ${unread ? 'unread' : 'read'} result while a star ${held} is delayed (${order})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread } });
+  await searchMira(page);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    const response = held === 'reply' ? await route.fetch() : undefined;
+    started.resolve();
+    await release.promise;
+    if (response) await route.fulfill({ response });
+    else await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  if (order === 'star first') {
+    const { reading, releaseOpen } = await holdConversation(page);
+    await schedule.click();
+    await reading;
+    const starred = page.waitForResponse(response => response.url().includes('/threads/update'));
+    release.resolve();
+    await (await starred).finished();
+    releaseOpen();
+  } else {
+    const read = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${id}`);
+    const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+    await schedule.click();
+    await (await checkedAgain).finished();
+    if (held === 'write') await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+    release.resolve();
+  }
+  await expect.poll(async () => (await service.getThread(id)).thread.unread).toBe(false);
+  await staysOpenAndUsable(page, 'Project schedule');
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(['Floor plan revisions']);
+  await starSurvivesReload(page);
+});
+
+type StarFailure = 'server rejection' | 'lost reply' | 'superseded mailbox check';
+
+async function holdFailingStar(page: Page, failure: StarFailure) {
+  await searchMira(page);
+  const changes = recordChanges(page);
+  if (failure === 'superseded mailbox check') {
+    const checking = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    await page.route('**/api/v1/session', async route => {
+      checking.resolve();
+      await release.promise;
+      await route.fulfill(unavailable);
+    }, { times: 1 });
+    await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+    await checking.promise;
+    return { changes, saved: true, warns: false, fail: release.resolve };
+  }
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (changeIn(route.request())?.starred === undefined) return route.fallback();
+    if (failure === 'lost reply') await route.fetch();
+    reached.resolve();
+    await release.promise;
+    if (failure === 'lost reply') await route.abort('connectionreset');
+    else await route.fulfill(unavailable);
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await reached.promise;
+  return { changes, saved: failure === 'lost reply', warns: true, fail: release.resolve };
+}
+
+async function expectStarFeedback(page: Page, warns: boolean) {
+  await expect(page.getByRole('alert')).toHaveCount(warns ? 1 : 0);
+  if (warns) await expect(starWarning(page)).toBeVisible();
+}
+
+async function expectSavedOnce(page: Page, service: ReturnType<typeof serviceAt>, changes: unknown[], starred: boolean) {
+  await page.reload();
+  await expect(page.getByRole('button', { name: `${starred ? 'Unstar' : 'Star'} Floor plan revisions` })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(starred ? ['Floor plan revisions'] : []);
+  expect((await service.listThreads({ view: 'all', q: 'subject:schedule' })).items[0].folders).toEqual(['archive']);
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+}
+
+async function archiveScheduleFromInbox(page: Page, whileWaiting = () => {}) {
+  await openView(page, 'Inbox');
+  await page.locator('button.open-mail').filter({ hasText: 'Project schedule' }).click();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  whileWaiting();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+}
+
+for (const [target, subject] of [['the same', 'Floor plan revisions'], ['another', 'Project schedule']]) for (const failure of ['server rejection', 'lost reply', 'superseded mailbox check'] as const) {
+  for (const order of ['star first', 'open first']) test(`one click opens ${target} result when a delayed star ends in a ${failure}, and Inbox works next (${order})`, async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { changes, saved, warns, fail } = await holdFailingStar(page, failure);
+    const result = page.locator('button.open-mail').filter({ hasText: subject });
+    const heading = page.getByRole('heading', { name: subject });
+    if (order === 'star first') {
+      const { reading, releaseOpen } = await holdConversation(page);
+      await result.click();
+      await reading;
+      fail();
+      if (warns) await expect(starWarning(page)).toBeVisible();
+      else await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items).toHaveLength(1);
+      releaseOpen();
+    } else {
+      const read = page.waitForResponse(response => /\/threads\/[^/]+$/.test(new URL(response.url()).pathname) && response.request().method() === 'GET');
+      const checkedAgain = read.then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+      await result.click();
+      await (await checkedAgain).finished();
+      if (failure !== 'lost reply') await expect(heading).toBeVisible();
+      fail();
+      if (!warns) await expect.poll(async () => (await service.listThreads({ view: 'starred' })).items).toHaveLength(1);
+    }
+    await expect(heading).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await expectStarFeedback(page, warns);
+
+    await archiveScheduleFromInbox(page);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expectSavedOnce(page, service, changes, saved);
+  });
+
+  test(`a waiting Inbox Archive succeeds after one click on ${target} result when a delayed star ends in a ${failure}`, async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { changes, saved, warns, fail } = await holdFailingStar(page, failure);
+    const read = page.waitForResponse(response => /\/threads\/[^/]+$/.test(new URL(response.url()).pathname) && response.request().method() === 'GET');
+    await page.locator('button.open-mail').filter({ hasText: subject }).click();
+    await (await read).finished();
+    if (failure !== 'lost reply') await expect(page.getByRole('heading', { name: subject })).toBeVisible();
+    await archiveScheduleFromInbox(page, fail);
+    await expectStarFeedback(page, warns);
+    await expectSavedOnce(page, service, changes, saved);
+  });
+}
+
+async function searchMiraPageByPage(page: Page) {
+  await page.route('**/api/v1/threads?*', route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.get('q')?.startsWith('from:')) return route.fallback();
+    url.searchParams.set('limit', '1');
+    return route.continue({ url: url.href });
+  });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  const rows = page.locator('button.open-mail');
+  for (const count of [1, 2]) {
+    await expect(rows).toHaveCount(count);
+    await page.getByRole('button', { name: 'Load more' }).click();
+  }
+  await expect(rows).toHaveCount(3);
+}
+
+async function loseReply(page: Page, change: 'starred' | 'folder') {
+  const saved = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    if (changeIn(route.request())?.[change] === undefined) return route.fallback();
+    await route.fetch();
+    saved.resolve();
+    await release.promise;
+    await route.abort('connectionreset');
+  });
+  return { saved: saved.promise, release: release.resolve };
+}
+
+const isConversationRead = (request: Request) => request.method() === 'GET' && /\/threads\/[^/]+$/.test(new URL(request.url()).pathname);
+
+async function expectRequestsToStop(page: Page) {
+  let last = performance.now();
+  const requested = () => { last = performance.now(); };
+  page.on('request', requested);
+  await expect.poll(() => performance.now() - last, { timeout: 8_000 }).toBeGreaterThan(1_000);
+  page.off('request', requested);
+}
+
+for (const row of [1, 2]) for (const target of ['the same', 'another']) for (const reply of ['while the star is pending', 'after the star warning']) test(`one click opens ${target} result from loaded page ${row + 1} when a star reply is lost (clicked ${reply})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  await searchMiraPageByPage(page);
+  const rows = page.locator('button.open-mail');
+  const subjects = await rows.locator('.subject').allTextContents();
+  const starred = target === 'the same' ? subjects[row] : subjects[0];
+  const star = await loseReply(page, 'starred');
+  await page.getByRole('button', { name: `Star ${starred}`, exact: true }).click();
+  await star.saved;
+  if (reply === 'after the star warning') {
+    star.release();
+    await expect(starWarning(page)).toBeVisible();
+    await rows.nth(row).click();
+  } else {
+    const { reading, releaseOpen } = await holdConversation(page);
+    await rows.nth(row).click();
+    await reading;
+    star.release();
+    await expect(starWarning(page)).toBeVisible();
+    releaseOpen();
+  }
+  await expect(page.getByRole('heading', { name: subjects[row] })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(starWarning(page)).toHaveCount(reply === 'after the star warning' ? 0 : 1);
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await expect(rows).toHaveCount(3);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual([starred]);
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Refresh mail' })).toBeEnabled();
+  await openView(page, 'Starred');
+  await expect(page.locator('#mail-content').getByRole('button', { name: `Unstar ${starred}`, exact: true })).toBeVisible();
+});
+
+for (const pages of ['one page', 'three pages']) test(`recovering a click after a lost star reply stops when the mailbox keeps changing (${pages})`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  if (pages === 'one page') await searchMira(page);
+  else await searchMiraPageByPage(page);
+  const rows = page.locator('button.open-mail');
+  const last = rows.last();
+  const subject = await last.locator('.subject').innerText();
+  const star = await loseReply(page, 'starred');
+  await page.getByRole('button', { name: /^Star / }).first().click();
+  await star.saved;
+  let changing = true;
+  let unread = false;
+  let reads = 0;
+  await page.route('**/api/v1/threads/*?bound=1', async route => {
+    if (!isConversationRead(route.request())) return route.fallback();
+    reads++;
+    if (changing) {
+      unread = !unread;
+      await service.updateThreads({ ids: [id], set: { unread } });
+    }
+    await route.continue();
+  });
+  await last.click();
+  star.release();
+  await expect(starWarning(page)).toBeVisible();
+  await expectRequestsToStop(page);
+  expect(reads).toBe(2);
+  await expect(starWarning(page)).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+
+  changing = false;
+  while (await rows.count() < 3) {
+    const loaded = await rows.count();
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(rows).toHaveCount(loaded + 1);
+  }
+  await rows.last().click();
+  await expect(page.getByRole('heading', { name: subject })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect((await service.listThreads({ view: 'starred' })).items).toHaveLength(1);
+});
+
+for (const change of ['the result moves to Trash before the list reloads', 'the result moves to Trash before it reopens', 'the user opens another result', 'the user searches again', 'the user closes it', 'the mailbox switches']) test(`recovering a click after a lost star reply gives way when ${change}`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  await searchMiraPageByPage(page);
+  const rows = page.locator('button.open-mail');
+  const subjects = await rows.locator('.subject').allTextContents();
+  const clicked = page.getByRole('heading', { name: subjects[2] });
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items.filter(item => item.subject === subjects[2]);
+  const star = await loseReply(page, 'starred');
+  await page.getByRole('button', { name: `Star ${subjects[0]}`, exact: true }).click();
+  await star.saved;
+  const first = await holdConversation(page);
+  await rows.last().click();
+  await first.reading;
+  const recovery = change === 'the result moves to Trash before the list reloads'
+    ? hold(request => new URL(request.url()).searchParams.get('q')?.startsWith('from:') ?? false)
+    : hold(isConversationRead);
+  await page.route('**/api/v1/threads**', recovery.handle);
+  star.release();
+  await expect(starWarning(page)).toBeVisible();
+  first.releaseOpen();
+  await recovery.reached;
+  if (change.startsWith('the result moves to Trash')) {
+    await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+    recovery.release();
+    await expect(starWarning(page)).toBeVisible();
+    await expect(rows).toHaveCount(1);
+  } else if (change === 'the user opens another result') {
+    await rows.nth(1).click();
+    await expect(page.getByRole('heading', { name: subjects[1] })).toBeVisible();
+    recovery.release();
+  } else if (change === 'the user searches again') {
+    const search = page.getByRole('searchbox');
+    await search.fill('subject:schedule');
+    await search.press('Enter');
+    recovery.release();
+    await expect(page.getByRole('button', { name: 'Star Project schedule' }).or(page.getByRole('button', { name: 'Unstar Project schedule' }))).toBeEnabled();
+  } else if (change === 'the user closes it') {
+    recovery.release();
+    await expect(clicked).toBeVisible();
+    await page.getByRole('button', { name: 'Back to list' }).click();
+  } else {
+    const session = await service.getSession();
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== session.mailbox!.id)!;
+    await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    recovery.release();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  }
+  await expectRequestsToStop(page);
+  await expect(clicked).toHaveCount(0);
+  if (change === 'the user opens another result') await expect(page.getByRole('heading', { name: subjects[1] })).toBeVisible();
+});
+
+test('a delayed star does not reopen a result the user has closed', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread: false } });
+  await searchMira(page);
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    checking.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await checking.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  release.resolve();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeEnabled();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+  await starSurvivesReload(page);
+});
+
+for (const delayed of ['check', 'write']) test(`a star with a delayed ${delayed} and an opened result stays out of both mailboxes after a switch`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  const plan = (await service.listThreads({ view: 'inbox' })).items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  await service.updateThreads({ ids: [plan.id], set: { unread: false } });
+  await searchMira(page);
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const star = (body: string | null) => !!body?.includes('starred');
+  const writes: { context?: string; status: number }[] = [];
+  page.on('response', response => {
+    if (star(response.request().postData())) writes.push({ context: response.request().headers()['x-mail-context'], status: response.status() });
+  });
+  let holding = true;
+  await page.route(delayed === 'check' ? '**/api/v1/session' : '**/api/v1/threads/update?bound=1', async route => {
+    if (!holding) return route.fallback();
+    holding = false;
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  release.resolve();
+  const context = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+  await expect.poll(() => writes).toEqual([{ context, status: 403 }]);
+  await expect(async () => {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText('No conversations here.')).toBeVisible({ timeout: 1_000 });
+  }).toPass({ timeout: 5_000 });
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+  expect(writes).toHaveLength(1);
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
+  await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+  await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+  expect((await service.listThreads({ view: 'starred' })).items).toEqual([]);
 });
 
 test.describe('Drive attachment ownership', () => {
@@ -610,7 +1702,7 @@ test('outbound, upload and undo routes return typed 501 without removing a draft
   const api = createHttpMailService({
     baseUrl: `${origins.appOrigin}/api/v1`,
     fetch: (input, init) => {
-      const request = new Request(input, init);
+      const request = new globalThis.Request(input, init);
       if (request.method !== 'GET') request.headers.set('Origin', origins.appOrigin);
       return fetch(request);
     },
@@ -685,4 +1777,1141 @@ for (const countsFirst of [false, true]) test(`search cannot archive a hit moved
   expect((await hits('all')).items).toEqual([]);
   await expect(results).toHaveCount(0);
   await expect(page.getByText('No conversations match your search.')).toBeVisible();
+});
+
+async function trashInAnotherClient(browser: Browser, origin: string, subject = 'Floor plan revisions') {
+  const context = await browser.newContext({ baseURL: origin });
+  try {
+    const page = await context.newPage();
+    await page.goto('/');
+    await page.locator('button.open-mail').filter({ hasText: subject }).click();
+    await expect(page.getByRole('heading', { name: subject })).toBeVisible();
+    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  } finally { await context.close(); }
+}
+
+async function archiveFromSearch(page: Page, entry: 'result' | 'conversation', subject: string) {
+  if (entry === 'result') {
+    await page.getByRole('checkbox', { name: `Select ${subject}` }).check();
+    await page.getByRole('button', { name: 'Archive selected' }).click();
+    return;
+  }
+  await page.locator('button.open-mail').filter({ hasText: subject }).click();
+  await expect(page.getByRole('heading', { name: subject })).toBeVisible();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+}
+
+async function holdArchive(page: Page) {
+  const archive = hold(request => changeIn(request)?.folder === 'archive');
+  await page.route('**/api/v1/threads/update?bound=1', archive.handle);
+  return archive;
+}
+
+const movedAlert = (page: Page) => page.getByRole('alert').filter({ hasText: 'A conversation moved before your action finished' });
+
+async function openInbox(page: Page, origin: string) {
+  const service = serviceAt(origin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  const idOf = (subject: string) => items.find((item) => item.subject === subject)!.id;
+  const [plan, schedule] = [idOf('Floor plan revisions'), idOf('Project schedule')];
+  await service.updateThreads({ ids: [plan, schedule], set: { unread: false } });
+  const listed = page.waitForResponse((response) => new URL(response.url()).searchParams.get('view') === 'inbox');
+  await page.goto('/');
+  await (await listed).finished();
+  await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const writes: string[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname.endsWith('/threads/update')) writes.push(request.postDataJSON().set.folder);
+  });
+  const folders = async (id: string) => (await service.getThread(id)).thread.folders;
+  return { service, plan, schedule, writes, folders };
+}
+
+async function openTrash(page: Page) {
+  const trash = page.locator('#mail-nav').getByRole('button', { name: 'Trash', exact: true });
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  if (!(await trash.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+  await trash.click();
+  await expect(page.getByRole('heading', { name: 'Trash' })).toBeVisible();
+}
+
+const discardedAlert = (page: Page, place: string) => page.getByRole('alert').filter({ hasText: `This conversation was moved to ${place}` });
+
+for (const failure of ['server rejection', 'lost reply']) test(`a star warning and a moved alert both stay when the waiting Archive finds its conversation in Trash (${failure})`, async ({ page, browser, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'subject:schedule' })).items;
+  await service.updateThreads({ ids: [id], set: { unread: false } });
+  await searchMira(page);
+  const [other] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items
+    .filter(item => !['Floor plan revisions', 'Project schedule'].includes(item.subject));
+  await archiveFromSearch(page, 'result', other.subject);
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const changes = recordChanges(page);
+  const star = await failChange(page, 'starred', async route => {
+    if (failure === 'server rejection') return route.fulfill(unavailable);
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await star.sent;
+  const schedule = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await schedule.click();
+  const heading = page.getByRole('heading', { name: 'Project schedule' });
+  await expect(heading).toBeVisible();
+  const archive = await holdArchive(page);
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  expect(changes).toEqual([{ starred: true }]);
+  star.release();
+  await expect(starWarning(page)).toBeVisible();
+  await archive.reached;
+  await trashInAnotherClient(browser, origins.appOrigin, 'Project schedule');
+  archive.release();
+  await expect(movedAlert(page)).toBeVisible();
+  await expect(heading).toHaveCount(0);
+  await expect(schedule).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(starWarning(page)).toBeVisible();
+  await expect(movedAlert(page)).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(2);
+  await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(schedule).toHaveCount(0);
+  expect((await service.getThread(id)).thread.folders).toEqual(['trash']);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(failure === 'lost reply' ? ['Floor plan revisions'] : []);
+});
+
+for (const outcome of ['server rejection', 'lost reply', 'success'] as const) test(`an Inbox Archive that waited for a star is refused once its conversation is in Trash (star: ${outcome})`, async ({ page, browser, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { id, changes, releaseStar } = await openInboxWhileStarWaits(page, service, 'check');
+  const star = await failChange(page, 'starred', async route => {
+    if (outcome === 'success') return route.continue();
+    if (outcome === 'server rejection') return route.fulfill(unavailable);
+    await route.fetch();
+    await route.abort('connectionreset');
+  });
+  releaseStar();
+  await star.sent;
+  const archive = await holdArchive(page);
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  expect(changes).toEqual([{ starred: true }]);
+  star.release();
+  await archive.reached;
+  await trashInAnotherClient(browser, origins.appOrigin, 'Project schedule');
+  archive.release();
+  await expect(movedAlert(page)).toBeVisible();
+  await expect(page.getByRole('heading', { name: 'Project schedule' })).toHaveCount(0);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expect(starWarning(page)).toHaveCount(outcome === 'success' ? 0 : 1);
+  await expect(movedAlert(page)).toBeVisible();
+  await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+
+  await openTrash(page);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: `${outcome === 'server rejection' ? 'Star' : 'Unstar'} Floor plan revisions` })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: 'Project schedule' })).toHaveCount(0);
+  expect((await service.getThread(id)).thread.folders).toEqual(['trash']);
+  expect((await service.listThreads({ view: 'starred' })).items.map(item => item.subject)).toEqual(outcome === 'server rejection' ? [] : ['Floor plan revisions']);
+  expect(changes).toEqual([{ starred: true }, { folder: 'archive' }]);
+});
+
+for (const target of ['the starred', 'another']) test(`a waiting Inbox Archive is dropped with a warning when ${target} conversation is already in Trash`, async ({ page, browser, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const subject = target === 'another' ? 'Project schedule' : 'Floor plan revisions';
+  const items = (await service.listThreads({ view: 'inbox' })).items;
+  const { id } = items.find(item => item.subject === subject)!;
+  await service.updateThreads({ ids: items.map(item => item.id), set: { unread: false } });
+  const changes = recordChanges(page);
+  const releaseStar = await starThenSearch(page, 'from:mira@example.net');
+  await openView(page, 'Inbox');
+  await page.locator('button.open-mail').filter({ hasText: subject }).click();
+  const heading = page.getByRole('heading', { name: subject });
+  await expect(heading).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await trashInAnotherClient(browser, origins.appOrigin, subject);
+  releaseStar();
+  await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  await expect(heading).toHaveCount(0);
+  await expect(page.locator('button.open-mail').filter({ hasText: subject })).toHaveCount(0);
+  await page.reload();
+  await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(page.locator('button.open-mail').filter({ hasText: subject })).toHaveCount(0);
+  expect((await service.getThread(id)).thread.folders).toEqual(['trash']);
+  expect(changes).toEqual([{ starred: true }]);
+});
+
+test('a failed star still warns beside an Inbox row found in Trash', async ({ page, origins }) => {
+  const { service, plan, schedule, folders } = await openInbox(page, origins.appOrigin);
+  const changes = recordChanges(page);
+  const { fail } = await holdFailingStar(page, 'lost reply');
+  await openView(page, 'Inbox');
+  const row = page.locator('button.open-mail').filter({ hasText: 'Project schedule' });
+  await expect(row).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await service.updateThreads({ ids: [schedule], set: { folder: 'trash' } });
+  await row.click();
+  await expect(discardedAlert(page, 'Trash')).toBeVisible();
+  await expect(row).toHaveCount(0);
+  fail();
+  await expect(starWarning(page)).toBeVisible();
+  await expect(discardedAlert(page, 'Trash')).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions' })).toBeVisible();
+  await expect(row).toHaveCount(0);
+  expect(await folders(schedule)).toEqual(['trash']);
+  expect(await folders(plan)).toEqual(['inbox']);
+  expect(changes).toEqual([{ starred: true }]);
+});
+
+// Colour cannot change the order of requests, so these cases skip the other two projects.
+const oncePerLayout = { tag: '@once-per-layout' };
+const archiveOutcomes = ['succeeds', 'is refused'] as const;
+
+async function clickDuringArchive(page: Page, browser: Browser, origin: string, { outcome, from = 'result', pages = 1, held = 'write', openFirst = false }: {
+  outcome: typeof archiveOutcomes[number]; from?: 'result' | 'conversation'; pages?: 1 | 3; held?: 'write' | 'reply'; openFirst?: boolean;
+}) {
+  const service = serviceAt(origin);
+  const items = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+  const archived = items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  const clicked = items.filter(item => item !== archived).at(-1)!;
+  const { subject } = clicked;
+  await service.updateThreads({ ids: [archived.id], set: { unread: false } });
+  await service.updateThreads({ ids: [clicked.id], set: { unread: true } });
+  if (pages === 1) await searchMira(page);
+  else await searchMiraPageByPage(page);
+  const rows = page.locator('button.open-mail');
+  await expect(rows).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+
+  const changes = recordChanges(page);
+  const refused = outcome === 'is refused';
+  const archive = hold(request => changeIn(request)?.folder === 'archive', { saveFirst: held === 'reply' && !refused });
+  await page.route('**/api/v1/threads/update?bound=1', archive.handle);
+  await archiveFromSearch(page, from, archived.subject);
+  await archive.reached;
+  if (from === 'conversation') await page.getByRole('button', { name: 'Back to list' }).click();
+  if (refused && held === 'reply') await trashInAnotherClient(browser, origin);
+
+  const reading = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(`**/api/v1/threads/${clicked.id}?bound=1`, async route => {
+    const response = await route.fetch();
+    reading.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  const heading = page.getByRole('heading', { name: subject });
+  await rows.filter({ hasText: subject }).click();
+  await reading.promise;
+  if (openFirst) {
+    release.resolve();
+    await expect(heading).toBeVisible();
+  }
+  if (refused && held === 'write') await trashInAnotherClient(browser, origin);
+
+  async function expectOutcome() {
+    await expect(movedAlert(page)).toHaveCount(refused ? 1 : 0);
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(refused ? 0 : 1);
+  }
+  async function expectSaved() {
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(rows.filter({ hasText: archived.subject })).toHaveCount(0);
+    expect((await service.getThread(archived.id)).thread.folders).toEqual([refused ? 'trash' : 'archive']);
+    expect(changes).toEqual([{ folder: 'archive' }]);
+  }
+  return { service, items, archived, clicked, rows, heading, releaseArchive: archive.release, releaseRead: release.resolve, expectOutcome, expectSaved };
+}
+
+for (const outcome of archiveOutcomes) test.describe(`a search Archive that ${outcome} while another result loads`, oncePerLayout, () => {
+  for (const [name, options] of [
+    ['its read ends last', {}],
+    ['its read ends before the Archive reply', { held: 'reply' }],
+    ['it has already opened', { openFirst: true }],
+    ['it is on a later page', { pages: 3 }],
+    ['the Archive came from a conversation', { from: 'conversation' }],
+  ] as const) test(`keeps the click when ${name}`, async ({ page, browser, origins }) => {
+    const { service, clicked, rows, heading, releaseArchive, releaseRead, expectOutcome, expectSaved } =
+      await clickDuringArchive(page, browser, origins.appOrigin, { outcome, ...options });
+    if (name === 'its read ends before the Archive reply') {
+      const checkedAgain = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${clicked.id}`)
+        .then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+      releaseRead();
+      await (await checkedAgain).finished();
+      releaseArchive();
+    } else {
+      const listed = page.waitForResponse(response => response.url().includes('/threads/update'))
+        .then(() => page.waitForResponse(response => new URL(response.url()).searchParams.has('q')));
+      releaseArchive();
+      await (await listed).finished();
+      await expectOutcome();
+      await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      releaseRead();
+    }
+    await expect(heading).toBeVisible();
+    await expect.poll(async () => (await service.getThread(clicked.id)).thread.unread).toBe(false);
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expectOutcome();
+    expect((await service.getThread(clicked.id)).thread.folders).toEqual(clicked.folders);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(rows).toHaveCount(outcome === 'succeeds' ? 3 : 2);
+    await expectSaved();
+  });
+
+  for (const newer of ['opens Inbox', 'searches again', 'opens a third result']) test(`gives way when the user then ${newer}`, async ({ page, browser, origins }) => {
+    const { items, archived, clicked, rows, heading, releaseArchive, releaseRead, expectSaved } =
+      await clickDuringArchive(page, browser, origins.appOrigin, { outcome });
+    const third = items.find(({ id }) => id !== archived.id && id !== clicked.id)!;
+    let destination = page.getByRole('heading', { name: third.subject });
+    if (newer === 'opens a third result') {
+      releaseArchive();
+      await rows.filter({ hasText: third.subject }).click();
+    } else {
+      const list = hold(request => new URL(request.url()).searchParams.get('q') === 'from:mira@example.net');
+      await page.route('**/api/v1/threads?*', list.handle);
+      releaseArchive();
+      await list.reached;
+      if (newer === 'opens Inbox') {
+        await openView(page, 'Inbox');
+        destination = page.getByRole('heading', { name: 'Inbox' });
+      } else {
+        const search = page.getByRole('searchbox');
+        await search.fill('subject:schedule');
+        await search.press('Enter');
+        destination = page.getByRole('heading', { name: 'Search results' });
+      }
+      list.release();
+    }
+    await expect(destination).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    releaseRead();
+    await expectRequestsToStop(page);
+    await expect(destination).toBeVisible();
+    await expect(heading).toHaveCount(0);
+    await expectSaved();
+  });
+
+  test('does not open a result that has moved to Trash', async ({ page, browser, origins }) => {
+    const { service, clicked, rows, heading, releaseArchive, releaseRead, expectOutcome, expectSaved } =
+      await clickDuringArchive(page, browser, origins.appOrigin, { outcome });
+    await service.updateThreads({ ids: [clicked.id], set: { folder: 'trash' } });
+    releaseArchive();
+    await expect(rows).toHaveCount(outcome === 'succeeds' ? 2 : 1);
+    releaseRead();
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    await expectOutcome();
+    expect((await service.getThread(clicked.id)).thread.folders).toEqual(['trash']);
+    await expectSaved();
+  });
+});
+
+const unconfirmedOutcomes = ['loses its reply', 'is refused'] as const;
+
+async function searchTwoOfThreeMiraPages(page: Page) {
+  const recovery = { active: false };
+  await page.route('**/api/v1/threads?*', route => {
+    const url = new URL(route.request().url());
+    if (!url.searchParams.get('q')?.startsWith('from:')) return route.fallback();
+    if (recovery.active) return route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:mailbox_restoring', title: 'Restoring', status: 503,
+      code: 'mailbox_restoring', retryAfterSeconds: 60,
+    } });
+    url.searchParams.set('limit', '1');
+    return route.continue({ url: url.href });
+  });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  const rows = page.locator('button.open-mail');
+  await expect(rows).toHaveCount(1);
+  await page.getByRole('button', { name: 'Load more' }).click();
+  await expect(rows).toHaveCount(2);
+  await expect(page.getByRole('button', { name: 'Load more' })).toBeEnabled();
+  return { rows, recovery };
+}
+
+async function clickBeforeUnconfirmedArchive(page: Page, browser: Browser, origin: string, { outcome, paused = false, from = 'result', readFirst = false, holdRead = holdConversation }: {
+  outcome: typeof unconfirmedOutcomes[number]; paused?: boolean; from?: 'result' | 'conversation'; readFirst?: boolean; holdRead?: typeof holdConversation;
+}) {
+  const service = serviceAt(origin);
+  const refused = outcome === 'is refused';
+  const items = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+  const [archived, clicked] = items;
+  await service.updateThreads({ ids: [archived.id], set: { folder: 'inbox', unread: false } });
+  await service.updateThreads({ ids: [clicked.id], set: { unread: true } });
+  const { rows, recovery } = await searchTwoOfThreeMiraPages(page);
+  if (paused) {
+    recovery.active = true;
+    await page.getByRole('button', { name: 'Load more' }).click();
+    await expect(page.getByRole('button', { name: 'Retry loading more' })).toBeEnabled();
+  }
+  const changes = recordChanges(page);
+  const archive = refused ? await holdArchive(page) : await loseReply(page, 'folder');
+  await archiveFromSearch(page, from, archived.subject);
+  await ('saved' in archive ? archive.saved : archive.reached);
+  if (from === 'conversation') await page.getByRole('button', { name: 'Back to list' }).click();
+  if (refused && readFirst) await trashInAnotherClient(browser, origin, archived.subject);
+  const { reading, releaseOpen } = await holdRead(page);
+  await rows.filter({ hasText: clicked.subject }).click();
+  await reading;
+  if (refused && !readFirst) await trashInAnotherClient(browser, origin, archived.subject);
+
+  const alert = refused ? movedAlert(page) : page.getByRole('alert').filter({ hasText: 'Failed to fetch' });
+  const heading = page.getByRole('heading', { name: clicked.subject });
+  async function finish() {
+    if (readFirst) {
+      const checkedAgain = page.waitForResponse(response => new URL(response.url()).pathname === `/api/v1/threads/${clicked.id}`)
+        .then(() => page.waitForResponse(response => response.url().endsWith('/api/v1/session')));
+      releaseOpen();
+      await (await checkedAgain).finished();
+      archive.release();
+    } else {
+      archive.release();
+      await expect(alert).toBeVisible();
+      releaseOpen();
+    }
+  }
+  async function pauseRecovery() {
+    recovery.active = true;
+    await finish();
+    await expect(page.getByRole('button', { name: 'Retry search' })).toBeEnabled();
+    await expectRequestsToStop(page);
+    await expectHidden();
+  }
+  async function expectHidden() {
+    await expect(rows).toHaveCount(0);
+    await expect(heading).toHaveCount(0);
+    await expect(alert).toBeVisible();
+  }
+  async function expectOpened() {
+    await expect(heading).toBeVisible();
+    await expect.poll(async () => (await service.getThread(clicked.id)).thread.unread).toBe(false);
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(1);
+    await expect(alert).toBeVisible();
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+    expect((await service.getThread(clicked.id)).thread.folders).toEqual(clicked.folders);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: clicked.subject })).toBeVisible();
+  }
+  async function expectSaved() {
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await expect(rows.filter({ hasText: archived.subject })).toHaveCount(0);
+    await openView(page, refused ? 'Trash' : 'All mail');
+    await expect(rows.filter({ hasText: archived.subject })).toHaveCount(1);
+    expect((await service.getThread(archived.id)).thread.folders).toEqual([refused ? 'trash' : 'archive']);
+    expect(changes).toEqual([{ folder: 'archive' }]);
+  }
+  return { service, items, archived, clicked, rows, recovery, alert, heading, finish, pauseRecovery, expectHidden, expectOpened, expectSaved,
+    releaseArchive: archive.release, releaseRead: releaseOpen };
+}
+
+async function switchMailbox(service: ReturnType<typeof serviceAt>) {
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+  await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+  return async () => {
+    await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+  };
+}
+
+test.describe('a search Archive that loses its reply while another result loads', oncePerLayout, () => {
+  test.slow();
+  const outcome = 'loses its reply';
+  for (const [name, options] of [
+    ['its read ends last', {}],
+    ['its read ends before the reply is lost', { readFirst: true }],
+    ['the Archive came from a conversation', { from: 'conversation' }],
+  ] as const) test(`keeps the click when ${name}`, async ({ page, browser, origins }) => {
+    const { finish, expectOpened, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome, ...options });
+    await finish();
+    await expectOpened();
+    await expectSaved();
+  });
+
+  for (const newer of ['opens Inbox', 'searches again', 'switches mailbox']) test(`gives way when the user ${newer} while the list reloads`, async ({ page, browser, origins }) => {
+    const { service, heading, finish, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
+    const list = hold(request => new URL(request.url()).searchParams.get('q') === 'from:mira@example.net');
+    await page.route('**/api/v1/threads?*', list.handle);
+    await finish();
+    await list.reached;
+    let restore = async () => {};
+    if (newer === 'opens Inbox') await openView(page, 'Inbox');
+    else if (newer === 'searches again') {
+      const search = page.getByRole('searchbox');
+      await search.fill('subject:schedule');
+      await search.press('Enter');
+    } else restore = await switchMailbox(service);
+    list.release();
+    await expect(page.getByRole('heading', { name: newer === 'searches again' ? 'Search results' : 'Inbox' })).toBeVisible();
+    if (newer === 'switches mailbox') await expect(page.getByText('No conversations here.')).toBeVisible();
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    await restore();
+    await expectSaved();
+  });
+
+  test('gives way when the user then opens a third result', async ({ page, browser, origins }) => {
+    const { archived, alert, heading, releaseArchive, releaseRead, rows, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
+    releaseArchive();
+    await expect(alert).toBeVisible();
+    await rows.filter({ hasText: archived.subject }).click();
+    const newest = page.getByRole('heading', { name: archived.subject });
+    await expect(newest).toBeVisible();
+    releaseRead();
+    await expectRequestsToStop(page);
+    await expect(newest).toBeVisible();
+    await expect(heading).toHaveCount(0);
+    await expectSaved();
+  });
+
+  test('does not open a result that has moved to Trash', async ({ page, browser, origins }) => {
+    const { service, clicked, rows, alert, heading, finish, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
+    await service.updateThreads({ ids: [clicked.id], set: { folder: 'trash' } });
+    await finish();
+    await expect(rows.filter({ hasText: clicked.subject })).toHaveCount(0);
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    await expect(alert).toBeVisible();
+    await expectSaved();
+  });
+});
+
+for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome} while search is paused and another result loads`, oncePerLayout, () => {
+  test.slow();
+  for (const [name, options, action] of [
+    ['search paused before the Archive', { paused: true }, 'Retry search'],
+    ['its read ends first', { paused: true, readFirst: true }, 'Retry search'],
+    ['the Archive came from a conversation', { paused: true, from: 'conversation' }, 'Retry search'],
+    ['search pauses when the list reloads', {}, 'Retry search'],
+    ['the user refreshes instead', { paused: true }, 'Refresh mail'],
+  ] as const) test(`opens the clicked result once search recovers when ${name}`, async ({ page, browser, origins }) => {
+    const { recovery, pauseRecovery, expectHidden, expectOpened, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome, ...options });
+    await pauseRecovery();
+    const retry = page.getByRole('button', { name: action });
+    const refused = page.waitForResponse(response => response.status() === 503);
+    await retry.click();
+    await refused;
+    await expect(retry).toBeEnabled();
+    await expectHidden();
+    recovery.active = false;
+    await retry.click();
+    await expectOpened();
+    await expectSaved();
+  });
+
+  for (const change of ['the user opens Inbox', 'the user searches again', 'the result moves to Trash', 'the mailbox switches']) test(`does not open the clicked result after ${change}`, async ({ page, browser, origins }) => {
+    const { service, clicked, recovery, rows, heading, pauseRecovery, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome, paused: true });
+    await pauseRecovery();
+    recovery.active = false;
+    const refresh = page.getByRole('button', { name: 'Refresh mail' });
+    let restore = async () => {};
+    if (change === 'the user opens Inbox') {
+      await openView(page, 'Inbox');
+      await expect(rows.filter({ hasText: clicked.subject })).toBeVisible();
+    } else if (change === 'the user searches again') {
+      const search = page.getByRole('searchbox');
+      await search.fill('from:mira@example.net');
+      await search.press('Enter');
+      await expect(rows).toHaveCount(1);
+    } else if (change === 'the result moves to Trash') {
+      await service.updateThreads({ ids: [clicked.id], set: { folder: 'trash' } });
+      await page.getByRole('button', { name: 'Retry search' }).click();
+      await expect(rows.first()).toBeVisible();
+      await expect(rows.filter({ hasText: clicked.subject })).toHaveCount(0);
+    } else {
+      restore = await switchMailbox(service);
+      await page.getByRole('button', { name: 'Retry search' }).click();
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+      await expect(page.getByRole('alert')).toHaveCount(0);
+    }
+    if (change === 'the mailbox switches') {
+      await restore();
+      await expect(async () => {
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await expect(rows.filter({ hasText: clicked.subject })).toBeVisible({ timeout: 1_000 });
+      }).toPass({ timeout: 5_000 });
+    }
+    await expect(refresh).toBeEnabled();
+    await refresh.click();
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    await expectSaved();
+  });
+});
+
+const sessionFailure = { status: 500, json: { type: 'about:blank', title: 'Session read failed', status: 500, code: 'internal' } };
+
+function recordOpens(page: Page, id: string) {
+  const opens: string[] = [];
+  page.on('request', request => {
+    if (changeIn(request)?.unread === false && request.postDataJSON().ids.includes(id)) opens.push(id);
+  });
+  return opens;
+}
+
+test.describe('a clicked search result whose mailbox check fails around a lost Archive reply', oncePerLayout, () => {
+  test.slow();
+  for (const paused of [false, true]) for (const order of ['after', 'before']) test(`opens once on retry and keeps the Archive error (${paused ? 'paused' : 'active'} search, check fails ${order} the reply is lost)`, async ({ page, browser, origins }) => {
+    const { clicked, recovery, rows, alert, heading, releaseArchive, releaseRead, expectOpened, expectSaved } =
+      await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome: 'loses its reply', paused });
+    recovery.active = false;
+    const opens = recordOpens(page, clicked.id);
+    if (order === 'after') {
+      releaseArchive();
+      await expect(alert).toBeVisible();
+    }
+    const failed = Promise.withResolvers<void>();
+    await page.route('**/api/v1/session', async route => {
+      await route.fulfill(sessionFailure);
+      failed.resolve();
+    }, { times: 1 });
+    releaseRead();
+    await failed.promise;
+    if (order === 'before') {
+      await expect(page.getByRole('alert').filter({ hasText: 'Session read failed' })).toBeVisible();
+      releaseArchive();
+    }
+    await expect(alert).toBeVisible();
+    await expectRequestsToStop(page);
+    await expect(rows).toHaveCount(0);
+    await expect(heading).toHaveCount(0);
+    expect(opens).toEqual([]);
+    await page.getByRole('button', { name: paused ? 'Retry search' : 'Refresh mail' }).click();
+    await expectOpened();
+    expect(opens).toHaveLength(1);
+    await expectSaved();
+  });
+});
+
+for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome}, then a refused list`, oncePerLayout, () => {
+  test.slow();
+  async function refuseList(page: Page, browser: Browser, origin: string, readFails: boolean) {
+    const context = await clickBeforeUnconfirmedArchive(page, browser, origin, { outcome });
+    const { service, rows, heading, alert } = context;
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const giveBack = () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    const opens = recordOpens(page, context.clicked.id);
+    const refused = Promise.withResolvers<void>();
+    let hidden = false;
+    await page.route('**/api/v1/threads?*', async route => {
+      if (hidden || !new URL(route.request().url()).searchParams.get('q')) return route.fallback();
+      hidden = true;
+      await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+      const response = await route.fetch();
+      expect(response.status()).toBe(403);
+      if (!readFails) await giveBack();
+      await route.fulfill({ response });
+      refused.resolve();
+    });
+    const failed = Promise.withResolvers<void>();
+    let failing = readFails;
+    await page.route('**/api/v1/session', async route => {
+      if (!hidden || !failing) return route.fallback();
+      failing = false;
+      await route.fulfill(sessionFailure);
+      failed.resolve();
+    });
+    void context.finish().catch(() => {});
+    await refused.promise;
+    if (readFails) {
+      await failed.promise;
+      await expectRequestsToStop(page);
+      await expect(rows).toHaveCount(0);
+      await expect(heading).toHaveCount(0);
+      await expect(alert).toHaveCount(0);
+      await expect(page.getByRole('searchbox')).toBeDisabled();
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+    }
+    const checkAgain = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    return { ...context, session, mailbox, giveBack, opens, checkAgain };
+  }
+
+  for (const readFails of [false, true]) test(`opens the click once in the same mailbox and keeps the error (session read fails: ${readFails})`, async ({ page, browser, origins }) => {
+    const { opens, giveBack, checkAgain, expectOpened, expectSaved } = await refuseList(page, browser, origins.appOrigin, readFails);
+    if (readFails) {
+      await giveBack();
+      await checkAgain();
+    }
+    await expectOpened();
+    await expect(page.getByRole('searchbox')).toHaveValue('from:mira@example.net');
+    expect(opens).toHaveLength(1);
+    await expectSaved();
+  });
+
+  for (const change of ['another mailbox is assigned', 'no mailbox is assigned', 'the user returns to Inbox', 'the result moves to Trash']) test(`does not open the click when ${change}`, async ({ page, browser, origins }) => {
+    const { service, session, clicked, alert, heading, rows, opens, giveBack, checkAgain, expectSaved } = await refuseList(page, browser, origins.appOrigin, true);
+    if (change === 'another mailbox is assigned') {
+      const other = (await service.listMailboxes({})).items.find(box => box.ownerUserId !== session.user.id && box.id !== session.mailbox!.id)!;
+      await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+      await checkAgain();
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    } else if (change === 'no mailbox is assigned') {
+      const checked = page.waitForResponse(response => response.url().endsWith('/api/v1/session'));
+      await checkAgain();
+      await (await checked).finished();
+      await expectRequestsToStop(page);
+      await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
+    } else if (change === 'the user returns to Inbox') await page.getByRole('link', { name: 'Riaklo Mail' }).click();
+    await giveBack();
+    if (change === 'the result moves to Trash') await service.updateThreads({ ids: [clicked.id], set: { folder: 'trash' } });
+    await expect(async () => {
+      await checkAgain();
+      await expect(page.getByRole('searchbox')).toBeEnabled({ timeout: 1_000 });
+      await expect(rows.first()).toBeVisible({ timeout: 1_000 });
+    }).toPass({ timeout: 10_000 });
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    expect(opens).toEqual([]);
+    const searching = change === 'the result moves to Trash';
+    await expect(page.getByRole('heading', { name: searching ? 'Search results' : 'Inbox' })).toBeVisible();
+    await expect(alert).toHaveCount(searching ? 1 : 0);
+    await expectSaved();
+  });
+});
+
+for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search result that is refused before the Archive ${outcome}`, oncePerLayout, () => {
+  test.slow();
+  async function refuseClick(page: Page, browser: Browser, origin: string, readFails: boolean) {
+    const service = serviceAt(origin);
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const giveBack = () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    const refused = Promise.withResolvers<void>();
+    const failed = Promise.withResolvers<void>();
+    let failing = false;
+    const context = await clickBeforeUnconfirmedArchive(page, browser, origin, { outcome, holdRead: async page => {
+      const reading = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let held = false;
+      await page.route(/\/api\/v1\/threads\/[^/]+\?bound=1$/, async route => {
+        if (held || route.request().method() !== 'GET') return route.fallback();
+        held = true;
+        reading.resolve();
+        await release.promise;
+        await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+        const response = await route.fetch();
+        expect(response.status()).toBe(403);
+        if (!readFails) await giveBack();
+        failing = readFails;
+        await route.fulfill({ response });
+        refused.resolve();
+      });
+      return { reading: reading.promise, releaseOpen: release.resolve };
+    } });
+    await page.route('**/api/v1/session', async route => {
+      if (!failing) return route.fallback();
+      failing = false;
+      await route.fulfill(sessionFailure);
+      failed.resolve();
+    });
+    const opens = recordOpens(page, context.clicked.id);
+    context.releaseRead();
+    await refused.promise;
+    async function expectHidden() {
+      await expectRequestsToStop(page);
+      await expect(page.getByRole('searchbox')).toBeDisabled();
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+      await expect(context.rows).toHaveCount(0);
+      await expect(context.heading).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(opens).toEqual([]);
+    }
+    if (readFails) {
+      await failed.promise;
+      await expectHidden();
+    }
+    const answerArchive = async () => {
+      const isArchive = (request: Request) => changeIn(request)?.folder === 'archive';
+      const answered = outcome === 'is refused' ? page.waitForEvent('requestfinished', isArchive) : page.waitForEvent('requestfailed', isArchive);
+      context.releaseArchive();
+      await answered;
+    };
+    const confirm = () => expect(async () => {
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect(page.getByRole('searchbox')).toBeEnabled({ timeout: 1_000 });
+    }).toPass({ timeout: 10_000 });
+    return { ...context, service, session, giveBack, opens, expectHidden, answerArchive, confirm };
+  }
+
+  test('opens the click once and keeps the error when the Archive ends before the mailbox is confirmed', async ({ page, browser, origins }) => {
+    const { opens, giveBack, expectHidden, answerArchive, confirm, expectOpened, expectSaved } = await refuseClick(page, browser, origins.appOrigin, true);
+    await giveBack();
+    await answerArchive();
+    await expectHidden();
+    await confirm();
+    await expectOpened();
+    expect(opens).toHaveLength(1);
+    await expectSaved();
+  });
+
+  test('opens the click once and keeps the error when the Archive ends after the mailbox is confirmed', async ({ page, browser, origins }) => {
+    const { opens, heading, answerArchive, expectOpened, expectSaved } = await refuseClick(page, browser, origins.appOrigin, false);
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await answerArchive();
+    await expectOpened();
+    expect(opens).toHaveLength(1);
+    await expectSaved();
+  });
+
+  for (const order of ['before', 'after']) for (const change of ['another mailbox is assigned', 'no mailbox is assigned', 'the user returns to Inbox', 'the result moves to Trash']) test(`does not open the click when ${change} (the Archive ends ${order} that)`, async ({ page, browser, origins }) => {
+    const { service, session, clicked, rows, heading, alert, opens, giveBack, expectHidden, answerArchive, confirm, expectSaved } = await refuseClick(page, browser, origins.appOrigin, true);
+    const other = (await service.listMailboxes({})).items.find(box => box.ownerUserId !== session.user.id && box.id !== session.mailbox!.id)!;
+    const archive = async () => {
+      // A refusal has to come from the original mailbox, not from the missing one.
+      await giveBack();
+      await answerArchive();
+      if (change === 'no mailbox is assigned' || change === 'another mailbox is assigned') {
+        const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+        await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+      }
+    };
+    if (order === 'before') {
+      await archive();
+      await expectHidden();
+    }
+    if (change === 'another mailbox is assigned') {
+      await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+      await confirm();
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+    } else if (change === 'no mailbox is assigned') {
+      const checked = page.waitForResponse(response => response.url().endsWith('/api/v1/session'));
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await (await checked).finished();
+      await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
+    } else {
+      if (change === 'the user returns to Inbox') await page.getByRole('link', { name: 'Riaklo Mail' }).click();
+      await giveBack();
+      if (change === 'the result moves to Trash') await service.updateThreads({ ids: [clicked.id], set: { folder: 'trash' } });
+      await confirm();
+      await expect(rows.first()).toBeVisible();
+    }
+    const missing = change === 'the result moves to Trash';
+    if (order === 'after') {
+      if (change === 'another mailbox is assigned') await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+      await archive();
+    }
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    expect(opens).toEqual([]);
+    await expect(page.getByRole('alert')).toHaveCount(missing ? 1 : 0);
+    await expect(alert).toHaveCount(missing ? 1 : 0);
+    if (order === 'before' && change === 'another mailbox is assigned') await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await giveBack();
+    await expectSaved();
+  });
+});
+
+// The client leaves a refusal to any session check that started after the refused request.
+// So the Archive hides the mailbox itself only if it was sent after the click's own check.
+const refusedOrders = ['while the Archive checks its mailbox', 'after the Archive is sent'] as const;
+
+for (const clicks of refusedOrders) test.describe(`a search Archive refused with its mailbox when another result is clicked ${clicks}`, oncePerLayout, () => {
+  test.slow();
+  async function refuseArchive(page: Page, origin: string) {
+    const service = serviceAt(origin);
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const giveBack = () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    const [archived, clicked] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+    await service.updateThreads({ ids: [archived.id], set: { folder: 'inbox', unread: false } });
+    await service.updateThreads({ ids: [clicked.id], set: { unread: true } });
+    const { rows } = await searchTwoOfThreeMiraPages(page);
+    const changes = recordChanges(page);
+    const opens = recordOpens(page, clicked.id);
+    const checksFirst = clicks === 'while the Archive checks its mailbox';
+    const check = hold(request => request.url().endsWith('/api/v1/session'));
+    if (checksFirst) await page.route('**/api/v1/session', check.handle);
+    const archive = await holdArchive(page);
+    const read = hold(isConversationRead);
+    await page.route('**/api/v1/threads/*', read.handle);
+    await archiveFromSearch(page, 'result', archived.subject);
+    await (checksFirst ? check : archive).reached;
+    await rows.filter({ hasText: clicked.subject }).click();
+    await read.reached;
+    check.release();
+    await archive.reached;
+
+    const heading = page.getByRole('heading', { name: clicked.subject });
+    const archiveAlert = page.getByRole('alert').filter({ hasText: 'forbidden' });
+    const retry = page.getByRole('button', { name: 'Try again', exact: true });
+    async function expectUnconfirmed() {
+      await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+      await expectRequestsToStop(page);
+      await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+      await expect(page.getByRole('searchbox')).toBeDisabled();
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+      await expect(rows).toHaveCount(0);
+      await expect(heading).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      expect(opens).toEqual([]);
+    }
+    async function failNextRead() {
+      const failed = Promise.withResolvers<void>();
+      await page.route('**/api/v1/session', async route => {
+        await route.fulfill(sessionFailure);
+        failed.resolve();
+      }, { times: 1 });
+      return { failed: failed.promise };
+    }
+    await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+    const { failed } = await failNextRead();
+    const refused = page.waitForResponse(response => changeIn(response.request())?.folder === 'archive');
+    archive.release();
+    expect((await refused).status()).toBe(403);
+    if (checksFirst) await failed;
+    else await expect(archiveAlert).toBeVisible();
+    read.release();
+    await failed;
+    await expectUnconfirmed();
+
+    async function expectNotArchived() {
+      expect(changes).toEqual([{ folder: 'archive' }]);
+      await page.reload();
+      await expect(rows.filter({ hasText: archived.subject })).toBeVisible();
+      expect((await service.getThread(archived.id)).thread.folders).toEqual(['inbox']);
+      expect(changes).toEqual([{ folder: 'archive' }]);
+    }
+    return { service, session, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived };
+  }
+
+  for (const failsAgain of [false, true]) test(`opens the click once and shows the Archive error when Try again finds the same mailbox (first retry fails: ${failsAgain})`, async ({ page, origins }) => {
+    const { service, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
+    if (failsAgain) {
+      const { failed } = await failNextRead();
+      await retry.click();
+      await failed;
+      await expectUnconfirmed();
+    }
+    await giveBack();
+    await retry.click();
+    await expect(heading).toBeVisible();
+    await expect.poll(async () => (await service.getThread(clicked.id)).thread.unread).toBe(false);
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(1);
+    await expect(archiveAlert).toBeVisible();
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+    await expect(page.getByRole('searchbox')).toHaveValue('from:mira@example.net');
+    expect(opens).toHaveLength(1);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(rows).toHaveCount(2);
+    await expectNotArchived();
+  });
+
+  for (const outcome of ['another mailbox', 'no mailbox']) test(`drops the click and the error when Try again finds ${outcome}`, async ({ page, origins }) => {
+    const { service, session, rows, heading, retry, opens, giveBack, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
+    const other = (await service.listMailboxes({})).items.find(box => box.ownerUserId !== session.user.id && box.id !== session.mailbox!.id)!;
+    if (outcome === 'another mailbox') await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    await retry.click();
+    await expect(page.getByRole('heading', { name: outcome === 'no mailbox' ? 'No mailbox assigned' : 'Inbox' })).toBeVisible();
+    if (outcome === 'another mailbox') await expect(page.getByText('No conversations here.')).toBeVisible();
+    async function expectDropped() {
+      await expectRequestsToStop(page);
+      await expect(heading).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await expect(page.getByRole('searchbox')).toHaveValue('');
+      expect(opens).toEqual([]);
+    }
+    await expectDropped();
+    await expect(rows).toHaveCount(0);
+
+    if (outcome === 'another mailbox') await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await giveBack();
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(rows.first()).toBeVisible();
+    await expectDropped();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expectNotArchived();
+  });
+});
+
+test('a click on the search result being archived does not reopen it', oncePerLayout, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  await searchMira(page);
+  const archive = await holdArchive(page);
+  await archiveFromSearch(page, 'result', 'Floor plan revisions');
+  await archive.reached;
+  const { reading, releaseOpen } = await holdConversation(page);
+  await page.getByRole('button', { name: planRow }).click();
+  await reading;
+  archive.release();
+  await expect(page.getByText('Moved to Archive.')).toBeVisible();
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  releaseOpen();
+  await expectRequestsToStop(page);
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+  expect((await service.listThreads({ view: 'all', q: 'floor' })).items.map(({ folders }) => folders)).toEqual([['archive']]);
+});
+
+async function openDuringArchiveCheck(page: Page, origin: string, { unread = true, selected = ['Floor plan revisions'] } = {}) {
+  const service = serviceAt(origin);
+  const items = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+  const moved = items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  const clicked = items.filter(({ subject }) => !selected.includes(subject)).at(-1)!;
+  await service.updateThreads({ ids: items.map(({ id }) => id), set: { unread: false } });
+  await service.updateThreads({ ids: [clicked.id], set: { unread } });
+  await searchMira(page);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const changes = recordChanges(page);
+  const check = hold(request => request.url().endsWith('/api/v1/session'));
+  await page.route('**/api/v1/session', check.handle);
+  for (const subject of selected) await page.getByRole('checkbox', { name: `Select ${subject}` }).check();
+  await page.getByRole('button', { name: 'Archive selected' }).click();
+  await check.reached;
+  const heading = page.getByRole('heading', { name: clicked.subject });
+  const click = () => page.locator('button.open-mail').filter({ hasText: clicked.subject }).click();
+  const folders = async (id = moved.id) => (await service.getThread(id)).thread.folders;
+  async function expectSaved(folder: 'archive' | 'trash') {
+    await expect(heading).toBeVisible();
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    expect((await service.getThread(clicked.id)).thread).toMatchObject({ folders: clicked.folders, unread: false });
+    await page.reload();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
+    expect(await folders()).toEqual([folder]);
+    expect(changes).toEqual([{ folder: 'archive' }]);
+  }
+  return { service, items, moved, clicked, changes, heading, click, folders, releaseCheck: check.release, expectSaved };
+}
+
+test.describe('opening another search result during the mailbox check of an Archive', oncePerLayout, () => {
+  for (const unread of [false, true]) test(`archives once and opens the ${unread ? 'unread' : 'read'} result`, async ({ page, origins }) => {
+    const { service, clicked, heading, click, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin, { unread });
+    await click();
+    await expect(heading).toBeVisible();
+    await expect.poll(async () => (await service.getThread(clicked.id)).thread.unread).toBe(false);
+    releaseCheck();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expectSaved('archive');
+  });
+
+  test('archives once and opens the result when its read ends last', async ({ page, origins }) => {
+    const { heading, click, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin);
+    const { reading, releaseOpen } = await holdConversation(page);
+    await click();
+    await reading;
+    releaseCheck();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+    releaseOpen();
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expectSaved('archive');
+  });
+
+  test('archives once after the user returns to the list', async ({ page, origins }) => {
+    const { heading, click, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin);
+    await click();
+    await expect(heading).toBeVisible();
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    releaseCheck();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+    await expect(heading).toHaveCount(0);
+    await expect(page.locator('button.open-mail')).toHaveCount(3);
+    await click();
+    await expectSaved('archive');
+  });
+
+  for (const opened of [true, false]) test(`leaves a conversation another client moved to Trash and says so (already open: ${opened})`, async ({ page, browser, origins }) => {
+    const { heading, click, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin);
+    const { reading, releaseOpen } = await holdConversation(page);
+    await click();
+    await reading;
+    if (opened) {
+      releaseOpen();
+      await expect(heading).toBeVisible();
+    }
+    await trashInAnotherClient(browser, origins.appOrigin);
+    releaseCheck();
+    await expect(movedAlert(page)).toBeVisible();
+    releaseOpen();
+    await expect(heading).toBeVisible();
+    await expect(movedAlert(page)).toBeVisible();
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+    await expectSaved('trash');
+  });
+
+  for (const moves of [false, true]) test(`archives a selection ${moves ? 'not at all when one of it moved' : 'together'}`, async ({ page, origins }) => {
+    const selected = ['Floor plan revisions', 'Project schedule'];
+    const { service, items, moved, heading, click, folders, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin, { selected });
+    const second = items.find(({ subject }) => subject === 'Project schedule')!;
+    await click();
+    await expect(heading).toBeVisible();
+    if (moves) await service.updateThreads({ ids: [moved.id], set: { folder: 'trash' } });
+    releaseCheck();
+    await expect(moves ? movedAlert(page) : page.getByText('Moved to Archive.')).toBeVisible();
+    await expectSaved(moves ? 'trash' : 'archive');
+    expect(await folders(second.id)).toEqual(moves ? second.folders : ['archive']);
+  });
+
+  test('archives the conversation once when the click was on it', async ({ page, origins }) => {
+    const { changes, folders, releaseCheck } = await openDuringArchiveCheck(page, origins.appOrigin);
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    await page.getByRole('button', { name: planRow }).click();
+    await expect(heading).toBeVisible();
+    releaseCheck();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    expect(await folders()).toEqual(['archive']);
+    expect(changes).toEqual([{ folder: 'archive' }]);
+  });
+
+  test('changes neither mailbox after a switch', async ({ page, origins }) => {
+    const { service, items, heading, click, releaseCheck } = await openDuringArchiveCheck(page, origins.appOrigin, { unread: false });
+    await click();
+    await expect(heading).toBeVisible();
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+    const writes: { context?: string; status: number }[] = [];
+    page.on('response', response => {
+      if (changeIn(response.request())) writes.push({ context: response.request().headers()['x-mail-context'], status: response.status() });
+    });
+    await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+    await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+    const { state } = await service.getSession();
+    releaseCheck();
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await expectRequestsToStop(page);
+    // The newest check, from opening the result, ended before the switch. The server refuses the original mailbox.
+    const context = encodeURIComponent(JSON.stringify([session.user.id, session.workspace.id, mailbox.id]));
+    expect(writes).toEqual([{ context, status: 403 }]);
+    await expect(heading).toHaveCount(0);
+    await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+    expect((await service.getSession()).state).toBe(state);
+    await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    for (const { id, folders } of items) expect((await service.getThread(id)).thread.folders).toEqual(folders);
+  });
 });
