@@ -88,7 +88,7 @@ const matchers = (Object.entries(ROUTES) as [Operation, RouteSpec][]).map(([op, 
 const rateLimitPeriodSeconds = 60;
 const keyPattern = /^[A-Za-z0-9_-]{1,64}$/;
 const jsonFields: Partial<Record<Operation, readonly string[]>> = {
-  updateThreads: ['ids', 'set'], getBodyUrl: ['remoteImages'],
+  updateThreads: ['ids', 'set', 'ifFolders'], getBodyUrl: ['remoteImages'],
   createLabel: ['name'], renameLabel: ['name'], updateSettings: ['signature', 'defaultFrom', 'undoSeconds', 'replyFromReceivedAddress'],
   createDraft: ['from', 'to', 'cc', 'bcc', 'subject', 'body', 'attachments', 'inReplyTo', 'forwardOf'],
   addDomain: ['name', 'kind', 'aliasOf'], createMailbox: ['primaryAddress', 'displayName', 'ownerUserId'],
