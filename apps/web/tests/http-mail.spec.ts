@@ -178,6 +178,8 @@ test.describe('Drive attachment ownership', () => {
     await search.press('Enter');
     await expect(page.locator('button.open-mail')).toHaveCount(1);
     await page.getByRole('button', { name: planRow }).click();
+    // The message body moves the button when it loads.
+    await expect(page.locator('iframe')).toBeVisible();
     await page.evaluate(() => {
       const digest = crypto.subtle.digest.bind(crypto.subtle);
       crypto.subtle.digest = async (...args) => {
@@ -381,6 +383,8 @@ test('restores expired draft edits only for the same verified mailbox binding', 
   const compose = page.getByRole('button', { name: 'Compose', exact: true });
   await page.goto('/');
   await page.getByRole('button', { name: planRow }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await editor.getByLabel('To', { exact: true }).fill('draft-recipient@example.com');
   await editor.getByLabel('Subject').fill('Unsaved reply');
@@ -498,6 +502,8 @@ for (const action of ['Reply', 'Forward']) test(`${action} saves the same draft 
   const editor = page.getByRole('dialog', { name: 'New message' });
   const saved = async (expire: boolean) => {
     await page.getByRole('button', { name: planRow }).click();
+    // The message body moves the button when it loads.
+    await expect(page.locator('iframe')).toBeVisible();
     await page.getByRole('button', { name: action, exact: true }).click();
     await editor.getByLabel('Subject').fill('Edited subject');
     if (expire) {
