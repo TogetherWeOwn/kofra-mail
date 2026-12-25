@@ -2,7 +2,10 @@ SHELL := bash
 .DEFAULT_GOAL := check
 TEST_ARGS ?=
 
-.PHONY: deps setup fmt fmt-check lint typecheck test build check check-changed staged
+# test-backend runs one part of the backend test files, such as TEST_SHARD=1/3. Empty runs them all.
+TEST_SHARD ?=
+
+.PHONY: deps setup fmt fmt-check lint typecheck test test-workspace test-backend build check check-changed staged
 
 deps:
 	npm ci --ignore-scripts --no-audit --no-fund
@@ -25,15 +28,20 @@ typecheck:
 	npm --prefix workers/mail-backend run typecheck
 	npm run typecheck -w @riaklo/mail-content
 
-test:
 ifeq ($(TEST_ARGS),)
-	npm test
-	npm --prefix workers/mail-backend test
-	npm test -w @riaklo/mail-content
-	cargo test --locked
+test: test-workspace test-backend
 else
+test:
 	node --test --test-timeout=120000 --test-force-exit --require ./tools/flush-test-output.cjs $(TEST_ARGS)
 endif
+
+test-workspace:
+	npm test
+	npm test -w @riaklo/mail-content
+	cargo test --locked
+
+test-backend:
+	TEST_SHARD=$(TEST_SHARD) npm --prefix workers/mail-backend test
 
 build:
 	npm run build
