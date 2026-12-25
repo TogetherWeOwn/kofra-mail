@@ -92,7 +92,7 @@
   let restoredEdits = $state.raw<DraftEdits>();
   type RetainedDraft = { userId: string; workspaceId: string; mailboxId: string; edits: DraftEdits };
   let retainedDraft: RetainedDraft | undefined;
-  let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
+  let composer = $state.raw<{ snapshotEdits(refused?: Operation): DraftEdits }>();
   let openingCompose = false;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
@@ -185,12 +185,12 @@
     if (document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values(rest).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, lostSend: undefined }).some((value) => value?.length);
   }
   // A second refusal can arrive after the first has closed Compose. The edits
   // kept by the first must outlive it.
-  function unsavedDraft(): RetainedDraft | undefined {
-    const edits = draft && composer?.snapshotEdits();
+  function unsavedDraft(refused?: Operation): RetainedDraft | undefined {
+    const edits = draft && composer?.snapshotEdits(refused);
     if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
     return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
   }
@@ -201,7 +201,7 @@
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
+      const unsaved = operation === 'getSession' ? undefined : unsavedDraft(operation);
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         applySession({ ...session, mailbox: undefined });
@@ -493,6 +493,12 @@
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
       const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
+      if (saved && reference?.lostSend) {
+        // A missing draft may mean that the send went through. Compose repeats that send instead of starting a new one.
+        restoredEdits = draft = reference;
+        forgetRetainedDraft();
+        return;
+      }
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;

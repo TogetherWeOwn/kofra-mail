@@ -1,8 +1,12 @@
 <script module lang="ts">
-  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
+  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput, Operation } from '@riaklo/mail-contract';
+  import type { MailAttempt } from './mail-action';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
-  export type DraftEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  export type DraftEdits = FormEdits & { lostSave?: MailAttempt; lostSend?: LostSend };
+  type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
+  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined };
 </script>
 
 <script lang="ts">
@@ -21,22 +25,39 @@
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
   } = $props();
   const addressText = (items: AddressInput[]) => items.map(({ email }) => email).join(', ');
-  function start(value: ComposeDraft): DraftEdits {
+  function start(value: ComposeDraft): FormEdits {
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
-  function startInitial() { return restoredEdits ?? start(initial); }
-  let form = $state(startInitial());
-  export function snapshotEdits(): DraftEdits { return $state.snapshot(form); }
+  function startInitial() {
+    const { lostSave, lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
+    return { lostSave, lostSend, edits };
+  }
+  const { lostSave, lostSend, edits } = startInitial();
+  let form = $state<FormEdits>(edits);
+  /** The edits, with the keys of a first save and a send that the server may have accepted. It just refused `refused`. */
+  export function snapshotEdits(refused?: Operation): DraftEdits {
+    const saveOpen = !('id' in form) && ((creating && refused !== 'createDraft') || createUnconfirmed);
+    const sendOpen = (sending && refused !== 'sendDraft') || sendUnconfirmed;
+    return {
+      ...$state.snapshot(form),
+      ...(saveOpen && { lostSave: create.current() }),
+      ...(sendOpen && { lostSend: { savedInput, attempt: submission.current() } }),
+    };
+  }
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
-  let error = $state('');
+  let error = $state(lostSend ? 'Send could not be confirmed. Retry send to check its status.' : '');
   let conflict = $state(false);
   let modal: HTMLDialogElement;
-  const create = mailAction();
-  const submission = mailAction();
-  let savedInput: string | undefined;
-  let sendUnconfirmed = $state(false);
+  const create = mailAction(lostSave);
+  const submission = mailAction(lostSend?.attempt);
+  let savedInput = lostSend?.savedInput;
+  let creating = false;
+  let createUnconfirmed = !!lostSave;
+  let sending = false;
+  let closed = false;
+  let sendUnconfirmed = $state(!!lostSend);
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
   const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
   const linkCount = $derived(form.attachments.filter(file => file.kind === 'file_link').length);
@@ -94,7 +115,7 @@
     if (value === addressText(original)) return original.map((item) => ({ ...item }));
     return value.split(/[,;\n]/).map((item) => item.trim()).filter(Boolean).map((email) => ({ email }));
   }
-  onMount(() => { modal.showModal(); });
+  onMount(() => { modal.showModal(); return () => { closed = true; }; });
 
   function attachmentRef(attachment: DraftAttachment): DraftAttachmentRef {
     if (attachment.kind === 'upload') return { kind: attachment.kind, uploadId: attachment.uploadId };
@@ -113,6 +134,31 @@
       attachments: form.attachments.map(attachmentRef),
     };
   }
+  async function createDraft(body: DraftInput) {
+    creating = true;
+    try {
+      const saved = await api.createDraft(body, create.options(body));
+      createUnconfirmed = false;
+      return saved;
+    } catch (cause) {
+      if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
+        (cause.status >= 500 && cause.status !== 501)) createUnconfirmed = true;
+      // The server answers 401, 403 and 429 before it looks at the key, so they say nothing about an earlier try.
+      else if (![401, 403, 429].includes(cause.status)) createUnconfirmed = false;
+      throw cause;
+    } finally { creating = false; }
+  }
+  /** The earlier text may already be a draft. Finish that save, so that newer text replaces it instead of adding a second draft. */
+  async function finishEarlierSave(fingerprint: string) {
+    const earlier = create.current();
+    if ('id' in form || !createUnconfirmed || !earlier || earlier.fingerprint === fingerprint) return;
+    try {
+      const { id, revision, updatedAt } = await createDraft(JSON.parse(earlier.fingerprint));
+      form = { ...form, id, revision, updatedAt };
+      savedInput = earlier.fingerprint;
+    } catch (cause) { if (createUnconfirmed) throw cause; }
+    if (closed) throw new Error('Compose closed before the draft was saved.');
+  }
   function failure(cause: unknown) {
     conflict = isMailApiError(cause, 'revision_mismatch');
     if (conflict) error = 'This draft changed elsewhere. Copy any edits you want to keep before reloading the saved draft.';
@@ -127,8 +173,9 @@
     const body = input();
     const fingerprint = JSON.stringify(body);
     if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
+    await finishEarlierSave(fingerprint);
     const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
-      : await api.createDraft(body, create.options(body));
+      : await createDraft(body);
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
     savedInput = fingerprint;
     sendUnconfirmed = false;
@@ -162,11 +209,15 @@
     pending = true; error = '';
     try {
       const { id, revision } = await persist(true);
+      // Compose handed its text over when it closed, so only a new click may send it.
+      if (closed) return;
       try {
+        sending = true;
         const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
+        sending = false;
         if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
           (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
