@@ -11,7 +11,7 @@ async function setup(t: TestContext) {
   const bundle = await build({ entryPoints: [fileURLToPath(new URL('./fixtures/mailbox-alarm-plumbing.ts', import.meta.url))],
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   const calls: Array<{ method: string; path: string; body: unknown }> = [];
-  const receiver = { status: 503 };
+  const receiver: { status: number; during?: () => Promise<void> } = { status: 503 };
   const runtime = new Miniflare({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
     compatibilityDate: '2025-06-01', durableObjects: {
       MAILBOX: { className: 'AlarmPlumbing', useSQLite: true }, SWEEPER: { className: 'UnusedSweeper', useSQLite: true },
@@ -21,6 +21,7 @@ async function setup(t: TestContext) {
     r2Buckets: ['MAIL_STATE'], d1Databases: ['DIRECTORY'],
     serviceBindings: { ALERTS: async (request: Request) => {
       calls.push({ method: request.method, path: new URL(request.url).pathname, body: await request.json() });
+      await receiver.during?.();
       return new Response(null, { status: receiver.status });
     } },
   });
@@ -67,3 +68,48 @@ for (const mode of ['missing', 'restoring'] as const) {
     assert.notEqual(await box.alarmAt(), null);
   });
 }
+
+async function alertReady(t: TestContext) {
+  const fixture = await setup(t);
+  fixture.receiver.status = 202;
+  await fixture.box.setup('ready');
+  await fixture.box.run();
+  return fixture;
+}
+
+test('a skipped-restore alert keeps a backup published while it was being sent', async t => {
+  const { box, calls, receiver } = await alertReady(t);
+  await box.patchLifecycle({ restoreSkipped: 2 });
+  let published: Awaited<ReturnType<AlarmPlumbing['lifecycle']>> = null;
+  receiver.during = async () => {
+    receiver.during = undefined;
+    await box.addLabel('during');
+    assert.equal(await box.publishBarrier(), true);
+    published = JSON.parse(JSON.stringify(await box.lifecycle()));
+  };
+  const before = calls.length;
+  await box.run();
+  assert.equal(calls.length, before + 1);
+  assert.ok(published);
+  assert.deepEqual(JSON.parse(JSON.stringify(await box.lifecycle())), { ...published as object, restoreSkipped: 0 });
+});
+
+for (const field of ['restoreSkipped', 'restoreRefused'] as const) {
+  test(`an alert clears only the ${field} count it reported`, async t => {
+    const { box, receiver } = await alertReady(t);
+    await box.patchLifecycle({ [field]: 2 });
+    receiver.during = async () => { receiver.during = undefined; await box.patchLifecycle({ [field]: 3 }); };
+    await box.run();
+    const life = await box.lifecycle();
+    assert.ok(life?.state === 'ready');
+    assert.equal(life[field], 1);
+  });
+}
+
+test('an alert cannot write a ready lifecycle over a restore that began while it was being sent', async t => {
+  const { box, receiver } = await alertReady(t);
+  await box.patchLifecycle({ restoreSkipped: 2 });
+  receiver.during = async () => { receiver.during = undefined; await box.patchLifecycle({ state: 'restoring', phase: 'reset' }); };
+  await box.run();
+  assert.equal((await box.lifecycle())?.state, 'restoring');
+});
