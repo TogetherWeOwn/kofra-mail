@@ -60,7 +60,7 @@ export function indexedAttachmentName(name: string): string {
  */
 export function shortenedAttachmentName(name: string): string {
   const clean = name.replace(/[\p{Cc}\p{Bidi_Control}/\\]/gu, '');
-  const extension = /[^. ]\.[^. ]{1,16}$/u.exec(clean)?.[0].replace(/^[^.]+/u, '');
+  const extension = /\.[^. ]{1,16}$/u.exec(clean)?.[0];
   if (!extension || utf8Bytes(clean) <= 255) return name;
   let stem = '';
   let size = utf8Bytes(extension);
