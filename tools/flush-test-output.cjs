@@ -10,7 +10,7 @@ if (!process[INSTALLED]) {
 
   const STALL_SECONDS = 30;
   const rawExit = process.exit.bind(process);
-  const toExitCode = (value) => (value == null ? 0 : Number(value) || 0);
+  const nonzero = (code) => ((code & 0xff) === 0 ? 1 : code);
   const hasPendingOutput = () =>
     stdout.writableLength > 0 ||
     (stdout._handle?.writeQueueSize ?? 0) > 0 ||
@@ -45,13 +45,26 @@ if (!process[INSTALLED]) {
     startStallMonitor(true);
   }
 
-  process.exit = function flushBeforeExit(...args) {
-    const requested = toExitCode(args.length === 0 ? process.exitCode : args[0]);
-    if (args.length > 0 && !drainingExit) {
-      process.exitCode = requested;
+  function validateExitCode(args) {
+    if (args.length === 0) {
+      return process.exitCode ?? 0;
     }
+    const previous = process.exitCode;
+    process.exitCode = args[0];
+    const validated = process.exitCode ?? 0;
+    if (drainingExit) {
+      process.exitCode = previous;
+    }
+    return validated;
+  }
+
+  process.exit = function flushBeforeExit(...args) {
+    if (process._exiting) {
+      return rawExit(...args);
+    }
+    const requested = validateExitCode(args);
     if (stdout.destroyed || Boolean(stdout.errored)) {
-      return rawExit(requested || 1);
+      return rawExit(nonzero(requested));
     }
     while (stdout.writableCorked > 0) {
       stdout.uncork();
@@ -75,8 +88,9 @@ if (!process[INSTALLED]) {
       stdout.off('error', onBroken);
       stdout.off('close', onBroken);
       stdout.write = origWrite;
-      const code = drainingExit.code || toExitCode(process.exitCode);
-      rawExit(failed ? code || 1 : code);
+      const code = drainingExit.code;
+      drainingExit = null;
+      rawExit(failed ? nonzero(code) : code);
     };
     const onDrain = () => finish(false);
     const onBroken = () => finish(true);

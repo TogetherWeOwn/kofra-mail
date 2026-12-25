@@ -68,7 +68,7 @@ function assertProcessGroupEmpty(pid) {
 }
 
 function cleanEnv(extra) {
-  const env = { ...process.env, ...extra };
+  const env = { ...process.env, ...extra, FORCE_COLOR: "0" };
   if (!extra || !Object.hasOwn(extra, "NODE_TEST_CONTEXT")) {
     delete env.NODE_TEST_CONTEXT;
   }
@@ -289,7 +289,7 @@ test("passing suite preserves exact case inventory and summary through slow and 
     const args = ["--test", "--test-timeout=15000", "--test-force-exit", "--require", PRELOAD, suite];
 
     for (const opts of [
-      { mode: "slow", chunkSize: 512, chunkDelayMs: 6 },
+      { mode: "slow", chunkSize: 512, chunkDelayMs: 6, env: cleanEnv({ FORCE_COLOR: "1" }) },
       { mode: "pause-then-drain", pauseMs: 1200 },
     ]) {
       const res = await runWithPipe(args, opts);
@@ -422,8 +422,12 @@ test("preserves exit codes, drops post-exit stdout spam, and supports file redir
     ["process.exitCode = 1; process.exit()", 1],
     ["process.exitCode = 2; process.exit()", 2],
     ["process.exitCode = 1; process.exit(0)", 0],
+    ["process.exit(0); process.exitCode = 2", 0],
+    ["process.exit(0); process.exitCode = 2; process.exit()", 2],
     ["process.exit(0); process.exit(1)", 1],
     ["process.exit(2); process.exit(0)", 2],
+    ["process.exitCode = 7; process.exit(undefined)", 0],
+    ["process.exitCode = 7; process.exit(null)", 0],
     ['process.exit("0")', 0],
     ['process.exit("2")', 2],
     ["process.exit()", 0],
@@ -474,6 +478,120 @@ test("preserves exit codes, drops post-exit stdout spam, and supports file redir
     const code = await new Promise((resolve) => child.on("close", (c) => resolve(c)));
     assert.equal(code, 2);
     assert.equal(fs.readFileSync(outFile, "utf8"), "FILE_OK");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("preserves native exit validation and reentrant exit failures under --test-force-exit", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flush-exit-"));
+  try {
+    const exitInTest = path.join(dir, "exit-enoent-in-test.test.mjs");
+    fs.writeFileSync(
+      exitInTest,
+      [
+        'import fs from "node:fs/promises";',
+        'import test from "node:test";',
+        'test("reads missing file", async () => {',
+        '  try { await fs.readFile("/nonexistent-flush-test-134"); } catch (e) { process.exit(e.code); }',
+        "});",
+      ].join("\n") + "\n",
+    );
+
+    const exitInMainCatch = path.join(dir, "exit-enoent-main-catch.test.mjs");
+    fs.writeFileSync(
+      exitInMainCatch,
+      [
+        'import fs from "node:fs/promises";',
+        'async function main() { await fs.readFile("/nonexistent-flush-test-134"); }',
+        "main().catch((e) => process.exit(e.code));",
+      ].join("\n") + "\n",
+    );
+
+    const reentrantExitAfterDrain = path.join(dir, "reentrant-exit-after-drain.test.mjs");
+    fs.writeFileSync(
+      reentrantExitAfterDrain,
+      [
+        'import test from "node:test";',
+        'test("reentrant exit handler fails after drain", () => {',
+        '  process.on("exit", () => {',
+        '    process.stdout.write("X".repeat(200000));',
+        "    process.exit(5);",
+        "  });",
+        '  process.stdout.write("A".repeat(200000));',
+        "  process.exit(0);",
+        "});",
+      ].join("\n") + "\n",
+    );
+
+    for (const file of [exitInTest, exitInMainCatch, reentrantExitAfterDrain]) {
+      const res = await runWithPipe(
+        ["--test", "--test-timeout=15000", "--test-force-exit", "--require", PRELOAD, file],
+        { mode: "fast", timeoutMs: 15000 },
+      );
+      assert.equal(res.timedOut, false, path.basename(file));
+      assert.equal(res.code, 1, `${path.basename(file)} exited ${res.code}`);
+      const report = parseReport(res.stdout);
+      assert.equal(report.pass, 0, path.basename(file));
+      assert.equal(report.fail, 1, path.basename(file));
+    }
+
+    const reentrantDirect = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'process.on("exit", () => { process.stdout.write("X".repeat(200000)); process.exit(5); }); process.stdout.write("A".repeat(200000)); process.exit(0);',
+      ],
+      { mode: "pause-then-drain", pauseMs: 100, timeoutMs: 10000 },
+    );
+    assert.equal(reentrantDirect.timedOut, false);
+    assert.equal(reentrantDirect.code, 5);
+
+    const reentrantFastPath = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'process.on("exit", () => { process.stdout.write("X".repeat(200000)); process.exit(5); }); process.exit(0);',
+      ],
+      { mode: "fast", timeoutMs: 10000 },
+    );
+    assert.equal(reentrantFastPath.timedOut, false);
+    assert.equal(reentrantFastPath.code, 5);
+
+    const invalidWhileDraining = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'process.stdout.write("A".repeat(120000)); process.exit(0); try { process.exit("ENOENT"); } catch (e) { process.stderr.write(e.code); }',
+      ],
+      { mode: "pause-then-drain", pauseMs: 100, timeoutMs: 10000 },
+    );
+    assert.equal(invalidWhileDraining.timedOut, false);
+    assert.equal(invalidWhileDraining.code, 0);
+    assert.equal(invalidWhileDraining.stderr, "ERR_INVALID_ARG_TYPE");
+
+    for (const [expr, expectedError] of [
+      ['"ENOENT"', "ERR_INVALID_ARG_TYPE"],
+      ['""', "ERR_INVALID_ARG_TYPE"],
+      ["NaN", "ERR_OUT_OF_RANGE"],
+      ["1.5", "ERR_OUT_OF_RANGE"],
+    ]) {
+      const res = await runWithPipe(
+        [
+          "--require",
+          PRELOAD,
+          "-e",
+          `try { process.exit(${expr}); } catch (e) { process.stdout.write(e.code); process.exit(0); }`,
+        ],
+        { mode: "fast", timeoutMs: 10000 },
+      );
+      assert.equal(res.timedOut, false, expr);
+      assert.equal(res.code, 0, expr);
+      assert.equal(res.stdout, expectedError, expr);
+    }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
