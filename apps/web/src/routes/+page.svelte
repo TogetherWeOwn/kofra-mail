@@ -743,8 +743,16 @@
       if (scope !== access) return;
       const url = contentFrameUrl(link.url, data.contentOrigin);
       if (!url || !(Date.parse(link.expiresAt) > Date.now())) throw new Error('The attachment download link is unavailable.');
-      const a = document.createElement('a');
-      a.href = url; a.download = file.name; a.rel = 'noreferrer noopener'; a.referrerPolicy = 'no-referrer'; a.click();
+      // A refused download answers with a page instead of a file. A frame keeps that page from replacing Mail, and
+      // loads only then: a file starts a download and never loads.
+      const frame = document.createElement('iframe');
+      frame.hidden = true; frame.referrerPolicy = 'no-referrer'; frame.src = url;
+      frame.onload = () => {
+        frame.remove();
+        if (scope === access) showError(new Error(`${file.name} could not be downloaded. Try again.`));
+      };
+      document.body.append(frame);
+      setTimeout(() => frame.remove(), Date.parse(link.expiresAt) - Date.now());
     } catch (cause) { if (scope === access) showError(cause); }
   }
   async function saveToDrive(messageId: string, file: MessageAttachment) {
