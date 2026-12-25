@@ -421,7 +421,6 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
     const publishFailure = (failing: boolean) => controlAction('publish-failure', String(failing));
     const releaseFailure = (failing: boolean) => controlAction('release-failure', String(failing));
     const acknowledgedReleases = () => readControl<{ key: string; holder: string }[]>('acknowledged-releases');
-    const purgeMessage = (id: string) => controlAction('purge-message', id);
     const purgeTrash = () => readControl<number>('purge-trash');
     const pauseExpiry = (kind: string) => controlAction('pause-expiry', kind);
     const expiryStarts = () => readControl<number>('expiry-starts');
@@ -561,7 +560,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       signInNewAdmin: () => controlAction('sign-in-new-admin'),
       activatePrimary: (address: string) => controlAction('activate-primary', address),
       forceSnapshot, uploadSwitch, sends,
-      publishFailure, releaseFailure, acknowledgedReleases, purgeMessage, purgeTrash, pauseExpiry, expiryStarts, finishExpiry, eventCount,
+      publishFailure, releaseFailure, acknowledgedReleases, purgeTrash, pauseExpiry, expiryStarts, finishExpiry, eventCount,
       startedAt: startTime, hasIdempotency, confirmations, holderDetails, confirmFailure, confirmBatches, releaseHolder, sweepAt, alerts, alertFailure, stageAndCrash, persistMaximumHolder,
       stallConfirmation, stallRelease, expireUploadLease, pauseNextPut, pauseNextGet,
       watchBodyRead: () => (watchedBody = Promise.withResolvers<void>()).promise,

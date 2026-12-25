@@ -1533,12 +1533,12 @@ function refuseAttachments(h: Fixture) {
 }
 
 test('deleting a sent message frees files that a restore had held but not stored', { timeout: 60_000 }, () => withSend(async (h, mail, from) => {
-  const { id, held, stored, gone } = await sentCopyInTrash(h, mail, from);
+  const { held, stored, gone } = await sentCopyInTrash(h, mail, from);
   await h.restore();
   const accept = refuseAttachments(h);
   await h.advance(second);
   assert.deepEqual((await held()).filter(object => object.startsWith('att/')), stored(7), 'the cut-off reindex took a hold');
-  await h.purgeMessage(id);
+  assert.equal(await h.purgeTrash(), 1);
   accept();
   await settle(h);
   await gone();
@@ -1575,17 +1575,17 @@ test('deleting a sent message frees its files when the storage is lost after the
 for (const outcome of ['stored', 'refused'] as const) {
   test(`deleting a sent message while a restore stores its file frees the file when the store ${outcome} it`, { timeout: 60_000 },
     () => withSend(async (h, mail, from) => {
-      const { id, gone } = await sentCopyInTrash(h, mail, from);
+      const { gone } = await sentCopyInTrash(h, mail, from);
       await h.restore();
       const gate = h.pauseNextPut();
       const indexing = h.advance(second);
       await gate.started;
-      const purged = h.purgeMessage(id);
+      const purged = h.purgeTrash();
       while (!(await h.pendingReleases()).length) await new Promise(resolve => setTimeout(resolve, 5));
       const accept = outcome === 'refused' ? refuseAttachments(h) : () => {};
       gate.release();
       await indexing;
-      await purged;
+      assert.equal(await purged, 1);
       accept();
       await settle(h);
       await gone();

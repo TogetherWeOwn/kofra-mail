@@ -374,6 +374,29 @@ test('no credential reaches a log line, an answer, a thrown error or an anonymou
   assert.deepEqual(lines, []);
 });
 
+test('ambiguous multipart completion cleans up the completed probe without leaving delete markers', async () => {
+  for (const versioning of [false, true]) {
+    const s3 = provider({ versioning });
+    let dropped = false;
+    const result = await checkLinkLocation(fields, credentials, zones, {
+      fetch: async (request) => {
+        const res = await s3.fetch(request);
+        const url = new URL(request.url);
+        if (!dropped && request.method === 'POST' && url.searchParams.has('uploadId') && !url.searchParams.has('uploads')) {
+          dropped = true;
+          throw new TypeError('connection reset after CompleteMultipartUpload committed');
+        }
+        return res;
+      },
+    });
+    assert.deepEqual(result, { ok: false, reason: 'network' }, `versioning=${versioning}`);
+    assert.equal(s3.objects.size, 0, `versioning=${versioning} must delete completed probe`);
+    assert.equal(s3.uploads.size, 0, `versioning=${versioning} must leave no open uploads`);
+    assert.deepEqual(s3.versions, [], `versioning=${versioning} must delete every probe version`);
+    assert.deepEqual(s3.markers, [], `versioning=${versioning} must leave zero delete markers`);
+  }
+});
+
 test('the check reasons are the contract\'s fixed reasons', async () => {
   const { STORAGE_CHECK_REASONS } = await import('../../../contracts/mail-api/src/errors.ts');
   const { LINK_CHECK_REASONS } = await import('../src/check.ts');

@@ -132,8 +132,21 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const uploadId = uploadIdPattern.exec(await boundedText(created) ?? '')?.[1];
     if (!uploadId) throw new CheckFailure('multipart');
     let completed: { versionId: string | undefined } | undefined;
-    cleanup.push(() => completed ? deleteProbe(multipartKey, completed.versionId).then(discard)
-      : call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString())).then(discard));
+    let completeAttempted = false;
+    cleanup.push(async () => {
+      if (completed) {
+        discard(await deleteProbe(multipartKey, completed.versionId));
+        return;
+      }
+      await call(credentials.write, 'DELETE', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()))
+        .then(discard).catch(() => {});
+      if (!completeAttempted) return;
+      const head = await call(credentials.write, 'HEAD', objectAt(multipartKey)).catch(() => null);
+      if (!head) return;
+      const headVersion = versionOf(head);
+      discard(head);
+      if (head.status === 200) discard(await deleteProbe(multipartKey, headVersion));
+    });
     // A string body makes fetch add a Content-Type after signing.
     const part = expect(await call(credentials.write, 'PUT', objectAt(multipartKey, new URLSearchParams({ partNumber: '1', uploadId }).toString()),
       Uint8Array.of(PROBE_BYTES.charCodeAt(0))), [200], 'multipart', 'multipart');
@@ -144,6 +157,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
       [200], 'multipart', 'multipart');
     if (!/<PartNumber>1<\/PartNumber>/.test(await boundedText(parts) ?? '')) throw new CheckFailure('multipart');
     const completion = `<CompleteMultipartUpload><Part><PartNumber>1</PartNumber><ETag>${etag.replace(/[<>&]/g, '')}</ETag></Part></CompleteMultipartUpload>`;
+    completeAttempted = true;
     const complete = expect(await call(credentials.write, 'POST', objectAt(multipartKey, new URLSearchParams({ uploadId }).toString()),
       completion, { 'content-type': 'application/xml' }), [200], 'multipart', 'multipart');
     const completeVersion = versionOf(complete);

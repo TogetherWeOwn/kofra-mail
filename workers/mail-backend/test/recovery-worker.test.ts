@@ -1327,13 +1327,13 @@ test('a deletion keeps its holds until the backup has it, because a restore brin
 
 test('a message deleted while a restored mailbox indexes it releases the holds that indexing took', limits, async () => {
   const mailbox = 'purge-reindex';
-  const { target, sweeper, deleted, raw, gone, restore } = await trashed(mailbox);
+  const { target, sweeper, raw, gone, restore } = await trashed(mailbox);
   await restore();
   const read = barrier();
   pausedReads.set(objectPath(raw), read);
   const indexing = target.runAlarm();
   await waitForBarrier(read, indexing, 'Reindex');
-  await target.purge(workspace, mailbox, deleted);
+  assert.equal(await target.emptyTrash(workspace, mailbox), 1);
   await sweeper.failMessageReleases(true);
   pausedReads.delete(objectPath(raw));
   read.release();
