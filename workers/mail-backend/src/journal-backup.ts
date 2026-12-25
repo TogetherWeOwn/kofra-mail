@@ -51,5 +51,5 @@ export async function readDelta(bucket: Pick<R2Bucket, 'get'>, key: string, rang
 export async function replayJournal(index: MailboxIndex, bucket: Pick<R2Bucket, 'get'>, prefix: string, key: string): Promise<void> {
   const range = deltaRange(prefix, key);
   if (!range) throw new Error('Invalid mailbox journal segment key');
-  for (const row of await readDelta(bucket, key, range)) await index.replay(row);
+  for (const row of await readDelta(bucket, key, range)) index.replay(row);
 }

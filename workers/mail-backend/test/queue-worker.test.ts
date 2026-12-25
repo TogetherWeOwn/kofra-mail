@@ -7,6 +7,7 @@ import { Miniflare, Response, type Request } from 'miniflare';
 import { Outbox } from '../src/outbox.ts';
 import { sha256 } from '../src/bytes.ts';
 import { deltaRange, journalPrefix } from '../src/journal-backup.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
 import { mailNamespace, staffInboxThreadChange } from '../src/staff-inbox.ts';
 import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
@@ -113,6 +114,13 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
         'Message-ID: <reply@example.test>\r\nIn-Reply-To: <privacy@example.test>'))).status, 202);
       const replyId = await completed(delivery.promise, 'Late reply');
       assert.ok((await list()).some(item => item.id === replyId && item.caseDeleteAt === undefined));
+      const mailboxes = await mf.getDurableObjectNamespace('MAILBOX');
+      const sweepers = await mf.getDurableObjectNamespace('SWEEPER') as unknown as { getByName(name: string): QueueFixtureSweeper };
+      const unlisted = new Uint8Array(new TextEncoder().encode('file from an interrupted reindex'));
+      const unlistedKey = await sweepers.getByName('workspace').register('att', await sha256(unlisted),
+        `message:${mailboxes.idFromName(mailboxName('workspace', 'intake'))}:${privacy.id}`);
+      const unlistedObject = `mail-objects/mail-workspace/${unlistedKey}`;
+      await state.put(unlistedObject, unlisted);
       await control({ now: expiredAt });
       assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort());
       assert.equal((await mf.dispatchFetch(`http://fixture.local/read?attachment=${privacy.id}`)).status, 404);
@@ -125,6 +133,7 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       await control({ backup: true });
       await completed(swept.promise, 'Case object sweep');
       assert.equal(await state.get(privacy.key), null);
+      assert.equal(await state.get(unlistedObject), null, 'a file that the mailbox does not list goes with its case');
       assert.ok(await state.get(support.key));
       const retained = await state.list({ prefix: 'mail-objects/mail-workspace/att/' });
       assert.equal(retained.objects.length, 1);
