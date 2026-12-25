@@ -48,6 +48,26 @@ test('search phrases match within a filename, not across filenames', async () =>
   } finally { await fixture.close(); }
 });
 
+test('a received file with a very long name keeps its extension in the list, the search and the download', async () => {
+  const contentOrigin = 'http://localhost:41998';
+  const fixture = await startMailHttpFixture({ realContent: { appOrigin: 'http://127.0.0.1:41999', contentOrigin } });
+  try {
+    const mail = fixture.as('member');
+    const name = `${'四半期事業計画の進捗報告'.repeat(8)}提出用.pdf`;
+    const { threadId, messageId } = await fixture.deliver({ from: { name: 'Sender', email: 'sender@example.net' }, to: [],
+      subject: 'Report', text: 'Attached.', attachments: [{ name, type: 'application/pdf', bytes: new Uint8Array([42]) }] });
+    const { messages: [{ attachments: [file] }] } = await mail.getThread(threadId);
+    assert.ok(Buffer.byteLength(name) > 255 && Buffer.byteLength(file.name) <= 255);
+    assert.match(file.name, /^四半期事業計画.*\.pdf$/);
+    assert.deepEqual((await mail.listThreads({ view: 'inbox', q: 'pdf' })).items.map(({ id }) => id), [threadId]);
+    const { url } = await mail.getAttachmentUrl(messageId, file.part);
+    const download = await fixture.fetchContent!(new URL(url).pathname);
+    assert.equal(download.status, 200);
+    assert.equal(decodeURIComponent(download.headers.get('content-disposition')!.split("filename*=UTF-8''")[1]), file.name);
+    assert.deepEqual(new Uint8Array(await download.arrayBuffer()), new Uint8Array([42]));
+  } finally { await fixture.close(); }
+});
+
 test('the interactive demo mints fresh content URLs after its initial clock expires', async () => {
   const fixture = await startMailHttpFixture({ demo: true, startedAt: Date.now() - 660_000 });
   try {
