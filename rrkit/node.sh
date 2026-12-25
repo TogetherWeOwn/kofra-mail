@@ -1,0 +1,2 @@
+bash rrkit/inst.sh $PWD || exit 9; export CI=1; s(){ grep -aE "^(ℹ|#) (tests|pass|fail|skipped)|^✖|^not ok" $1 | sort -u | head -20; }
+if [ "$1" = backend ]; then npm --prefix workers/mail-backend test >/tmp/t 2>&1; x=$?; else PRODUCTION_CONFIG_BASE_SHA=$(git rev-parse HEAD) npm test >/tmp/t 2>&1; x=$?; fi; s /tmp/t; echo "$1 tests rc $x"; if [ "$1" != backend ]; then npm run test:rust -w @riaklo/mail-content >/tmp/t 2>&1; y=$?; s /tmp/t; echo "content rust tests rc $y"; [ $y = 0 ] || x=1; fi; exit $x

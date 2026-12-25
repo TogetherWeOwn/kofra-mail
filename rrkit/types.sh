@@ -1,0 +1,1 @@
+bash rrkit/inst.sh $PWD || exit 9; export CI=1; f=0; for c in "npm run check" "npm run typecheck -w @riaklo/mail-content" "npm --prefix workers/mail-backend run typecheck" "npm run build"; do $c >/tmp/c 2>&1; x=$?; echo "$c rc $x"; [ $x = 0 ] || { f=1; tail -20 /tmp/c; }; done; exit $f
