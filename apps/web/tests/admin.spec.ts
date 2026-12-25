@@ -46,3 +46,31 @@ test('admin adds a domain, assigns a mailbox to a workspace member and creates a
   await page.goBack();
   await expect(page.getByRole('heading', { name: 'Domains', exact: true })).toBeVisible();
 });
+
+test.describe('an administrator without a mailbox', () => {
+  test.use({ draftUploads: true });
+
+  test('can use Mail right after creating their own mailbox', async ({ page }) => {
+    expect((await page.request.post('/__fixture/sign-in-new-admin')).status()).toBe(204);
+    await page.goto('/');
+    const unassigned = page.getByRole('heading', { name: 'No mailbox assigned' });
+    await expect(unassigned).toBeVisible();
+    const admin = page.getByRole('button', { name: 'Mail admin', exact: true });
+    if (!(await admin.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await admin.click();
+    await page.getByRole('button', { name: 'Mailboxes and aliases', exact: true }).click();
+    await page.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+    await page.getByLabel('Display name').fill('New admin');
+    await page.getByLabel('Mailbox address').fill('first-admin@example.com');
+    await page.getByRole('combobox', { name: 'Workspace member' }).selectOption('new-admin');
+    const checked = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/v1/session', { timeout: 5_000 }).catch(() => null);
+    await page.getByRole('button', { name: 'Save mailbox' }).click();
+    await checked;
+    await expect(page.getByRole('row', { name: /New admin.*first-admin@example\.com/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Back to mail' }).click();
+    await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+    await expect(unassigned).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeEnabled();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+});

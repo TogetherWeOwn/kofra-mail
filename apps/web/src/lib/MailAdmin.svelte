@@ -8,7 +8,7 @@
   import type { AdminMailbox, Domain, DomainInput, MailService, Member } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { api, onBack }: { api: MailService; onBack: () => void } = $props();
+  let { api, onBack, onMailbox }: { api: MailService; onBack: () => void; onMailbox: (mailbox: AdminMailbox) => void } = $props();
   type Panel = 'Domains' | 'Mailboxes and aliases';
   type Action = 'domain' | 'mailbox' | 'alias';
   const panels: Panel[] = ['Domains', 'Mailboxes and aliases'];
@@ -96,6 +96,7 @@
         const input = { displayName: name.trim(), primaryAddress: email.trim().toLowerCase(), ownerUserId: owner };
         const added = await api.createMailbox(input, create.options(input));
         mailboxes = [...mailboxes, added];
+        onMailbox(added);
       } else if (action === 'alias') {
         const input = { mailboxId: mailbox, address: email.trim().toLowerCase(), sendAs };
         const alias = await api.createAlias(input, create.options(input));

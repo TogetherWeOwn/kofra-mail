@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type AdminMailbox, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';
@@ -465,6 +465,14 @@
     replaceState('#mail', page.state);
     void focusHeading();
   }
+  // An administrator can create their own mailbox here. The session was read before it existed.
+  async function mailboxCreated({ id, primaryAddress, ownerUserId }: AdminMailbox) {
+    if (!session || session.mailbox || session.user.id !== ownerUserId) return;
+    // A changed mailbox closes Mail admin, so set the known one before the session is read again.
+    session = { ...session, mailbox: { id, primaryAddress } };
+    try { if (await checkMailbox()) await refresh(); }
+    catch (cause) { showError(cause); }
+  }
   async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
     error = ''; undoFeedback = ''; navOpen = false;
@@ -813,7 +821,7 @@
   <main id="mail-content" class="card" bind:this={headingHost} tabindex="-1" aria-busy={initializing || busy}>
     {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
     {#if admin && canAdmin}
-      <MailAdmin {api} onBack={returnToMail} />
+      <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />
     {:else if initializing}
       <p class="empty" role="status">Loading mail…</p>
     {:else if !session}
