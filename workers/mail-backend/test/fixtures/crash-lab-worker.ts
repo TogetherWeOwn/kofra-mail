@@ -1330,6 +1330,7 @@ export default {
             write?: { accessKeyId: string; secretAccessKey: string };
             inUse?: boolean;
             kekJson?: string;
+            fixedProbe?: boolean;
           };
           const store = new LinkStorageStore(wEnv.DIRECTORY);
           const kek = (await linkKek(body.kekJson ?? wEnv.LINK_CRED_KEK))!;
@@ -1355,7 +1356,7 @@ export default {
           }
           if (body.op === 'check') {
             const creds = { read: S3Credentials.from(body.read!)!, write: S3Credentials.from(body.write!)! };
-            const out = await checkLinkLocation(body.fields!, creds, ['refused.example.test']);
+            const out = await checkLinkLocation(body.fields!, creds, ['refused.example.test'], { fixedProbe: body.fixedProbe });
             return Response.json({ out });
           }
           return new Response(null, { status: 400 });

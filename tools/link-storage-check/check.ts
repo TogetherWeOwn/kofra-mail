@@ -6,7 +6,7 @@ import ts from 'typescript';
 import { separateOrigins } from '../../workers/mail-content/src/origins.ts';
 
 export type CheckLine =
-  | { location: string; result: 'ok' | 'missing_credentials' | string }
+  | { location: string; result: 'ok' | 'missing_credentials' | 'interrupted' | string }
   | { worker: string; result: 'ok' | 'forbidden_secrets' | 'unavailable'; names?: string[] }
   | { linkHost: string; result: 'ok' | 'invalid' | 'not_first' | 'mismatch' | 'shared_domain' | 'shared_domain_allowed' }
   | { config: 'invalid' };
@@ -46,12 +46,12 @@ const API = 'https://api.cloudflare.com/client/v4';
 const ID = /^[a-z0-9_-]{1,64}$/i;
 const DEFAULT_WORKERS: Record<LinkWorkerRole, string> = { content: 'mail-content', web: 'kofra-mail-web', backend: 'mail-backend' };
 
-async function secretNames(env: Record<string, string | undefined>, script: string, request: Fetcher): Promise<string[] | undefined> {
+async function secretNames(env: Record<string, string | undefined>, script: string, request: Fetcher, signal?: AbortSignal): Promise<string[] | undefined> {
   const { CLOUDFLARE_ACCOUNT_ID: account, CLOUDFLARE_API_TOKEN: token } = env;
   if (!account || !ID.test(account) || !token?.trim() || !ID.test(script)) return undefined;
   try {
     const response = await request(new Request(`${API}/accounts/${account}/workers/scripts/${script}/secrets`, {
-      headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+      headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.any([AbortSignal.timeout(15_000), ...signal ? [signal] : []]),
     }));
     if (!response.ok) { await response.body?.cancel(); return undefined; }
     const body = await response.json() as { success?: unknown; result?: unknown };
@@ -70,7 +70,8 @@ export function configuredLinkHost(jsonc: string): string | undefined {
   return host;
 }
 
-export async function deployCheck(env: Record<string, string | undefined>, request: Fetcher = r => fetch(r), configHost?: string):
+/** Once `signal` is aborted, this removes the probe of the location it is checking and starts nothing else. */
+export async function deployCheck(env: Record<string, string | undefined>, request: Fetcher = r => fetch(r), configHost?: string, signal?: AbortSignal):
   Promise<{ ok: boolean; lines: CheckLine[] }> {
   if (configHost !== undefined && env.LINK_HOST !== undefined && env.LINK_HOST !== configHost) {
     return { ok: false, lines: [{ linkHost: 'LINK_HOST', result: 'mismatch' }] };
@@ -87,14 +88,16 @@ export async function deployCheck(env: Record<string, string | undefined>, reque
     const readKey = read.get(id);
     const writeKey = write.get(id);
     if (!readKey || !writeKey) { lines.push({ location: id, result: 'missing_credentials' }); continue; }
-    const verdict = await checkLinkLocation(fields, { read: readKey, write: writeKey }, zones, { fetch: request });
-    lines.push({ location: id, result: verdict.ok ? 'ok' : verdict.reason });
+    const verdict = await checkLinkLocation(fields, { read: readKey, write: writeKey }, zones, { fetch: request, fixedProbe: true, signal });
+    lines.push({ location: id, result: verdict.ok ? 'ok' : signal?.aborted ? 'interrupted' : verdict.reason });
+    if (signal?.aborted) return { ok: false, lines };
   }
   if (env.CLOUDFLARE_API_TOKEN) {
     let workers = DEFAULT_WORKERS;
     try { if (env.LINK_WORKERS) workers = { ...DEFAULT_WORKERS, ...JSON.parse(env.LINK_WORKERS) }; } catch { return { ok: false, lines: [...lines, { config: 'invalid' }] }; }
     for (const role of Object.keys(DEFAULT_WORKERS) as LinkWorkerRole[]) {
-      const names = await secretNames(env, workers[role], request);
+      const names = await secretNames(env, workers[role], request, signal);
+      if (signal?.aborted) return { ok: false, lines };
       if (!names) { lines.push({ worker: workers[role], result: 'unavailable' }); continue; }
       const extra = linkSecretViolations(role, names);
       lines.push(extra.length ? { worker: workers[role], result: 'forbidden_secrets', names: extra } : { worker: workers[role], result: 'ok' });

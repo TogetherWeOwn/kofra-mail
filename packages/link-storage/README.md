@@ -15,7 +15,7 @@ The check only sees the probe key on the S3 endpoint, so a bucket policy that ma
 
 ## Cleaning up after a stopped check
 
-`checkLinkLocation` writes probe objects and multipart uploads named `link-probe-<nonce>`. If its process is stopped, only a stored record can find them.
+`checkLinkLocation` writes probe objects and multipart uploads named `link-probe-<nonce>`. If its process is stopped, only a stored record or a fixed nonce can find them.
 
 - **Record.** Before a create or a credential rotation writes to the bucket, mail-web saves a `link_probes` row with the location, the recovery time and the new write credential, sealed under `LINK_CRED_KEK`. If the row cannot be saved, the request answers `unavailable` and nothing is written.
 - **Clear.** The check deletes the row once it knows nothing is left. After a lost reply it keeps the row, because the provider can still apply that write.
@@ -24,9 +24,13 @@ The check only sees the probe key on the S3 endpoint, so a bucket policy that ma
 
 ### The deploy check
 
-`node tools/link-storage-check/cli.ts` runs the same check without a database, so it passes no `journal`. If it is killed, its probe stays: up to two objects of one byte and one open upload, with keys that hold no customer data. Until that changes, look for `link-probe-` keys and uploads older than 15 minutes after a killed run.
+`node tools/link-storage-check/cli.ts` runs the same check without a database, so the bucket is its record. It passes `fixedProbe`: the nonce is the first 24 hex digits of the location's fingerprint, the same on every run.
 
-Proposal, not built: let the bucket be the record. Derive the CLI's nonce from the location's fingerprint instead of random bytes, and have each run first remove the leftovers of that nonce with `recoverLinkProbe`, using the write credential it already has. That needs no disk, database or new secret. Two conditions come with it. Runs for one location must not overlap, and a location taken out of `LINK_LOCATIONS` after a killed run needs one last cleanup.
+- **Stopped by SIGINT, SIGTERM or SIGHUP.** It finishes the request in flight, removes the probe, prints `interrupted` for that location and exits with 128 plus the signal number. A second signal of the same kind ends it at once.
+- **Killed (SIGKILL, lost machine).** The probe stays until the next run, which removes it before it writes anything. So after a killed run, run the check again. Do that before you take the location out of `LINK_LOCATIONS` or revoke its write key. The check does not pass while an earlier probe cannot be removed.
+- **One run per location at a time.** Overlapping runs remove each other's probe, so either can fail. Neither can pass a public bucket because of it.
+
+Runs killed before the CLI had fixed names left keys with a random nonce, which no run looks for. Remove those `link-probe-` keys and uploads by hand once they are older than 15 minutes.
 
 ## Writing references to a location
 
