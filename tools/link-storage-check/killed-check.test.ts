@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
-import type { Fetcher } from '../../packages/link-storage/src/index.ts';
+import { fixedNonce, type Fetcher } from '../../packages/link-storage/src/index.ts';
 import { ALL_OPS, fakeS3, READ_OPS, type FakeS3Options, type S3Op } from '../../packages/link-storage/test/fake-s3.ts';
 import { deployCheck } from './check.ts';
 
@@ -35,8 +35,15 @@ const contents = ({ objects, uploads, versions, markers }: S3) =>
 const empty = contents(provider());
 const isDirty = (s3: S3) => Object.values(contents(s3)).some(list => list.length > 0);
 
+const callsOf = async (options: Partial<FakeS3Options>) => {
+  const s3 = provider(options);
+  await deployCheck(env, s3.fetch);
+  return s3.calls;
+};
+const whereIs = (calls: S3['calls'], op: S3Op) => calls.findIndex(call => call.op === op) + 1;
+
 /** Runs the check and kills it at request `at`: no reply arrives, nothing is sent afterwards and no `finally` runs. */
-async function killedAt(at: number, applied: boolean, s3: S3): Promise<boolean> {
+async function killedAt(at: number, applied: boolean, s3: { fetch: Fetcher }): Promise<boolean> {
   let sent = 0;
   let kill!: () => void;
   const killed = new Promise<true>(resolve => { kill = () => resolve(true); });
@@ -66,6 +73,86 @@ for (const [name, options] of Object.entries(providers)) {
     assert.deepEqual(stranded, [], `${stranded.length} of ${dirty} kills left a probe`);
   });
 }
+
+test('a cleanup that is itself killed at any request is finished by the next run', async () => {
+  for (const options of [{}, { versioning: true }, providers['R2-like']]) {
+    const calls = await callsOf(options);
+    // One kill with an unfinished upload and one with a completed object: together they leave every kind of leftover.
+    for (const op of ['UploadPart', 'CompleteMultipart'] as const) {
+      const first = whereIs(calls, op);
+      for (let second = 1; ; second++) {
+        const s3 = provider(options);
+        assert.ok(await killedAt(first, true, s3));
+        assert.ok(isDirty(s3));
+        assert.ok(await killedAt(second, true, s3));
+        // Once the second run writes its own probe, its cleanup is over and the test above covers the rest.
+        if (s3.calls.filter(call => call.op === 'PutObject' && call.signedBy === WRITE.accessKeyId).length > 1) {
+          assert.ok(second > 4);
+          break;
+        }
+        assert.deepEqual(await deployCheck(env, s3.fetch), { ok: true, lines: [{ location: 'main', result: 'ok' }] });
+        assert.deepEqual(contents(s3), empty, `${op}, then request ${second}`);
+      }
+    }
+  }
+});
+
+test('an abort at any request stops the check, removes the probe and starts no other location', async () => {
+  const two = { ...env,
+    LINK_LOCATIONS: JSON.stringify({ current: 'main', locations: { main: location, second: { ...location, prefix: 'second/' } } }),
+    LINK_READ_CREDENTIALS: JSON.stringify({ main: READ, second: READ }), LINK_WRITE_CREDENTIALS: JSON.stringify({ main: WRITE, second: WRITE }) };
+  for (const options of Object.values(providers).slice(0, 3)) {
+    const calls = await callsOf(options);
+    for (let at = 1; at < calls.length; at++) {
+      const s3 = provider(options);
+      const stop = new AbortController();
+      let sent = 0;
+      const result = await deployCheck(two, async request => {
+        if (++sent === at) stop.abort();
+        return s3.fetch(request);
+      }, undefined, stop.signal);
+      assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: 'interrupted' }] }, `request ${at}`);
+      assert.deepEqual(contents(s3), empty, `request ${at}`);
+      assert.ok(!s3.calls.some(call => call.key.startsWith('second/')));
+    }
+  }
+});
+
+test('an overlapping run cannot hide a public bucket by removing the probe', async () => {
+  const s3 = provider({ anonymous: ['GetObject'] });
+  let overlapped = false;
+  const result = await deployCheck(env, async request => {
+    if (!overlapped && !request.headers.has('authorization')) {
+      overlapped = true;
+      // The other run removes this probe and is killed at its own PUT, so the anonymous GET finds nothing.
+      await new Promise<void>(resolve => {
+        void deployCheck(env, other => {
+          if (other.method !== 'PUT') return s3.fetch(other);
+          resolve();
+          return new Promise<Response>(() => {});
+        });
+      });
+      assert.equal(s3.objects.size, 0);
+    }
+    return s3.fetch(request);
+  });
+  assert.ok(overlapped);
+  assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: 'bucket' }] });
+});
+
+test('the check does not pass while an earlier probe cannot be removed, and touches no other key', async () => {
+  const s3 = provider();
+  const others = ['links/customer-file', `links/link-probe-${'0'.repeat(24)}`];
+  // Nothing but the removal looks at this object, so the rest of the check passes.
+  const left = `links/link-probe-${await fixedNonce(location)}-r`;
+  for (const key of [...others, left]) s3.objects.set(key, Uint8Array.of(1));
+  const refuse: Fetcher = async request => request.method === 'DELETE' && request.url.endsWith('-r')
+    && request.headers.get('authorization')?.includes(WRITE.accessKeyId) ? new Response(null, { status: 503 }) : s3.fetch(request);
+  assert.deepEqual(await deployCheck(env, refuse), { ok: false, lines: [{ location: 'main', result: 'bucket' }] });
+  assert.deepEqual([...s3.objects.keys()], [...others, left]);
+  assert.deepEqual(await deployCheck(env, s3.fetch), { ok: true, lines: [{ location: 'main', result: 'ok' }] });
+  assert.deepEqual([...s3.objects.keys()], others);
+});
 
 /** The fetch of the CLI process: hands each request to `bridge`, so the real CLI meets the fake provider. */
 const preload = (bridge: string) => `data:text/javascript,${encodeURIComponent(`
@@ -114,17 +201,19 @@ async function runCli(s3: S3, stop?: { op: S3Op; signal: NodeJS.Signals }) {
   }
 }
 
-test('the real CLI removes its probe before it exits on SIGINT, SIGTERM or SIGHUP', async t => {
+test('the real CLI removes its probe before it exits on SIGINT, SIGTERM or SIGHUP', { concurrency: 4 }, async t => {
+  const runs: Promise<void>[] = [];
   for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]] as const) {
     for (const op of ['PutObject', 'UploadPart', 'CompleteMultipart'] as const) {
-      await t.test(`${signal} during ${op}`, async () => {
+      runs.push(t.test(`${signal} during ${op}`, async () => {
         const s3 = provider({ versioning: true });
         const run = await runCli(s3, { op, signal });
         assert.deepEqual(contents(s3), empty);
         assert.deepEqual(run, { code, signal: null, stdout: '{"location":"main","result":"interrupted"}\n' });
-      });
+      }));
     }
   }
+  await Promise.all(runs);
 });
 
 test('the real CLI removes what a SIGKILLed run left', async () => {

@@ -383,24 +383,32 @@ test('crash-link-storage-probes: web create and rotate stop after every write 1.
   }
 });
 
-test('crash-link-storage-cli-limit: a check without a journal, as the operator CLI runs it, still leaves its probe when killed', async () => {
-  lab.workspaceLinkS3.objects.clear();
-  lab.workspaceLinkS3.uploads.clear();
+test('crash-link-storage-cli: a check with a fixed probe, as the operator CLI runs it, stops after every write 1..N, and the next run removes the probe', async () => {
   await lab.db.prepare('DELETE FROM link_probes').run();
-  lab.setMode('stop', 1);
-  await lab.dispatch('/link-store', {
+  const check = () => lab.dispatch('/link-store', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ op: 'check', ws: 'ws-check', fields: WORKSPACE_LINK_LOC, read: LINK_READ, write: LINK_WRITE }),
+    body: JSON.stringify({ op: 'check', ws: 'ws-check', fields: WORKSPACE_LINK_LOC, read: LINK_READ, write: LINK_WRITE, fixedProbe: true }),
   });
-  lab.setMode('off');
-  const left = { objects: 1, uploads: 0, rows: 0 };
-  assert.deepEqual(await linkProbes(), left);
-  await lab.advanceClock(HOUR);
-  await lab.dispatch('/scheduled');
-  // When this starts to fail because the probe is gone, the CLI limit is fixed: update the inventory notes and packages/link-storage/README.md.
-  assert.deepEqual(await linkProbes(), left, 'known limit: no row, so the scheduled job cannot find it');
   lab.workspaceLinkS3.objects.clear();
+  lab.workspaceLinkS3.uploads.clear();
+  lab.setMode('trace');
+  await check();
+  const writes = lab.writes.length;
+  lab.setMode('off');
+  assert.ok(writes >= 6, `expected >=6 S3 probe writes, got ${writes}`);
+  let stranded = 0;
+  for (let k = 1; k <= writes; k++) {
+    lab.setMode('stop', k);
+    await check();
+    lab.setMode('off');
+    const left = await linkProbes();
+    if (left.objects + left.uploads > 0) stranded++;
+    assert.equal(left.rows, 0, 'the CLI has no database');
+    const { out } = (await (await check()).json()) as { out: { ok: boolean } };
+    assert.deepEqual([out, await linkProbes()], [{ ok: true }, { objects: 0, uploads: 0, rows: 0 }], `stop after write ${k}`);
+  }
+  assert.ok(stranded > 0, 'at least one stop must leave a probe behind, or this test proves nothing');
 });
 
 test('crash-link-sweep-starvation: 12 actively leased due rows must not starve a 13th due link object', async () => {

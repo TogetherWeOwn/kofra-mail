@@ -1,5 +1,5 @@
 import type { S3Credentials } from './credentials.ts';
-import type { LinkLocationFields } from './location.ts';
+import { locationFingerprint, type LinkLocationFields } from './location.ts';
 import { LinkMultipart } from './multipart.ts';
 import { deleteS3Object, discard, objectUrl, s3Request, type Fetcher } from './s3.ts';
 
@@ -25,10 +25,15 @@ export interface LinkProbeJournal {
   clear(probe: LinkProbe): Promise<void>;
 }
 
-export function newLinkProbe(fields: LinkLocationFields, timeoutMs: number): LinkProbe {
-  const nonce = Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
+export const randomNonce = () =>
+  Array.from(crypto.getRandomValues(new Uint8Array(12)), byte => byte.toString(16).padStart(2, '0')).join('');
+
+export function newLinkProbe(fields: LinkLocationFields, timeoutMs: number, nonce = randomNonce()): LinkProbe {
   return { fields, nonce, recoverAfter: Date.now() + LINK_PROBE_WRITE_MS + timeoutMs + SETTLE_MS };
 }
+
+/** The nonce of `fixedProbe` checks: the same for a location on every run, so the next run can find what a stopped one left. */
+export const fixedNonce = async (fields: LinkLocationFields) => (await locationFingerprint(fields)).slice(0, 24);
 
 export function linkProbeKeys({ fields, nonce }: LinkProbe) {
   if (!/^[0-9a-f]{24}$/.test(nonce)) throw new Error('Invalid link probe');

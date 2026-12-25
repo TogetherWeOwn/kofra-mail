@@ -1,6 +1,6 @@
 import type { S3Credentials } from './credentials.ts';
 import { locationFields, type LinkLocationFields } from './location.ts';
-import { LINK_PROBE_WRITE_MS, linkProbeKeys, newLinkProbe, removeLinkProbe, type LinkProbeJournal } from './probe.ts';
+import { fixedNonce, LINK_PROBE_WRITE_MS, linkProbeKeys, newLinkProbe, randomNonce, removeLinkProbe, type LinkProbeJournal } from './probe.ts';
 import { boundedText, bucketUrl, deleteS3Object, discard, objectUrl, s3Request, versionDeleteUnsupported, type Fetcher } from './s3.ts';
 import { xmlText } from './xml-text.ts';
 
@@ -13,8 +13,15 @@ export interface LinkCheckOptions {
   fetch?: Fetcher;
   /** Per request; default 10 s. */
   timeoutMs?: number;
-  /** Stores what `recoverLinkProbe` needs after a stop. Without it, a stopped check can leave its probe behind. */
+  /** Stores what `recoverLinkProbe` needs after a stop. Without it or `fixedProbe`, a stopped check can leave its probe behind. */
   journal?: LinkProbeJournal;
+  /**
+   * For a caller with nowhere to keep a journal. Every check of a location uses the same probe names and first
+   * removes what a stopped one left. Checks of one location must not overlap: they fail each other.
+   */
+  fixedProbe?: boolean;
+  /** Once aborted, only the request in flight and the cleanup still run. An unfinished check then answers `network`. */
+  signal?: AbortSignal;
 }
 
 class CheckFailure extends Error {
@@ -43,16 +50,22 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   const location = valid.fields;
   const fetcher: Fetcher = options.fetch ?? (request => fetch(request));
   const timeoutMs = options.timeoutMs ?? 10_000;
-  const probe = newLinkProbe(location, timeoutMs);
+  const probe = newLinkProbe(location, timeoutMs, options.fixedProbe ? await fixedNonce(location) : undefined);
+  // With a fixed name, only the content tells this check's object from another's.
+  const probeBody = options.fixedProbe ? randomNonce() : PROBE_BYTES;
   const writeUntil = Date.now() + LINK_PROBE_WRITE_MS;
   const { object: probeKey, readKey, multipart: multipartKey } = linkProbeKeys(probe);
   let recorded = false;
   // True while the outcome of a write is unknown.
   let unsettled = false;
+  // True while an earlier check's probe may still be in the bucket.
+  let leftovers = false;
+  const refuseIfStopped = () => { if (options.signal?.aborted) throw new CheckFailure('network'); };
   const cleanup: (() => Promise<Response>)[] = [];
 
   const call = async (as: S3Credentials | undefined, method: 'GET' | 'HEAD' | 'PUT' | 'POST' | 'DELETE', url: URL,
     body?: string | Uint8Array<ArrayBuffer>, headers?: Record<string, string>): Promise<Response> => {
+    refuseIfStopped();
     let response: Response;
     try {
       response = await s3Request(fetcher, location, as, url, { method, body, headers, timeoutMs });
@@ -68,6 +81,7 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   /** Sends a request that can leave something in the bucket. Only a refusal settles it here; a success settles once its cleanup is known. */
   const write = async (...args: Parameters<typeof call>): Promise<Response> => {
     if (Date.now() > writeUntil) throw new CheckFailure('network');
+    refuseIfStopped();
     unsettled = true;
     const response = await call(...args);
     if (response.status >= 400 && response.status < 500 && response.status !== 408) unsettled = false;
@@ -95,6 +109,12 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
   const deleteProbe = (key: string, versionId: string | undefined) =>
     deleteS3Object((method, version) => call(credentials.write, method, removal(key, version)), versionId);
 
+  const removeProbe = () => removeLinkProbe(probe, credentials.write, fetcher, timeoutMs);
+  const expectOwnProbe = async () => {
+    const got = expect(await call(credentials.read, 'GET', objectAt(probeKey)), [200], 'auth', 'bucket');
+    if (await boundedText(got, 1024) !== probeBody) throw new CheckFailure('bucket');
+  };
+
   try {
     if (credentials.read.reveal().accessKeyId === credentials.write.reveal().accessKeyId) throw new CheckFailure('read_key_writable');
     const bucket = bucketUrl(location);
@@ -102,14 +122,14 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
 
     await options.journal?.record(probe).catch(cause => { throw new JournalFailure(cause); });
     recorded = true;
-    const put = expect(await write(credentials.write, 'PUT', objectAt(probeKey), PROBE_BYTES,
+    if (options.fixedProbe) leftovers = !await removeProbe();
+    const put = expect(await write(credentials.write, 'PUT', objectAt(probeKey), probeBody,
       { 'content-type': 'application/octet-stream' }), [200], 'auth', 'bucket');
     discard(put);
     const probeVersion = versionOf(put);
     cleanup.push(() => deleteProbe(probeKey, probeVersion));
     unsettled = false;
-    const got = expect(await call(credentials.read, 'GET', objectAt(probeKey)), [200], 'auth', 'bucket');
-    if (await boundedText(got, 1024) !== PROBE_BYTES) throw new CheckFailure('bucket');
+    await expectOwnProbe();
     discard(expect(await call(credentials.write, 'HEAD', objectAt(probeKey)), [200], 'auth', 'bucket'));
 
     const readPut = await write(credentials.read, 'PUT', objectAt(readKey), PROBE_BYTES, { 'content-type': 'application/octet-stream' });
@@ -150,6 +170,8 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     const list = new URL(bucket);
     list.search = new URLSearchParams({ 'list-type': '2', prefix: probeKey }).toString();
     refusedAnonymously(await call(undefined, 'GET', list));
+    // A 404 also counts as a refusal, so an overlapping check that removed the object must not hide a public bucket.
+    if (options.fixedProbe) await expectOwnProbe();
 
     const created = expect(await write(credentials.write, 'POST', objectAt(multipartKey, 'uploads')), [200], 'multipart', 'multipart');
     const uploadId = uploadIdPattern.exec(await boundedText(created) ?? '')?.[1];
@@ -204,12 +226,15 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
 
     discard(expect(await deleteProbe(probeKey, probeVersion), [200, 204], 'auth', 'bucket'));
     cleanup.length = 0;
+    if (leftovers && !await removeProbe()) throw new CheckFailure('bucket');
+    leftovers = false;
     return { ok: true };
   } catch (error) {
     if (error instanceof JournalFailure) throw error.cause;
     return { ok: false, reason: error instanceof CheckFailure ? error.reason : 'network' };
   } finally {
-    let clean = !unsettled;
+    let clean = !unsettled && !leftovers;
+    // After an abort these steps refuse to run, and `removeProbe` does the whole removal.
     for (const step of cleanup.reverse()) {
       const response = await step().catch(() => undefined);
       if (response) discard(response);
@@ -217,6 +242,6 @@ export async function checkLinkLocation(fields: LinkLocationFields, credentials:
     }
     // A lost reply can still be applied after this removal, so the record then stays for recovery.
     if (clean && recorded) await options.journal?.clear(probe).catch(() => {});
-    else if (!clean) await removeLinkProbe(probe, credentials.write, fetcher, timeoutMs);
+    else if (!clean) await removeProbe();
   }
 }
