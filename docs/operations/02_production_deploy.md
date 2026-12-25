@@ -34,9 +34,13 @@ Instead of a staging environment, add the `preview` label to a same-repository p
 
 ### Check a test site
 
-The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Inventory requires Workers Scripts Read and metadata read access for D1, Workers R2 Storage and Queues on the selected account.
+The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Keep R2 in the inventory. A web preview has no bucket, but `mail-backend` rejects mail without its `MAIL_STATE` binding, so a backend test site needs its own bucket.
+
+The scheduled sweep uses the `production` environment's `CLOUDFLARE_API_TOKEN`, which also deploys and must keep its deploy access. Deploys succeed without R2 access. If the sweep stops with `GET r2/buckets failed (HTTP 403, code 10000)`, add only Workers R2 Storage Metadata Read on the `CLOUDFLARE_ACCOUNT_ID` account. Cloudflare [documents it for listing buckets](https://developers.cloudflare.com/api/resources/r2/subresources/buckets/methods/list/). Do not grant Workers R2 Storage Read, because it can also read the stored mail in `mail-state`. The sweep reads queues after R2, so it can still stop there. It has recovered only when a scheduled run on `main` exits 0 and prints `summary:`.
 
 For a read-only inventory, substitute the site key in `python3 .github/scripts/test_site_sweep.py --project kofra-mail --only ts-kofra-mail-<key>`. A selector that includes a role must match an existing resource. Omit `--apply` and keep `TEST_SITE_SWEEP_APPLY` unset pending a separate deletion safety review.
+
+To check that every listing can be read in full, run `python3 .github/scripts/test_site_sweep.py --project kofra-mail --inventory-check` with `CLOUDFLARE_ACCOUNT_ID` and a read-only `CLOUDFLARE_API_TOKEN`. The check sends only GET requests, refuses `--apply` and prints totals without resource names or IDs. It exits 0 when every listing completes, 1 when a listing fails or contradicts itself, and 2 when a test Worker has a custom domain.
 
 A count alone cannot verify teardown. A provider can omit a Worker from a successful listing even while that Worker still exists. To verify a hosted site, keep the following evidence private.
 
@@ -58,4 +62,4 @@ A denied inventory request, inconsistent listing or unverifiable pull request st
 
 Live sending, real sender allow-list promotion, the monthly sending ceiling, and a Cloudflare billing renewal day other than the first need launch approval. Production environment variables keep launch features off until then.
 
-Running a tool that touches production needs the owner's approval, and such a tool prints only pass or fail results, never values.
+A tool that touches production prints only pass or fail results, never values.

@@ -20,7 +20,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     permissions:
       contents: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     outputs:
       deploy: ${{ steps.switch.outputs.deploy }}
@@ -62,7 +62,7 @@ jobs:
     permissions:
       checks: read
       actions: read
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     outputs:
       current: ${{ steps.tip.outputs.current }}
@@ -95,7 +95,7 @@ jobs:
       group: ${{ inputs.mode == 'deploy' && 'mail-production' || format('mail-send-dry-run-{0}-{1}', github.run_id, github.run_attempt) }}
       cancel-in-progress: false
     environment: production
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 90
     outputs:
       handoff: ${{ inputs.mode == 'deploy' && (steps.tip.outputs.handoff || steps.backend-tip.outputs.handoff || steps.backend.outputs.handoff || steps.sender-tip.outputs.handoff || steps.sender.outputs.handoff) }}
@@ -239,7 +239,7 @@ jobs:
     if: ${{ !cancelled() && github.ref == 'refs/heads/main' && (needs.gate.outputs.handoff == 'true' || needs.verify-ci.outputs.handoff == 'true' || needs.sender-allowlist.outputs.handoff == 'true') }}
     permissions:
       actions: write
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
       - name: Fetch the triggering code anonymously

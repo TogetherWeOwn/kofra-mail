@@ -14,7 +14,7 @@ concurrency:
 jobs:
   stale:
     name: Close stale issues
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       actions: write # the stale action saves its progress in the actions cache
       issues: write
