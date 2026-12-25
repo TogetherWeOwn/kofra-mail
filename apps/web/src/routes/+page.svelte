@@ -187,24 +187,30 @@
   function hasContent({ from, ...rest }: DraftEdits) {
     return from !== draft?.from || Object.values(rest).some((value) => value?.length);
   }
+  // A second refusal can arrive after the first has closed Compose. The edits
+  // kept by the first must outlive it.
+  function unsavedDraft(): RetainedDraft | undefined {
+    const edits = draft && composer?.snapshotEdits();
+    if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
+    return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
+  }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
-      const prior = session;
-      const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && hasContent(edits)) {
-        retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
-      }
+      retainedDraft = unsavedDraft();
       applySession(undefined);
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      forgetRetainedDraft();
+      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         applySession({ ...session, mailbox: undefined });
         mailboxUnconfirmed = true;
         void recoverSession();
       }
+      // applySession forgot them because the unconfirmed session has no
+      // mailbox. The next session read decides whether they come back.
+      retainedDraft = unsaved;
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
