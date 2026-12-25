@@ -123,11 +123,18 @@ test('a failed claim is retried by the queue; a malformed message is acknowledge
   assert.deepEqual(events, []);
 });
 
-test('after the authorization only the missed deadline abandons: a failed daily-limit delay is left to the lease', async () => {
+test('an authorized attempt that sent nothing is recorded as refused when the mailbox cannot abandon or delay it', async () => {
   const daily = stubPorts({ email: () => ({ send: async () => { throw coded('E_DAILY_LIMIT_EXCEEDED'); } }) },
     { delaySend: async () => { daily.events.push('delay'); throw new Error('mailbox'); } });
-  assert.equal((await dispatchSend(message, daily.ports)).step, 'stale');
-  assert.deepEqual(daily.events, ['authorize', 'delay']);
+  assert.equal((await dispatchSend(message, daily.ports)).step, 'recorded');
+  assert.deepEqual(daily.events, ['authorize', 'delay', 'record:outage']);
+
+  for (const abandonClaim of [async () => { throw new Error('mailbox'); }, async () => ({ status: 'restoring' as const })]) {
+    const late = stubPorts({}, { abandonClaim, authorizeDispatch: async () => { late.advance(10_000); return { status: 'ok', remainingMs: 10_000 }; },
+      recordResult: async () => ({ status: 'restoring' }) });
+    assert.equal((await dispatchSend(message, late.ports)).step, 'stored');
+    assert.deepEqual(late.events, ['store', 'notify']);
+  }
 });
 
 test('store-then-notice: the result is stored when recordResult cannot complete, a lost notice still acknowledges, a failed store does not', async () => {
