@@ -53,6 +53,8 @@ test('a long unbroken label fits the actual viewport', async ({ page }) => {
 test('downloads a message attachment through a signed content-origin URL', async ({ page, origins }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   const minted = page.waitForResponse((response) => /\/api\/v1\/messages\/[^/]+\/attachments\/\d+\/url$/.test(new URL(response.url()).pathname));
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download floor-plan-notes.txt' }).click();
