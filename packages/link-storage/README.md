@@ -24,9 +24,9 @@ The check only sees the probe key on the S3 endpoint, so a bucket policy that ma
 
 ### The deploy check
 
-`node tools/link-storage-check/cli.ts` runs the same check without a database, so the bucket is its record. It passes `fixedProbe`: the nonce is the first 24 hex digits of the location's fingerprint, the same on every run. The 10-second limit on the cleanup does not apply, because no cron would finish the rest. If the provider stops answering, the tool can take a minute or two to end, also after a signal.
+`node tools/link-storage-check/cli.ts` runs the same check without a database, so the bucket is its record. It passes `fixedProbe`: the nonce is the first 24 hex digits of the location's fingerprint, the same on every run. The 10-second limit on the cleanup does not apply, because no cron would finish the rest. If the provider stops answering, the tool can take a minute or two to end.
 
-- **Stopped by SIGINT, SIGTERM or SIGHUP.** It finishes the request in flight, removes the probe, prints `interrupted` for that location and exits with 128 plus the signal number. A second signal of the same kind ends it at once.
+- **Stopped by SIGINT, SIGTERM or SIGHUP.** It finishes the request in flight, removes the probe, prints `interrupted` for that location, or the problem if it had already found one, and exits with 128 plus the signal number. This can take about a minute if the provider stops answering. A second signal of the same kind ends it at once, and the next run removes the probe.
 - **Killed (SIGKILL, lost machine).** The probe stays until the next run, which removes it before it writes anything. So after a killed run, run the check again. Do that before you take the location out of `LINK_LOCATIONS` or revoke its write key. The check does not pass while an earlier probe cannot be removed. Unlike the cron, it does not accept `NoSuchBucket` as removed: a location whose bucket is gone fails with `bucket`.
 - **One run per location at a time.** Overlapping runs remove each other's probe, so either can fail. Neither can pass a public bucket because of it.
 
