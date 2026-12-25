@@ -222,3 +222,46 @@ for (const list of lists) {
     expect(await saved()).toEqual(inFolder('trash'));
   });
 }
+
+for (const waiting of [false, true]) test(`Search results: going back during the mailbox check of a label change reports the label${waiting ? ' and the Delete that waited for it' : ''}`, oncePerLayout, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  const { id } = items.find(({ subject }) => subject === target)!;
+  await service.updateThreads({ ids: items.map(item => item.id), set: { unread: false } });
+  const changes: ThreadChange[] = [];
+  page.on('request', request => {
+    const set = changeIn(request);
+    if (set) changes.push(set);
+  });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await row(page, target).click();
+  await expect(heading(page, target)).toBeVisible();
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  const checking = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    checking.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await checking.promise;
+  if (waiting) await page.getByRole('button', { name: 'Delete', exact: true }).click();
+  await back(page);
+  await expect(heading(page, 'Search results')).toBeVisible();
+  release.resolve();
+  const label = page.getByRole('alert').filter({ hasText: 'Your change was cancelled because that conversation was closed.' });
+  await expect(label).toBeVisible();
+  await expect(notice(page, 'Delete')).toHaveCount(waiting ? 1 : 0);
+  await requestsToStop(page);
+  await expect(label).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(waiting ? 2 : 1);
+  await expect(row(page, target)).toBeVisible();
+  expect(changes).toEqual([]);
+  expect((await service.getThread(id)).thread).toMatchObject({ folders: ['inbox'], labelIds: [] });
+});
