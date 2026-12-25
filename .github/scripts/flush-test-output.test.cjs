@@ -524,7 +524,37 @@ test("preserves native exit validation and reentrant exit failures under --test-
       ].join("\n") + "\n",
     );
 
-    for (const file of [exitInTest, exitInMainCatch, reentrantExitAfterDrain]) {
+    const drainListenerZero = path.join(dir, "drain-listener-zero.test.cjs");
+    fs.writeFileSync(
+      drainListenerZero,
+      [
+        'const test = require("node:test");',
+        'test("earlier drain listener cannot downgrade exit(5)", async () => {',
+        '  if (!process.stdout.write("Z".repeat(200000) + "\\n")) {',
+        '    process.stdout.once("drain", () => process.exit(0));',
+        "  }",
+        "  process.exit(5);",
+        "  await new Promise((r) => setTimeout(r, 3000));",
+        "});",
+      ].join("\n") + "\n",
+    );
+
+    const drainListenerImplicitZero = path.join(dir, "drain-listener-implicit-zero.test.cjs");
+    fs.writeFileSync(
+      drainListenerImplicitZero,
+      [
+        'const test = require("node:test");',
+        'test("earlier drain listener exitCode=0 exit() cannot downgrade exit(5)", async () => {',
+        '  if (!process.stdout.write("Z".repeat(200000) + "\\n")) {',
+        '    process.stdout.once("drain", () => { process.exitCode = 0; process.exit(); });',
+        "  }",
+        "  process.exit(5);",
+        "  await new Promise((r) => setTimeout(r, 3000));",
+        "});",
+      ].join("\n") + "\n",
+    );
+
+    for (const file of [exitInTest, exitInMainCatch, reentrantExitAfterDrain, drainListenerZero, drainListenerImplicitZero]) {
       const res = await runWithPipe(
         ["--test", "--test-timeout=15000", "--test-force-exit", "--require", PRELOAD, file],
         { mode: "fast", timeoutMs: 15000 },
@@ -572,6 +602,42 @@ test("preserves native exit validation and reentrant exit failures under --test-
     assert.equal(invalidWhileDraining.timedOut, false);
     assert.equal(invalidWhileDraining.code, 0);
     assert.equal(invalidWhileDraining.stderr, "ERR_INVALID_ARG_TYPE");
+
+    const drainListenerDirect = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'if (!process.stdout.write("Z".repeat(200000) + "\\n")) process.stdout.once("drain", () => process.exit(0)); process.exit(5);',
+      ],
+      { mode: "pause-then-drain", pauseMs: 100, timeoutMs: 10000 },
+    );
+    assert.equal(drainListenerDirect.timedOut, false);
+    assert.equal(drainListenerDirect.code, 5);
+
+    const drainListenerEscalate = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'if (!process.stdout.write("Z".repeat(200000) + "\\n")) process.stdout.once("drain", () => process.exit(7)); process.exit(0);',
+      ],
+      { mode: "pause-then-drain", pauseMs: 100, timeoutMs: 10000 },
+    );
+    assert.equal(drainListenerEscalate.timedOut, false);
+    assert.equal(drainListenerEscalate.code, 7);
+
+    const closeListenerKeepFailure = await runWithPipe(
+      [
+        "--require",
+        PRELOAD,
+        "-e",
+        'process.stdout.on("error", () => {}); process.stdout.once("close", () => process.exit(0)); process.stdout.write("Z".repeat(200000)); process.exit(5);',
+      ],
+      { mode: "close", pauseMs: 100, timeoutMs: 10000 },
+    );
+    assert.equal(closeListenerKeepFailure.timedOut, false);
+    assert.equal(closeListenerKeepFailure.code, 5);
 
     for (const [expr, expectedError] of [
       ['"ENOENT"', "ERR_INVALID_ARG_TYPE"],

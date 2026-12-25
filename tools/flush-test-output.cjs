@@ -63,6 +63,14 @@ if (!process[INSTALLED]) {
       return rawExit(...args);
     }
     const requested = validateExitCode(args);
+    if (drainingExit) {
+      drainingExit.code = drainingExit.code || requested;
+      const broken = stdout.destroyed || Boolean(stdout.errored);
+      if (broken || !hasPendingOutput()) {
+        return drainingExit.finish(broken);
+      }
+      return;
+    }
     if (stdout.destroyed || Boolean(stdout.errored)) {
       return rawExit(nonzero(requested));
     }
@@ -72,18 +80,9 @@ if (!process[INSTALLED]) {
     if (!hasPendingOutput()) {
       return rawExit(requested);
     }
-    if (drainingExit) {
-      drainingExit.code = drainingExit.code || requested;
-      return;
-    }
     const origWrite = stdout.write;
-    drainingExit = { code: requested };
-    stdout.write = () => false;
-    if (stdout._writableState) {
-      stdout._writableState.needDrain = true;
-    }
-    startStallMonitor(false);
     const finish = (failed) => {
+      if (!drainingExit) return;
       stdout.off('drain', onDrain);
       stdout.off('error', onBroken);
       stdout.off('close', onBroken);
@@ -94,6 +93,12 @@ if (!process[INSTALLED]) {
     };
     const onDrain = () => finish(false);
     const onBroken = () => finish(true);
+    drainingExit = { code: requested, finish };
+    stdout.write = () => false;
+    if (stdout._writableState) {
+      stdout._writableState.needDrain = true;
+    }
+    startStallMonitor(false);
     stdout.once('drain', onDrain);
     stdout.once('error', onBroken);
     stdout.once('close', onBroken);
