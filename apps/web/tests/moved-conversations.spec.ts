@@ -1189,6 +1189,8 @@ test.describe('a delayed move from a label, Sent, Spam or Trash', { tag: '@once-
       const update = await holdUpdate(page);
       await act(page, action);
       await update.arrived;
+      const reply = page.getByRole('button', { name: 'Reply', exact: true });
+      await expect(reply).toHaveCount(action === 'Move to Inbox' ? 1 : 0);
       await service.updateThreads({ ids: [plan], set: { folder: 'trash' } });
       const answered = page.waitForResponse((response) => new URL(response.url()).pathname.endsWith('/threads/update'));
       update.release();
@@ -1198,6 +1200,8 @@ test.describe('a delayed move from a label, Sent, Spam or Trash', { tag: '@once-
       await expect(anyMoveNotice(page)).toHaveCount(0);
 
       await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      // The alert shows before the open conversation is read again. Mail in Trash has no Reply.
+      await expect(reply).toHaveCount(0);
       await page.getByRole('button', { name: action, exact: true }).click();
       await expect(page.getByText('Moved to Inbox.')).toBeVisible();
       await expect(page.getByRole('alert')).toHaveCount(0);
