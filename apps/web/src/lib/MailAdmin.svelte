@@ -133,7 +133,8 @@
   </section>
 </div>
 
-<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" oncancel={(event) => { if (busy) event.preventDefault(); }}>
+<!-- A repeated Escape or Back closes a dialog even when its cancel event was prevented. Reopen it, so a refused save is not hidden. -->
+<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" onclose={() => { if (busy) dialog.showModal(); }} oncancel={(event) => { if (busy) event.preventDefault(); }}>
   <form onsubmit={save}>
     <h2 id="admin-dialog-heading">Add {action ?? 'item'}</h2>
     {#if action === 'domain'}
