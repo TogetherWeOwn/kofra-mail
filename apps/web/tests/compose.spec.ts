@@ -220,6 +220,40 @@ test.describe('real outbound compose', () => {
     await expect(page.getByText('Message sent.', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Undo send' })).toBeHidden();
   });
+
+  test('a send with a lost reply stays one message after the session expires', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Only once');
+    let id: string;
+    let key: string;
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      const committed = await route.fetch();
+      expect(committed.status()).toBe(202);
+      id = (await committed.json()).id;
+      key = route.request().headers()['idempotency-key'];
+      await route.abort();
+    }, { times: 1 });
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: {
+      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated',
+    } }), { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(compose).toHaveCount(0);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(compose.getByLabel('Subject')).toHaveValue('Only once');
+    await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+    const replay = page.waitForResponse(res => res.url().endsWith('/send') && res.status() === 202);
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    const result = await replay;
+    expect(result.request().headers()['idempotency-key']).toBe(key!);
+    expect((await result.json()).id).toBe(id!);
+    await expect(compose).toBeHidden();
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(1);
+  });
 });
 
 test.describe('independent upload flag', () => {
