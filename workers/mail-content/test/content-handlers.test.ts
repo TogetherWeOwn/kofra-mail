@@ -79,7 +79,7 @@ before(async () => {
       serviceBindings: { MINT: { name: 'same-origin', entrypoint: 'ContentMint' } },
     }, {
       name: 'account', compatibilityDate: '2026-07-30', modules: true, script: account,
-      bindings: { USERS: ['user-a', 'user-b', 'user-epoch'], CONTROL: control },
+      bindings: { USERS: ['user-a', 'user-b', 'user-epoch', 'user-outage'], CONTROL: control },
     }],
   });
 });
@@ -88,6 +88,13 @@ after(() => mf?.dispose());
 async function set(name: string, value: unknown) {
   const res = await mf.dispatchFetch(`${origin}/__${name}`, { method: 'POST', body: JSON.stringify(value) });
   assert.equal(res.status, 200);
+}
+async function setEpoch(sub: string, ep: number | 'throw') {
+  const account = await mf.getWorker('account');
+  const changed = await account.fetch('https://account.example/__epoch', {
+    method: 'POST', headers: { 'x-fixture-control': control }, body: JSON.stringify([sub, ep]),
+  });
+  assert.equal(changed.status, 204);
 }
 async function sign<P extends Purpose>(purpose: P, claims: MintClaims<P>) {
   const token = await mint(fixtureKeys, purpose, claims, Date.now() / 1000);
@@ -165,14 +172,39 @@ test('raised credential epoch invalidates an HTTP body URL at the isolate cache 
   const path = await sign('body', { ...alpha, sub, ri: false });
   try {
     await status(path, 200);
-    const account = await mf.getWorker('account');
-    const changed = await account.fetch('https://account.example/__epoch', {
-      method: 'POST', headers: { 'x-fixture-control': control }, body: JSON.stringify([sub, 2]),
-    });
-    assert.equal(changed.status, 204);
+    await setEpoch(sub, 2);
     await set('clock', 60_000);
     await status(path);
   } finally { await set('owner', 'user-a'); await set('clock', 0); }
+});
+
+test('a failed credential epoch lookup invalidates the older HTTP body URL before the cache TTL', async () => {
+  await record(alpha, alternative(html));
+  const betaKey = await record(beta, alternative('<p>other user</p>'));
+  const sub = 'user-outage';
+  await set('owner', sub);
+  const old = await sign('body', { ...alpha, sub, ri: false });
+  const renewed = await sign('body', { ...alpha, sub, ep: 2, ri: false });
+  const other = await sign('body', { ...beta, ri: false });
+  try {
+    await status(old, 200);
+    await status(other, 200);
+    await setEpoch(sub, 'throw');
+    await setEpoch(beta.sub, 'throw');
+    await status(renewed);
+    await status(old);
+    // This user's lookup throws too, so only the cached epoch can open the link.
+    await status(other, 200);
+    await setEpoch(sub, 2);
+    await status(old);
+    await status(renewed, 200);
+  } finally {
+    await setEpoch(sub, 1);
+    await setEpoch(beta.sub, 1);
+    await set('owner', 'user-a');
+    await set('record', ['beta/b/m', null]);
+    store.delete(objectPath('beta', betaKey));
+  }
 });
 
 test('mailbox reassignment refuses an otherwise valid HTTP body token', async () => {
@@ -808,6 +840,8 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     for (const value of [...tokenValues, keysJson, remote, 'picture@example', 'safe body']) assert.ok(!message.includes(value), 'sensitive data reached logs');
     // A transport abort is reported by workerd, not by our application logger.
     if (level === 'error' && message.startsWith('Uncaught exception:')) continue;
+    // The account fixture throws on purpose, and workerd may report that.
+    if (level === 'error' && message.includes('fixture epoch lookup failed')) continue;
     const parsed = JSON.parse(message);
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);

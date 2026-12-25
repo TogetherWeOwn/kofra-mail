@@ -413,6 +413,20 @@ s('authorisation: a newer token whose epoch lookup fails still revokes the older
   await accepted(verifier.verify('body', renewed, NOW + 7), 'the newer token once the lookup recovers');
 });
 
+s('authorisation: a newer token whose epoch lookup answers null revokes the older one at once', async (ctx) => {
+  const { world, ids, verifier, k, issue } = await setup(ctx);
+  const old = await issue('body', { ri: false });
+  await accepted(verifier.verify('body', old, NOW), 'old epoch, now cached');
+  const renewed = await mintAny(k.keys, 'body', { ...ids, ep: 2, ri: false }, NOW + 5);
+  ctx.sensitive(renewed);
+  world.epochs.delete(ids.sub);
+  await refused(verifier.verify('body', renewed, NOW + 5), 'the newer token while the lookup answers null');
+  await refused(verifier.verify('body', old, NOW + 6), 'the old token while the lookup answers null');
+  world.epochs.set(ids.sub, 2);
+  await accepted(verifier.verify('body', renewed, NOW + 7), 'the newer token once the lookup recovers');
+  await refused(verifier.verify('body', old, NOW + 7), 'the old token once the lookup recovers');
+});
+
 s('authorisation: a failed refresh drops the epoch it started from, not a newer one', async (ctx) => {
   ctx.sensitive(newIds().sub);
   const slowFailure = (cache: EpochCache) => {
