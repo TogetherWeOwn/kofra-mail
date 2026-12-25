@@ -96,6 +96,27 @@ test('reads the HTTP session before listing threads', async ({ page, origins }) 
   await expect(page.getByRole('searchbox')).toBeDisabled();
 });
 
+for (const noticed of ['on returning to the page', 'on opening a message']) test(`leads back to sign-in when the Access session has ended, noticed ${noticed}`, async ({ page }) => {
+  await page.goto('/');
+  const plan = page.getByRole('button', { name: planRow });
+  await expect(plan).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  // Access answers every request without a session with a redirect to its sign-in page, on another origin.
+  await page.route('**/api/v1/**', (route) => route.fulfill({ status: 302, headers: { location: 'https://team.example.net/cdn-cgi/access/login/mail' } }));
+  if (noticed === 'on opening a message') await plan.click();
+  else await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+  await expect(page.getByRole('heading', { name: 'Mail unavailable' })).toBeVisible();
+  await expect(plan).toHaveCount(0);
+  // Only loading the page reaches the sign-in page.
+  const signIn = page.waitForRequest((request) => request.isNavigationRequest(), { timeout: 5_000 });
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await signIn;
+  await expect(page.getByRole('alert')).toHaveText('Your sign-in has ended');
+  await page.unroute('**/api/v1/**');
+  await page.getByRole('button', { name: 'Try again' }).click();
+  await expect(plan).toBeVisible();
+});
+
 test('clears the reader and mailbox controls when a real transfer races a focus check', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const session = await service.getSession();
