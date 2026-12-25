@@ -130,7 +130,7 @@ jobs:
         run: make test
 
   mail_browser:
-    name: Browser (shard ${{ matrix.shard }}/8)
+    name: Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: ubuntu-24.04
@@ -150,9 +150,10 @@ jobs:
 
       - run: npm exec -w @riaklo/mail-web -- svelte-kit sync
       - run: npm exec -- playwright install --with-deps chromium
-      - run: npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/8"
+      - run: npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"
         env:
           SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
 
   mail_backend_memory:
     name: Backend memory

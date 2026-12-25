@@ -174,6 +174,17 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
 });
 
+test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
+  const { name, strategy, steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.mail_browser;
+  const { shard, ...others } = strategy.matrix;
+  assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
+  assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
+  assert.equal(name, "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})");
+  const { run, env } = steps.find((step) => step.run?.includes("test:e2e"));
+  assert.match(run, / --shard="\$SHARD\/\$SHARDS"$/);
+  assert.deepEqual(env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+});
+
 test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
   assert.deepEqual(decide([".github/workflows/deploy-production.yml"], false).affected, ["everything"]);
   assert.deepEqual(decide(null, false).affected, ["everything"]);
