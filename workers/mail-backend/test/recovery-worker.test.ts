@@ -13,7 +13,8 @@ const mailboxes = ['a', 'b', 'c', 'd', 'e', 'transient', 'permanent', 'thread', 
   'replay-missing', 'replay-refused', 'replay-ambiguous', 'retention', 'draft-only', 'alert-rotation', 'stuck',
   'prune-pages', 'prune-cursor', 'prune-uncovered', 'prune-covered', 'lost-watermark', 'restore-window', 'incomplete-backup',
   'redrive-failed', 'redrive-stuck', 'redrive-queued', 'bootstrap-fence', 'lost-manifest-put', 'reset-expiry', 'unpublished-loss', 'resend',
-  'resend-restore'];
+  'resend-restore', 'purge-peer', 'purge-before-1', 'purge-after-1', 'purge-before-2', 'purge-after-2', 'purge-deltas', 'purge-snapshot',
+  'purge-unpublished', 'purge-reindex'];
 const queue = 'recovery-delivery';
 let mf: Miniflare;
 let db: D1Database;
@@ -1221,6 +1222,126 @@ test('a restore from deltas still releases what a duplicate delivery held', limi
   assert.deepEqual(await holding((await delivery(late)).raw_key), []);
   assert.deepEqual(await holding((await delivery(resent)).raw_key), [holder(resent)]);
   assert.deepEqual(await holding(attachment), [holder(resent)]);
+});
+
+async function trashed(mailbox: string) {
+  const target = box(mailbox);
+  const sweeper = sweepers.getByName(workspace);
+  const file = ['Content-Type: application/octet-stream; name=data.bin', 'Content-Disposition: attachment; filename=data.bin', '',
+    `${mailbox}\r\n`.repeat(30_000)].join('\r\n');
+  const store = async (to: string, subject: string) => {
+    const id = await ingest(to, subject, file);
+    assert.equal((await consume(id)).disposition, 'ack');
+    return id;
+  };
+  const before = new Set(objects.keys());
+  const kept = await store(mailbox, 'Kept');
+  const message = seq;
+  const deleted = await store(mailbox, 'Deleted');
+  seq = message;
+  const copy = await store('purge-peer', 'Deleted');
+  const { raw_key: raw } = await delivery(deleted);
+  assert.equal((await delivery(copy)).raw_key, raw);
+  const [attachment, ...others] = [...objects.keys()].filter(path => !before.has(path) && path.startsWith(objectPath('att/')))
+    .map(path => path.slice(objectPath('').length));
+  assert.ok(attachment);
+  assert.deepEqual(others, []);
+
+  const holder = (to: string, id: string) => `message:${boxes.idFromName(nameOf(to))}:${id}`;
+  const holding = async (key: string) => plain(await sweeper.holders(key)).map(row => row.holder).sort();
+  const survivors = [holder(mailbox, kept), holder('purge-peer', copy)].sort();
+  const held = async () => {
+    assert.deepEqual(await holding(raw), [holder(mailbox, deleted), holder('purge-peer', copy)].sort());
+    assert.deepEqual(await holding(attachment), [...survivors, holder(mailbox, deleted)].sort());
+  };
+  const listed = async () => (await box(mailbox).dump()).messages.map(row => row.id);
+  const gone = async (when: string) => {
+    assert.deepEqual(await listed(), [kept], `${when}: deleted mail stays deleted`);
+    assert.deepEqual(await holding(raw), [holder('purge-peer', copy)], `${when}: raw message`);
+    assert.deepEqual(await holding(attachment), survivors, `${when}: attachment`);
+  };
+  const restore = async () => {
+    await box(mailbox).wipe();
+    await box(mailbox).restoreFromBackup(workspace, mailbox);
+    await untilReady(mailbox);
+  };
+  await held();
+  await target.setLabel(workspace, mailbox, 'trash', 'Trash');
+  await target.setFlags(workspace, mailbox, deleted, 0, ['trash']);
+  await target.forceSnapshot();
+  await flush(mailbox);
+  return { target, sweeper, kept, deleted, raw, listed, held, gone, restore };
+}
+
+for (const when of ['before', 'after'] as const) for (const release of [1, 2]) {
+  test(`emptying the trash releases every hold after an interruption ${when} release ${release} and a restart`, limits, async () => {
+    const mailbox = `purge-${when}-${release}`;
+    const { target, sweeper, gone, restore } = await trashed(mailbox);
+    await sweeper.interruptMessageRelease(release, when);
+    await target.emptyTrash(workspace, mailbox);
+    await flush(mailbox);
+    assert.equal(await sweeper.interrupted(), true);
+    await assert.rejects(target.restart());
+
+    assert.equal(await box(mailbox).emptyTrash(workspace, mailbox), 0);
+    await box(mailbox).retryReleases();
+    await flush(mailbox);
+    await gone('retry');
+    await restore();
+    await flush(mailbox);
+    await gone('restore');
+  });
+}
+
+for (const backup of ['deltas', 'snapshot'] as const) {
+  test(`a restore from ${backup} finishes a deletion whose releases never arrived`, limits, async () => {
+    const mailbox = `purge-${backup}`;
+    const { target, sweeper, listed, kept, gone, restore } = await trashed(mailbox);
+    await sweeper.failMessageReleases(true);
+    await target.emptyTrash(workspace, mailbox);
+    if (backup === 'snapshot') await target.forceSnapshot();
+    await flush(mailbox);
+    await restore();
+    assert.deepEqual(await listed(), [kept]);
+    await sweeper.failMessageReleases(false);
+    await box(mailbox).retryReleases();
+    await flush(mailbox);
+    await gone('restore');
+  });
+}
+
+test('a deletion keeps its holds until the backup has it, because a restore brings the message back', limits, async () => {
+  const mailbox = 'purge-unpublished';
+  const { target, listed, kept, deleted, held, gone, restore } = await trashed(mailbox);
+  assert.equal(await target.emptyTrash(workspace, mailbox), 1);
+  assert.deepEqual(await listed(), [kept]);
+  await held();
+  await restore();
+  assert.deepEqual(await listed(), [kept, deleted]);
+  await held();
+  await flush(mailbox);
+  assert.equal(await box(mailbox).emptyTrash(workspace, mailbox), 1);
+  await flush(mailbox);
+  await gone('second deletion');
+});
+
+test('a message deleted while a restored mailbox indexes it releases the holds that indexing took', limits, async () => {
+  const mailbox = 'purge-reindex';
+  const { target, sweeper, raw, gone, restore } = await trashed(mailbox);
+  await restore();
+  const read = barrier();
+  pausedReads.set(objectPath(raw), read);
+  const indexing = target.runAlarm();
+  await waitForBarrier(read, indexing, 'Reindex');
+  assert.equal(await target.emptyTrash(workspace, mailbox), 1);
+  await sweeper.failMessageReleases(true);
+  pausedReads.delete(objectPath(raw));
+  read.release();
+  await indexing;
+  await sweeper.failMessageReleases(false);
+  await target.retryReleases();
+  await flush(mailbox);
+  await gone('reindex');
 });
 
 test('S-L4: replay skips a NoSuchKey raw, indexes the next delivery, and alerts once', limits, async () => {

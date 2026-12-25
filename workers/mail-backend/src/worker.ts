@@ -164,7 +164,7 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
     : undefined;
   const handoffs = reconcileHandoffs(handoffPorts(env), now()).catch(() => recordFailure('handoff_reconcile_failed'));
   const links = env.MAIL_FILE_LINK_SWEEP_ENABLED === 'on' && sweepLinkObjects(env.DIRECTORY.withSession('first-primary') as unknown as LinkDatabase,
-    env, now(), (ws, mb, id) => env.MAILBOX.getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))
+    env, now(), (ws, mb, id) => mailNamespace(env, ws, env.MAILBOX).getByName(mailboxName(ws, mb)).linkObjectDisposition?.(ws, mb, id) ?? Promise.resolve({ state: 'retry' }))
     .catch(() => recordFailure('link_sweep_failed'));
   const driveSaves = sweepDriveSaves(env.DIRECTORY as unknown as LinkDatabase, now()).catch(() => recordFailure('drive_save_sweep_failed'));
   const alert = mailAlert(env.ALERTS);

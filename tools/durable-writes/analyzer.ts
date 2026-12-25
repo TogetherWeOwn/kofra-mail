@@ -1,0 +1,1344 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import ts from 'typescript';
+
+export type Subsystem = 'mailbox' | 'sweeper' | 'outbox' | 'link-storage';
+export type StoreKind =
+  | 'do_sql'
+  | 'do_kv'
+  | 'do_alarm'
+  | 'r2'
+  | 'd1'
+  | 's3'
+  | 'queue'
+  | 'sweeper_rpc'
+  | 'quota_rpc'
+  | 'mailbox_rpc'
+  | 'email'
+  | 'alerts';
+
+export type WriteSite = {
+  file: string;
+  line: number;
+  symbol: string;
+  store: StoreKind;
+  operation: string;
+  atomicRegion: string | null;
+  awaited: boolean;
+};
+
+export type FunctionWriteSummary = {
+  id: string;
+  file: string;
+  line: number;
+  symbol: string;
+  isAsync: boolean;
+  stores: StoreKind[];
+  writes: WriteSite[];
+  multiStep: boolean;
+  reasons: string[];
+  hasBannedPostCommitRelease: boolean;
+};
+
+export type AnalysisResult = {
+  functions: FunctionWriteSummary[];
+  allWrites: WriteSite[];
+  restorePortsHasRelease: boolean;
+};
+
+const TARGET_DIRS = [
+  'workers/mail-backend/src',
+  'workers/mail-send/src',
+  'packages/link-storage/src',
+] as const;
+
+const MUTATING_SQL = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
+const DO_KV_METHODS = new Set(['put', 'delete', 'deleteAll']);
+const DO_ALARM_METHODS = new Set(['setAlarm', 'deleteAlarm']);
+const R2_WRITE_METHODS = new Set(['put', 'delete', 'createMultipartUpload', 'resumeMultipartUpload']);
+const QUEUE_WRITE_METHODS = new Set(['send', 'sendBatch']);
+const SWEEPER_WRITE_METHODS = new Set([
+  'register',
+  'hold',
+  'holdProvisional',
+  'confirm',
+  'release',
+  'releaseTombstoned',
+  'registerSend',
+  'releaseSend',
+  'rearm',
+]);
+const QUOTA_WRITE_METHODS = new Set(['reserve', 'confirm', 'release']);
+const S3_OBJECT_WRITE_METHODS = new Set([
+  'put',
+  'putUpload',
+  'putStream',
+  'deleteGeneration',
+  'create',
+  'part',
+  'complete',
+  'abort',
+  'delete',
+]);
+const MAILBOX_RPC_WRITE_METHODS = new Set([
+  'deliver',
+  'restoreFromBackup',
+  'operatorRevokeLink',
+  'linkObjectDisposition',
+  'chargeFileLink',
+  'claimSend',
+  'markSend',
+  'authorizeDispatch',
+  'recordResult',
+  'delaySend',
+  'abandonClaim',
+  'recordStoredResults',
+  'recordSendEvent',
+]);
+const ATOMIC_WRAPPER_NAMES = new Set(['transactionSync', 'transaction']);
+const INLINE_CALLBACK_WRAPPERS = new Set([
+  'transactionSync',
+  'transaction',
+  'run',
+  'rearm',
+  'local',
+  'exclusive',
+  'commit',
+  'mutate',
+  'changeMany',
+  'save',
+  'withKey',
+  'workLane',
+  'map',
+  'forEach',
+  'flatMap',
+  'filter',
+  'some',
+  'every',
+  'reference',
+  'batch',
+  'then',
+  'catch',
+  'finally',
+]);
+
+const ASYNC_STORES = new Set<StoreKind>([
+  'd1',
+  'r2',
+  's3',
+  'queue',
+  'do_kv',
+  'do_alarm',
+  'sweeper_rpc',
+  'quota_rpc',
+  'mailbox_rpc',
+  'email',
+  'alerts',
+]);
+
+function relPosix(root: string, fileName: string): string {
+  return path.relative(root, fileName).split(path.sep).join('/');
+}
+
+function isTargetFile(rel: string): boolean {
+  if (!rel.endsWith('.ts') || rel.endsWith('.d.ts')) return false;
+  return TARGET_DIRS.some((dir) => rel.startsWith(`${dir}/`));
+}
+
+function loadProgram(root: string, extraFiles: Record<string, string> = {}): ts.Program {
+  const configPath = path.join(root, 'workers/mail-backend/tsconfig.json');
+  const read = ts.readConfigFile(configPath, ts.sys.readFile);
+  if (read.error) {
+    throw new Error(`Failed to read tsconfig: ${ts.flattenDiagnosticMessageText(read.error.messageText, '\n')}`);
+  }
+  const parsed = ts.parseJsonConfigFileContent(read.config, ts.sys, path.dirname(configPath));
+  const files = new Set<string>();
+  for (const dir of TARGET_DIRS) {
+    const absDir = path.join(root, dir);
+    if (!fs.existsSync(absDir)) continue;
+    for (const entry of fs.readdirSync(absDir, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.endsWith('.ts') && !entry.name.endsWith('.d.ts')) {
+        files.add(path.join(absDir, entry.name));
+      }
+    }
+  }
+  const virtualMap = new Map<string, string>();
+  for (const [rel, content] of Object.entries(extraFiles)) {
+    const abs = path.resolve(root, rel);
+    virtualMap.set(abs, content);
+    files.add(abs);
+  }
+  const host = ts.createCompilerHost(parsed.options, true);
+  const origGetSourceFile = host.getSourceFile.bind(host);
+  const origFileExists = host.fileExists.bind(host);
+  const origReadFile = host.readFile.bind(host);
+  host.fileExists = (fileName) => virtualMap.has(path.resolve(fileName)) || origFileExists(fileName);
+  host.readFile = (fileName) => virtualMap.get(path.resolve(fileName)) ?? origReadFile(fileName);
+  host.getSourceFile = (fileName, languageVersion, onError, shouldCreate) => {
+    const virtual = virtualMap.get(path.resolve(fileName));
+    if (virtual !== undefined) {
+      return ts.createSourceFile(fileName, virtual, languageVersion, true);
+    }
+    return origGetSourceFile(fileName, languageVersion, onError, shouldCreate);
+  };
+  return ts.createProgram([...files], { ...parsed.options, noEmit: true }, host);
+}
+
+function collectModuleConsts(sf: ts.SourceFile): Map<string, ts.Expression> {
+  const map = new Map<string, ts.Expression>();
+  for (const stmt of sf.statements) {
+    if (ts.isVariableStatement(stmt)) {
+      for (const decl of stmt.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          map.set(decl.name.text, decl.initializer);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+function collectScopeConsts(fnNode: ts.Node, moduleConsts: Map<string, ts.Expression>): Map<string, ts.Expression> {
+  const map = new Map<string, ts.Expression>(moduleConsts);
+  function visit(node: ts.Node) {
+    if (ts.isVariableStatement(node)) {
+      for (const decl of node.declarationList.declarations) {
+        if (ts.isIdentifier(decl.name) && decl.initializer) {
+          map.set(decl.name.text, decl.initializer);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+  visit(fnNode);
+  return map;
+}
+
+function unwrapExpression(expr: ts.Expression): ts.Expression {
+  let cur = expr;
+  while (
+    ts.isParenthesizedExpression(cur) ||
+    ts.isAsExpression(cur) ||
+    ts.isSatisfiesExpression(cur) ||
+    ts.isNonNullExpression(cur)
+  ) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function findObjectPropertyInit(
+  objExpr: ts.Expression,
+  propName: string,
+  consts: Map<string, ts.Expression>,
+  seen: Set<string>,
+): ts.Expression | null {
+  const unwrapped = unwrapExpression(objExpr);
+  if (ts.isObjectLiteralExpression(unwrapped)) {
+    for (const prop of unwrapped.properties) {
+      if (ts.isPropertyAssignment(prop)) {
+        const key = prop.name.getText().replace(/^['"]|['"]$/g, '');
+        if (key === propName) return prop.initializer;
+      } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === propName) {
+        return prop.name;
+      }
+    }
+    return null;
+  }
+  if (ts.isIdentifier(unwrapped)) {
+    const guard = `obj:${unwrapped.text}`;
+    if (seen.has(guard)) return null;
+    const init = consts.get(unwrapped.text);
+    if (!init) return null;
+    const next = new Set(seen);
+    next.add(guard);
+    return findObjectPropertyInit(init, propName, consts, next);
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    const parentInit = findObjectPropertyInit(unwrapped.expression, unwrapped.name.text, consts, seen);
+    if (parentInit) return findObjectPropertyInit(parentInit, propName, consts, seen);
+  }
+  return null;
+}
+
+type ParamStringMap = Map<ts.ParameterDeclaration, string[]>;
+
+function resolveStaticString(
+  expr: ts.Expression,
+  consts: Map<string, ts.Expression>,
+  checker?: ts.TypeChecker,
+  seen = new Set<string>(),
+  paramStrings?: ParamStringMap,
+): string | null {
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) return unwrapped.text;
+  if (ts.isTemplateExpression(unwrapped)) {
+    let out = unwrapped.head.text;
+    for (const span of unwrapped.templateSpans) {
+      const resolved = resolveStaticString(span.expression, consts, checker, seen, paramStrings);
+      out += resolved ?? ' ? ';
+      out += span.literal.text;
+    }
+    return out;
+  }
+  if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+    const left = resolveStaticString(unwrapped.left, consts, checker, seen, paramStrings);
+    const right = resolveStaticString(unwrapped.right, consts, checker, seen, paramStrings);
+    if (left !== null || right !== null) return `${left ?? ' ? '}${right ?? ' ? '}`;
+    return null;
+  }
+  if (ts.isConditionalExpression(unwrapped)) {
+    const t = resolveStaticString(unwrapped.whenTrue, consts, checker, seen, paramStrings);
+    const f = resolveStaticString(unwrapped.whenFalse, consts, checker, seen, paramStrings);
+    if (isMutatingSqlText(t)) return t;
+    if (isMutatingSqlText(f)) return f;
+    return t ?? f;
+  }
+  if (ts.isIdentifier(unwrapped)) {
+    if (seen.has(unwrapped.text)) return null;
+    const init = consts.get(unwrapped.text);
+    if (init) {
+      const next = new Set(seen);
+      next.add(unwrapped.text);
+      const resolved = resolveStaticString(init, consts, checker, next, paramStrings);
+      if (resolved !== null) return resolved;
+    }
+    if (checker) {
+      const t = checker.getTypeAtLocation(unwrapped);
+      if (t.isStringLiteral()) return t.value;
+      if (paramStrings) {
+        const sym = checker.getSymbolAtLocation(unwrapped);
+        const decl = sym?.valueDeclaration;
+        if (decl && ts.isParameter(decl)) {
+          const vals = paramStrings.get(decl);
+          if (vals?.length) {
+            return vals.find((v) => isMutatingSqlText(v)) ?? vals[0];
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (ts.isPropertyAccessExpression(unwrapped)) {
+    if (checker) {
+      const t = checker.getTypeAtLocation(unwrapped);
+      if (t.isStringLiteral()) return t.value;
+      const sym = checker.getSymbolAtLocation(unwrapped);
+      const decl = sym?.valueDeclaration;
+      if (decl && (ts.isPropertyAssignment(decl) || ts.isPropertyDeclaration(decl)) && decl.initializer) {
+        const guard = `decl:${decl.getStart()}`;
+        if (!seen.has(guard)) {
+          const next = new Set(seen);
+          next.add(guard);
+          const resolved = resolveStaticString(decl.initializer, consts, checker, next, paramStrings);
+          if (resolved !== null) return resolved;
+        }
+      }
+    }
+    const propInit = findObjectPropertyInit(unwrapped.expression, unwrapped.name.text, consts, seen);
+    if (propInit) {
+      const guard = `prop:${unwrapped.getText()}`;
+      if (!seen.has(guard)) {
+        const next = new Set(seen);
+        next.add(guard);
+        return resolveStaticString(propInit, consts, checker, next, paramStrings);
+      }
+    }
+    return null;
+  }
+  if (ts.isElementAccessExpression(unwrapped) && unwrapped.argumentExpression) {
+    if (checker) {
+      const t = checker.getTypeAtLocation(unwrapped);
+      if (t.isStringLiteral()) return t.value;
+    }
+    const propName = resolveStaticString(unwrapped.argumentExpression, consts, checker, seen, paramStrings);
+    if (propName !== null) {
+      const propInit = findObjectPropertyInit(unwrapped.expression, propName, consts, seen);
+      if (propInit) {
+        const guard = `elem:${unwrapped.getText()}`;
+        if (!seen.has(guard)) {
+          const next = new Set(seen);
+          next.add(guard);
+          return resolveStaticString(propInit, consts, checker, next, paramStrings);
+        }
+      }
+    }
+    return null;
+  }
+  if (checker) {
+    const t = checker.getTypeAtLocation(unwrapped);
+    if (t.isStringLiteral()) return t.value;
+  }
+  return null;
+}
+
+function isMutatingSqlText(sql: string | null): boolean {
+  if (sql === null) return false;
+  const stripped = sql.replace(/--[^\n]*/g, ' ').trim();
+  if (/^(SELECT|EXPLAIN|PRAGMA)\b/i.test(stripped)) return false;
+  return MUTATING_SQL.test(stripped);
+}
+
+function typeNameIncludes(checker: ts.TypeChecker, type: ts.Type, names: readonly string[]): boolean {
+  const text = checker.typeToString(type);
+  if (names.some((name) => text.includes(name))) return true;
+  const symbolName = type.getSymbol()?.getName() ?? type.aliasSymbol?.getName() ?? '';
+  if (names.some((name) => symbolName.includes(name))) return true;
+  if (type.isUnionOrIntersection()) {
+    return type.types.some((member) => typeNameIncludes(checker, member, names));
+  }
+  return false;
+}
+
+function hasPropertyNames(type: ts.Type, required: readonly string[]): boolean {
+  const props = new Set(type.getProperties().map((p) => p.getName()));
+  return required.every((name) => props.has(name));
+}
+
+function findPrepareSqlArgInCallback(
+  fn: ts.FunctionLikeDeclaration,
+  consts: Map<string, ts.Expression>,
+  checker: ts.TypeChecker | undefined,
+  seen: Set<string>,
+): ts.Expression | null {
+  if (!fn.body) return null;
+  if (!ts.isBlock(fn.body)) {
+    return findPrepareSqlArg(fn.body, consts, checker, seen);
+  }
+  let found: ts.Expression | null = null;
+  const walk = (n: ts.Node) => {
+    if (found) return;
+    if (ts.isReturnStatement(n) && n.expression) {
+      found = findPrepareSqlArg(n.expression, consts, checker, seen);
+      return;
+    }
+    if (ts.isFunctionLike(n) && n !== fn) return;
+    ts.forEachChild(n, walk);
+  };
+  walk(fn.body);
+  return found;
+}
+
+function findPrepareSqlArgInIterable(
+  iterExpr: ts.Expression,
+  consts: Map<string, ts.Expression>,
+  checker: ts.TypeChecker | undefined,
+  seen: Set<string>,
+): ts.Expression | null {
+  const unwrapped = unwrapExpression(iterExpr);
+  if (ts.isIdentifier(unwrapped)) {
+    const guard = `iter:${unwrapped.text}`;
+    if (seen.has(guard)) return null;
+    const init = consts.get(unwrapped.text);
+    if (!init) return null;
+    const next = new Set(seen);
+    next.add(guard);
+    return findPrepareSqlArgInIterable(init, consts, checker, next);
+  }
+  if (ts.isArrayLiteralExpression(unwrapped)) {
+    for (const elem of unwrapped.elements) {
+      if (ts.isSpreadElement(elem)) {
+        const found = findPrepareSqlArgInIterable(elem.expression, consts, checker, seen);
+        if (found) return found;
+      } else {
+        const found = findPrepareSqlArg(elem, consts, checker, seen);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+  if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
+    const m = unwrapped.expression.name.text;
+    if ((m === 'map' || m === 'flatMap') && unwrapped.arguments.length >= 1) {
+      const cb = unwrapExpression(unwrapped.arguments[0]);
+      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
+        const found = findPrepareSqlArgInCallback(cb, consts, checker, seen);
+        if (found) return found;
+      }
+    }
+    if (m === 'filter' || m === 'slice' || m === 'concat') {
+      return findPrepareSqlArgInIterable(unwrapped.expression.expression, consts, checker, seen);
+    }
+  }
+  return null;
+}
+
+function findPrepareSqlArg(
+  expr: ts.Expression,
+  consts: Map<string, ts.Expression>,
+  checker?: ts.TypeChecker,
+  seen = new Set<string>(),
+): ts.Expression | null {
+  const unwrapped = unwrapExpression(expr);
+  if (ts.isIdentifier(unwrapped)) {
+    if (seen.has(unwrapped.text)) return null;
+    const init = consts.get(unwrapped.text);
+    if (init) {
+      const next = new Set(seen);
+      next.add(unwrapped.text);
+      return findPrepareSqlArg(init, consts, checker, next);
+    }
+    if (checker) {
+      const sym = checker.getSymbolAtLocation(unwrapped);
+      const decl = sym?.valueDeclaration;
+      if (decl && ts.isVariableDeclaration(decl) && decl.parent && ts.isVariableDeclarationList(decl.parent) && ts.isForOfStatement(decl.parent.parent)) {
+        const next = new Set(seen);
+        next.add(unwrapped.text);
+        return findPrepareSqlArgInIterable(decl.parent.parent.expression, consts, checker, next);
+      }
+      if (decl && ts.isParameter(decl) && (ts.isArrowFunction(decl.parent) || ts.isFunctionExpression(decl.parent))) {
+        const cbCall = decl.parent.parent;
+        if (ts.isCallExpression(cbCall) && ts.isPropertyAccessExpression(cbCall.expression)) {
+          const m = cbCall.expression.name.text;
+          if (m === 'map' || m === 'forEach' || m === 'flatMap') {
+            const next = new Set(seen);
+            next.add(unwrapped.text);
+            return findPrepareSqlArgInIterable(cbCall.expression.expression, consts, checker, next);
+          }
+        }
+      }
+    }
+    return null;
+  }
+  if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
+    if (unwrapped.expression.name.text === 'prepare' && unwrapped.arguments.length >= 1) {
+      return unwrapped.arguments[0];
+    }
+    return findPrepareSqlArg(unwrapped.expression.expression, consts, checker, seen);
+  }
+  return null;
+}
+
+function enclosingObjectOwnerName(node: ts.Node): string | null {
+  let ancestor: ts.Node | undefined = node.parent;
+  while (ancestor) {
+    if (ts.isFunctionDeclaration(ancestor) && ancestor.name) return ancestor.name.text;
+    if (ts.isVariableDeclaration(ancestor) && ts.isIdentifier(ancestor.name)) return ancestor.name.text;
+    if (ts.isExportAssignment(ancestor)) return 'default';
+    ancestor = ancestor.parent;
+  }
+  return null;
+}
+
+function enclosingNamedFunction(node: ts.Node): {
+  node: ts.FunctionLikeDeclaration;
+  symbol: string;
+  isAsync: boolean;
+} | null {
+  let cur: ts.Node | undefined = node;
+  while (cur) {
+    if (ts.isMethodDeclaration(cur) || ts.isConstructorDeclaration(cur)) {
+      const parent = cur.parent;
+      const name = ts.isConstructorDeclaration(cur) ? 'constructor' : cur.name.getText().replace(/^['"]|['"]$/g, '');
+      const isAsync = !!cur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+      if (ts.isClassLike(parent)) {
+        const cls = parent.name ? parent.name.text : 'AnonymousClass';
+        return { node: cur, symbol: `${cls}.${name}`, isAsync };
+      }
+      if (ts.isObjectLiteralExpression(parent)) {
+        const owner = enclosingObjectOwnerName(parent);
+        return { node: cur, symbol: owner ? `${owner}.${name}` : `AnonymousObject.${name}`, isAsync };
+      }
+      return { node: cur, symbol: `AnonymousClass.${name}`, isAsync };
+    }
+    if (ts.isFunctionDeclaration(cur) && cur.name) {
+      const isAsync = !!cur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+      return { node: cur, symbol: cur.name.text, isAsync };
+    }
+    if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) {
+      const parent: ts.Node = cur.parent;
+      if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)) {
+        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.name.text)) {
+          cur = parent.parent;
+          continue;
+        }
+      }
+      if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)) {
+        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.text)) {
+          cur = parent.parent;
+          continue;
+        }
+      }
+      if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
+        let ancestor: ts.Node | undefined = parent.parent;
+        let insideNamed = false;
+        while (ancestor) {
+          if (ts.isMethodDeclaration(ancestor) || ts.isFunctionDeclaration(ancestor) || ts.isConstructorDeclaration(ancestor)) {
+            insideNamed = true;
+            break;
+          }
+          ancestor = ancestor.parent;
+        }
+        if (!insideNamed) {
+          const isAsync = !!cur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+          return { node: cur, symbol: parent.name.text, isAsync };
+        }
+      }
+      if (ts.isPropertyAssignment(parent)) {
+        let ancestor: ts.Node | undefined = parent.parent;
+        let enclosingExport: string | null = null;
+        while (ancestor) {
+          if (ts.isFunctionDeclaration(ancestor) && ancestor.name) {
+            enclosingExport = ancestor.name.text;
+            break;
+          }
+          if (ts.isVariableDeclaration(ancestor) && ts.isIdentifier(ancestor.name)) {
+            enclosingExport = ancestor.name.text;
+            break;
+          }
+          if (ts.isExportAssignment(ancestor)) {
+            enclosingExport = 'default';
+            break;
+          }
+          ancestor = ancestor.parent;
+        }
+        const propName = parent.name.getText().replace(/^['"]|['"]$/g, '');
+        const isAsync = !!cur.modifiers?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+        return { node: cur, symbol: enclosingExport ? `${enclosingExport}.${propName}` : propName, isAsync };
+      }
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): string | null {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && cur !== boundary) {
+    if (ts.isCallExpression(cur)) {
+      const expr = cur.expression;
+      const name = ts.isPropertyAccessExpression(expr)
+        ? expr.name.text
+        : ts.isIdentifier(expr)
+          ? expr.text
+          : '';
+      if (ATOMIC_WRAPPER_NAMES.has(name) || name === 'batch') {
+        return `${name}@${cur.getStart()}`;
+      }
+    }
+    cur = cur.parent;
+  }
+  return null;
+}
+
+function isInsideBatchCall(node: ts.Node, boundary: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && cur !== boundary) {
+    if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression) && cur.expression.name.text === 'batch') {
+      return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isAwaited(node: ts.Node, boundary: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && cur !== boundary) {
+    if (ts.isAwaitExpression(cur)) return true;
+    if (ts.isStatement(cur) || ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) break;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isPromiseChained(node: ts.Node, boundary: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && cur !== boundary) {
+    if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+      const m = cur.expression.name.text;
+      if (m === 'then' || m === 'catch' || m === 'finally') return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function isInsideLoop(node: ts.Node, boundary: ts.Node): boolean {
+  let cur: ts.Node | undefined = node.parent;
+  while (cur && cur !== boundary) {
+    if (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isWhileStatement(cur) || ts.isDoStatement(cur)) {
+      return true;
+    }
+    if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+      const m = cur.expression.name.text;
+      if (m === 'map' || m === 'forEach' || m === 'flatMap') return true;
+    }
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function statementAlwaysExits(stmt: ts.Statement): boolean {
+  if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true;
+  if (ts.isBlock(stmt)) {
+    return stmt.statements.some((s) => statementAlwaysExits(s));
+  }
+  if (ts.isIfStatement(stmt) && stmt.elseStatement) {
+    return statementAlwaysExits(stmt.thenStatement) && statementAlwaysExits(stmt.elseStatement);
+  }
+  return false;
+}
+
+function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
+  const ancestorsOf = (n: ts.Node): ts.Node[] => {
+    const list: ts.Node[] = [];
+    let cur: ts.Node | undefined = n;
+    while (cur && cur !== boundary) {
+      list.push(cur);
+      cur = cur.parent;
+    }
+    return list;
+  };
+  const ancA = ancestorsOf(a);
+  const setA = new Set(ancA);
+  let cur: ts.Node | undefined = b;
+  let prevB: ts.Node = b;
+  while (cur && cur !== boundary) {
+    if (setA.has(cur)) {
+      const idx = ancA.indexOf(cur);
+      const branchA = idx > 0 ? ancA[idx - 1] : a;
+      const branchB = prevB;
+      if (branchA === branchB) return false;
+      if (ts.isIfStatement(cur)) {
+        return (
+          (branchA === cur.thenStatement && branchB === cur.elseStatement) ||
+          (branchB === cur.thenStatement && branchA === cur.elseStatement)
+        );
+      }
+      if (ts.isConditionalExpression(cur)) {
+        return (
+          (branchA === cur.whenTrue && branchB === cur.whenFalse) ||
+          (branchB === cur.whenTrue && branchA === cur.whenFalse)
+        );
+      }
+      if (ts.isCaseBlock(cur) && ts.isCaseOrDefaultClause(branchA) && ts.isCaseOrDefaultClause(branchB)) {
+        return true;
+      }
+      if (ts.isBlock(cur)) {
+        const stmts = cur.statements;
+        const idxA = stmts.indexOf(branchA as ts.Statement);
+        const idxB = stmts.indexOf(branchB as ts.Statement);
+        if (idxA >= 0 && idxB >= 0) {
+          const [first, second] = idxA < idxB ? [stmts[idxA], stmts[idxB]] : [stmts[idxB], stmts[idxA]];
+          if (ts.isIfStatement(first) && !first.elseStatement && statementAlwaysExits(first.thenStatement)) {
+            return true;
+          }
+          if (statementAlwaysExits(first) && second) return true;
+        }
+      }
+      return false;
+    }
+    prevB = cur;
+    cur = cur.parent;
+  }
+  return false;
+}
+
+function classifyWriteCall(
+  call: ts.CallExpression,
+  checker: ts.TypeChecker,
+  consts: Map<string, ts.Expression>,
+  relFile: string,
+  boundary: ts.Node,
+  paramStrings?: ParamStringMap,
+): { store: StoreKind; operation: string } | null {
+  const expr = call.expression;
+
+  if (ts.isIdentifier(expr)) {
+    const name = expr.text;
+    if (name === 'deleteS3Object') return { store: 's3', operation: 'deleteS3Object' };
+    if (name === 's3Request' && call.arguments.length >= 2) {
+      const method = resolveStaticString(call.arguments[1], consts, checker);
+      if (method && ['PUT', 'POST', 'DELETE'].includes(method.toUpperCase())) {
+        return { store: 's3', operation: `s3Request(${method.toUpperCase()})` };
+      }
+      if (method === null) return { store: 's3', operation: 's3Request(dynamic)' };
+    }
+    if (relFile === 'packages/link-storage/src/s3.ts') {
+      if (name === 'fetcher') return { store: 's3', operation: 's3Request.fetcher' };
+      if (name === 'send' && call.arguments.length >= 1) {
+        const method = resolveStaticString(call.arguments[0], consts, checker);
+        if (method === 'DELETE') return { store: 's3', operation: 'deleteS3Object(DELETE)' };
+      }
+    }
+    if (relFile === 'packages/link-storage/src/check.ts') {
+      if (name === 'call' && call.arguments.length >= 2) {
+        const method = resolveStaticString(call.arguments[1], consts, checker);
+        if (method && ['PUT', 'POST', 'DELETE'].includes(method.toUpperCase())) {
+          return { store: 's3', operation: `s3.check(${method.toUpperCase()})` };
+        }
+      }
+      if (name === 'deleteProbe') return { store: 's3', operation: 's3.check(DELETE)' };
+    }
+    if (name === 'deliver' && relFile === 'workers/mail-backend/src/send-quota.ts') {
+      return { store: 'alerts', operation: 'mailAlert()()' };
+    }
+    if (name === 'remove' && relFile === 'workers/mail-backend/src/sweep-ledger.ts') {
+      return { store: 's3', operation: 'deleteGeneration' };
+    }
+    return null;
+  }
+
+  if (ts.isCallExpression(expr) && ts.isIdentifier(expr.expression) && expr.expression.text === 'mailAlert') {
+    return { store: 'alerts', operation: 'mailAlert()()' };
+  }
+
+  if (!ts.isPropertyAccessExpression(expr)) return null;
+  const receiver = expr.expression;
+  const method = expr.name.text;
+  const recvType = checker.getTypeAtLocation(receiver);
+
+  // 1. DO SQLite: SqlStorage.exec(...)
+  if (method === 'exec' && typeNameIncludes(checker, recvType, ['SqlStorage'])) {
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker) : null;
+    if (sqlText === null && call.arguments.length > 0) {
+      const raw = call.arguments[0].getText();
+      if (/SCHEMA|LEDGER|INDEX/i.test(raw)) return { store: 'do_sql', operation: `sql.exec(${raw})` };
+      return null;
+    }
+    if (isMutatingSqlText(sqlText)) {
+      const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
+      return { store: 'do_sql', operation: `sql.exec(${verb})` };
+    }
+    return null;
+  }
+
+  // 2. DO KV & Alarms: DurableObjectStorage
+  if (typeNameIncludes(checker, recvType, ['DurableObjectStorage'])) {
+    if (DO_KV_METHODS.has(method)) return { store: 'do_kv', operation: `storage.${method}` };
+    if (DO_ALARM_METHODS.has(method)) return { store: 'do_alarm', operation: `storage.${method}` };
+  }
+
+  // 3. R2: R2Bucket
+  if (R2_WRITE_METHODS.has(method) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
+    const recvText = receiver.getText();
+    if (
+      typeNameIncludes(checker, recvType, ['R2Bucket']) ||
+      recvText.includes('MAIL_STATE') ||
+      recvText.includes('bucket')
+    ) {
+      if (!typeNameIncludes(checker, recvType, ['LinkMultipart', 'Kofra', 'MailObjects', 'ObjectStore', 'InboundPorts'])) {
+        return { store: 'r2', operation: `r2.${method}` };
+      }
+    }
+  }
+
+  // 4. D1 & LinkDatabase: batch, exec, mutating prepare(...).run/all/first & mutating prepare(...) builders
+  if (method === 'batch' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase']) || hasPropertyNames(recvType, ['prepare', 'batch']))) {
+    return { store: 'd1', operation: 'd1.batch' };
+  }
+  if (method === 'exec' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase']) || hasPropertyNames(recvType, ['prepare', 'exec']))) {
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
+    if (sqlText === null || isMutatingSqlText(sqlText)) {
+      const verb = sqlText ? sqlText.trim().split(/\s+/, 2).join(' ').slice(0, 48) : 'dynamic';
+      return { store: 'd1', operation: `d1.exec(${verb})` };
+    }
+    return null;
+  }
+  if (method === 'run' || method === 'all' || method === 'first') {
+    const sqlArg = findPrepareSqlArg(receiver, consts, checker);
+    const isPreparedStmt =
+      typeNameIncludes(checker, recvType, ['D1PreparedStatement', 'LinkStatement']) ||
+      hasPropertyNames(recvType, ['run', 'bind']) ||
+      sqlArg !== null;
+    if (isPreparedStmt) {
+      const sqlText = sqlArg ? resolveStaticString(sqlArg, consts, checker, new Set(), paramStrings) : null;
+      if (isMutatingSqlText(sqlText)) {
+        const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
+        return { store: 'd1', operation: `d1.${method}(${verb})` };
+      }
+      if (method === 'run' && sqlText === null) {
+        return { store: 'd1', operation: 'd1.run(dynamic)' };
+      }
+      return null;
+    }
+  }
+  if (method === 'prepare' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase', 'D1DatabaseSession']) || hasPropertyNames(recvType, ['prepare']))) {
+    let cur: ts.Node = call.parent;
+    while (ts.isPropertyAccessExpression(cur) || ts.isCallExpression(cur)) {
+      if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
+        const m = cur.expression.name.text;
+        if (m === 'run' || m === 'all' || m === 'first') return null;
+      }
+      cur = cur.parent;
+    }
+    if (isInsideBatchCall(call, boundary)) return null;
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
+    if (isMutatingSqlText(sqlText)) {
+      const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
+      return { store: 'd1', operation: `d1.prepare(${verb})` };
+    }
+    return null;
+  }
+
+  // 5. Queue: Queue.send / sendBatch
+  if (QUEUE_WRITE_METHODS.has(method) && (typeNameIncludes(checker, recvType, ['Queue', 'NoticeBatchProducer']) || receiver.getText().endsWith('.queue') || receiver.getText().endsWith('SEND') || receiver.getText().endsWith('DELIVER'))) {
+    return { store: 'queue', operation: `queue.${method}` };
+  }
+  if ((method === 'send' || method === 'enqueue' || method === 'notify') && typeNameIncludes(checker, recvType, ['InboundPorts', 'ReconcilePorts', 'HandoffPorts', 'ConsumerPorts'])) {
+    return { store: 'queue', operation: `ports.${method}` };
+  }
+  if (method === 'storeResult' && typeNameIncludes(checker, recvType, ['ConsumerPorts'])) {
+    return { store: 'd1', operation: 'ports.storeResult' };
+  }
+  if (method === 'publishThrough' && typeNameIncludes(checker, recvType, ['DispatchPorts', 'SendPorts'])) {
+    return { store: 'r2', operation: 'ports.publishThrough' };
+  }
+
+  // 6. Alerts: AlertBinding.fetch or ports.alert / ports.sendAlert
+  if (method === 'fetch' && typeNameIncludes(checker, recvType, ['AlertBinding'])) {
+    return { store: 'alerts', operation: 'alerts.fetch' };
+  }
+  if ((method === 'alert' || method === 'sendAlert') && typeNameIncludes(checker, recvType, ['ReconcilePorts', 'SendPorts', 'DispatchPorts'])) {
+    return { store: 'alerts', operation: `ports.${method}` };
+  }
+
+  // 7. Email provider: EmailBinding.send
+  if (method === 'send' && typeNameIncludes(checker, recvType, ['EmailBinding'])) {
+    return { store: 'email', operation: 'email.send' };
+  }
+
+  // 8. SendQuota RPC
+  if (QUOTA_WRITE_METHODS.has(method) && typeNameIncludes(checker, recvType, ['QuotaPort', 'SendQuota'])) {
+    return { store: 'quota_rpc', operation: `quota.${method}` };
+  }
+
+  // 9. Sweeper RPC
+  if (
+    SWEEPER_WRITE_METHODS.has(method) &&
+    (typeNameIncludes(checker, recvType, ['Sweeper', 'SweeperReferences', 'HandoffSweeper', 'MailboxObjects', 'ObjectStore', 'RestorePorts', 'DeliveryPorts', 'InboundPorts']) ||
+      receiver.getText().includes('sweeper') ||
+      receiver.getText().includes('refs'))
+  ) {
+    if (method === 'release' && typeNameIncludes(checker, recvType, ['QuotaPort', 'SendQuota'])) {
+      return { store: 'quota_rpc', operation: 'quota.release' };
+    }
+    if (typeNameIncludes(checker, recvType, ['SweepLedger'])) {
+      return null;
+    }
+    return { store: 'sweeper_rpc', operation: `sweeper.${method}` };
+  }
+
+  // 10. S3 / Object store writes
+  if (
+    S3_OBJECT_WRITE_METHODS.has(method) &&
+    (typeNameIncludes(checker, recvType, ['LinkMultipart', 'Kofra', 'MailObjects', 'MailboxObjects', 'HandoffPorts', 'InboundPorts', 'SendPorts', 'AwsClient']) ||
+      (relFile.endsWith('kofra.ts') && method === 'fetch') ||
+      (relFile.endsWith('s3.ts') && method === 'fetch'))
+  ) {
+    if (!typeNameIncludes(checker, recvType, ['Map', 'Set', 'Headers', 'URLSearchParams'])) {
+      return { store: 's3', operation: `s3.${method}` };
+    }
+  }
+  if ((relFile.endsWith('kofra.ts') || relFile.endsWith('s3.ts')) && method === 'fetch' && typeNameIncludes(checker, recvType, ['AwsClient'])) {
+    return { store: 's3', operation: 's3.fetch' };
+  }
+
+  // 11. Mailbox cross-DO RPC writes
+  if (
+    MAILBOX_RPC_WRITE_METHODS.has(method) &&
+    (typeNameIncludes(checker, recvType, ['Mailbox', 'ConsumerMailbox', 'SendMailbox', 'DurableObjectStub']) ||
+      (method === 'operatorRevokeLink' && hasPropertyNames(recvType, ['operatorRevokeLink'])))
+  ) {
+    if (receiver.kind !== ts.SyntaxKind.ThisKeyword) {
+      return { store: 'mailbox_rpc', operation: `mailbox.${method}` };
+    }
+  }
+  if (method === 'index' && typeNameIncludes(checker, recvType, ['DeliveryPorts'])) {
+    return { store: 'mailbox_rpc', operation: 'ports.index' };
+  }
+  if (method === 'insert' && typeNameIncludes(checker, recvType, ['InboundPorts'])) {
+    return { store: 'd1', operation: 'ports.insert' };
+  }
+  if (method === 'fence' && typeNameIncludes(checker, recvType, ['RestorePorts'])) {
+    return { store: 'd1', operation: 'ports.fence' };
+  }
+
+  return null;
+}
+
+export function analyzeDurableWrites(root: string, extraFiles: Record<string, string> = {}): AnalysisResult {
+  const program = loadProgram(root, extraFiles);
+  const checker = program.getTypeChecker();
+
+  const allWrites: WriteSite[] = [];
+  const fnMap = new Map<
+    string,
+    {
+      node: ts.FunctionLikeDeclaration;
+      file: string;
+      line: number;
+      symbol: string;
+      isAsync: boolean;
+      writes: Array<{ site: WriteSite; callNode: ts.CallExpression }>;
+      callees: Set<string>;
+      callSites: Array<{ targetId: string; callNode: ts.CallExpression; awaited: boolean; atomicRegion: string | null }>;
+      hasBannedPostCommitRelease: boolean;
+    }
+  >();
+
+  let restorePortsHasRelease = false;
+
+  const ensureFn = (
+    fnNode: ts.FunctionLikeDeclaration,
+    relFile: string,
+    symbol: string,
+    isAsync: boolean,
+  ) => {
+    const id = `${relFile}#${symbol}`;
+    let entry = fnMap.get(id);
+    if (!entry) {
+      const line = fnNode.getSourceFile().getLineAndCharacterOfPosition(fnNode.getStart()).line + 1;
+      entry = {
+        node: fnNode,
+        file: relFile,
+        line,
+        symbol,
+        isAsync,
+        writes: [],
+        callees: new Set(),
+        callSites: [],
+        hasBannedPostCommitRelease: false,
+      };
+      fnMap.set(id, entry);
+    }
+    return entry;
+  };
+
+  // Pre-pass: collect resolved static string arguments passed to function parameters across target files
+  // so helper functions like internal-handoff.ts#takePages(ports, statement, now) resolve their SQL parameter.
+  const paramStrings: ParamStringMap = new Map();
+  for (const sf of program.getSourceFiles()) {
+    const rel = relPosix(root, sf.fileName);
+    if (!isTargetFile(rel)) continue;
+    const moduleConsts = collectModuleConsts(sf);
+    const scopeConstCache = new Map<ts.Node, Map<string, ts.Expression>>();
+    const getScopeConsts = (fnNode: ts.Node) => {
+      let cached = scopeConstCache.get(fnNode);
+      if (!cached) {
+        cached = collectScopeConsts(fnNode, moduleConsts);
+        scopeConstCache.set(fnNode, cached);
+      }
+      return cached;
+    };
+    const visitCalls = (node: ts.Node) => {
+      if (ts.isCallExpression(node) && node.arguments.length > 0) {
+        const sig = checker.getResolvedSignature(node);
+        const decl = sig?.declaration;
+        if (decl && ts.isFunctionLike(decl)) {
+          const targetFile = relPosix(root, decl.getSourceFile().fileName);
+          if (isTargetFile(targetFile)) {
+            const owner = enclosingNamedFunction(node);
+            const callerConsts = owner ? getScopeConsts(owner.node) : moduleConsts;
+            for (let i = 0; i < Math.min(node.arguments.length, decl.parameters.length); i++) {
+              const resolved = resolveStaticString(node.arguments[i], callerConsts, checker);
+              if (resolved !== null) {
+                const param = decl.parameters[i];
+                let list = paramStrings.get(param);
+                if (!list) {
+                  list = [];
+                  paramStrings.set(param, list);
+                }
+                if (!list.includes(resolved)) list.push(resolved);
+              }
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visitCalls);
+    };
+    visitCalls(sf);
+  }
+
+  for (const sf of program.getSourceFiles()) {
+    const rel = relPosix(root, sf.fileName);
+    if (!isTargetFile(rel)) continue;
+    const moduleConsts = collectModuleConsts(sf);
+    const scopeConstCache = new Map<ts.Node, Map<string, ts.Expression>>();
+    const getScopeConsts = (fnNode: ts.Node) => {
+      let cached = scopeConstCache.get(fnNode);
+      if (!cached) {
+        cached = collectScopeConsts(fnNode, moduleConsts);
+        scopeConstCache.set(fnNode, cached);
+      }
+      return cached;
+    };
+
+    if (rel === 'workers/mail-backend/src/mailbox-recovery.ts') {
+      ts.forEachChild(sf, (stmt) => {
+        if (ts.isTypeAliasDeclaration(stmt) && stmt.name.text === 'RestorePorts' && ts.isTypeLiteralNode(stmt.type)) {
+          for (const member of stmt.type.members) {
+            if (member.name && member.name.getText() === 'release') {
+              restorePortsHasRelease = true;
+            }
+          }
+        }
+      });
+    }
+
+    const visit = (node: ts.Node) => {
+      if (ts.isCallExpression(node)) {
+        const owner = enclosingNamedFunction(node);
+        if (owner) {
+          const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
+          const consts = getScopeConsts(owner.node);
+
+          const sig = checker.getResolvedSignature(node);
+          const decl = sig?.declaration;
+          if (decl && ts.isFunctionLike(decl)) {
+            const targetFile = relPosix(root, decl.getSourceFile().fileName);
+            if (isTargetFile(targetFile)) {
+              const targetOwner = enclosingNamedFunction(decl);
+              if (targetOwner) {
+                const targetId = `${targetFile}#${targetOwner.symbol}`;
+                if (targetId !== `${rel}#${owner.symbol}`) {
+                  entry.callees.add(targetId);
+                  entry.callSites.push({
+                    targetId,
+                    callNode: node,
+                    awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
+                    atomicRegion: enclosingAtomicRegion(node, owner.node),
+                  });
+                }
+              }
+            }
+          }
+
+          const classified = classifyWriteCall(node, checker, consts, rel, owner.node, paramStrings);
+          if (classified) {
+            const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+            const atomicRegion = enclosingAtomicRegion(node, owner.node);
+            const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
+            const site: WriteSite = {
+              file: rel,
+              line,
+              symbol: owner.symbol,
+              store: classified.store,
+              operation: classified.operation,
+              atomicRegion,
+              awaited,
+            };
+            entry.writes.push({ site, callNode: node });
+            allWrites.push(site);
+
+            if (
+              classified.store === 'sweeper_rpc' &&
+              classified.operation === 'sweeper.release' &&
+              (rel === 'workers/mail-backend/src/mailbox-index.ts' ||
+                rel === 'workers/mail-backend/src/mailbox-recovery.ts' ||
+                rel === 'workers/mail-backend/src/journal-backup.ts') &&
+              owner.symbol !== 'MailboxIndex.releaseDraft' &&
+              owner.symbol !== 'MailboxIndex.releaseUpload'
+            ) {
+              entry.hasBannedPostCommitRelease = true;
+            }
+          }
+        }
+      }
+      ts.forEachChild(node, visit);
+    };
+    visit(sf);
+  }
+
+  const transitiveStores = new Map<string, Set<StoreKind>>();
+  const getStores = (id: string, stack = new Set<string>()): Set<StoreKind> => {
+    const cached = transitiveStores.get(id);
+    if (cached) return cached;
+    if (stack.has(id)) return new Set();
+    stack.add(id);
+    const entry = fnMap.get(id);
+    const out = new Set<StoreKind>();
+    if (entry) {
+      for (const w of entry.writes) out.add(w.site.store);
+      for (const callee of entry.callees) {
+        for (const s of getStores(callee, stack)) out.add(s);
+      }
+    }
+    stack.delete(id);
+    transitiveStores.set(id, out);
+    return out;
+  };
+
+  const invokedOutsideTx = new Set<string>();
+  const invokedInsideTx = new Set<string>();
+  for (const [, entry] of fnMap) {
+    for (const cs of entry.callSites) {
+      if (cs.atomicRegion) invokedInsideTx.add(cs.targetId);
+      else invokedOutsideTx.add(cs.targetId);
+    }
+  }
+
+  const functions: FunctionWriteSummary[] = [];
+  for (const [id, entry] of fnMap) {
+    const writingCallSites = entry.callSites.filter((cs) => getStores(cs.targetId).size > 0);
+    const hasAwaitedWritingCall = writingCallSites.some((cs) => cs.awaited);
+    const hasPromiseChain =
+      entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) ||
+      writingCallSites.some((cs) => isPromiseChained(cs.callNode, entry.node));
+    const asyncControlFlow = entry.isAsync || hasPromiseChain;
+    // Include functions with direct durable writes, OR async/promise-chained functions combining >= 2 writing steps or looping a write.
+    type Step = {
+      key: string;
+      node: ts.Node;
+      awaited: boolean;
+      promiseChained: boolean;
+      asyncStore: boolean;
+      inLoop: boolean;
+      storeOnlyPrepare: boolean;
+    };
+    const steps: Step[] = [];
+    const seenRegions = new Set<string>();
+    for (const w of entry.writes) {
+      if (w.site.atomicRegion) {
+        if (seenRegions.has(w.site.atomicRegion)) continue;
+        seenRegions.add(w.site.atomicRegion);
+        steps.push({
+          key: w.site.atomicRegion,
+          node: w.callNode,
+          awaited: w.site.awaited,
+          promiseChained: isPromiseChained(w.callNode, entry.node),
+          asyncStore: ASYNC_STORES.has(w.site.store),
+          inLoop: isInsideLoop(w.callNode, entry.node),
+          storeOnlyPrepare: false,
+        });
+      } else {
+        steps.push({
+          key: `direct@${w.site.line}:${w.callNode.getStart()}:${w.site.operation}`,
+          node: w.callNode,
+          awaited: w.site.awaited,
+          promiseChained: isPromiseChained(w.callNode, entry.node),
+          asyncStore: ASYNC_STORES.has(w.site.store),
+          inLoop: isInsideLoop(w.callNode, entry.node),
+          storeOnlyPrepare: w.site.operation.startsWith('d1.prepare('),
+        });
+      }
+    }
+    if (asyncControlFlow) {
+      for (const cs of writingCallSites) {
+        const targetAsyncStore = [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s));
+        if (cs.atomicRegion) {
+          if (seenRegions.has(cs.atomicRegion)) continue;
+          seenRegions.add(cs.atomicRegion);
+          steps.push({
+            key: cs.atomicRegion,
+            node: cs.callNode,
+            awaited: cs.awaited,
+            promiseChained: isPromiseChained(cs.callNode, entry.node),
+            asyncStore: targetAsyncStore,
+            inLoop: isInsideLoop(cs.callNode, entry.node),
+            storeOnlyPrepare: false,
+          });
+        } else {
+          steps.push({
+            key: `call@${cs.callNode.getStart()}:${cs.targetId}`,
+            node: cs.callNode,
+            awaited: cs.awaited,
+            promiseChained: isPromiseChained(cs.callNode, entry.node),
+            asyncStore: targetAsyncStore,
+            inLoop: isInsideLoop(cs.callNode, entry.node),
+            storeOnlyPrepare: false,
+          });
+        }
+      }
+    }
+
+    const effectiveSteps = steps.filter((s) => !s.storeOnlyPrepare);
+    const isStatementBuilderOnly =
+      entry.writes.length > 0 &&
+      entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
+      writingCallSites.length === 0;
+
+    const hasAsyncExternalStep = effectiveSteps.some((s) => s.awaited || s.promiseChained || s.asyncStore);
+    const hasAwaitedLoopWrite =
+      (asyncControlFlow || hasAsyncExternalStep) &&
+      effectiveSteps.some((s) => (s.awaited || s.promiseChained || s.asyncStore) && s.inLoop);
+
+    if (
+      entry.writes.length === 0 &&
+      !(asyncControlFlow && hasAwaitedWritingCall && (effectiveSteps.length >= 2 || hasAwaitedLoopWrite))
+    ) {
+      continue;
+    }
+
+    let hasSequentialPair = false;
+    for (let i = 0; i < effectiveSteps.length && !hasSequentialPair; i++) {
+      for (let j = i + 1; j < effectiveSteps.length; j++) {
+        if (
+          !areMutuallyExclusive(effectiveSteps[i].node, effectiveSteps[j].node, entry.node) &&
+          (effectiveSteps[i].awaited ||
+            effectiveSteps[j].awaited ||
+            effectiveSteps[i].promiseChained ||
+            effectiveSteps[j].promiseChained ||
+            effectiveSteps[i].asyncStore ||
+            effectiveSteps[j].asyncStore)
+        ) {
+          hasSequentialPair = true;
+          break;
+        }
+      }
+    }
+
+    const isPureTxSubHelper =
+      !asyncControlFlow &&
+      entry.writes.every((w) => w.site.store === 'do_sql') &&
+      invokedInsideTx.has(id) &&
+      !invokedOutsideTx.has(id);
+
+    const reasons: string[] = [];
+    if ((asyncControlFlow || hasAsyncExternalStep) && hasSequentialPair) {
+      reasons.push(
+        hasPromiseChain && !entry.isAsync
+          ? `${effectiveSteps.length} sequential durable write steps across promise chain`
+          : `${effectiveSteps.length} sequential durable write steps across await`,
+      );
+    }
+    if (hasAwaitedLoopWrite) {
+      reasons.push('awaited durable write inside loop');
+    }
+
+    const multiStep =
+      (asyncControlFlow || hasAsyncExternalStep) &&
+      (hasSequentialPair || hasAwaitedLoopWrite) &&
+      !isPureTxSubHelper &&
+      !isStatementBuilderOnly;
+
+    const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
+    if (asyncControlFlow) {
+      for (const cs of writingCallSites) {
+        for (const s of getStores(cs.targetId)) stores.add(s);
+      }
+    }
+
+    functions.push({
+      id,
+      file: entry.file,
+      line: entry.line,
+      symbol: entry.symbol,
+      isAsync: entry.isAsync,
+      stores: [...stores].sort(),
+      writes: entry.writes.map((w) => w.site),
+      multiStep,
+      reasons,
+      hasBannedPostCommitRelease: entry.hasBannedPostCommitRelease,
+    });
+  }
+
+  functions.sort((a, b) => a.id.localeCompare(b.id));
+  allWrites.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line);
+  return { functions, allWrites, restorePortsHasRelease };
+}
+
+if (import.meta.url === `file://${process.argv[1]}`) {
+  const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '../..');
+  const result = analyzeDurableWrites(root);
+  console.log(`Total durable write call sites: ${result.allWrites.length}`);
+  console.log(`Total durable write functions: ${result.functions.length}`);
+  console.log(`Multi-step async functions: ${result.functions.filter((f) => f.multiStep).length}`);
+  console.log(`RestorePorts has release: ${result.restorePortsHasRelease}`);
+  console.log(`Banned post-commit releases: ${result.functions.filter((f) => f.hasBannedPostCommitRelease).map((f) => f.id).join(', ') || 'none'}`);
+  for (const fn of result.functions) {
+    const tag = fn.multiStep ? 'MULTI ' : 'SINGLE';
+    console.log(`${tag} | ${fn.id} (L${fn.line}) | [${fn.stores.join(',')}] | direct=${fn.writes.length} | ${fn.reasons.join('; ')}`);
+  }
+}

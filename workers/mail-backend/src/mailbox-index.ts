@@ -229,10 +229,7 @@ export class MailboxIndex {
     }
     this.storage.transactionSync(() => {
       if (this.received(id)) return;
-      for (const id of earlier?.hidden ?? []) {
-        for (const key of this.messageObjectKeys(id)) this.enqueueRelease(this.journal.revision() + 1, key, this.referenceFor(id));
-        this.commitEvents([{ type: 'purge', id }]);
-      }
+      this.commitEvents((earlier?.hidden ?? []).map(id => ({ type: 'purge', id })));
       if (candidate && earlier) this.addNotes('same', candidate.keys.opaque, earlier.proven);
       if (!prepared || this.known(prepared.dedupeKey)) {
         // An attempt that stopped before its transaction still holds its raw object and the attachments it shares with the stored copy.
@@ -558,10 +555,10 @@ export class MailboxIndex {
       }
       return;
     }
-    const kept = this.storage.transactionSync(() => {
+    this.storage.transactionSync(() => {
       const row = this.sql.exec<{ rowid: number; threadId: string; attKeys: string }>(
         'SELECT rowid, thread_id AS threadId, att_keys AS attKeys FROM messages WHERE id = ? AND indexed = 0', id).toArray()[0];
-      if (!row) return false;
+      if (!row) return;
       const attKeys = new Set<string>(JSON.parse(row.attKeys) as string[]);
       for (const a of prepared.attachments) if (a.key) attKeys.add(a.key);
       this.sql.exec(`UPDATE messages SET size = ?, sent_date = ?, sender = ?, recipients = ?, cc = ?, subject = ?, snippet = ?,
@@ -570,12 +567,7 @@ export class MailboxIndex {
       this.insertDerived(id, row.rowid, prepared);
       this.sql.exec(`UPDATE threads SET subject_norm = CASE WHEN subject_norm = '' THEN ?1 ELSE subject_norm END,
         subject_key = CASE WHEN subject_key = '' THEN ?2 ELSE subject_key END WHERE id = ?3`, prepared.subjectNorm, prepared.subjectKey, row.threadId);
-      return true;
     });
-    if (!kept && !this.sql.exec('SELECT 1 FROM messages WHERE id = ?', id).toArray().length) {
-      const keys = new Set([rawKey, ...prepared.attachments.flatMap(a => a.key ? [a.key] : [])]);
-      for (const key of keys) await this.objects.release(key, this.referenceFor(id));
-    }
   }
 
   search(query: string): string[] {
@@ -600,16 +592,16 @@ export class MailboxIndex {
       const same = messageId && !isCopyKey(key) ? await this.storedKey(messageId, rawKey) : null;
       if (same) this.storage.transactionSync(() => this.addNotes('same', same, [id]));
     }
-    let emptied = 0;
-    const releases = this.storage.transactionSync(() => {
+    return this.storage.transactionSync(() => {
       const trash = inTrash();
       const batch = trash.map(({ id }) => id);
-      return trash.flatMap(({ id, key, messageId }) => {
+      let emptied = 0;
+      for (const { id, key, messageId } of trash) {
         const proven = this.sql.exec<{ token: string }>(`SELECT token FROM bayes WHERE substr(token, -26) = ? AND token > 'copy/' AND token < 'copy0'`, id)
           .toArray().find(({ token }) => token.startsWith('copy/same/'))?.token.slice(0, -27) ?? key;
         const others = this.copiesOf(messageId, proven, batch);
         // After a restore, wait until it is clear which copies the user can see.
-        if (this.pendingReindex(id) || others.some(copy => copy.indexed === 0)) return [];
+        if (this.pendingReindex(id) || others.some(copy => copy.indexed === 0)) continue;
         const listed = others.flatMap(copy => copy.indexed === 1 ? copy.id : []);
         this.addNotes('left', this.newestKey(messageId, proven) ?? key, [...new Set([...listed, ...this.lookAlikes(id, key, batch)])]);
         // The user saw no other copy, so the message goes for good, with the copies that a restore hid. The next call goes on if there are more.
@@ -618,15 +610,10 @@ export class MailboxIndex {
           gone.push(id);
           emptied++;
         }
-        return gone.map(each => {
-          const keys = this.messageObjectKeys(each);
-          this.commitEvents([{ type: 'purge', id: each }]);
-          return { id: each, keys };
-        });
-      });
+        this.commitEvents(gone.map(id => ({ type: 'purge', id })));
+      }
+      return emptied;
     });
-    for (const { id, keys } of releases) for (const key of keys) await this.objects.release(key, this.referenceFor(id));
-    return emptied;
   }
 
   // Messages of older versions that look the same in the list. Each may be a copy of this message or another one.
@@ -1000,9 +987,9 @@ export class MailboxIndex {
       case 'purge': {
         const row = this.sql.exec<{ rowid: number; threadId: string; fingerprint: string }>(
           'SELECT rowid, thread_id AS threadId, dedupe_key AS fingerprint FROM messages WHERE id = ?', event.id).one();
-        if (event.caseRetention && !snapshot) {
-          const seq = this.journal.revision() + 1;
-          for (const key of this.messageObjectKeys(event.id)) this.enqueueRelease(seq, key, this.referenceFor(event.id));
+        const seq = this.journal.revision() + 1;
+        for (const key of this.messageObjectKeys(event.id)) this.enqueueRelease(seq, key, this.referenceFor(event.id));
+        if (event.caseRetention) {
           this.sql.exec('DELETE FROM fingerprints WHERE key = ?', row.fingerprint);
           this.sql.exec('INSERT OR REPLACE INTO mailbox_case_purge_checkpoint VALUES (1, ?)', seq);
         }
@@ -1426,27 +1413,20 @@ export class MailboxIndex {
     }
   }
 
-  replayRow(row: JournalRow): Array<{ key: string; holder: string }> {
+  replayRow(row: JournalRow): void {
     if (row.seq <= this.journal.revision()) {
       if (!this.journal.has(row.seq, row.event)) throw new Error('Conflicting mailbox journal');
-      return [];
+      return;
     }
     if (row.seq !== this.journal.revision() + 1) throw new Error('Mailbox journal gap');
     const event = JSON.parse(row.event) as JournalEvent;
-    let releases: Array<{ key: string; holder: string }> = [];
     if (event.type === 'message') {
       validMessage(event);
       this.upsertThread(event.threadId, '', event.subjectKey, event.createdAt);
       this.insertRestoredMessage(event);
-    } else {
-      if (event.type === 'purge' && !event.caseRetention) releases = this.messageObjectKeys(event.id).map(key => ({ key, holder: this.referenceFor(event.id) }));
-      this.apply(event);
-    }
+    } else this.apply(event);
     this.journal.appendEncoded(row.seq, row.event);
-    return releases;
   }
 
-  async replay(row: JournalRow): Promise<void> {
-    for (const { key, holder } of this.storage.transactionSync(() => this.replayRow(row))) await this.objects.release(key, holder);
-  }
+  replay(row: JournalRow): void { this.storage.transactionSync(() => this.replayRow(row)); }
 }

@@ -218,7 +218,7 @@ export class FixtureMailbox extends DurableObject<Env> {
     const life = index.lifecycle<Lifecycle>();
     if (life?.state !== 'restoring') throw new Error('Fixture is not restoring');
     const result = await this.recovery(index, life.scope.mailboxId).restoreStep(life, {
-      now: Date.now, fence: async () => null, release: async () => {},
+      now: Date.now, fence: async () => null,
       replayPage: async after => deliveries.filter(row => row[3] > after)
         .map(([id, rawKey, createdAt, doneAt]) => ({ id, rawKey, createdAt, doneAt, authResults: null, source: 'inbound' as const,
           kind: 'deliver' as const, fileMessageId: null, fileFolderRev: null })),
@@ -303,7 +303,13 @@ export class FixtureMailbox extends DurableObject<Env> {
   async visible() {
     return JSON.stringify(this.ctx.storage.sql.exec('SELECT id FROM messages WHERE indexed = 1 ORDER BY id').toArray().map(row => row.id));
   }
-  async emptyTrash() { return this.index().emptyTrash(); }
+  async emptyTrash() {
+    const emptied = await this.index().emptyTrash();
+    const refs = this.env.SWEEP.getByName('workspace');
+    for (const { key, holder } of this.ctx.storage.sql.exec<{ key: string; holder: string }>(
+      'DELETE FROM mailbox_pending_releases RETURNING object_key AS key, holder').toArray()) await refs.release(key, holder);
+    return emptied;
+  }
   async readIndexed(id: string) {
     const lengths: number[] = [];
     for (const key of this.index().messageObjectKeys(id)) {
