@@ -1,8 +1,12 @@
 <script module lang="ts">
   import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
+  import type { MailAttempt } from './mail-action';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
-  export type DraftEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  export type DraftEdits = FormEdits & { lostSend?: LostSend };
+  type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
+  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined };
 </script>
 
 <script lang="ts">
@@ -21,22 +25,29 @@
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
   } = $props();
   const addressText = (items: AddressInput[]) => items.map(({ email }) => email).join(', ');
-  function start(value: ComposeDraft): DraftEdits {
+  function start(value: ComposeDraft): FormEdits {
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
-  function startInitial() { return restoredEdits ?? start(initial); }
-  let form = $state(startInitial());
-  export function snapshotEdits(): DraftEdits { return $state.snapshot(form); }
+  function startInitial() {
+    const { lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
+    return { lostSend, edits };
+  }
+  const { lostSend, edits } = startInitial();
+  let form = $state<FormEdits>(edits);
+  export function snapshotEdits(): DraftEdits {
+    return { ...$state.snapshot(form), ...((sending || sendUnconfirmed) && { lostSend: { savedInput, attempt: submission.current() } }) };
+  }
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
-  let error = $state('');
+  let error = $state(lostSend ? 'Send could not be confirmed. Retry send to check its status.' : '');
   let conflict = $state(false);
   let modal: HTMLDialogElement;
   const create = mailAction();
-  const submission = mailAction();
-  let savedInput: string | undefined;
-  let sendUnconfirmed = $state(false);
+  const submission = mailAction(lostSend?.attempt);
+  let savedInput = lostSend?.savedInput;
+  let sending = false;
+  let sendUnconfirmed = $state(!!lostSend);
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
   const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
   const linkCount = $derived(form.attachments.filter(file => file.kind === 'file_link').length);
@@ -163,10 +174,12 @@
     try {
       const { id, revision } = await persist(true);
       try {
+        sending = true;
         const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
+        sending = false;
         if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
           (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
