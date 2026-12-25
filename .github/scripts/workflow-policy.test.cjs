@@ -119,16 +119,166 @@ test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
 });
 
-test("the timeout check adds up step limits and knows GitHub's default job limit", () => {
+test("the timeout check adds up known step limits and knows GitHub's default job limit", () => {
   for (const [cutOff, job] of [
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
-    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 16 }, { timeout-minutes: '${{ vars.LIMIT }}' }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
+    [true, "{ timeout-minutes: '${{ 15 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
     [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
     [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
-    [false, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [false, "{ timeout-minutes: 25, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
+    [false, "{ timeout-minutes: '${{ 25 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
+    [false, "{ timeout-minutes: '${{ fromJSON(vars.JOB_LIMIT) }}', steps: [{ run: build }] }"],
     [false, "{ steps: [{ timeout-minutes: 160 }, { timeout-minutes: 200 }] }"],
     [false, "{ uses: ./.github/workflows/build.yml }"],
   ]) assert.equal(cutOffJobs(parse(`jobs: { deploy: ${job} }`)).length > 0, cutOff, job);
+});
+
+test("the timeout check distinguishes known and unknown durations with actionable diagnostics", () => {
+  for (const expr of [
+    "${{ inputs.deploy_timeout }}",
+    "${{ fromJSON(vars.DEPLOY_TIMEOUT) }}",
+    "${{ github.event_name == 'push' && 12 || 4 }}",
+    "${{ matrix.timeout }}",
+  ]) {
+    const issues = cutOffJobs(
+      parse(`
+jobs:
+  deploy:
+    timeout-minutes: 15
+    steps:
+      - name: Deploy
+        timeout-minutes: "${expr}"
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: 10
+        run: echo rollback
+`),
+    );
+    assert.equal(issues.length, 1, expr);
+    assert.match(issues[0], /\bdeploy\b/);
+    assert.match(issues[0], /\b15 minutes\b/);
+    assert.match(issues[0], /\b10 minutes\b/);
+    assert.match(issues[0], /\b5 minutes remaining\b/);
+    assert.match(issues[0], /step 1 \(Deploy\)/);
+    assert.ok(issues[0].includes(expr), `${issues[0]} did not include ${expr}`);
+    assert.match(issues[0], /unknown/i);
+    assert.doesNotMatch(issues[0], /steps may use 10\b/);
+  }
+
+  const alreadyOver = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: 15
+    steps:
+      - name: Deploy
+        timeout-minutes: 16
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: \${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}
+        run: echo rollback
+`),
+  );
+  assert.equal(alreadyOver.length, 1);
+  assert.match(alreadyOver[0], /\b16 minutes\b/);
+  assert.match(alreadyOver[0], /step 2 \(Roll back\)/);
+  assert.ok(alreadyOver[0].includes("${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}"));
+  assert.match(alreadyOver[0], /unknown/i);
+  assert.doesNotMatch(alreadyOver[0], /steps may use 16\b/);
+
+  const unknownJob = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: \${{ fromJSON(vars.JOB_LIMIT) }}
+    steps:
+      - name: Deploy
+        timeout-minutes: 12
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: 10
+        run: echo rollback
+`),
+  );
+  assert.equal(unknownJob.length, 1);
+  assert.ok(unknownJob[0].includes("${{ fromJSON(vars.JOB_LIMIT) }}"));
+  assert.match(unknownJob[0], /\b22 minutes\b/);
+  assert.match(unknownJob[0], /unknown/i);
+
+  const bothUnknown = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: \${{ fromJSON(vars.JOB_LIMIT) }}
+    steps:
+      - id: apply
+        timeout-minutes: \${{ inputs.deploy_timeout }}
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: 10
+        run: echo rollback
+`),
+  );
+  assert.equal(bothUnknown.length, 1);
+  assert.ok(bothUnknown[0].includes("${{ fromJSON(vars.JOB_LIMIT) }}"));
+  assert.ok(bothUnknown[0].includes("${{ inputs.deploy_timeout }}"));
+  assert.match(bothUnknown[0], /step 1 \(apply\)/);
+  assert.match(bothUnknown[0], /\b10 minutes\b/);
+
+  const unknownOnlyStep = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: 15
+    steps:
+      - timeout-minutes: \${{ inputs.deploy_timeout }}
+        run: echo deploy
+`),
+  );
+  assert.equal(unknownOnlyStep.length, 1);
+  assert.match(unknownOnlyStep[0], /\b15 minutes\b/);
+  assert.match(unknownOnlyStep[0], /step 1\b/);
+  assert.ok(unknownOnlyStep[0].includes("${{ inputs.deploy_timeout }}"));
+  assert.doesNotMatch(unknownOnlyStep[0], /reserve 0 minutes/);
+
+  const unknownJobAndStepOnly = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: \${{ fromJSON(vars.JOB_LIMIT) }}
+    steps:
+      - timeout-minutes: \${{ inputs.deploy_timeout }}
+        run: echo deploy
+`),
+  );
+  assert.equal(unknownJobAndStepOnly.length, 1);
+  assert.ok(unknownJobAndStepOnly[0].includes("${{ fromJSON(vars.JOB_LIMIT) }}"));
+  assert.ok(unknownJobAndStepOnly[0].includes("${{ inputs.deploy_timeout }}"));
+
+  const negativeWithOverflow = cutOffJobs(
+    parse("jobs: { deploy: { timeout-minutes: 15, steps: [{ timeout-minutes: -5 }, { timeout-minutes: 18 }] } }"),
+  );
+  assert.equal(negativeWithOverflow.length, 2);
+  assert.match(negativeWithOverflow[0], /invalid/i);
+  assert.match(negativeWithOverflow[1], /\b18 minutes\b/);
+
+  for (const [label, yaml] of [
+    ["zero job timeout", "{ timeout-minutes: 0, steps: [{ run: build }] }"],
+    ["negative job timeout", "{ timeout-minutes: -5, steps: [{ run: build }] }"],
+    ["null job timeout", "{ timeout-minutes: null, steps: [{ run: build }] }"],
+    ["string job timeout", "{ timeout-minutes: '15', steps: [{ timeout-minutes: 10 }] }"],
+    ["zero step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: 0 }, { timeout-minutes: 10 }] }"],
+    ["null step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: null }, { timeout-minutes: 10 }] }"],
+    ["boolean step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: true }, { timeout-minutes: 10 }] }"],
+    ["plain string step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: '12' }, { timeout-minutes: 10 }] }"],
+    ["zero expression step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ 0 }}' }, { timeout-minutes: 10 }] }"],
+    ["negative expression step timeout", "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ -5 }}' }, { timeout-minutes: 10 }] }"],
+  ]) {
+    const issues = cutOffJobs(parse(`jobs: { deploy: ${yaml} }`));
+    assert.ok(issues.length > 0, `expected failure for ${label}`);
+    assert.match(issues[0], /invalid/i, `${label}: ${issues[0]}`);
+  }
 });
 
 test("the queue check fails only when every job can skip and runs share a workflow-level group", () => {
