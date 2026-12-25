@@ -254,6 +254,150 @@ test.describe('real outbound compose', () => {
     const sends = await (await page.request.get('/api/v1/sends')).json();
     expect(sends.items).toHaveLength(1);
   });
+
+  const forbidden = { status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } };
+  const items = async (page: Page, name: 'drafts' | 'sends') => (await (await page.request.get(`/api/v1/${name}`)).json()).items;
+
+  function countWrites(page: Page) {
+    const writes: string[] = [];
+    page.on('request', req => {
+      const path = new URL(req.url()).pathname;
+      if (req.method() !== 'GET' && path.startsWith('/api/v1/drafts')) writes.push(`${req.method()}${path.endsWith('/send') ? ' send' : ''}`);
+    });
+    return writes;
+  }
+  /** Lets the server act on the next matching write and keeps its reply back. */
+  async function holdReply(page: Page, url: string) {
+    let stored = () => {};
+    let release = () => {};
+    const reached = new Promise<void>(resolve => { stored = resolve; });
+    const released = new Promise<void>(resolve => { release = resolve; });
+    await page.route(url, async route => {
+      const response = await route.fetch();
+      expect(response.ok()).toBe(true);
+      stored();
+      await released;
+      await route.fulfill({ response });
+    }, { times: 1 });
+    return { reached, release };
+  }
+  /** The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose. */
+  const reopened = (compose: ReturnType<Page['getByRole']>) => expect(compose.getByLabel('Subject')).toBeEnabled();
+  async function interrupt(page: Page, compose: ReturnType<Page['getByRole']>, status: 401 | 403) {
+    if (status === 403) await page.route('**/api/v1/views*', route => route.fulfill(forbidden), { times: 1 });
+    else await page.route('**/api/v1/session', route => route.fulfill({ status, json: {
+      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status, code: 'unauthenticated',
+    } }), { times: 1 });
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    if (status === 401) await page.getByRole('button', { name: 'Try again' }).click();
+    await reopened(compose);
+  }
+
+  for (const status of [401, 403] as const) {
+    for (const edited of [false, true]) test(`a save that a ${status} interrupts leaves one draft when ${edited ? 'edited text' : 'the same text'} is saved again`, async ({ page }) => {
+      await page.goto('/');
+      const compose = await editor(page);
+      await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+      await compose.getByLabel('Subject').fill('Saved once');
+      const writes = countWrites(page);
+      const reply = await holdReply(page, '**/api/v1/drafts');
+      await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await reply.reached;
+      await interrupt(page, compose, status);
+      reply.release();
+      await expect(compose.getByLabel('Subject')).toHaveValue('Saved once');
+      expect(writes).toEqual(['POST']);
+      if (edited) await compose.getByLabel('Message body').fill('Added after Compose reopened.');
+      await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await expect(compose).toBeHidden();
+      expect(writes).toEqual(edited ? ['POST', 'POST', 'PUT'] : ['POST', 'POST']);
+      const saved = await items(page, 'drafts');
+      expect(saved).toHaveLength(1);
+      expect(saved[0]).toMatchObject({ subject: 'Saved once', ...(edited && { body: 'Added after Compose reopened.' }) });
+    });
+
+    test(`a send that a ${status} interrupts goes out once`, async ({ page }) => {
+      await page.goto('/');
+      const compose = await editor(page);
+      await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+      await compose.getByLabel('Subject').fill('Sent once');
+      const writes = countWrites(page);
+      const reply = await holdReply(page, '**/api/v1/drafts/*/send');
+      await compose.getByRole('button', { name: 'Send', exact: true }).click();
+      await reply.reached;
+      await interrupt(page, compose, status);
+      reply.release();
+      await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+      expect(writes).toEqual(['POST', 'POST send']);
+      await compose.getByRole('button', { name: 'Retry send' }).click();
+      await expect(compose).toBeHidden();
+      expect(await items(page, 'sends')).toHaveLength(1);
+      expect(await items(page, 'drafts')).toEqual([]);
+    });
+  }
+
+  test('a Compose that closed while Send was saving does not send by itself', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    const writes = countWrites(page);
+    const reply = await holdReply(page, '**/api/v1/drafts');
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await reply.reached;
+    await interrupt(page, compose, 403);
+    const answered = page.waitForResponse(res => res.request().method() === 'POST' && new URL(res.url()).pathname === '/api/v1/drafts');
+    reply.release();
+    await (await answered).finished();
+    await page.waitForTimeout(250);
+    expect(writes).toEqual(['POST']);
+    expect(await items(page, 'sends')).toEqual([]);
+    await submit(page);
+    expect(await items(page, 'sends')).toHaveLength(1);
+    expect(await items(page, 'drafts')).toEqual([]);
+  });
+
+  for (const lost of [false, true]) test(`a ${lost ? 'repeated send refused after a lost reply still asks for a retry' : 'refused send reopens as not sent'}`, async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Refused');
+    if (lost) {
+      await page.route('**/api/v1/drafts/*/send', async route => {
+        expect((await route.fetch()).status()).toBe(202);
+        await route.abort();
+      }, { times: 1 });
+      await compose.getByRole('button', { name: 'Send', exact: true }).click();
+      await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    }
+    await page.route('**/api/v1/drafts/*/send', route => route.fulfill(forbidden), { times: 1 });
+    const rechecked = page.waitForResponse('**/api/v1/session');
+    await compose.getByRole('button', { name: lost ? 'Retry send' : 'Send', exact: true }).click();
+    await rechecked;
+    await reopened(compose);
+    await expect(compose.getByRole('alert')).toHaveCount(lost ? 1 : 0);
+    expect(await items(page, 'sends')).toHaveLength(lost ? 1 : 0);
+    await compose.getByRole('button', { name: lost ? 'Retry send' : 'Send', exact: true }).click();
+    await expect(compose).toBeHidden();
+    expect(await items(page, 'sends')).toHaveLength(1);
+  });
+
+  test('newer text is saved when the server refuses the save that got no answer', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('Subject').fill('First try');
+    const save = compose.getByRole('button', { name: 'Save draft', exact: true });
+    await page.route('**/api/v1/drafts', route => route.request().postDataJSON().subject === 'First try' ? route.fulfill({ status: 422, json: {
+      type: 'urn:kofra-mail:problem:too_many_recipients', title: 'Too many recipients', status: 422, code: 'too_many_recipients',
+    } }) : route.continue());
+    await page.route('**/api/v1/drafts', route => route.abort(), { times: 1 });
+    await save.click();
+    await expect(compose.getByRole('alert')).toBeVisible();
+    await compose.getByLabel('Subject').fill('Second try');
+    await save.click();
+    await expect(compose).toBeHidden();
+    expect(await items(page, 'drafts')).toMatchObject([{ subject: 'Second try' }]);
+  });
 });
 
 test.describe('independent upload flag', () => {
