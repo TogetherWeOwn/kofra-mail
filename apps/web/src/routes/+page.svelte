@@ -863,6 +863,7 @@
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
+    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
     pendingChanges.add(pending);
@@ -881,6 +882,7 @@
       if (pending.scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
+        else if (change.folder) showUpdateError(`The move to ${destination} was cancelled. Check your search results and try again.`);
         return;
       }
       const superseded = listTicket !== request || ticket !== threadRequest;
@@ -893,7 +895,7 @@
       }
       if (change.folder) {
         selected = [];
-        status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+        status = `Moved to ${destination}.`;
       }
       if (newerOpen) {
         await finishNewerOpen(newerOpen, changed.state, sameResults);
