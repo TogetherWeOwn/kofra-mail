@@ -1971,6 +1971,8 @@ test('a failed star still warns beside an Inbox row found in Trash', async ({ pa
   expect(changes).toEqual([{ starred: true }]);
 });
 
+// Colour cannot change the order of requests, so these cases skip the other two projects.
+const oncePerLayout = { tag: '@once-per-layout' };
 const archiveOutcomes = ['succeeds', 'is refused'] as const;
 
 async function clickDuringArchive(page: Page, browser: Browser, origin: string, { outcome, from = 'result', pages = 1, held = 'write', openFirst = false }: {
@@ -2029,7 +2031,7 @@ async function clickDuringArchive(page: Page, browser: Browser, origin: string, 
   return { service, items, archived, clicked, rows, heading, releaseArchive: archive.release, releaseRead: release.resolve, expectOutcome, expectSaved };
 }
 
-for (const outcome of archiveOutcomes) test.describe(`a search Archive that ${outcome} while another result loads`, () => {
+for (const outcome of archiveOutcomes) test.describe(`a search Archive that ${outcome} while another result loads`, oncePerLayout, () => {
   for (const [name, options] of [
     ['its read ends last', {}],
     ['its read ends before the Archive reply', { held: 'reply' }],
@@ -2232,7 +2234,7 @@ async function switchMailbox(service: ReturnType<typeof serviceAt>) {
   };
 }
 
-test.describe('a search Archive that loses its reply while another result loads', () => {
+test.describe('a search Archive that loses its reply while another result loads', oncePerLayout, () => {
   test.slow();
   const outcome = 'loses its reply';
   for (const [name, options] of [
@@ -2294,7 +2296,7 @@ test.describe('a search Archive that loses its reply while another result loads'
   });
 });
 
-for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome} while search is paused and another result loads`, () => {
+for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome} while search is paused and another result loads`, oncePerLayout, () => {
   test.slow();
   for (const [name, options, action] of [
     ['search paused before the Archive', { paused: true }, 'Retry search'],
@@ -2367,7 +2369,7 @@ function recordOpens(page: Page, id: string) {
   return opens;
 }
 
-test.describe('a clicked search result whose mailbox check fails around a lost Archive reply', () => {
+test.describe('a clicked search result whose mailbox check fails around a lost Archive reply', oncePerLayout, () => {
   test.slow();
   for (const paused of [false, true]) for (const order of ['after', 'before']) test(`opens once on retry and keeps the Archive error (${paused ? 'paused' : 'active'} search, check fails ${order} the reply is lost)`, async ({ page, browser, origins }) => {
     const { clicked, recovery, rows, alert, heading, releaseArchive, releaseRead, expectOpened, expectSaved } =
@@ -2401,7 +2403,7 @@ test.describe('a clicked search result whose mailbox check fails around a lost A
   });
 });
 
-for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome}, then a refused list`, () => {
+for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that ${outcome}, then a refused list`, oncePerLayout, () => {
   test.slow();
   async function refuseList(page: Page, browser: Browser, origin: string, readFails: boolean) {
     const context = await clickBeforeUnconfirmedArchive(page, browser, origin, { outcome });
@@ -2491,7 +2493,7 @@ for (const outcome of unconfirmedOutcomes) test.describe(`a search Archive that 
   });
 });
 
-for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search result that is refused before the Archive ${outcome}`, () => {
+for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search result that is refused before the Archive ${outcome}`, oncePerLayout, () => {
   test.slow();
   async function refuseClick(page: Page, browser: Browser, origin: string, readFails: boolean) {
     const service = serviceAt(origin);
@@ -2625,7 +2627,7 @@ for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search resul
   });
 });
 
-test('a click on the search result being archived does not reopen it', async ({ page, origins }) => {
+test('a click on the search result being archived does not reopen it', oncePerLayout, async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   await searchMira(page);
   const archive = await holdArchive(page);
@@ -2676,7 +2678,7 @@ async function openDuringArchiveCheck(page: Page, origin: string, { unread = tru
   return { service, items, moved, clicked, changes, heading, click, folders, releaseCheck: check.release, expectSaved };
 }
 
-test.describe('opening another search result during the mailbox check of an Archive', () => {
+test.describe('opening another search result during the mailbox check of an Archive', oncePerLayout, () => {
   for (const unread of [false, true]) test(`archives once and opens the ${unread ? 'unread' : 'read'} result`, async ({ page, origins }) => {
     const { service, clicked, heading, click, releaseCheck, expectSaved } = await openDuringArchiveCheck(page, origins.appOrigin, { unread });
     await click();
