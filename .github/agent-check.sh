@@ -12,45 +12,92 @@ case "${#}:${1:-}" in
     ;;
 esac
 
-created_git=0
+if [ -n "${XDG_CACHE_HOME:-}" ]; then
+  lock_dir="$XDG_CACHE_HOME/kofra-mail-agent-check"
+elif [ -n "${HOME:-}" ]; then
+  lock_dir="$HOME/.cache/kofra-mail-agent-check"
+else
+  lock_dir="${TMPDIR:-/tmp}/kofra-mail-agent-check-$(id -u)"
+fi
+mkdir -p "$lock_dir" || exit 126
+[ -d "$lock_dir" ] && [ ! -L "$lock_dir" ] || exit 126
+chmod 700 "$lock_dir" || exit 126
+if command -v sha256sum >/dev/null 2>&1; then
+  lock_key="$(printf '%s\n' "$repo_root" | sha256sum | awk '{print $1}')" || exit 126
+else
+  lock_key="$(printf '%s\n' "$repo_root" | cksum | awk '{print $1 "-" $2}')" || exit 126
+fi
+lock_path="$lock_dir/$lock_key.lock"
+[ -n "$lock_path" ] && [ ! -L "$lock_path" ] || exit 126
+exec 9>>"$lock_path" || exit 126
+flock 9 || exit 126
+
+export_copy=""
 cleanup() {
-  if [ "$created_git" -eq 1 ]; then
-    created_git=0
-    rm -rf "$repo_root/.git"
+  if [ -n "$export_copy" ]; then
+    rm -rf "$export_copy"
+    export_copy=""
   fi
 }
 trap cleanup EXIT
 trap 'cleanup; trap - TERM; kill -TERM $$' TERM
 trap 'cleanup; trap - INT; kill -INT $$' INT
 
-if [ -e .git ] || [ -L .git ]; then
-  lock_path="$(git rev-parse --git-path agent-check.lock)" || exit 126
-else
-  if [ -n "${XDG_CACHE_HOME:-}" ]; then
-    lock_dir="$XDG_CACHE_HOME/kofra-mail-agent-check"
-  elif [ -n "${HOME:-}" ]; then
-    lock_dir="$HOME/.cache/kofra-mail-agent-check"
-  else
-    lock_dir="${TMPDIR:-/tmp}/kofra-mail-agent-check-$(id -u)"
-  fi
-  mkdir -p "$lock_dir" || exit 126
-  chmod 700 "$lock_dir" || exit 126
-  if command -v sha256sum >/dev/null 2>&1; then
-    lock_key="$(printf '%s\n' "$repo_root" | sha256sum | awk '{print $1}')" || exit 126
-  else
-    lock_key="$(printf '%s\n' "$repo_root" | cksum | awk '{print $1 "-" $2}')" || exit 126
-  fi
-  lock_path="$lock_dir/$lock_key.lock"
-fi
-[ -n "$lock_path" ] || exit 126
-exec 9>>"$lock_path" || exit 126
-flock 9 || exit 126
-
+run_dir="$repo_root"
 if [ ! -e .git ] && [ ! -L .git ]; then
-  created_git=1
-  git -c init.defaultBranch=main -c core.hooksPath=/dev/null init -q 9>&- || exit 126
-  git add -- . 9>&- || exit 126
+  export_copy="$(mktemp -d "${TMPDIR:-/tmp}/kofra-mail-agent-check.XXXXXX")" || exit 126
+  chmod 700 "$export_copy" || exit 126
+  raw_list="$export_copy/.agent-check-raw"
+  file_list="$export_copy/.agent-check-files"
+  : > "$raw_list" || exit 126
+  : > "$file_list" || exit 126
+
+  for rel in package.json package-lock.json .gitignore .gitattributes .coderabbit.config.ts action.yml action.yaml Dockerfile; do
+    if [ -f "$rel" ] && [ ! -L "$rel" ]; then
+      printf '%s\0' "$rel" >> "$raw_list" || exit 126
+    fi
+  done
+
+  meta_dirs=()
+  for d in .github scripts; do
+    [ -d "$d" ] && [ ! -L "$d" ] && meta_dirs+=("$d")
+  done
+  if [ "${#meta_dirs[@]}" -gt 0 ]; then
+    find "${meta_dirs[@]}" \
+      \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .svelte-kit -o -name .wrangler -o -name .t3 -o -name __pycache__ -o -name playwright-report -o -name test-results -o -name .logs -o -name .plans -o -name .idea \) -prune \) \
+      -o \( -type f ! -name .DS_Store ! -name '.env' ! -name '.env.*' ! -name '.dev.vars' ! -name '.dev.vars.*' ! -name '*.pem' ! -name '*.key' ! -name '*.p12' ! -name '*.pfx' ! -name .npmrc ! -name .netrc ! -name '*.log' ! -name 'wrangler.*.generated.json' -print0 \) \
+      >> "$raw_list" || exit 126
+  fi
+
+  src_dirs=()
+  for d in apps contracts crates packages tools workers; do
+    [ -d "$d" ] && [ ! -L "$d" ] && src_dirs+=("$d")
+  done
+  if [ "${#src_dirs[@]}" -gt 0 ]; then
+    find "${src_dirs[@]}" \
+      \( -type d \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .svelte-kit -o -name .wrangler -o -name .t3 -o -name __pycache__ -o -name playwright-report -o -name test-results -o -name .logs -o -name .plans -o -name .idea \) -prune \) \
+      -o \( -type f \( -name package.json -o -name '*.ts' -o -name '*.svelte' -o -name '*.js' -o -name '*.mjs' -o -name '*.cjs' -o -name action.yml -o -name action.yaml -o -name Dockerfile -o -path '*/tests/test_*.py' \) ! -name '.env' ! -name '.env.*' ! -name '.dev.vars' ! -name '.dev.vars.*' ! -name '*.pem' ! -name '*.key' ! -name '*.p12' ! -name '*.pfx' ! -name .npmrc ! -name .netrc ! -name '*.log' ! -name 'wrangler.*.generated.json' -print0 \) \
+      >> "$raw_list" || exit 126
+  fi
+
+  while IFS= read -r -d '' rel; do
+    if [ ! -f "$rel" ] || [ -L "$rel" ]; then
+      continue
+    fi
+    dest="$export_copy/$rel"
+    mkdir -p "$(dirname "$dest")" || exit 126
+    cp -p "$rel" "$dest" || exit 126
+    printf '%s\0' "$rel" >> "$file_list" || exit 126
+  done < "$raw_list"
+
+  git -C "$export_copy" -c init.defaultBranch=main -c core.hooksPath=/dev/null init -q 9>&- || exit 126
+  if [ -s "$file_list" ]; then
+    xargs -0 git -C "$export_copy" -c core.excludesFile=/dev/null add -- < "$file_list" 9>&- || exit 126
+  fi
+  rm -f "$raw_list" "$file_list" || exit 126
+  run_dir="$export_copy"
 fi
 
+cd "$run_dir"
 npm ci --ignore-scripts --no-audit --no-fund 9>&- || exit 126
 node --test .github/scripts/*.test.cjs 9>&-
