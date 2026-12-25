@@ -50,7 +50,7 @@
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
     expectedMailbox: () => session,
-    onProblem: handleProblem,
+    onProblem: (failure, operation, late) => late ? void recheckMailbox(failure, operation) : handleProblem(failure, operation),
   });
   let labels = $state<Label[]>([]);
   let views = $state<ViewList>();
@@ -241,6 +241,15 @@
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
+  }
+  // The newer check may still have found the old mailbox, or already have
+  // confirmed this one. Keep the mail and any newer click until a fresh read
+  // decides. If that read fails, treat the refusal as current.
+  async function recheckMailbox(failure: MailApiError, operation: Operation) {
+    if (failure.status !== 401 && failure.status !== 403) return;
+    const scope = access;
+    try { await checkMailbox(); }
+    catch { if (scope === access) handleProblem(failure, operation); }
   }
   function clearSearchResults() {
     if (!thread) threadRequest++;

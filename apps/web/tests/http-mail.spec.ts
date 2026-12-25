@@ -2627,8 +2627,9 @@ for (const outcome of unconfirmedOutcomes) test.describe(`a clicked search resul
   });
 });
 
-// The client leaves a refusal to any session check that started after the refused request.
-// So the Archive hides the mailbox itself only if it was sent after the click's own check.
+// An Archive sent after the click's own check hides the mailbox at once, and one session read follows.
+// One sent before that check is refused late: Mail reads the session first and hides the mailbox
+// when that read fails. The read that then follows has to fail too.
 const refusedOrders = ['while the Archive checks its mailbox', 'after the Archive is sent'] as const;
 
 for (const clicks of refusedOrders) test.describe(`a search Archive refused with its mailbox when another result is clicked ${clicks}`, oncePerLayout, () => {
@@ -2672,23 +2673,22 @@ for (const clicks of refusedOrders) test.describe(`a search Archive refused with
       await expect(page.getByRole('alert')).toHaveCount(0);
       expect(opens).toEqual([]);
     }
-    async function failNextRead() {
+    async function failNextReads(times: number) {
       const failed = Promise.withResolvers<void>();
+      let left = times;
       await page.route('**/api/v1/session', async route => {
         await route.fulfill(sessionFailure);
-        failed.resolve();
-      }, { times: 1 });
+        if (!--left) failed.resolve();
+      }, { times });
       return { failed: failed.promise };
     }
     await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
-    const { failed } = await failNextRead();
+    const { failed } = await failNextReads(checksFirst ? 1 : 2);
     const refused = page.waitForResponse(response => changeIn(response.request())?.folder === 'archive');
     archive.release();
     expect((await refused).status()).toBe(403);
-    if (checksFirst) await failed;
-    else await expect(archiveAlert).toBeVisible();
-    read.release();
     await failed;
+    read.release();
     await expectUnconfirmed();
 
     async function expectNotArchived() {
@@ -2698,13 +2698,13 @@ for (const clicks of refusedOrders) test.describe(`a search Archive refused with
       expect((await service.getThread(archived.id)).thread.folders).toEqual(['inbox']);
       expect(changes).toEqual([{ folder: 'archive' }]);
     }
-    return { service, session, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived };
+    return { service, session, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextReads, expectUnconfirmed, expectNotArchived };
   }
 
   for (const failsAgain of [false, true]) test(`opens the click once and shows the Archive error when Try again finds the same mailbox (first retry fails: ${failsAgain})`, async ({ page, origins }) => {
-    const { service, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextRead, expectUnconfirmed, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
+    const { service, clicked, rows, heading, archiveAlert, retry, opens, giveBack, failNextReads, expectUnconfirmed, expectNotArchived } = await refuseArchive(page, origins.appOrigin);
     if (failsAgain) {
-      const { failed } = await failNextRead();
+      const { failed } = await failNextReads(1);
       await retry.click();
       await failed;
       await expectUnconfirmed();
@@ -2748,6 +2748,103 @@ for (const clicks of refusedOrders) test.describe(`a search Archive refused with
     await expect(rows.first()).toBeVisible();
     await expectDropped();
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expectNotArchived();
+  });
+});
+
+test.describe('a search Archive refused after a newer mailbox check', oncePerLayout, () => {
+  async function sendArchive(page: Page, origin: string) {
+    const service = serviceAt(origin);
+    const [archived, clicked, other] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+    await service.updateThreads({ ids: [archived.id], set: { folder: 'inbox', unread: false } });
+    await service.updateThreads({ ids: [clicked.id], set: { unread: false } });
+    await searchMira(page);
+    const rows = page.locator('button.open-mail');
+    await expect(rows).toHaveCount(3);
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    const changes = recordChanges(page);
+    const sent = Promise.withResolvers<void>();
+    const refusal = Promise.withResolvers<{ status: number; json: object } | undefined>();
+    await page.route('**/api/v1/threads/update?bound=1', async route => {
+      if (changeIn(route.request())?.folder !== 'archive') return route.fallback();
+      sent.resolve();
+      const answer = await refusal.promise;
+      await (answer ? route.fulfill(answer) : route.continue());
+    });
+    await archiveFromSearch(page, 'result', archived.subject);
+    await sent.promise;
+    async function refuse(answer?: { status: number; json: object }) {
+      const refused = page.waitForResponse(response => changeIn(response.request())?.folder === 'archive');
+      refusal.resolve(answer);
+      expect((await refused).status()).toBe(answer?.status ?? 403);
+    }
+    async function expectNotArchived() {
+      await page.reload();
+      await expect(rows.filter({ hasText: archived.subject })).toBeVisible();
+      expect((await service.getThread(archived.id)).thread.folders).toEqual(['inbox']);
+      expect(changes).toEqual([{ folder: 'archive' }]);
+    }
+    return { service, clicked, other, rows, refuse, expectNotArchived,
+      heading: page.getByRole('heading', { name: clicked.subject }), alert: page.getByRole('alert').filter({ hasText: 'forbidden' }) };
+  }
+
+  for (const outcome of ['another mailbox is assigned', 'no mailbox is assigned', 'the session has expired']) test(`hides the open conversation when ${outcome}`, async ({ page, origins }) => {
+    const { service, clicked, rows, refuse, heading, expectNotArchived } = await sendArchive(page, origins.appOrigin);
+    await rows.filter({ hasText: clicked.subject }).click();
+    await expect(heading).toBeVisible();
+    await expectRequestsToStop(page);
+
+    let restore = async () => {};
+    let answer: { status: number; json: object } | undefined;
+    if (outcome === 'the session has expired') {
+      const expired = answer = { status: 401, json: { type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated' } };
+      await page.route('**/api/v1/session', route => route.fulfill(expired));
+      restore = () => page.unrouteAll({ behavior: 'wait' });
+    } else if (outcome === 'another mailbox is assigned') restore = await switchMailbox(service);
+    else {
+      const session = await service.getSession();
+      const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+      await service.updateMailbox(session.mailbox!.id, { ownerUserId: next.id });
+      restore = async () => { await service.updateMailbox(session.mailbox!.id, { ownerUserId: session.user.id }); };
+    }
+    await refuse(answer);
+    await expect(heading).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+    if (outcome === 'another mailbox is assigned') await expect(page.getByText('No conversations here.')).toBeVisible();
+    else await expect(page.getByRole('searchbox')).toBeDisabled();
+    await expectRequestsToStop(page);
+    await expect(heading).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await restore();
+    await expectNotArchived();
+  });
+
+  for (const changed of [false, true]) test(`keeps the results and the newer click when the mailbox is the same (other mail changed: ${changed})`, async ({ page, origins }) => {
+    const { service, clicked, other, rows, refuse, heading, alert, expectNotArchived } = await sendArchive(page, origins.appOrigin);
+    const read = hold(isConversationRead);
+    await page.route('**/api/v1/threads/*', read.handle);
+    await rows.filter({ hasText: clicked.subject }).click();
+    await read.reached;
+    if (changed) await service.updateThreads({ ids: [other.id], set: { starred: !other.starred } });
+
+    const check = hold(request => request.url().endsWith('/api/v1/session'));
+    await page.route('**/api/v1/session', check.handle);
+    await refuse({ status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'forbidden', status: 403, code: 'forbidden' } });
+    await expect(alert).toBeVisible();
+    await check.reached;
+    await expect(rows).toHaveCount(3);
+    const checked = page.waitForResponse(response => response.url().endsWith('/api/v1/session'));
+    check.release();
+    await (await checked).finished();
+    await expectRequestsToStop(page);
+    await expect(rows).toHaveCount(3);
+    read.release();
+    await expect(heading).toBeVisible();
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expect(alert).toBeVisible();
+    await expect(page.getByRole('searchbox')).toHaveValue('from:mira@example.net');
     await expectNotArchived();
   });
 });
