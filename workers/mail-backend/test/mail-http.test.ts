@@ -48,6 +48,34 @@ test('search phrases match within a filename, not across filenames', async () =>
   } finally { await fixture.close(); }
 });
 
+test('search finds a word inside text that joins its words', async () => {
+  const fixture = await startMailHttpFixture();
+  try {
+    const mail = fixture.as('member');
+    const search = async (q: string) => (await mail.listThreads({ view: 'inbox', q })).items.map(({ id }) => id).sort();
+    const deliver = async (subject: string, text = 'Notes', name = 'Sender', file?: string) => (await fixture.deliver({
+      from: { name, email: 'sender@example.net' }, to: [], subject, text,
+      ...(file && { attachments: [{ name: file, type: 'application/pdf', bytes: new Uint8Array([42]) }] }),
+    })).threadId;
+    const japanese = await deliver('明日の会議について', '来週の請求書を送ります。\n会議、資料', '山田太郎', '見積書最終版.pdf');
+    const chinese = await deliver('会议纪要请查收');
+    const korean = await deliver('회의록을 보내드립니다');
+    const thai = await deliver('นัดประชุมวันจันทร์');
+    const khmer = await deliver('ការប្រជុំថ្ងៃច័ន្ទ');
+    await deliver('Invoices');
+    for (const [q, found] of [
+      ['会議', japanese], ['"会議"', japanese], ['請求書', japanese], ['山田', japanese], ['見積書', japanese], ['最終版.pdf', japanese],
+      ['会議 請求書 notfound', undefined], ['会議 請求書', japanese], ['pdf 会議', japanese], ['invoices 会議', undefined],
+      // A phrase still matches across punctuation, as it does for words with spaces.
+      ['"会議 資料"', japanese], ['纪要', chinese], ['회의록', korean], ['회의', korean], ['ประชุม', thai], ['ប្រជុំ', khmer], ['会議室', undefined],
+    ] as const) assert.deepEqual(await search(q), found ? [found] : [], q);
+    // Words with spaces keep matching whole words only.
+    assert.deepEqual(await search('invoice'), []);
+    // The longest query of one-character words stays within the storage limit on bound values.
+    assert.deepEqual(await search(Array(128).fill('会').join(' ')), [japanese, chinese].sort());
+  } finally { await fixture.close(); }
+});
+
 test('the interactive demo mints fresh content URLs after its initial clock expires', async () => {
   const fixture = await startMailHttpFixture({ demo: true, startedAt: Date.now() - 660_000 });
   try {

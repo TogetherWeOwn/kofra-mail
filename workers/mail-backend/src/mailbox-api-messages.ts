@@ -204,6 +204,10 @@ function midnight(value: string, zone: Intl.DateTimeFormat | undefined): number 
   return exact.length ? Math.min(...exact) : Math.max(...candidates);
 }
 
+// These scripts put no space between words, or join particles to them (Korean).
+// The index keeps such a run as one token, so a word inside it needs a substring match.
+const JOINED_WORDS = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+
 type Search = { clauses: string[]; values: SqlStorageValue[]; filenames: boolean };
 function searchWhere(sql: SqlStorage, query: string, timezone: string | undefined): Search {
   let zone: Intl.DateTimeFormat | undefined;
@@ -214,13 +218,25 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   }
   const clauses: string[] = [];
   const values: SqlStorageValue[] = [];
-  const fts: string[] = [];
-  const withoutNames: string[] = [];
+  const spaced = { fts: [] as string[], withoutNames: [] as string[] };
+  const joined = { fts: [] as string[], withoutNames: [] as string[] };
+  const joinedTerms = new Set<string>();
   const literals = new Set<string>();
   const literalPhrases = new Set<string>();
   const boundedNames = `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
     OR EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = s.id))`;
   const add = (condition: string, ...params: SqlStorageValue[]) => { clauses.push(condition); values.push(...params); };
+  function indexed({ fts, withoutNames }: typeof spaced): [string, ...string[]] {
+    const match = 's.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)';
+    return withoutNames.length ? [`(${match} AND (${boundedNames} OR ${match}))`, fts.join(' AND '), withoutNames.join(' AND ')]
+      : [match, fts.join(' AND ')];
+  }
+  const contains = (terms: Set<string>, bounded: boolean): [string, ...string[]] => [`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
+      SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
+        instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
+        CASE WHEN instr(terms.value, ?) = 0 ${bounded ? `AND ${boundedNames}` : ''}
+          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0))`,
+    JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY];
   const terms = normalizeSearch(query).matchAll(/(before|after|larger):(?=\s|$)|(?:([a-z]+):)?(?:"([^"]*)"|([^\s"]+))/g);
   for (const [, empty, op, quoted, word] of terms) {
     const term = quoted ?? word ?? '';
@@ -260,25 +276,24 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
           if (!op && !literal.endsWith(':') && /[\p{L}\p{N}]/u.test(literal)) {
             const columns = literal.includes(ATTACHMENT_SEARCH_BOUNDARY) ? '-attachment_names : ' : '';
             const expression = `"${literal.replaceAll('"', '""')}"`;
-            fts.push(`${columns}${expression}`);
-            if (quoted !== undefined && !columns) withoutNames.push(`-attachment_names : ${expression}`);
+            const words = JOINED_WORDS.test(literal) ? joined : spaced;
+            words.fts.push(`${columns}${expression}`);
+            if (quoted !== undefined && !columns) words.withoutNames.push(`-attachment_names : ${expression}`);
+            if (words === joined) joinedTerms.add(literal);
           } else (quoted === undefined ? literals : literalPhrases).add(literal);
         }
       }
     }
   }
-  if (fts.length) add('s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)', fts.join(' AND '));
-  if (withoutNames.length) add(`(${boundedNames} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, withoutNames.join(' AND '));
-  for (const [terms, quoted] of [[literals, false], [literalPhrases, true]] as const) {
-    if (!terms.size) continue;
-    add(`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
-      SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
-        instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
-        CASE WHEN instr(terms.value, ?) = 0 ${quoted ? `AND ${boundedNames}` : ''}
-          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0))`,
-    JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY);
+  if (spaced.fts.length) add(...indexed(spaced));
+  if (joinedTerms.size) {
+    const [match, ...matchValues] = indexed(joined);
+    const [substring, ...substringValues] = contains(joinedTerms, true);
+    add(`(${match} OR ${substring})`, ...matchValues, ...substringValues);
   }
-  return { clauses, values, filenames: !!(fts.length || literals.size || literalPhrases.size) };
+  if (literals.size) add(...contains(literals, false));
+  if (literalPhrases.size) add(...contains(literalPhrases, true));
+  return { clauses, values, filenames: !!(spaced.fts.length || joinedTerms.size || literals.size || literalPhrases.size) };
 }
 
 export function labels(sql: SqlStorage): Label[] {
