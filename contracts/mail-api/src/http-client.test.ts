@@ -29,13 +29,13 @@ function recording(...replies: ((request: Request) => Response | Promise<Respons
   return { requests, fetch };
 }
 
-test('defaults to a same-origin session request with no cache or redirects', async () => {
+test('defaults to a same-origin session request that follows no redirect and uses no cache', async () => {
   const { fetch } = recording((request) => {
     assert.equal(request.url, 'https://mail.example.com/api/v1/session');
     assert.equal(request.method, 'GET');
     assert.equal(request.credentials, 'same-origin');
     assert.equal(request.mode, 'same-origin');
-    assert.equal(request.redirect, 'error');
+    assert.equal(request.redirect, 'manual');
     assert.equal(request.cache, 'no-store');
     assert.equal(request.headers.get('X-CSRF-Token'), null);
     return json(session);

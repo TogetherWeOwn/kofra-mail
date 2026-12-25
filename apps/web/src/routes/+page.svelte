@@ -58,6 +58,7 @@
   let thread = $state<Conversation>();
   let cursor = $state<string | null>(null);
   let initializing = $state(true);
+  let opened = false;
   let busy = $state(false);
   let moreBusy = $state(false);
   let searchFailure = $state<'refresh' | 'more' | 'error'>();
@@ -371,8 +372,11 @@
       applySession(next);
       await refresh();
       syncHash();
-    } catch (cause) { showError(cause); }
-    finally { initializing = false; }
+    } catch (cause) {
+      // Only loading the page can lead to the sign-in page. The first load never reloads itself, so this cannot loop.
+      if (opened && !retainedDraft && isMailApiError(cause, 'unauthenticated')) location.reload();
+      showError(cause);
+    } finally { initializing = false; opened = true; }
     await restoreRetainedDraft();
   }
   function reconcileSearch(state: string) {
