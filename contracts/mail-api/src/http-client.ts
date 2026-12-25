@@ -116,7 +116,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
     // The API never redirects. Cloudflare Access does, to its sign-in page, once the sign-in in front of Mail has ended.
-    const signedOut = response.type === 'opaqueredirect';
+    // The Workers types leave this response type out, and the backend compiles this file too.
+    const signedOut = (response.type as string) === 'opaqueredirect';
     const status = signedOut ? ERROR_STATUS.unauthenticated : response.status;
     const value: unknown = signedOut ? problem('unauthenticated', { title: 'Your sign-in has ended' }) : await response.json().catch(() => undefined);
     const current = version === generation;
