@@ -140,6 +140,54 @@ test('an overlapping run cannot hide a public bucket by removing the probe', asy
   assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: 'bucket' }] });
 });
 
+test('an overlapping run that puts its own probe back cannot hide a public bucket either', async () => {
+  const s3 = provider({ anonymous: ['GetObject'] });
+  let anonymous = 0;
+  let otherPut!: Request;
+  const result = await deployCheck(env, async request => {
+    if (!request.headers.has('authorization') && ++anonymous === 1) {
+      // The other run has removed this probe, so the anonymous GET finds nothing.
+      otherPut = await new Promise<Request>(resolve => {
+        void deployCheck(env, other => {
+          if (other.method !== 'PUT') return s3.fetch(other);
+          resolve(other);
+          return new Promise<Response>(() => {});
+        });
+      });
+      assert.equal(s3.objects.size, 0);
+    } else if (anonymous === 2 && otherPut && !otherPut.bodyUsed) {
+      // Its own probe lands under the same key before this run looks again. Only the content tells them apart.
+      assert.equal((await s3.fetch(otherPut)).status, 200);
+      assert.equal(s3.objects.size, 1);
+    }
+    return s3.fetch(request);
+  });
+  assert.ok(otherPut.bodyUsed);
+  assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: 'bucket' }] });
+});
+
+test('a signal during the cleanup does not hide what the check had found', async () => {
+  for (const [reason, options, found] of [
+    ['public_bucket', { anonymous: ['GetObject'] }, (call: S3['calls'][number]) => call.signedBy === null],
+    ['read_key_writable', { keys: keysWith('PutObject') }, (call: S3['calls'][number]) => call.op === 'PutObject' && call.signedBy === READ.accessKeyId],
+  ] as const) {
+    const calls = await callsOf(options as Partial<FakeS3Options>);
+    const finding = calls.findIndex(found) + 1;
+    assert.ok(finding > 0 && finding < calls.length, 'a cleanup must follow');
+    for (let at = 1; at <= calls.length; at++) {
+      const s3 = provider(options as Partial<FakeS3Options>);
+      const stop = new AbortController();
+      let sent = 0;
+      const result = await deployCheck(env, request => {
+        if (++sent === at) stop.abort();
+        return s3.fetch(request);
+      }, undefined, stop.signal);
+      assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: at < finding ? 'interrupted' : reason }] }, `${reason}, request ${at}`);
+      assert.deepEqual(contents(s3), empty);
+    }
+  }
+});
+
 test('the check does not pass while an earlier probe cannot be removed, and touches no other key', async () => {
   const s3 = provider();
   const others = ['links/customer-file', `links/link-probe-${'0'.repeat(24)}`];
@@ -164,7 +212,7 @@ test('a Complete that was applied but answered 404 leaves nothing, also when a s
         if (aborted && request.method === 'POST' && new URL(request.url).searchParams.has('uploadId')) stop.abort();
         return s3.fetch(request);
       }, undefined, stop.signal);
-      assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: aborted ? 'interrupted' : 'multipart' }] });
+      assert.deepEqual(result, { ok: false, lines: [{ location: 'main', result: 'multipart' }] });
       assert.ok(s3.calls.some(call => call.op === 'CompleteMultipart' && call.status === 404));
       assert.deepEqual(contents(s3), empty);
     }

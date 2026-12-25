@@ -89,7 +89,9 @@ export async function deployCheck(env: Record<string, string | undefined>, reque
     const writeKey = write.get(id);
     if (!readKey || !writeKey) { lines.push({ location: id, result: 'missing_credentials' }); continue; }
     const verdict = await checkLinkLocation(fields, { read: readKey, write: writeKey }, zones, { fetch: request, fixedProbe: true, signal });
-    lines.push({ location: id, result: verdict.ok ? 'ok' : signal?.aborted ? 'interrupted' : verdict.reason });
+    // A stop ends the check as `network`. Any other reason is a finding, even if a signal arrived while it was cleaning up.
+    const interrupted = !verdict.ok && verdict.reason === 'network' && signal?.aborted;
+    lines.push({ location: id, result: verdict.ok ? 'ok' : interrupted ? 'interrupted' : verdict.reason });
     if (signal?.aborted) return { ok: false, lines };
   }
   if (env.CLOUDFLARE_API_TOKEN) {
