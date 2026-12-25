@@ -181,7 +181,7 @@ const movedAlert = (page: Page) => page.getByRole('alert').filter({ hasText: 'A 
 test.describe('a refused Archive after a successful one', () => {
   test.use({ drive: true });
 
-  for (const entry of ['result', 'conversation', 'conversation with a newer Drive notice'] as const) test(`does not keep the earlier success (${entry})`, async ({ page, browser, origins }) => {
+  for (const entry of ['result', 'conversation', 'waiting conversation', 'conversation with a newer Drive notice'] as const) test(`does not keep the earlier success (${entry})`, async ({ page, browser, origins }) => {
     const service = serviceAt(origins.appOrigin);
     const items = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
     const idOf = (subject: string) => items.find(item => item.subject === subject)!.id;
@@ -191,13 +191,24 @@ test.describe('a refused Archive after a successful one', () => {
     const changes = recordChanges(page);
     const success = page.getByText('Moved to Archive.');
     const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
-    const kind = entry === 'result' ? 'result' : 'conversation';
-    await archiveFromSearch(page, kind, 'Project schedule');
-    await expect(success).toBeVisible();
-    await expect(page.locator('button.open-mail')).toHaveCount(3);
-    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-    const stale = await holdArchive(page);
-    await archiveFromSearch(page, kind, 'Floor plan revisions');
+    let stale: Awaited<ReturnType<typeof holdArchive>>;
+    if (entry === 'waiting conversation') {
+      const first = await holdArchive(page);
+      await archiveFromSearch(page, 'result', 'Project schedule');
+      await first.reached;
+      await archiveFromSearch(page, 'conversation', 'Floor plan revisions');
+      expect(changes).toHaveLength(1);
+      stale = await holdArchive(page);
+      first.release();
+    } else {
+      const kind = entry === 'result' ? 'result' : 'conversation';
+      await archiveFromSearch(page, kind, 'Project schedule');
+      await expect(success).toBeVisible();
+      await expect(page.locator('button.open-mail')).toHaveCount(3);
+      await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      stale = await holdArchive(page);
+      await archiveFromSearch(page, kind, 'Floor plan revisions');
+    }
     await stale.reached;
     const newer = page.getByText('Saved floor-plan-notes.txt to Drive.');
     if (entry === 'conversation with a newer Drive notice') {
@@ -440,8 +451,9 @@ test('a search batch changes nothing when one conversation moved', async ({ page
 test.describe('when a reply is sent during an Archive', () => {
   test.use({ sending: true });
 
-  test('the open conversation is archived from Inbox', async ({ page, origins }) => {
+  for (const where of ['Inbox', 'search']) test(`the open conversation is archived from ${where}`, async ({ page, origins }) => {
     const { service, plan, writes, folders } = await openInbox(page, origins.appOrigin);
+    if (where === 'search') await searchMira(page);
     await replyToPlan(page);
     await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
     const archive = await holdArchive(page);
