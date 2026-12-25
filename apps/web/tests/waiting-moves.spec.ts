@@ -168,6 +168,9 @@ for (const list of lists) {
     await service.updateMailbox(second.id, { ownerUserId: user.id });
     const { state } = await service.getSession();
     releaseStar();
+    await requestsToStop(page);
+    // Opening a result checks the mailbox after the star was sent, so its refusal alone does not reveal the switch.
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     await expect(page.getByText('No conversations here.')).toBeVisible();
     await requestsToStop(page);
     await expect(cancelled(page)).toHaveCount(0);
