@@ -2,6 +2,8 @@ import { createHttpMailService, type Folder } from '@riaklo/mail-contract';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
+// The order of requests does not depend on the colour scheme.
+const oncePerLayout = { tag: '@once-per-layout' };
 const target = 'Floor plan revisions';
 const other = 'Project schedule';
 const actions = {
@@ -80,7 +82,7 @@ for (const action of ['Archive', 'Delete'] as const) for (const { name, from, sh
   // The mailbox checks an Archive from the results itself, so opening another result does not cancel it.
   if (action === 'Archive' && name === 'opening another result') continue;
   for (const newerMove of [false, true]) {
-    test(`${action} from search reports that ${name} cancelled it${newerMove ? ' and keeps a newer move' : ''}`, async ({ page, origins }) => {
+    test(`${action} from search reports that ${name} cancelled it${newerMove ? ' and keeps a newer move' : ''}`, oncePerLayout, async ({ page, origins }) => {
       // Opening an unread result checks the mailbox again. A read one leaves the last check older than the newer move.
       const read = newerMove ? [target, other] : [target];
       const { service, id, moves, folders, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, action, from, read);
@@ -103,7 +105,7 @@ for (const action of ['Archive', 'Delete'] as const) for (const { name, from, sh
 }
 
 for (const { name, from, shows, go } of navigations) {
-  test(`a mailbox switch after ${name} moves nothing and shows no notice in the new mailbox`, async ({ page, origins }) => {
+  test(`a mailbox switch after ${name} moves nothing and shows no notice in the new mailbox`, oncePerLayout, async ({ page, origins }) => {
     const { service, moves, folders, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, 'Delete', from);
     await go(page);
     await expect(page.getByRole('heading', { name: shows })).toBeVisible();
@@ -127,7 +129,7 @@ for (const { name, from, shows, go } of navigations) {
   });
 }
 
-test('the cancelled Delete stays reported when the newer result finishes opening', async ({ page, origins }) => {
+test('the cancelled Delete stays reported when the newer result finishes opening', oncePerLayout, async ({ page, origins }) => {
   const { service, moves, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, 'Delete', 'results');
   const reading = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
@@ -148,7 +150,7 @@ test('the cancelled Delete stays reported when the newer result finishes opening
   expect(moves).toEqual([]);
 });
 
-for (const action of ['Archive', 'Delete'] as const) test(`${action} from search reports that a newer move cancelled it without any navigation`, async ({ page, origins }) => {
+for (const action of ['Archive', 'Delete'] as const) test(`${action} from search reports that a newer move cancelled it without any navigation`, oncePerLayout, async ({ page, origins }) => {
   const { service, id, moves, folders, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, action, 'results');
   await service.updateThreads({ ids: [id], set: { folder: actions[action].newer } });
   releaseCheck();
@@ -159,7 +161,7 @@ for (const action of ['Archive', 'Delete'] as const) test(`${action} from search
   expect(await folders()).toEqual([actions[action].newer]);
 });
 
-test('retrying a cancelled Delete replaces its notice and moves the conversation once', async ({ page, origins }) => {
+test('retrying a cancelled Delete replaces its notice and moves the conversation once', oncePerLayout, async ({ page, origins }) => {
   const { moves, folders, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, 'Delete', 'results');
   await row(page, other).click();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
