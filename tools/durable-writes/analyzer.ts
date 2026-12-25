@@ -6,6 +6,7 @@ export type Subsystem = 'mailbox' | 'sweeper' | 'outbox' | 'link-storage';
 export type StoreKind =
   | 'do_sql'
   | 'do_kv'
+  | 'do_sync_kv'
   | 'do_alarm'
   | 'r2'
   | 'd1'
@@ -55,7 +56,10 @@ const TARGET_DIRS = [
 const MUTATING_SQL = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
 const DO_KV_METHODS = new Set(['put', 'delete', 'deleteAll']);
 const DO_ALARM_METHODS = new Set(['setAlarm', 'deleteAlarm']);
-const R2_WRITE_METHODS = new Set(['put', 'delete', 'createMultipartUpload', 'resumeMultipartUpload']);
+const DO_SYNC_KV_METHODS = new Set(['put', 'delete']);
+// `resumeMultipartUpload` only returns a handle. The calls on that handle are the writes.
+const R2_WRITE_METHODS = new Set(['put', 'delete', 'createMultipartUpload']);
+const R2_MULTIPART_METHODS = new Set(['uploadPart', 'complete', 'abort']);
 const QUEUE_WRITE_METHODS = new Set(['send', 'sendBatch']);
 const SWEEPER_WRITE_METHODS = new Set([
   'register',
@@ -96,6 +100,8 @@ const MAILBOX_RPC_WRITE_METHODS = new Set([
   'recordSendEvent',
 ]);
 const ATOMIC_WRAPPER_NAMES = new Set(['transactionSync', 'transaction']);
+// The only stores a Durable Object transaction can roll back.
+const TRANSACTION_STORES = new Set<StoreKind>(['do_sql', 'do_kv', 'do_sync_kv', 'do_alarm']);
 const INLINE_CALLBACK_WRAPPERS = new Set([
   'transactionSync',
   'transaction',
@@ -261,7 +267,8 @@ function findObjectPropertyInit(
   return null;
 }
 
-type ParamStringMap = Map<ts.ParameterDeclaration, string[]>;
+/** SQL text the callers pass to each parameter. `open` means at least one caller passes text we cannot read. */
+type ParamStringMap = Map<ts.ParameterDeclaration, { values: string[]; open: boolean }>;
 
 function resolveStaticString(
   expr: ts.Expression,
@@ -310,9 +317,9 @@ function resolveStaticString(
         const sym = checker.getSymbolAtLocation(unwrapped);
         const decl = sym?.valueDeclaration;
         if (decl && ts.isParameter(decl)) {
-          const vals = paramStrings.get(decl);
-          if (vals?.length) {
-            return vals.find((v) => isMutatingSqlText(v)) ?? vals[0];
+          const passed = paramStrings.get(decl);
+          if (passed) {
+            return passed.values.find((v) => isMutatingSqlText(v)) ?? (passed.open ? null : passed.values[0]);
           }
         }
       }
@@ -520,13 +527,46 @@ function enclosingObjectOwnerName(node: ts.Node): string | null {
   return null;
 }
 
-function enclosingNamedFunction(node: ts.Node): {
-  node: ts.FunctionLikeDeclaration;
-  symbol: string;
-  isAsync: boolean;
-} | null {
+type WriteOwner = { node: ts.Node; symbol: string; isAsync: boolean };
+
+function containsAsyncFunction(node: ts.Node): boolean {
+  if (ts.isFunctionLike(node) && ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) return true;
+  return ts.forEachChild(node, containsAsyncFunction) ?? false;
+}
+
+/** Class members other than methods and constructors: properties, getters, setters and static blocks. */
+function classMemberOwner(node: ts.Node): WriteOwner | null {
+  if (!ts.isClassLike(node.parent)) return null;
+  const cls = node.parent.name ? node.parent.name.text : 'AnonymousClass';
+  if (ts.isPropertyDeclaration(node)) {
+    const name = node.name.getText().replace(/^['"]|['"]$/g, '');
+    return { node, symbol: `${cls}.${name}`, isAsync: containsAsyncFunction(node) };
+  }
+  if (ts.isAccessor(node)) {
+    const name = node.name.getText().replace(/^['"]|['"]$/g, '');
+    return { node, symbol: `${cls}.${ts.isGetAccessor(node) ? 'get' : 'set'} ${name}`, isAsync: false };
+  }
+  if (ts.isClassStaticBlockDeclaration(node)) return { node, symbol: `${cls}.static`, isAsync: false };
+  return null;
+}
+
+/** Owner for code outside every named function, so that a write there is reported and not dropped. */
+function moduleLevelOwner(node: ts.Node): WriteOwner {
+  let cur = node;
+  while (!ts.isSourceFile(cur.parent)) {
+    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && ts.isSourceFile(cur.parent.parent.parent)) {
+      return { node: cur, symbol: cur.name.text, isAsync: containsAsyncFunction(cur) };
+    }
+    cur = cur.parent;
+  }
+  return { node: cur, symbol: ts.isExportAssignment(cur) ? 'default' : '<module>', isAsync: containsAsyncFunction(cur) };
+}
+
+function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
   let cur: ts.Node | undefined = node;
   while (cur) {
+    const member = cur.parent && classMemberOwner(cur);
+    if (member) return member;
     if (ts.isMethodDeclaration(cur) || ts.isConstructorDeclaration(cur)) {
       const parent = cur.parent;
       const name = ts.isConstructorDeclaration(cur) ? 'constructor' : cur.name.getText().replace(/^['"]|['"]$/g, '');
@@ -619,6 +659,37 @@ function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): string | null 
     cur = cur.parent;
   }
   return null;
+}
+
+/** A Durable Object transaction cannot roll back R2, D1, S3, a queue or an RPC, so a write to one of them is its own step. */
+function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): string | null {
+  if (region?.startsWith('transaction') && ![...stores].every((s) => TRANSACTION_STORES.has(s))) return null;
+  return region;
+}
+
+/** Writes through one transaction object commit together, also in a helper that receives it. */
+function transactionObjectRegion(call: ts.CallExpression, checker: ts.TypeChecker): string | null {
+  if (!ts.isPropertyAccessExpression(call.expression)) return null;
+  const receiver = call.expression.expression;
+  if (!typeNameIncludes(checker, checker.getTypeAtLocation(receiver), ['DurableObjectTransaction'])) return null;
+  return `transaction:${receiver.getText()}`;
+}
+
+function usedClassAccessor(node: ts.PropertyAccessExpression, checker: ts.TypeChecker): ts.AccessorDeclaration | null {
+  const accessors = checker.getSymbolAtLocation(node.name)?.declarations?.filter(ts.isAccessor);
+  if (!accessors?.length) return null;
+  const { parent } = node;
+  const assigned = ts.isBinaryExpression(parent) && parent.left === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+  const used = accessors.find(assigned ? ts.isSetAccessor : ts.isGetAccessor);
+  return used && ts.isClassLike(used.parent) ? used : null;
+}
+
+/** Synchronous Durable Object writes commit together only until the next await. */
+function awaitBetween(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
+  const [from, to] = a.getEnd() <= b.getStart() ? [a.getEnd(), b.getStart()] : [b.getEnd(), a.getStart()];
+  const visit = (n: ts.Node): boolean =>
+    (ts.isAwaitExpression(n) && n.getEnd() > from && n.getEnd() <= to) || (ts.forEachChild(n, visit) ?? false);
+  return visit(boundary);
 }
 
 function isInsideBatchCall(node: ts.Node, boundary: ts.Node): boolean {
@@ -791,11 +862,12 @@ function classifyWriteCall(
 
   // 1. DO SQLite: SqlStorage.exec(...)
   if (method === 'exec' && typeNameIncludes(checker, recvType, ['SqlStorage'])) {
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker) : null;
+    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
     if (sqlText === null && call.arguments.length > 0) {
       const raw = call.arguments[0].getText();
       if (/SCHEMA|LEDGER|INDEX/i.test(raw)) return { store: 'do_sql', operation: `sql.exec(${raw})` };
-      return null;
+      // SQL we cannot read counts as a write.
+      return { store: 'do_sql', operation: 'sql.exec(dynamic)' };
     }
     if (isMutatingSqlText(sqlText)) {
       const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
@@ -804,13 +876,19 @@ function classifyWriteCall(
     return null;
   }
 
-  // 2. DO KV & Alarms: DurableObjectStorage
-  if (typeNameIncludes(checker, recvType, ['DurableObjectStorage'])) {
+  // 2. DO KV & Alarms: DurableObjectStorage, the object passed to storage.transaction(), and synchronous storage.kv
+  if (DO_SYNC_KV_METHODS.has(method) && typeNameIncludes(checker, recvType, ['SyncKvStorage'])) {
+    return { store: 'do_sync_kv', operation: `storage.kv.${method}` };
+  }
+  if (typeNameIncludes(checker, recvType, ['DurableObjectStorage', 'DurableObjectTransaction'])) {
     if (DO_KV_METHODS.has(method)) return { store: 'do_kv', operation: `storage.${method}` };
     if (DO_ALARM_METHODS.has(method)) return { store: 'do_alarm', operation: `storage.${method}` };
   }
 
-  // 3. R2: R2Bucket
+  // 3. R2: R2MultipartUpload and R2Bucket
+  if (R2_MULTIPART_METHODS.has(method) && typeNameIncludes(checker, recvType, ['R2MultipartUpload'])) {
+    return { store: 'r2', operation: `r2.multipart.${method}` };
+  }
   if (R2_WRITE_METHODS.has(method) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
     const recvText = receiver.getText();
     if (
@@ -836,7 +914,7 @@ function classifyWriteCall(
     }
     return null;
   }
-  if (method === 'run' || method === 'all' || method === 'first') {
+  if (method === 'run' || method === 'all' || method === 'first' || method === 'raw') {
     const sqlArg = findPrepareSqlArg(receiver, consts, checker);
     const isPreparedStmt =
       typeNameIncludes(checker, recvType, ['D1PreparedStatement', 'LinkStatement']) ||
@@ -859,7 +937,7 @@ function classifyWriteCall(
     while (ts.isPropertyAccessExpression(cur) || ts.isCallExpression(cur)) {
       if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
         const m = cur.expression.name.text;
-        if (m === 'run' || m === 'all' || m === 'first') return null;
+        if (m === 'run' || m === 'all' || m === 'first' || m === 'raw') return null;
       }
       cur = cur.parent;
     }
@@ -966,14 +1044,14 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   const fnMap = new Map<
     string,
     {
-      node: ts.FunctionLikeDeclaration;
+      node: ts.Node;
       file: string;
       line: number;
       symbol: string;
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression }>;
       callees: Set<string>;
-      callSites: Array<{ targetId: string; callNode: ts.CallExpression; awaited: boolean; atomicRegion: string | null }>;
+      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; atomicRegion: string | null }>;
       hasBannedPostCommitRelease: boolean;
     }
   >();
@@ -981,7 +1059,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   let restorePortsHasRelease = false;
 
   const ensureFn = (
-    fnNode: ts.FunctionLikeDeclaration,
+    fnNode: ts.Node,
     relFile: string,
     symbol: string,
     isAsync: boolean,
@@ -1006,9 +1084,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry;
   };
 
-  // Pre-pass: collect resolved static string arguments passed to function parameters across target files
-  // so helper functions like internal-handoff.ts#takePages(ports, statement, now) resolve their SQL parameter.
-  const paramStrings: ParamStringMap = new Map();
+  // Pre-pass: collect the static strings that callers in the target files pass to function parameters, so that helpers
+  // like internal-handoff.ts#takePages(ports, statement, now) resolve their SQL parameter. Each round reads through one
+  // more helper. A parameter that still has an unreadable caller stays `open`, and its SQL counts as a write.
+  const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression; consts: Map<string, ts.Expression> }> = [];
   for (const sf of program.getSourceFiles()) {
     const rel = relPosix(root, sf.fileName);
     if (!isTargetFile(rel)) continue;
@@ -1024,31 +1103,36 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     };
     const visitCalls = (node: ts.Node) => {
       if (ts.isCallExpression(node) && node.arguments.length > 0) {
-        const sig = checker.getResolvedSignature(node);
-        const decl = sig?.declaration;
-        if (decl && ts.isFunctionLike(decl)) {
-          const targetFile = relPosix(root, decl.getSourceFile().fileName);
-          if (isTargetFile(targetFile)) {
-            const owner = enclosingNamedFunction(node);
-            const callerConsts = owner ? getScopeConsts(owner.node) : moduleConsts;
-            for (let i = 0; i < Math.min(node.arguments.length, decl.parameters.length); i++) {
-              const resolved = resolveStaticString(node.arguments[i], callerConsts, checker);
-              if (resolved !== null) {
-                const param = decl.parameters[i];
-                let list = paramStrings.get(param);
-                if (!list) {
-                  list = [];
-                  paramStrings.set(param, list);
-                }
-                if (!list.includes(resolved)) list.push(resolved);
-              }
-            }
+        const decl = checker.getResolvedSignature(node)?.declaration;
+        if (decl && ts.isFunctionLike(decl) && isTargetFile(relPosix(root, decl.getSourceFile().fileName))) {
+          const owner = enclosingNamedFunction(node);
+          const consts = owner ? getScopeConsts(owner.node) : moduleConsts;
+          for (let i = 0; i < Math.min(node.arguments.length, decl.parameters.length); i++) {
+            const param = decl.parameters[i];
+            if (ts.isParameter(param)) passedArgs.push({ param, arg: node.arguments[i], consts });
           }
         }
       }
       ts.forEachChild(node, visitCalls);
     };
     visitCalls(sf);
+  }
+  let paramStrings: ParamStringMap = new Map();
+  for (let round = 0; round < 8; round++) {
+    const next: ParamStringMap = new Map();
+    for (const { param, arg, consts } of passedArgs) {
+      const resolved = resolveStaticString(arg, consts, checker, new Set(), paramStrings);
+      let entry = next.get(param);
+      if (!entry) next.set(param, (entry = { values: [], open: false }));
+      if (resolved === null) entry.open = true;
+      else if (!entry.values.includes(resolved)) entry.values.push(resolved);
+    }
+    const settled = [...next].every(([param, entry]) => {
+      const before = paramStrings.get(param);
+      return before && before.open === entry.open && before.values.length === entry.values.length;
+    });
+    paramStrings = next;
+    if (settled) break;
   }
 
   for (const sf of program.getSourceFiles()) {
@@ -1077,62 +1161,69 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       });
     }
 
+    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.Node, node: ts.Node, owner: WriteOwner) => {
+      const targetFile = relPosix(root, decl.getSourceFile().fileName);
+      if (!isTargetFile(targetFile)) return;
+      const targetOwner = enclosingNamedFunction(decl);
+      if (!targetOwner) return;
+      const targetId = `${targetFile}#${targetOwner.symbol}`;
+      if (targetId === `${rel}#${owner.symbol}`) return;
+      entry.callees.add(targetId);
+      entry.callSites.push({
+        targetId,
+        callNode: node,
+        awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
+        atomicRegion: enclosingAtomicRegion(node, owner.node),
+      });
+    };
+
     const visit = (node: ts.Node) => {
+      if (ts.isPropertyAccessExpression(node)) {
+        // Reading a getter or assigning to a setter runs its body, like a call.
+        const accessor = usedClassAccessor(node, checker);
+        if (accessor) {
+          const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
+          addCallSite(ensureFn(owner.node, rel, owner.symbol, owner.isAsync), accessor, node, owner);
+        }
+      }
       if (ts.isCallExpression(node)) {
-        const owner = enclosingNamedFunction(node);
-        if (owner) {
-          const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
-          const consts = getScopeConsts(owner.node);
+        const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
+        const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
+        const consts = getScopeConsts(owner.node);
 
-          const sig = checker.getResolvedSignature(node);
-          const decl = sig?.declaration;
-          if (decl && ts.isFunctionLike(decl)) {
-            const targetFile = relPosix(root, decl.getSourceFile().fileName);
-            if (isTargetFile(targetFile)) {
-              const targetOwner = enclosingNamedFunction(decl);
-              if (targetOwner) {
-                const targetId = `${targetFile}#${targetOwner.symbol}`;
-                if (targetId !== `${rel}#${owner.symbol}`) {
-                  entry.callees.add(targetId);
-                  entry.callSites.push({
-                    targetId,
-                    callNode: node,
-                    awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
-                    atomicRegion: enclosingAtomicRegion(node, owner.node),
-                  });
-                }
-              }
-            }
-          }
+        const decl = checker.getResolvedSignature(node)?.declaration;
+        if (decl && ts.isFunctionLike(decl)) addCallSite(entry, decl, node, owner);
 
-          const classified = classifyWriteCall(node, checker, consts, rel, owner.node, paramStrings);
-          if (classified) {
-            const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-            const atomicRegion = enclosingAtomicRegion(node, owner.node);
-            const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
-            const site: WriteSite = {
-              file: rel,
-              line,
-              symbol: owner.symbol,
-              store: classified.store,
-              operation: classified.operation,
-              atomicRegion,
-              awaited,
-            };
-            entry.writes.push({ site, callNode: node });
-            allWrites.push(site);
+        const classified = classifyWriteCall(node, checker, consts, rel, owner.node, paramStrings);
+        if (classified) {
+          const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
+          const atomicRegion = atomicRegionFor(
+            enclosingAtomicRegion(node, owner.node) ?? transactionObjectRegion(node, checker),
+            [classified.store],
+          );
+          const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
+          const site: WriteSite = {
+            file: rel,
+            line,
+            symbol: owner.symbol,
+            store: classified.store,
+            operation: classified.operation,
+            atomicRegion,
+            awaited,
+          };
+          entry.writes.push({ site, callNode: node });
+          allWrites.push(site);
 
-            if (
-              classified.store === 'sweeper_rpc' &&
-              classified.operation === 'sweeper.release' &&
-              (rel === 'workers/mail-backend/src/mailbox-index.ts' ||
-                rel === 'workers/mail-backend/src/mailbox-recovery.ts' ||
-                rel === 'workers/mail-backend/src/journal-backup.ts') &&
-              owner.symbol !== 'MailboxIndex.releaseDraft' &&
-              owner.symbol !== 'MailboxIndex.releaseUpload'
-            ) {
-              entry.hasBannedPostCommitRelease = true;
-            }
+          if (
+            classified.store === 'sweeper_rpc' &&
+            classified.operation === 'sweeper.release' &&
+            (rel === 'workers/mail-backend/src/mailbox-index.ts' ||
+              rel === 'workers/mail-backend/src/mailbox-recovery.ts' ||
+              rel === 'workers/mail-backend/src/journal-backup.ts') &&
+            owner.symbol !== 'MailboxIndex.releaseDraft' &&
+            owner.symbol !== 'MailboxIndex.releaseUpload'
+          ) {
+            entry.hasBannedPostCommitRelease = true;
           }
         }
       }
@@ -1217,11 +1308,12 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     if (asyncControlFlow) {
       for (const cs of writingCallSites) {
         const targetAsyncStore = [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s));
-        if (cs.atomicRegion) {
-          if (seenRegions.has(cs.atomicRegion)) continue;
-          seenRegions.add(cs.atomicRegion);
+        const atomicRegion = atomicRegionFor(cs.atomicRegion, getStores(cs.targetId));
+        if (atomicRegion) {
+          if (seenRegions.has(atomicRegion)) continue;
+          seenRegions.add(atomicRegion);
           steps.push({
-            key: cs.atomicRegion,
+            key: atomicRegion,
             node: cs.callNode,
             awaited: cs.awaited,
             promiseChained: isPromiseChained(cs.callNode, entry.node),
@@ -1271,7 +1363,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
             effectiveSteps[i].promiseChained ||
             effectiveSteps[j].promiseChained ||
             effectiveSteps[i].asyncStore ||
-            effectiveSteps[j].asyncStore)
+            effectiveSteps[j].asyncStore ||
+            awaitBetween(effectiveSteps[i].node, effectiveSteps[j].node, entry.node))
         ) {
           hasSequentialPair = true;
           break;

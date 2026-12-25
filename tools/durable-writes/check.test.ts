@@ -392,6 +392,156 @@ test('multi-step paged UPDATE RETURNING + conditional batch and mapped D1 execut
   assert.equal(okRes.ok, true);
 });
 
+// #155: each function makes two writes that a crash can separate, in a shape the gate used to miss or call one step.
+const UNSEEN_SHAPES: Record<string, { source: string; multiStep: string[] }> = {
+  'class-arrow-property': {
+    source: `export class Shape {
+      constructor(private readonly bucket: R2Bucket) {}
+      save = async () => { await this.bucket.put('a', '1'); await this.bucket.put('b', '1'); };
+      readonly cast = (async () => { await this.bucket.put('a', '1'); await this.bucket.put('b', '1'); }) as () => Promise<void>;
+      readonly wrapped = wrap(async () => { await this.bucket.put('a', '1'); await this.bucket.put('b', '1'); });
+    }
+    declare function wrap<T>(fn: T): T;`,
+    multiStep: ['Shape.save', 'Shape.cast', 'Shape.wrapped'],
+  },
+  accessor: {
+    source: `export class Shape {
+      constructor(private readonly bucket: R2Bucket) {}
+      get flushed(): Promise<unknown> { return this.bucket.put('a', '1').then(() => this.bucket.put('b', '1')); }
+      set value(next: string) { void this.bucket.put('a', next); void this.bucket.put('b', next); }
+      get one(): Promise<unknown> { return this.bucket.put('a', '1'); }
+      async readsTwice(): Promise<void> { await this.one; await this.one; }
+    }`,
+    multiStep: ['Shape.get flushed', 'Shape.set value', 'Shape.readsTwice'],
+  },
+  'outside-a-named-function': {
+    source: `declare function wrap<T>(fn: T): T;
+    declare const shared: R2Bucket;
+    export const save = wrap(async (bucket: R2Bucket) => { await bucket.put('a', '1'); await bucket.put('b', '1'); });
+    export class Shape { static { void shared.put('a', '1'); void shared.put('b', '1'); } }
+    export default async (bucket: R2Bucket) => { await bucket.put('a', '1'); await bucket.put('b', '1'); };`,
+    multiStep: ['save', 'Shape.static', 'default'],
+  },
+  'sql-passed-to-a-durable-object-helper': {
+    source: `function run(sql: SqlStorage, statement: string): void { sql.exec(statement); }
+    function outer(sql: SqlStorage, statement: string): void { run(sql, statement); }
+    export async function viaHelper(sql: SqlStorage, bucket: R2Bucket): Promise<void> {
+      run(sql, "INSERT INTO deliveries (id) VALUES ('a')");
+      await bucket.put('a', '1');
+    }
+    export async function viaTwoHelpers(sql: SqlStorage, bucket: R2Bucket): Promise<void> {
+      outer(sql, "INSERT INTO deliveries (id) VALUES ('a')");
+      await bucket.put('a', '1');
+    }`,
+    multiStep: ['viaHelper', 'viaTwoHelpers'],
+  },
+  'unreadable-durable-object-sql': {
+    source: `function read(sql: SqlStorage, statement: string): void { sql.exec(statement); }
+    export function count(sql: SqlStorage): void { read(sql, 'SELECT 1'); }
+    export async function unreadable(sql: SqlStorage, bucket: R2Bucket, build: () => string): Promise<void> {
+      read(sql, build());
+      await bucket.put('a', '1');
+    }`,
+    multiStep: ['unreadable'],
+  },
+  'durable-object-writes-across-await': {
+    source: `declare function wait(): Promise<void>;
+    export async function acrossAwait(sql: SqlStorage): Promise<void> {
+      sql.exec("INSERT INTO deliveries (id) VALUES ('a')");
+      await wait();
+      sql.exec('DELETE FROM deliveries');
+    }`,
+    multiStep: ['acrossAwait'],
+  },
+  'transaction-object': {
+    source: `export async function twoTransactions(storage: DurableObjectStorage): Promise<void> {
+      await storage.transaction(async (txn) => { await txn.put('a', 1); });
+      await storage.transaction(async (txn) => { await txn.delete('b'); });
+    }
+    export async function bucketInTransaction(storage: DurableObjectStorage, bucket: R2Bucket): Promise<void> {
+      await storage.transaction(async (txn) => { await txn.put('a', 1); await bucket.put('a', '1'); });
+    }`,
+    multiStep: ['twoTransactions', 'bucketInTransaction'],
+  },
+  'synchronous-kv': {
+    source: `export async function kvThenBucket(storage: DurableObjectStorage, bucket: R2Bucket): Promise<void> {
+      storage.kv.put('a', 1);
+      await bucket.put('a', '1');
+      storage.kv.delete('a');
+    }`,
+    multiStep: ['kvThenBucket'],
+  },
+  'r2-multipart': {
+    source: `export async function finishUpload(upload: R2MultipartUpload, bucket: R2Bucket): Promise<void> {
+      await upload.complete([]);
+      await bucket.delete('old');
+    }
+    export async function partThenAbort(upload: R2MultipartUpload): Promise<void> {
+      await upload.uploadPart(1, 'x');
+      await upload.abort();
+    }`,
+    multiStep: ['finishUpload', 'partThenAbort'],
+  },
+  'd1-raw': {
+    source: `export async function rawTwice(db: D1Database): Promise<void> {
+      await db.prepare("INSERT INTO deliveries (id) VALUES ('a')").raw();
+      await db.prepare('DELETE FROM deliveries').raw();
+    }`,
+    multiStep: ['rawTwice'],
+  },
+};
+
+const shapeFile = (name: string) => `workers/mail-backend/src/synthetic-${name}.ts`;
+const shapeFiles = Object.fromEntries(Object.entries(UNSEEN_SHAPES).map(([name, { source }]) => [shapeFile(name), source]));
+const shapeErrors = checkDurableWrites(ROOT, DURABLE_WRITE_INVENTORY, ALLOWLISTED_GAP_IDS, shapeFiles).errors;
+
+for (const [name, { multiStep }] of Object.entries(UNSEEN_SHAPES)) {
+  test(`#155 two unprotected writes are rejected as multi-step: ${name}`, () => {
+    const errors = shapeErrors.filter((e) => e.startsWith(`${shapeFile(name)}:`));
+    for (const symbol of multiStep) {
+      assert.ok(
+        errors.some((e) => e.includes(`(${symbol}): Unregistered MULTI-STEP durable write`)),
+        `expected ${symbol} to be rejected as MULTI-STEP:\n${errors.join('\n')}`,
+      );
+    }
+  });
+}
+
+test('#155 writes that commit together, or are only one write, still pass as single-step', () => {
+  const rel = 'workers/mail-backend/src/synthetic-one-step.ts';
+  const source = `
+    export async function oneTransaction(storage: DurableObjectStorage): Promise<void> {
+      await storage.transaction(async (txn) => { await txn.put('a', 1); await txn.setAlarm(1); });
+    }
+    export async function transactionHelper(txn: DurableObjectTransaction): Promise<void> {
+      await txn.put('a', 1);
+      await txn.delete('b');
+    }
+    export function kvPair(storage: DurableObjectStorage): void {
+      storage.kv.put('a', 1);
+      storage.kv.delete('b');
+    }
+    export async function resumeAndComplete(bucket: R2Bucket): Promise<void> {
+      await bucket.resumeMultipartUpload('key', 'upload').complete([]);
+    }
+  `;
+  const entry = (stores: DurableWriteEntry['stores']): DurableWriteEntry => ({
+    subsystem: 'outbox',
+    stores,
+    multiStep: false,
+    recovery: { kind: 'single_atomic', note: 'commits together' },
+    crashTests: ['crash-delivery-inbound'],
+  });
+  const inventory: Record<string, DurableWriteEntry> = {
+    ...DURABLE_WRITE_INVENTORY,
+    [`${rel}#oneTransaction`]: entry(['do_alarm', 'do_kv']),
+    [`${rel}#transactionHelper`]: entry(['do_kv']),
+    [`${rel}#kvPair`]: entry(['do_sync_kv']),
+    [`${rel}#resumeAndComplete`]: entry(['r2']),
+  };
+  assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, { [rel]: source }).errors, []);
+});
+
 test('fails on real past mistake #98 when generation_holders.review_at is removed', () => {
   const rel = 'workers/mail-backend/src/sweep-ledger.ts';
   const original = fs.readFileSync(path.join(ROOT, rel), 'utf8');
