@@ -107,6 +107,42 @@ test('searches and can star the result', async ({ page }) => {
   await accessible(page);
 });
 
+for (const destination of ['view', 'search']) test(`a star on a search result survives opening another ${destination} during a slow mailbox check`, async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const plan = page.locator('.mail-row').filter({ hasText: 'Floor plan revisions' });
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(plan).toHaveCount(1);
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await plan.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  if (destination === 'view') {
+    await mailbox(page, 'Starred');
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+  } else {
+    await search.fill('from:mira@example.net');
+    await search.press('Enter');
+    await expect(page.locator('.mail-row').filter({ hasText: 'Project schedule' })).toBeVisible();
+  }
+  release.resolve();
+  const unstar = plan.getByRole('button', { name: 'Unstar Floor plan revisions' });
+  await expect(unstar).toBeVisible();
+
+  await page.reload();
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(unstar).toBeVisible();
+  await accessible(page);
+});
+
 test('search waits for filename recovery and cancels superseded retries', async ({ page }) => {
   await page.goto('/');
   const search = page.getByRole('searchbox');

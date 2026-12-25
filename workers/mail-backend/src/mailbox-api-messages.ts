@@ -326,7 +326,7 @@ export function threadPage(sql: SqlStorage, index: MailboxIndex, params: Record<
 
 type ThreadEvent = Extract<JournalEvent, { type: 'flags' | 'bayes' }>;
 export function threadChanges(sql: SqlStorage, input: unknown, now: number): ThreadEvent[] {
-  const { ids, set: change } = object(input, ['ids', 'set']);
+  const { ids, set: change, ifFolders } = object(input, ['ids', 'set', 'ifFolders']);
   const set = object(change, ['folder', 'unread', 'starred', 'addLabelIds', 'removeLabelIds'], '/set');
   if (!Array.isArray(ids)) return invalid('/ids');
   if (ids.length > LIMITS.batchThreads) return invalid('/ids', 'too_many');
@@ -335,11 +335,23 @@ export function threadChanges(sql: SqlStorage, input: unknown, now: number): Thr
   for (const field of ['unread', 'starred'] as const) {
     if (set[field] !== undefined && typeof set[field] !== 'boolean') return invalid(`/set/${field}`);
   }
-  const rows = [...new Set(ids.map((id, i) => requireId(id, `/ids/${i}`)))].flatMap(id => {
+  const threadIds = [...new Set(ids.map((id, i) => requireId(id, `/ids/${i}`)))];
+  const threads = threadIds.map(id => {
     const members = threadRows(sql, id, now);
     if (!members.length) return fail('not_found');
     return members;
   });
+  const rows = threads.flat();
+  if (ifFolders !== undefined) {
+    const expected = object(ifFolders, threadIds, '/ifFolders');
+    const moved = threadIds.filter((id, i) => {
+      const seen = expected[id];
+      if (!Array.isArray(seen) || seen.some(item => !FOLDERS.includes(item))) return invalid(`/ifFolders/${id}`);
+      const current = new Set(threads[i].map(row => folderOf(row.flags)));
+      return seen.some(item => !current.has(item)) || [...current].some(item => folderHidden(item) && !seen.includes(item));
+    });
+    if (moved.length && rows.some(row => folderOf(row.flags) !== folder)) return fail('revision_mismatch');
+  }
   const available = new Set(labels(sql).map(label => label.id));
   function labelIds(field: 'addLabelIds' | 'removeLabelIds'): string[] {
     const list = set[field];

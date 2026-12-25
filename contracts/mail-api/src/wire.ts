@@ -175,7 +175,17 @@ export interface ThreadChange {
 }
 
 /** Applies to every message of each thread, all or nothing. */
-export interface ThreadUpdate { ids: Id[]; set: ThreadChange }
+export interface ThreadUpdate {
+  ids: Id[];
+  set: ThreadChange;
+  /**
+   * The `folders` the client last saw for every listed thread. The whole call fails with 412 `revision_mismatch` if a
+   * thread has left one of them, or has messages in Spam or Trash that the client did not list. Messages added to Inbox
+   * or Archive, such as a sent reply, do not count as a move. A call that finds every listed thread already entirely in
+   * `set.folder` passes, so repeating it still succeeds.
+   */
+  ifFolders?: Record<Id, Folder[]>;
+}
 
 export interface ContentUrl {
   /** Absolute URL on the content origin; put it only in a sandboxed iframe or a download link. */
