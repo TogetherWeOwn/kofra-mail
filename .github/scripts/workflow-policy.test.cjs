@@ -35,12 +35,120 @@ const runsProjectCode = (block) =>
     block,
   );
 
+const DEFAULT_JOB_TIMEOUT_MINUTES = 360;
+const STATIC_NUMERIC_EXPRESSION = /^\$\{\{\s*(0[xX][0-9a-fA-F]+|-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)\s*\}\}$/;
+
+const formatMinutes = (minutes) => Number(minutes.toPrecision(12));
+
+function parseTimeoutMinutes(raw, defaultMinutes) {
+  if (raw === undefined) {
+    return defaultMinutes === undefined ? { kind: "omitted" } : { kind: "known", minutes: defaultMinutes };
+  }
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0
+      ? { kind: "known", minutes: raw }
+      : { kind: "invalid", raw: String(raw), reason: "must be a positive finite number" };
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    const numericExpr = STATIC_NUMERIC_EXPRESSION.exec(trimmed);
+    if (numericExpr) {
+      const minutes = Number(numericExpr[1]);
+      return Number.isFinite(minutes) && minutes > 0
+        ? { kind: "known", minutes }
+        : { kind: "invalid", raw: trimmed, reason: "must be a positive finite number" };
+    }
+    if (trimmed.startsWith("${{") && trimmed.endsWith("}}")) {
+      return { kind: "unknown", raw: trimmed };
+    }
+  }
+  return {
+    kind: "invalid",
+    raw: JSON.stringify(raw),
+    reason: "must be a positive number or ${{ ... }} expression",
+  };
+}
+
+function describeStep(step, index) {
+  const label =
+    typeof step?.name === "string" && step.name.trim() !== ""
+      ? step.name.trim()
+      : typeof step?.id === "string" && step.id.trim() !== ""
+        ? step.id.trim()
+        : null;
+  return label ? `step ${index + 1} (${label})` : `step ${index + 1}`;
+}
+
+const formatStepDurations = (entries) => entries.map(({ label, raw }) => `${label} = ${raw}`).join(", ");
+
 function cutOffJobs(workflow) {
-  return Object.entries(workflow.jobs).flatMap(([name, job]) => {
-    // GitHub stops a job after 360 minutes by default. An expression has no value until the run.
-    const limit = Number(job["timeout-minutes"] ?? 360);
-    const needed = (job.steps ?? []).reduce((total, step) => total + (Number(step["timeout-minutes"]) || 0), 0);
-    return needed > limit ? [`${name} stops after ${limit} minutes but its steps may use ${needed}`] : [];
+  return Object.entries(workflow?.jobs ?? {}).flatMap(([name, job]) => {
+    if (!job) return [];
+    const issues = [];
+    const jobLimit = parseTimeoutMinutes(job["timeout-minutes"], DEFAULT_JOB_TIMEOUT_MINUTES);
+    if (jobLimit.kind === "invalid") {
+      issues.push(`${name} has invalid timeout-minutes (${jobLimit.raw}), which ${jobLimit.reason}.`);
+    }
+
+    let knownStepTotal = 0;
+    const unknownSteps = [];
+    const invalidSteps = [];
+    for (const [index, step] of (Array.isArray(job.steps) ? job.steps : []).entries()) {
+      const duration = parseTimeoutMinutes(step?.["timeout-minutes"]);
+      if (duration.kind === "known") {
+        knownStepTotal += duration.minutes;
+      } else if (duration.kind === "unknown") {
+        unknownSteps.push({ label: describeStep(step, index), raw: duration.raw });
+      } else if (duration.kind === "invalid") {
+        invalidSteps.push({ label: describeStep(step, index), raw: duration.raw, reason: duration.reason });
+      }
+    }
+
+    if (invalidSteps.length > 0) {
+      const details = invalidSteps.map(({ label, raw, reason }) => `${label} (${raw}, ${reason})`).join(", ");
+      issues.push(`${name} has invalid step timeout-minutes on ${details}.`);
+    }
+
+    const knownTotal = formatMinutes(knownStepTotal);
+    if (jobLimit.kind === "known") {
+      const limitMinutes = formatMinutes(jobLimit.minutes);
+      if (unknownSteps.length === 0) {
+        if (knownTotal > limitMinutes) {
+          issues.push(
+            `${name} stops after ${limitMinutes} minutes, but its known step timeouts total ${knownTotal} minutes. Raise ${name}'s timeout-minutes to at least ${knownTotal} or lower step timeout-minutes.`,
+          );
+        }
+      } else if (knownTotal > limitMinutes) {
+        issues.push(
+          `${name} stops after ${limitMinutes} minutes, but its known step timeouts already total ${knownTotal} minutes and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be treated as zero. Replace dynamic step timeout-minutes with positive numbers and raise ${name}'s timeout-minutes above ${knownTotal}.`,
+        );
+      } else if (knownTotal > 0) {
+        const remaining = formatMinutes(limitMinutes - knownTotal);
+        issues.push(
+          `${name} stops after ${limitMinutes} minutes and known step timeouts reserve ${knownTotal} minutes (${remaining} minutes remaining), so unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified to fit within the job limit. Replace dynamic step timeout-minutes with positive numbers.`,
+        );
+      } else {
+        issues.push(
+          `${name} stops after ${limitMinutes} minutes, so unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified to fit within the job limit. Replace dynamic step timeout-minutes with positive numbers.`,
+        );
+      }
+    } else if (jobLimit.kind === "unknown") {
+      if (knownTotal > 0 && unknownSteps.length > 0) {
+        issues.push(
+          `${name} has unknown timeout-minutes (${jobLimit.raw}), known step timeouts total ${knownTotal} minutes, and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified against it. Set positive numeric timeout-minutes on ${name} and its steps.`,
+        );
+      } else if (knownTotal > 0) {
+        issues.push(
+          `${name} has unknown timeout-minutes (${jobLimit.raw}), so it cannot be verified to cover known step timeouts totaling ${knownTotal} minutes. Set ${name}'s timeout-minutes to at least ${knownTotal}.`,
+        );
+      } else if (unknownSteps.length > 0) {
+        issues.push(
+          `${name} has unknown timeout-minutes (${jobLimit.raw}) and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}), so the timeout budget cannot be verified. Set positive numeric timeout-minutes on ${name} and its steps.`,
+        );
+      }
+    }
+
+    return issues;
   });
 }
 
@@ -86,7 +194,11 @@ for (const { file, text, workflow } of workflows) {
   });
 
   test(`${file}: a job's timeout covers the time limits of its steps`, () => {
-    assert.deepEqual(cutOffJobs(workflow), [], "The last steps, such as a rollback, can be cut off. Raise the job's timeout-minutes.");
+    assert.deepEqual(
+      cutOffJobs(workflow),
+      [],
+      "The last steps, such as a rollback, can be cut off when step timeouts exceed or cannot be verified against the job timeout.",
+    );
   });
 
   test(`${file}: a run that skips every job never takes a concurrency slot`, () => {
