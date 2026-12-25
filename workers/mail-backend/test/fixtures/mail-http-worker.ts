@@ -630,6 +630,13 @@ export class HttpMailbox extends Mailbox {
     index.changeMany([{ type: 'draft_delete', id, deferRelease: true }]);
     return holder;
   }
+  async purgeMessage(ws: string, id: string) {
+    await this.workLane(async () => {
+      new TimerTable(this.ctx.storage.sql).lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, this.mailApiNow());
+      this.fixtureIndex(ws).changeMany([{ type: 'purge', id }]);
+    });
+    await this.testAlarm();
+  }
   async purgeTrash(ws: string) {
     const emptied = await this.workLane(async () => {
       const index = this.fixtureIndex(ws);
@@ -1132,6 +1139,7 @@ export default {
           case '/__fixture/acknowledged-releases': return Response.json(await refs.acknowledgedReleases());
           case '/__fixture/release-failure': await refs.setReleaseFailure(await req.text() === 'true'); break;
           case '/__fixture/publish-failure': await box.publishFailure(await req.text() === 'true'); break;
+          case '/__fixture/purge-message': await box.purgeMessage(ws, await req.text()); break;
           case '/__fixture/purge-trash': return Response.json(await box.purgeTrash(ws));
           case '/__fixture/restore': await box.restoreFixture(ws, mailboxId!); break;
           case '/__fixture/begin-restore': {
