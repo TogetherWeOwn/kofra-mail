@@ -630,15 +630,25 @@ export class HttpMailbox extends Mailbox {
     index.changeMany([{ type: 'draft_delete', id, deferRelease: true }]);
     return holder;
   }
+  async purgeMessage(ws: string, id: string) {
+    await this.workLane(async () => {
+      new TimerTable(this.ctx.storage.sql).lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, this.mailApiNow());
+      this.fixtureIndex(ws).changeMany([{ type: 'purge', id }]);
+    });
+    await this.testAlarm();
+  }
   async purgeTrash(ws: string) {
-    return this.workLane(async () => {
+    const emptied = await this.workLane(async () => {
       const index = this.fixtureIndex(ws);
       index.setLabel('trash', 'Trash');
       const expired = this.ctx.storage.sql.exec<{ id: string; flags: number }>(`SELECT m.id, m.flags FROM messages m
         JOIN mailbox_api_expiry e ON e.id = m.id WHERE e.expires_at <= ?`, this.mailApiNow()).toArray();
       for (const { id, flags } of expired) index.setFlags(id, flags, ['trash']);
+      new TimerTable(this.ctx.storage.sql).lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, this.mailApiNow());
       return index.emptyTrash();
     });
+    await this.testAlarm();
+    return emptied;
   }
   async changeUploadSwitch(enabled: boolean) {
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS fixture_upload_switch (id INTEGER PRIMARY KEY, flag TEXT NOT NULL)');
@@ -1129,6 +1139,7 @@ export default {
           case '/__fixture/acknowledged-releases': return Response.json(await refs.acknowledgedReleases());
           case '/__fixture/release-failure': await refs.setReleaseFailure(await req.text() === 'true'); break;
           case '/__fixture/publish-failure': await box.publishFailure(await req.text() === 'true'); break;
+          case '/__fixture/purge-message': await box.purgeMessage(ws, await req.text()); break;
           case '/__fixture/purge-trash': return Response.json(await box.purgeTrash(ws));
           case '/__fixture/restore': await box.restoreFixture(ws, mailboxId!); break;
           case '/__fixture/begin-restore': {

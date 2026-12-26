@@ -61,6 +61,9 @@ const HOLDER_INDEX = `CREATE INDEX IF NOT EXISTS provisional_expiry ON generatio
   WHERE state = 'provisional'`;
 const REVIEW_INDEX = `CREATE INDEX IF NOT EXISTS review_due ON generation_holders(review_at, key, holder)
   WHERE state = 'held' AND review_at IS NOT NULL`;
+export const MESSAGE_HOLDER = 'message:';
+const HELD_BY_MESSAGE = `holder >= '${MESSAGE_HOLDER}' AND holder < 'message;'`;
+const MESSAGE_INDEX = `CREATE INDEX IF NOT EXISTS message_holds ON generation_holders(holder) WHERE ${HELD_BY_MESSAGE}`;
 
 type HolderState = 'held' | 'provisional' | 'expired' | 'tombstone';
 export type HoldTarget = { kind: ObjectKind; digest: string } | { key: string };
@@ -90,6 +93,7 @@ export class SweepLedger {
       }
       this.sql.exec(HOLDER_INDEX);
       this.sql.exec(REVIEW_INDEX);
+      this.sql.exec(MESSAGE_INDEX);
     });
   }
 
@@ -306,16 +310,29 @@ export class SweepLedger {
     this.storage.transactionSync(() => this.tombstone(key, holder, now));
   }
 
-  release(key: string, holder: string, now: number, caseRetention = false): void {
+  release(key: string, holder: string, now: number): void {
     this.validate(holder, now);
     if (!isObjectKey(key)) throw new Error('Invalid sweeper reference');
+    this.storage.transactionSync(() => this.removeHolder(key, holder, now));
+  }
+
+  releaseDeletedMessage(holder: string, now: number, caseRetention: boolean): void {
+    this.validate(holder, now);
     this.storage.transactionSync(() => {
-      const removed = this.sql.exec<{ state: HolderState }>(`DELETE FROM generation_holders
-        WHERE key = ? AND holder = ? AND state != 'tombstone' RETURNING state`, key, holder).toArray()[0]?.state;
-      if (removed === 'held' || removed === 'provisional') this.count(key, -1, now);
-      if (caseRetention && removed) this.sql.exec(`UPDATE generations SET last_ref_at = ?
-        WHERE key = ? AND holder_count = 0 AND retry_at IS NULL`, now - RETENTION_MS, key);
+      const held = this.sql.exec<{ key: string }>(`SELECT key FROM generation_holders
+        WHERE holder = ? AND ${HELD_BY_MESSAGE} AND state != 'tombstone'`, holder).toArray();
+      for (const { key } of held) {
+        this.removeHolder(key, holder, now);
+        if (caseRetention) this.sql.exec(`UPDATE generations SET last_ref_at = ?
+          WHERE key = ? AND holder_count = 0 AND retry_at IS NULL`, now - RETENTION_MS, key);
+      }
     });
+  }
+
+  private removeHolder(key: string, holder: string, now: number): void {
+    const removed = this.sql.exec<{ state: HolderState }>(`DELETE FROM generation_holders
+      WHERE key = ? AND holder = ? AND state != 'tombstone' RETURNING state`, key, holder).toArray()[0]?.state;
+    if (removed === 'held' || removed === 'provisional') this.count(key, -1, now);
   }
 
   candidates(now: number, limit = 64): string[] {
