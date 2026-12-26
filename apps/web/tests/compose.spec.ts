@@ -341,6 +341,8 @@ test('patches only the changed setting and preserves reply and forwarded attachm
   await noSeriousIssues(page);
   await page.getByRole('button', { name: 'Back to mail' }).click();
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.getByLabel('To', { exact: true })).toHaveValue('mira@example.net');
   await expect(page.getByLabel('Message body')).toHaveValue(/Regards, Alex/);
