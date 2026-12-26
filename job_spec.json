@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-probe-kofra-mail-e43dee51d2e-a1-49dcd197f8a4",
+  "mode": "diagnose",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-probe-kofra-mail-e43dee51d2eddd-r1",
+  "repo": "TogetherWeOwn/kofra-mail",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "b8b3a53399570b9c8c9d0a45697988c9e4adcca7",
+  "setup": "full",
+  "start_by": 1798289044,
+  "task": "job-probe-kofra-mail-e43dee51d2eddd-r1",
+  "timeout_seconds": 3600
+}
