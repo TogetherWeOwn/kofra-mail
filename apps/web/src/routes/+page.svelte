@@ -102,8 +102,11 @@
   let access = 0;
   let threadRequest = 0;
   const starUnconfirmed = 'The star change could not be confirmed. Check the star before you try again.';
+  const conversationMoved = 'A conversation moved before your action finished, so nothing was changed. Check it and try again.';
+  const conversationPartlyInTrash = 'Nothing was moved because a conversation has messages in Trash. Restore it from Trash first, then try again.';
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
+  let discardedTicket: number | undefined;
   let pendingUpdate: Promise<void> | undefined;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
@@ -112,6 +115,7 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = false;
+  const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
   const staffInbox = $derived(session?.features.staffInbox === true);
@@ -621,7 +625,7 @@
       if (latest && ticket === threadRequest && thread?.thread.id === id) {
         thread = latest;
         reconcileSearch(latest.state);
-        if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
+        await closeDiscarded();
       }
     } catch (cause) {
       if (ticket !== threadRequest) return;
@@ -682,7 +686,11 @@
         }
       }
     }
-    return { ...await api.updateThreads({ ids, set }), checkedState };
+    const seen = conversation ? [conversation.thread] : rows;
+    const ifFolders = checksMoves && set.folder && set.folder !== 'trash'
+      // The server refuses to move messages out of Trash when Trash is not listed. Report spam restores nothing, so it lists Trash.
+      ? Object.fromEntries(seen.filter(({ id }) => ids.includes(id)).map(({ id, folders }) => [id, folders.filter(folder => folder !== 'trash' || set.folder === 'spam')])) : undefined;
+    return { ...await api.updateThreads({ ids, set, ifFolders }), checkedState };
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
@@ -697,7 +705,16 @@
         invalidateSearchPages();
         return refresh();
       }
-      if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
+      if (isDiscarded(latest)) {
+        if (revision) return;
+        if (checksMoves && view !== 'search') {
+          error = `This conversation was moved to ${latest.thread.folders.includes('trash') ? 'Trash' : 'Spam'}. Open it there to change it.`;
+          await refresh(true);
+          await tick();
+          if (ticket === threadRequest && document.activeElement === document.body) await focusHeading();
+          return;
+        }
+      }
       thread = latest;
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
       if (ticket === threadRequest) await markRead();
@@ -753,6 +770,14 @@
       views = next;
     } catch (cause) { if (ticket === request) showError(cause); }
   }
+  function isDiscarded({ thread }: Conversation) {
+    return thread.folders.every(folder => folder === 'trash' || folder === 'spam');
+  }
+  async function closeDiscarded() {
+    if (!checksMoves || !thread || !isDiscarded(thread)) return;
+    discardedTicket = threadRequest;
+    await closeThread();
+  }
   async function closeThread() {
     threadRequest++; latestOpen = undefined;
     const id = thread?.thread.id;
@@ -762,17 +787,22 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
+  function clearMoved(change: ThreadChange) {
+    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+  }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
     const shown = thread;
     const ticket = threadRequest;
+    const scope = access;
     let waited = false;
     while (shown && mutating) {
       waited = true;
       await pendingUpdate;
     }
+    if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
     if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
-    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
+    if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
@@ -781,11 +811,12 @@
     if (!waited) clearErrors();
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
+    clearMoved(change);
     mutating = true;
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
-    const scope = access;
+    const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -793,10 +824,11 @@
         if (!sameContents(latest, shown)) {
           thread = latest;
           showUpdateError(conversationChanged);
+          await closeDiscarded();
           return;
         }
       }
-      const changed = await updateThreads(ids, change, conversation);
+      const changed = await updateThreads(ids, change, conversation ?? shown);
       if (scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
@@ -820,8 +852,14 @@
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
-    } catch (cause) { if (scope === access) showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed); }
-    finally {
+    } catch (cause) {
+      if (scope !== access) return;
+      if (!isMailApiError(cause, 'revision_mismatch')) return showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed);
+      showUpdateError(partlyInTrash ? conversationPartlyInTrash : conversationMoved);
+      if (view === 'search') invalidateSearchPages();
+      await refresh(true);
+      await refreshOpenThread();
+    } finally {
       if (scope === access) mutating = false;
       settle();
     }
