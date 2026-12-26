@@ -115,13 +115,14 @@ afterLoss('a trap in another caller of the module fails the queued waiters and h
 });
 
 afterLoss('after such a trap a waiter that is aborted still fails and a new reservation is not refused as invalid', async () => {
-  const held = (await reserveMime(WORKING_SET_BYTES, new AbortController().signal))();
+  const held = (await reserveMime(WORKING_SET_BYTES - 1, new AbortController().signal))();
   const aborting = new AbortController();
-  const waiter = reserveMime(1, aborting.signal);
+  const waiter = reserveMime(2, aborting.signal);
   trapSharedModule();
   aborting.abort();
   await assert.rejects(waiter, { name: 'AbortError' });
   await (await reserveMime(1, new AbortController().signal))()();
+  assert.equal(mimeBudgetUsage().inFlight, WORKING_SET_BYTES - 1);
   held();
 });
 

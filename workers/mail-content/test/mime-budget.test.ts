@@ -1,8 +1,12 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
 import test from 'node:test';
 import { setImmediate as next } from 'node:timers/promises';
+import { URL } from 'node:url';
 
-import { MimeBusy, reserveMime } from '../src/mime-budget.ts';
+import { MimeBusy, mimeBudgetUsage, reserveMime } from '../src/mime-budget.ts';
+import { enableRustContent, installRustContent, rustStats, withRust } from '../src/rust-content.ts';
+import { resetRustMimeBudgetForTests, rustMimeBudget } from '../src/rust-mime-budget.ts';
 import { WORKING_SET_BYTES } from '../../mail-backend/src/bounded-mime.ts';
 const mib = 1024 * 1024;
 
@@ -65,4 +69,28 @@ test('a cancelled waiter never takes capacity and cannot strand the next waiter'
   await assert.rejects(second, { name: 'AbortError' });
   first();
   (await third)()();
+});
+
+test('a Rust trap keeps the current MIME reservation charged until release', async t => {
+  const Module = WebAssembly.Module as unknown as new (bytes: Uint8Array) => WebAssembly.Module;
+  installRustContent(new Module(await readFile(new URL('../src/rust/riaklo_mail_content.wasm', import.meta.url))));
+  enableRustContent('on');
+  resetRustMimeBudgetForTests();
+  t.after(() => {
+    resetRustMimeBudgetForTests();
+    enableRustContent(undefined);
+    installRustContent(undefined);
+    delete rustStats.failure;
+  });
+
+  const signal = new AbortController().signal;
+  const finish = (await reserveMime(WORKING_SET_BYTES, signal))();
+  assert.equal(rustMimeBudget.usage()?.inFlight, WORKING_SET_BYTES);
+  withRust(() => { throw new Error('trap in another caller'); });
+  await assert.rejects(reserveMime(1, signal, 0), MimeBusy);
+  assert.equal(mimeBudgetUsage().inFlight, WORKING_SET_BYTES);
+  const nextRead = reserveMime(WORKING_SET_BYTES, signal);
+  finish();
+  (await nextRead)()();
+  assert.equal(mimeBudgetUsage().inFlight, 0);
 });
