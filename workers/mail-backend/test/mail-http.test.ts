@@ -66,12 +66,12 @@ test('search finds a word inside text that joins its words', async () => {
     // The first word is inside the subject's text. The phrase matches only through the index, across punctuation.
     const from = { name: 'Sender', email: 'sender@example.net' };
     const { threadId: mixed, messageId } = await fixture.deliver({ from, to: [], subject: '十二月分の納品書です', text: '見学、日程' });
-    await fixture.deliver({ from, to: [], subject: 'Re', text: '交通費、精算', inReplyTo: messageId });
+    await fixture.deliver({ from, to: [], subject: 'Re: 十二月分の納品書です', text: '来月の交通費を精算', inReplyTo: messageId });
     for (const [q, found] of [
       ['納品書', mixed], ['"見学 日程"', mixed], ['納品書 "見学 日程"', mixed], ['"見学 日程" 納品書', mixed],
       ['納品書 "見学 日程" invoices', undefined], ['納品書 "会議 資料"', undefined], ['請求書 "見学 日程"', undefined],
       // All words must be in one message, not spread over its conversation.
-      ['"交通費 精算"', mixed], ['納品書 "交通費 精算"', undefined],
+      ['交通費', mixed], ['納品書 交通費', mixed], ['"見学 日程" 交通費', undefined],
       ['会議', japanese], ['"会議"', japanese], ['請求書', japanese], ['山田', japanese], ['見積書', japanese], ['最終版.pdf', japanese],
       ['会議 請求書 notfound', undefined], ['会議 請求書', japanese], ['pdf 会議', japanese], ['invoices 会議', undefined],
       // A phrase still matches across punctuation, as it does for words with spaces.
