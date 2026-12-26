@@ -1,6 +1,6 @@
 import { ChunkedHtmlParser, type AttributeUse, type ValueReader } from './html-chunks.ts';
 import { addressParser, type Address, type Email } from 'postal-mime';
-import { boundedMime, MailParseRefused, sourceBlocks, viewMime, type PartSource, type TextResult } from './bounded-mime.ts';
+import { boundedMime, HEADER_LIMITS, MailParseRefused, sourceBlocks, viewMime, type PartSource, type TextResult } from './bounded-mime.ts';
 import { sha256 } from './bytes.ts';
 import { bodyFromChunks } from './mail-text.ts';
 import { parseObjectKey } from './object-key.ts';
@@ -26,9 +26,83 @@ function bodyStart(bytes: Uint8Array): number | null {
   return null;
 }
 
+// A Message-ID cannot be folded, so with its brackets it fits on one line of 998 characters (RFC 5322).
 function headerIds(value: string | undefined): string[] {
-  return value?.slice(0, 8192).match(/<[^<>\s]{1,512}>/g) ?? [];
+  return value?.slice(0, 8192).match(/<[^<>\s]{1,996}>/g) ?? [];
 }
+
+// A relay adds its headers above the ones it got, so all headers below the last Received line count as the sender's. If a relay rewrites
+// one there, Mail keeps both copies, because nothing in the message tells that from a change by the sender. The author fields of RFC 5322
+// and MIME count everywhere, except Sender in list mail (see LIST_HEADERS).
+const AUTHOR_HEADERS = /^(?:message-id|from|sender|reply-to|to|cc|bcc|subject|comments|keywords|date|in-reply-to|references|resent-\S+|mime-version|content-\S+)$/;
+// These never count, wherever they are and whoever wrote them, because each attempt gets new signatures and new receiver results.
+const ATTEMPT_HEADERS = /^(?:received-spf|authentication-results|arc-\S+|(?:dkim|domainkey)-signature|x-cf-\S+)$/;
+// These do not count at either end of the sender's headers, where a relay, a filter or a mailing list adds them.
+const RELAY_HEADERS = /^(?:return-path|delivered-to|x-spam\S*)$/;
+// The same, only in mail with a List-Id. A list also writes Sender above the last Received line, so there it does not count either.
+const LIST_HEADERS = /^(?:list-\S+|precedence|sender)$/;
+
+const BRACKETED = /<[^<>]*>/g;
+
+const trimmed = (bytes: string) => /[^\t ](?:.*[^\t ])?/s.exec(bytes)?.[0] ?? '';
+
+// PostalMime decodes every invalid byte to U+FFFD and every kind of space to ' ', so different messages can parse the same. This finds
+// the fields and the body where PostalMime does, but keeps each byte as one character. Only the case of a name, folding, one
+// tab for one space, and spaces around a value count as equal.
+function authoredHeaders(raw: Uint8Array, messageId: string | null): { authored: string[][]; body: number } {
+  const decoder = new TextDecoder();
+  const fields: Array<{ text: string; bytes: string }> = [];
+  let next = 0;
+  let size = 0;
+  for (let lines = 1; ; lines++) {
+    const start = next;
+    next = raw.indexOf(10, start) + 1 || raw.length;
+    let end = next;
+    while (end > start && (raw[end - 1] === 10 || raw[end - 1] === 13)) end--;
+    if (end === start) break;
+    if (lines > HEADER_LIMITS.lines || (size += end - start) > HEADER_LIMITS.nodeBytes) throw new MailParseRefused('headers');
+    const text = decoder.decode(raw.subarray(start, end));
+    let bytes = '';
+    for (let i = start; i < end; i += 4096) bytes += String.fromCharCode(...raw.subarray(i, Math.min(end, i + 4096)));
+    bytes = bytes.replace(/(?<![\t ])\t(?![\t ])/g, ' ');
+    const field = fields.at(-1);
+    if (field && !/^\S/.test(text)) {
+      field.text += `\n${text}`;
+      field.bytes += `${/^[\t ]/.test(bytes) ? ' ' : '\n'}${trimmed(bytes)}`;
+    } else fields.push({ text, bytes: trimmed(bytes) });
+  }
+  const named = fields.map(({ text, bytes }) => {
+    const name = text.split(':', 1)[0].trim().toLowerCase();
+    // Text around the ID does not make another message, but another ID does: the first one can be in a comment.
+    if (messageId && name === 'message-id' && text.match(BRACKETED)?.includes(messageId)) return { name, bytes: [name, ...bytes.match(BRACKETED)!] };
+    const colon = bytes.indexOf(':');
+    const [written, ...value] = (colon < 0 ? [bytes] : [bytes.slice(0, colon), bytes.slice(colon + 1)]).map(trimmed);
+    return { name, bytes: [written.replace(/[A-Z]+/g, letters => letters.toLowerCase()), ...value] };
+  });
+  const received = named.findLastIndex(({ name }) => name === 'received');
+  const list = named.some(({ name }) => name === 'list-id');
+  const added = ({ name }: { name: string }) => ATTEMPT_HEADERS.test(name) || RELAY_HEADERS.test(name) || (list && LIST_HEADERS.test(name));
+  const first = named.findIndex((field, i) => i > received && !added(field));
+  const last = named.findLastIndex(field => !added(field));
+  const authored = named.filter((field, i) => i > received ? i >= first && i <= last && !ATTEMPT_HEADERS.test(field.name)
+    : AUTHOR_HEADERS.test(field.name) && !added(field))
+    .sort((a, b) => a.name < b.name ? -1 : Number(a.name > b.name)).map(({ bytes }) => bytes);
+  return { authored, body: next };
+}
+
+const copyDigestOf = (authored: string[][], bodyDigest: string) =>
+  sha256(new Uint8Array(new TextEncoder().encode(`${JSON.stringify(authored)}${bodyDigest}`)));
+
+export async function readCopyDigest(messageId: string, raw: Uint8Array<ArrayBuffer>): Promise<string> {
+  const { authored, body } = authoredHeaders(raw, messageId);
+  return copyDigestOf(authored, await sha256(raw.subarray(body)));
+}
+
+// The last 8 digits count the stored copies of a message, so one key leads to all of them.
+export const copyKeys = (messageId: string, digest: string, copy = 0) => {
+  const key = digest.slice(0, 56) + copy.toString(16).padStart(8, '0');
+  return { named: `${messageId}:${key}`, opaque: `copy/${key}` };
+};
 
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];
@@ -128,7 +202,16 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const singleFrom = fromMailboxes === 1;
   const part = bodyStart(raw);
   const messageId = headerIds(parsed.messageId)[0] ?? null;
-  const dedupeKey = messageId && part !== null ? `${messageId}:${await sha256(raw.subarray(part))}` : `raw/${key.digest}`;
+  const oldBody = part ?? raw.length;
+  const oldDigest = await sha256(raw.subarray(oldBody));
+  const oldKeys = { body: `${messageId}:${oldDigest}`, bytes: `raw/${key.digest}` };
+  const { authored, body: newBody } = authoredHeaders(raw, messageId);
+  const copy = messageId === null ? null
+    : copyKeys(messageId, await copyDigestOf(authored, newBody === oldBody ? oldDigest : await sha256(raw.subarray(newBody))));
+  // A key outlives a deleted message. It holds the Message-ID, for threading after a restore, only where older versions put it there: not in
+  // mail without a body separator, and not over 512 characters between the brackets.
+  const named = part !== null && messageId !== null && messageId.length <= 514;
+  const dedupeKey = copy && (named ? copy.named : copy.opaque);
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));
@@ -157,7 +240,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     display,
     size: raw.byteLength, sentDate: parsed.date ?? null, sender: addresses(parsed.from ? [parsed.from] : []),
     to: addresses(parsed.to), cc: addresses(parsed.cc), subject, subjectNorm, subjectKey, body, snippet: body.trim().slice(0, 240),
-    messageId, dedupeKey, attachments, visibleParts: kept, singleFrom,
+    messageId, dedupeKey, copyKeys: copy, oldKeys, bodyless: part === null || part === raw.length, attachments, visibleParts: kept, singleFrom,
     refs: [...headerIds(parsed.inReplyTo).slice(-1), ...headerIds(parsed.references).slice(-20).reverse()],
   };
 }

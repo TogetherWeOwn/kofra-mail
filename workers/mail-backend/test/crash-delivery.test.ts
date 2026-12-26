@@ -216,8 +216,10 @@ test('crash-delivery-inbound-no-msgid: exposes SMTP retry duplication when crash
     },
     recover: async (ctx) => {
       // SMTP MTA only sees whether /email returned 202; if it crashed before responding, MTA retries with a fresh Received trace header!
+      // Once accepted, it never submits the mail again, even when a second stop follows. Without a Message-ID, each accepted submission is kept.
       if (!ctx.accepted) {
-        await lab.ingestEmail(ctx.to, raw2);
+        const res = await lab.ingestEmail(ctx.to, raw2);
+        if (res.status === 202) ctx.accepted = true;
       }
       await lab.settleDeliveries(ctx.ws);
       await lab.flushMailbox(ctx.ws, ctx.mb);
@@ -257,6 +259,66 @@ test('crash-delivery-inbound-no-msgid: exposes SMTP retry duplication when crash
       ce.point.startsWith(`k1=${enqueueIdx},`);
     assert.ok(isKnownPostInsertWindow, `Unexpected counterexample outside #97 post-insert window: ${ce.point} ${JSON.stringify(ce.write)}`);
     assert.deepEqual(ce.actualState, expectedDupArrival, `Unexpected state diff at #97 window ${ce.point}: must match exact duplicate arrival only`);
+  }
+});
+
+test('crash-delivery-97-lost-original: stops after every write of a resend whose stored original is lost', async () => {
+  // Without a body, the search for the original also records keys and reads stored mail before the delivery commits.
+  const mail = (trace: string, extra = '') => [`Received: from relay.example.test (${trace}); Tue, 01 Dec 2026 12:00:00 +0000`,
+    'Message-ID: <lost-original@example.test>', 'From: sender@example.net', 'To: alice@example.test', `Subject: Lost original${extra}`, ''].join('\r\n');
+  for (const [storedBy, writes, readable] of [
+    ['an older release', [/mailbox_copy_marks/, /INTO bayes/], 2],
+    ['this release', [/UPDATE messages SET indexed = 0/, /UPDATE messages SET indexed = 2/], 1],
+  ] as const) {
+    const older = storedBy === 'an older release';
+    const report = await lab.runSweep({
+      name: `delivery-97-lost-${older ? 'older' : 'restored'}`,
+      setup: async (id) => {
+        const ws = `ws-${id}`;
+        const mb = `mb-${id}`;
+        const to = `alice@${id}.example.test`;
+        await lab.seedWorkspace(ws, `${id}.example.test`, [{ id: mb, userId: `u-${id}`, local: 'alice' }]);
+        await lab.ingestEmail(to, mail('first'));
+        await lab.settleDeliveries(ws);
+        const original = [...lab.kofraObjects.keys()].filter((key) => key.startsWith(`/mail-${ws}/`));
+        assert.equal(original.length, 1);
+        if (older) {
+          await lab.box(ws, mb).keyByAllBytes();
+          // Another message with this Message-ID makes the mailbox record the key of the original.
+          await lab.ingestEmail(to, mail('second', ', another message'));
+          await lab.settleDeliveries(ws);
+          lab.kofraObjects.delete(original[0]);
+        } else {
+          await lab.box(ws, mb).forceSnapshotDue();
+          await lab.advanceClock(HOUR);
+          await lab.flushMailbox(ws, mb, 20);
+          lab.kofraObjects.delete(original[0]);
+          await lab.box(ws, mb).wipeForRestore();
+          await lab.box(ws, mb).restoreFromBackup(ws, mb);
+          await lab.flushMailbox(ws, mb, 30);
+        }
+        await lab.ingestEmail(to, mail('resend'));
+        return { ws, mb, deliveryId: lab.deliverQueue.shift()! };
+      },
+      execute: async ({ deliveryId }) => { await lab.consumeDelivery(deliveryId); },
+      recover: async ({ ws, mb }) => {
+        await lab.settleDeliveries(ws);
+        await lab.flushMailbox(ws, mb);
+        await lab.runFullRetentionSweep(ws);
+      },
+      // The original and the resend have one subject, and their IDs come from the same millisecond in random order.
+      snapshot: async ({ ws, mb }) => {
+        const state = await lab.snapshotState(ws, mb);
+        state.mailbox.messages.sort((a, b) => a.subject.localeCompare(b.subject) || Number(a.rawReadable) - Number(b.rawReadable));
+        return state;
+      },
+    });
+    printReport(reports, report);
+    assertStopIntegrity(report);
+    for (const write of writes) assert.ok(report.baselineWrites.some(({ detail }) => write.test(detail)), `${storedBy}: no write matches ${write}`);
+    const { messages } = (report.baselineState as NormalizedState).mailbox;
+    assert.equal(messages.filter((m) => m.indexed === 1 && m.rawReadable).length, readable, `${storedBy}: the resend stays readable once`);
+    assert.deepEqual(report.counterexamples, []);
   }
 });
 

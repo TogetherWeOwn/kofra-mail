@@ -117,9 +117,30 @@ CREATE TABLE IF NOT EXISTS messages (
 CREATE INDEX IF NOT EXISTS messages_by_header_id ON messages(message_id, internal_date DESC, id DESC);
 CREATE INDEX IF NOT EXISTS messages_by_thread ON messages(thread_id, internal_date DESC);
 CREATE INDEX IF NOT EXISTS messages_unindexed ON messages(id) WHERE indexed = 0;
+CREATE INDEX IF NOT EXISTS messages_hidden ON messages(id) WHERE indexed = 2;
+CREATE INDEX IF NOT EXISTS messages_by_key ON messages(dedupe_key);
+-- Mail with a key of an older version, see isCopyKey in mailbox-index.ts.
+CREATE INDEX IF NOT EXISTS messages_by_older_key ON messages(message_id, internal_date DESC, id DESC) WHERE substr(dedupe_key, -8) >= '00001000';
 CREATE INDEX IF NOT EXISTS mailbox_api_recent ON messages(internal_date DESC, thread_id DESC, id DESC) WHERE indexed = 1;
 CREATE TABLE IF NOT EXISTS receipts (id TEXT PRIMARY KEY);
 CREATE TABLE IF NOT EXISTS fingerprints (key TEXT PRIMARY KEY);
+-- Older versions keyed mail without a body by all of its bytes. This is the key of such a message under the current rule. A search records
+-- it, oldest first, and a mark is the last message it reached for a Message-ID. Both tables are derived from messages and are never in
+-- snapshots or the journal.
+CREATE TABLE IF NOT EXISTS mailbox_copy_keys (id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE, key TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS mailbox_copy_key ON mailbox_copy_keys(key);
+CREATE TABLE IF NOT EXISTS mailbox_copy_marks (
+  message_id TEXT PRIMARY KEY, internal_date INTEGER NOT NULL, id TEXT NOT NULL UNIQUE REFERENCES messages(id) ON DELETE CASCADE
+);
+-- A restore or an older version can put a message behind the mark. Start again, so that it is not skipped.
+CREATE TRIGGER IF NOT EXISTS mailbox_copy_added AFTER INSERT ON messages
+BEGIN
+  DELETE FROM mailbox_copy_marks WHERE message_id = NEW.message_id AND (internal_date, id) > (NEW.internal_date, NEW.id);
+END;
+CREATE TRIGGER IF NOT EXISTS mailbox_copy_named AFTER UPDATE OF message_id ON messages WHEN NEW.message_id IS NOT OLD.message_id
+BEGIN
+  DELETE FROM mailbox_copy_marks WHERE message_id = NEW.message_id AND (internal_date, id) > (NEW.internal_date, NEW.id);
+END;
 CREATE TABLE IF NOT EXISTS threads (id TEXT PRIMARY KEY, subject_norm TEXT NOT NULL, last_date INTEGER NOT NULL, count INTEGER NOT NULL, assigned INTEGER NOT NULL,
   subject_key TEXT NOT NULL DEFAULT '');
 CREATE TABLE IF NOT EXISTS labels (id TEXT PRIMARY KEY, name TEXT NOT NULL);
@@ -222,6 +243,7 @@ WHEN EXISTS (SELECT 1 FROM attachments WHERE message_id = NEW.id AND part = ${FI
 BEGIN
   UPDATE mailbox_filename_reindex SET rescan = 1;
 END;
+-- Also holds notes about stored messages, see note in mailbox-index.ts.
 CREATE TABLE IF NOT EXISTS bayes (token TEXT PRIMARY KEY, ham INTEGER NOT NULL, spam INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS settings (kind TEXT NOT NULL, id TEXT NOT NULL, definition TEXT NOT NULL, PRIMARY KEY (kind, id));
 CREATE TABLE IF NOT EXISTS backup_capture (row_no INTEGER PRIMARY KEY, kind TEXT NOT NULL, value TEXT NOT NULL);
@@ -233,6 +255,7 @@ CREATE TABLE IF NOT EXISTS lifecycle (id INTEGER PRIMARY KEY CHECK(id = 1), valu
 ${TIMERS_SCHEMA}
 ${SEND_SCHEMA}`;
 
+const IS_NOTE = "token > 'copy/' AND token < 'copy0'", NOTED_ID = 'substr(token, -26)';
 const ADDED_COLUMNS = [
   ['messages', 'folder_rev', 'folder_rev INTEGER NOT NULL DEFAULT 0'],
   ['mailbox_sends', 'raw_key', 'raw_key TEXT'],
@@ -245,7 +268,7 @@ const upgraded = new WeakSet<SqlStorage>();
 
 export function upgradeMailboxSchema(sql: SqlStorage): void {
   // The storage handle survives table recreation. Its cached upgrade does not.
-  if (upgraded.has(sql) && sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_filename_checkpoint'").toArray().length) return;
+  if (upgraded.has(sql) && sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_note_added'").toArray().length) return;
   for (const [table, column, definition] of ADDED_COLUMNS) {
     const present = sql.exec<{ name: string }>(`SELECT name FROM pragma_table_info('${table}')`).toArray().some(row => row.name === column);
     if (!present) sql.exec(`ALTER TABLE ${table} ADD COLUMN ${definition}`);
@@ -267,6 +290,20 @@ export function upgradeMailboxSchema(sql: SqlStorage): void {
     BEGIN
       UPDATE mailbox_filename_reindex SET check_visibility = 1;
     END;`);
+  // A note names a stored message and must not outlive it, also when an older version deletes the message or restored the note.
+  if (!sql.exec("SELECT 1 FROM sqlite_schema WHERE name = 'mailbox_note_added'").toArray().length) {
+    sql.exec(`CREATE INDEX mailbox_notes ON bayes(${NOTED_ID}) WHERE ${IS_NOTE};
+      CREATE TRIGGER mailbox_note_deleted AFTER DELETE ON messages
+      BEGIN
+        DELETE FROM bayes WHERE ${NOTED_ID} = OLD.id AND ${IS_NOTE};
+      END;
+      DELETE FROM bayes WHERE ${IS_NOTE} AND NOT EXISTS (SELECT 1 FROM messages WHERE id = ${NOTED_ID});
+      CREATE TRIGGER mailbox_note_added AFTER INSERT ON bayes WHEN NEW.token > 'copy/' AND NEW.token < 'copy0'
+        AND NOT EXISTS (SELECT 1 FROM messages WHERE id = substr(NEW.token, -26))
+      BEGIN
+        DELETE FROM bayes WHERE token = NEW.token;
+      END;`);
+  }
   sql.exec(`UPDATE mailbox_filename_reindex SET after_id = '', through_id = (SELECT max(message_id) FROM attachments),
     rescan = 0, check_visibility = 0 WHERE rescan = 1 OR check_visibility = 1 OR checked_through IS NULL`);
   // An older reader skipped displayed rows. Only the alarm checkpoint

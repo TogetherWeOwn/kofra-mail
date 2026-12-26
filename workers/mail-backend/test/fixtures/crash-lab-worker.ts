@@ -8,6 +8,7 @@ import { JOURNAL_FLUSH, JOURNAL_FLUSH_REF, TimerTable } from '../../src/mailbox-
 import { type Lifecycle, SETTINGS_FLUSH_MS } from '../../src/mailbox-recovery.ts';
 import { mailboxName } from '../../src/mailbox-name.ts';
 import { mailObjects } from '../../src/mail-objects.ts';
+import { parseObjectKey } from '../../src/object-key.ts';
 import { Outbox } from '../../src/outbox.ts';
 import { SendQuota } from '../../src/send-quota.ts';
 import { Sweeper } from '../../src/sweeper-do.ts';
@@ -1009,6 +1010,14 @@ export class CrashMailbox extends Mailbox {
       this.mutate(ws, mb, SETTINGS_FLUSH_MS, async (index) => index.emptyTrash()));
   }
 
+  // Deletes at once. emptyTrash waits until a restored message is indexed.
+  async purgeTrashOp(ws: string, mb: string) {
+    return runDoOp(this.gate, this.crashState, () =>
+      this.mutate(ws, mb, SETTINGS_FLUSH_MS, async (index) => index.changeMany(
+        this.rawSql.exec<{ id: string }>("SELECT message_id AS id FROM message_labels WHERE label_id = 'trash'").toArray()
+          .map(({ id }) => ({ type: 'purge', id })))));
+  }
+
   async setTrashLabel(ws: string, mb: string, msgId: string) {
     return runDoOp(this.gate, this.crashState, async () => {
       await super.setLabel(ws, mb, 'trash', 'Trash');
@@ -1018,6 +1027,16 @@ export class CrashMailbox extends Mailbox {
 
   async listMessageIds() {
     return this.rawSql.exec<{ id: string; subject: string }>('SELECT id, subject FROM messages ORDER BY id').toArray();
+  }
+
+  // Older releases keyed a message without a body by all of its bytes.
+  async keyByAllBytes() {
+    for (const { id, key, rawKey } of this.rawSql.exec<{ id: string; key: string; rawKey: string }>(
+      'SELECT id, dedupe_key AS key, raw_key AS rawKey FROM messages').toArray()) {
+      const older = `raw/${parseObjectKey(rawKey)!.digest}`;
+      this.rawSql.exec('UPDATE fingerprints SET key = ? WHERE key = ?', older, key);
+      this.rawSql.exec('UPDATE messages SET dedupe_key = ? WHERE id = ?', older, id);
+    }
   }
 
   async forceSnapshotDue() {

@@ -2,6 +2,7 @@ import { DurableObject } from 'cloudflare:workers';
 import { MailboxIndex } from '../../src/mailbox-index.ts';
 import { journalPrefix, replayJournal, writeDelta } from '../../src/journal-backup.ts';
 import { MAX_PARSED_PART_BYTES, sha256 } from '../../src/bytes.ts';
+import { ObjectMissingError } from '../../src/object-errors.ts';
 import { parseObjectKey, type ObjectKind } from '../../src/object-key.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
 import { MailboxRecovery, readyLife, restoringLife, SETTINGS_FLUSH_MS, type Lifecycle, type ReadyLife } from '../../src/mailbox-recovery.ts';
@@ -32,6 +33,10 @@ export class AlarmMailbox extends Mailbox {
   override async alarm() {}
   async publishNow() { await super.alarm(); }
   async wipe() { await this.ctx.storage.deleteAll(); }
+  async emptyTrash(ws: string, mb: string) { return this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.emptyTrash()); }
+  async visible() {
+    return JSON.stringify(this.ctx.storage.sql.exec('SELECT id FROM messages WHERE indexed = 1 ORDER BY id').toArray().map(row => row.id));
+  }
   async restoreState() {
     return JSON.stringify({
       labels: this.ctx.storage.sql.exec('SELECT id, name FROM labels ORDER BY id').toArray(),
@@ -59,6 +64,7 @@ export class FixtureSweeper extends DurableObject {
   async hold(key: string, holder: string, now = 100) { new SweepLedger(this.ctx.storage).hold(key, holder, now); }
   async release(key: string, holder: string, now = 100) { new SweepLedger(this.ctx.storage).release(key, holder, now); }
   async candidates(now: number) { return new SweepLedger(this.ctx.storage).candidates(now); }
+  async held(key: string) { return this.ctx.storage.sql.exec('SELECT 1 FROM generation_holders WHERE key = ?', key).toArray().length > 0; }
 }
 
 export function fixturePutStream(bucket: R2Bucket) {
@@ -97,7 +103,7 @@ export class FixtureMailbox extends DurableObject<Env> {
       get: async key => {
         this.rawReads++;
         const object = await this.env.RAW.get(key);
-        if (!object) throw new Error('Missing fixture object');
+        if (!object) throw new ObjectMissingError('Missing fixture object');
         return new Uint8Array(await object.arrayBuffer());
       },
       put: async (key, bytes) => { await this.env.RAW.put(key, bytes); },
@@ -276,16 +282,27 @@ export class FixtureMailbox extends DurableObject<Env> {
   async replayError(key: string) {
     try { await this.replay(key); return ''; } catch (error) { return error instanceof Error ? error.message : String(error); }
   }
-  async state() {
+  async state(after = '') {
     const index = this.index();
     // Return a scalar rather than a test-harness RPC proxy for deep comparison in Node.
     return JSON.stringify({
       modseq: index.journal.revision(),
-      messages: index.nonDerivedPage('messages', ''), labels: index.nonDerivedPage('labels', ''),
+      messages: index.nonDerivedPage('messages', after), labels: index.nonDerivedPage('labels', ''),
       drafts: index.nonDerivedPage('drafts', ''), bayes: index.nonDerivedPage('bayes', ''), settings: index.nonDerivedPage('settings', ''),
     });
   }
   async wipe() { await this.ctx.storage.deleteAll(); }
+  // A restore by a release from before the duplicate check leaves none of these. Its purge leaves the link to a message.
+  async forgetCopies(link?: string) {
+    this.ctx.storage.sql.exec(`DROP TRIGGER IF EXISTS mailbox_copy_added; DROP TRIGGER IF EXISTS mailbox_copy_named;
+      DROP TRIGGER IF EXISTS mailbox_note_added; DROP TRIGGER IF EXISTS mailbox_note_deleted; DROP INDEX IF EXISTS mailbox_notes;
+      DROP TABLE IF EXISTS mailbox_copy_marks; DROP TABLE IF EXISTS mailbox_copy_keys;
+      DROP INDEX IF EXISTS messages_by_key; DROP INDEX IF EXISTS messages_by_older_key; DROP INDEX IF EXISTS messages_hidden;`);
+    if (link) this.ctx.storage.sql.exec('INSERT INTO bayes VALUES (?, 1, 0)', link);
+  }
+  async visible() {
+    return JSON.stringify(this.ctx.storage.sql.exec('SELECT id FROM messages WHERE indexed = 1 ORDER BY id').toArray().map(row => row.id));
+  }
   async emptyTrash() {
     const emptied = await this.index().emptyTrash();
     const refs = this.env.SWEEP.getByName('workspace');
