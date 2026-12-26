@@ -114,7 +114,8 @@
   let loadedPages = 1;
   let listState: string | undefined;
   let checkingForChanges = false;
-  let recoveringAccess = false;
+  let recoveringAccess = $state(false);
+  let mailboxUnconfirmed = $state(false);
   const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
@@ -163,6 +164,7 @@
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
+    mailboxUnconfirmed = false;
     if (next?.workspace.role !== 'admin') admin = false;
     return changed;
   }
@@ -187,6 +189,12 @@
     } catch {
     } finally { recoveringAccess = false; }
   }
+  async function retryMailbox() {
+    error = '';
+    await recoverSession();
+    await tick();
+    if (document.activeElement === document.body) await focusHeading();
+  }
   function hasContent({ from, ...rest }: DraftEdits) {
     return from !== draft?.from || Object.values(rest).some((value) => value?.length);
   }
@@ -204,9 +212,9 @@
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
-        const recheck = view === 'search' || ROUTES[operation].query.includes('bound');
         applySession({ ...session, mailbox: undefined });
-        if (recheck) void recoverSession();
+        mailboxUnconfirmed = true;
+        void recoverSession();
       }
       return;
     }
@@ -962,6 +970,10 @@
     {:else if !session}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Mail unavailable</h1>
       <button class="pill" onclick={initialize}>Try again</button>
+    {:else if mailboxUnconfirmed}
+      <h1 class="list-heading" tabindex="-1" data-view-heading>Mailbox not confirmed</h1>
+      <p class="empty" role="status">{recoveringAccess ? 'Checking your mailbox…' : 'Your mail stays hidden until Mail can check your mailbox.'}</p>
+      <p class="empty"><button class="pill" aria-disabled={recoveringAccess} onclick={retryMailbox}>Try again</button></p>
     {:else if !session.mailbox}
       <h1 class="list-heading" tabindex="-1" data-view-heading>No mailbox assigned</h1>
       <p class="empty">Ask a workspace administrator to assign you a mailbox.</p>
