@@ -787,6 +787,9 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
+  function clearMoved(change: ThreadChange) {
+    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+  }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
     const shown = thread;
@@ -797,9 +800,9 @@
       waited = true;
       await pendingUpdate;
     }
-    if (waited && scope === access && discardedTicket === ticket) { showUpdateError(conversationChanged); return; }
+    if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
     if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
-    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
+    if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
@@ -808,7 +811,7 @@
     if (!waited) clearErrors();
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
-    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+    clearMoved(change);
     mutating = true;
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
