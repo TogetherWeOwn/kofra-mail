@@ -184,7 +184,7 @@
     } finally { recoveringAccess = false; }
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values(rest).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSend: undefined }).some((value) => value?.length);
   }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
@@ -487,6 +487,12 @@
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
       const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
+      if (saved && reference?.lostSend) {
+        // A missing draft may mean that the send went through. Compose repeats that send instead of starting a new one.
+        restoredEdits = draft = reference;
+        forgetRetainedDraft();
+        return;
+      }
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;
