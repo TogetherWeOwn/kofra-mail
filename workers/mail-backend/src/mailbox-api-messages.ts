@@ -218,25 +218,23 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   }
   const clauses: string[] = [];
   const values: SqlStorageValue[] = [];
-  const spaced = { fts: [] as string[], withoutNames: [] as string[] };
-  const joined = { fts: [] as string[], withoutNames: [] as string[] };
-  const joinedTerms = new Set<string>();
+  const fts: string[] = [];
+  const withoutNames: string[] = [];
+  // Keyed by the stricter expression, which leaves filenames out for a phrase.
+  const joined = new Map<string, { literal: string; match: string }>();
   const literals = new Set<string>();
   const literalPhrases = new Set<string>();
   const boundedNames = `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
     OR EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = s.id))`;
   const add = (condition: string, ...params: SqlStorageValue[]) => { clauses.push(condition); values.push(...params); };
-  function indexed({ fts, withoutNames }: typeof spaced): [string, ...string[]] {
-    const match = 's.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)';
-    return withoutNames.length ? [`(${match} AND (${boundedNames} OR ${match}))`, fts.join(' AND '), withoutNames.join(' AND ')]
-      : [match, fts.join(' AND ')];
-  }
-  const contains = (terms: Set<string>, bounded: boolean): [string, ...string[]] => [`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
+  // Every term must match, each in its own way: as text, or by the `or` condition.
+  const contains = (terms: Iterable<string>, bounded: boolean, or = '0', ...params: string[]) =>
+    add(`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
       SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
         instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
         CASE WHEN instr(terms.value, ?) = 0 ${bounded ? `AND ${boundedNames}` : ''}
-          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0))`,
-    JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY];
+          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0 AND NOT ${or}))`,
+    JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY, ...params);
   const terms = normalizeSearch(query).matchAll(/(before|after|larger):(?=\s|$)|(?:([a-z]+):)?(?:"([^"]*)"|([^\s"]+))/g);
   for (const [, empty, op, quoted, word] of terms) {
     const term = quoted ?? word ?? '';
@@ -276,24 +274,30 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
           if (!op && !literal.endsWith(':') && /[\p{L}\p{N}]/u.test(literal)) {
             const columns = literal.includes(ATTACHMENT_SEARCH_BOUNDARY) ? '-attachment_names : ' : '';
             const expression = `"${literal.replaceAll('"', '""')}"`;
-            const words = JOINED_WORDS.test(literal) ? joined : spaced;
-            words.fts.push(`${columns}${expression}`);
-            if (quoted !== undefined && !columns) words.withoutNames.push(`-attachment_names : ${expression}`);
-            if (words === joined) joinedTerms.add(literal);
+            const match = `${columns}${expression}`;
+            const strict = quoted !== undefined && !columns ? `-attachment_names : ${expression}` : undefined;
+            if (JOINED_WORDS.test(literal)) joined.set(strict ?? match, { literal, match });
+            else {
+              fts.push(match);
+              if (strict) withoutNames.push(strict);
+            }
           } else (quoted === undefined ? literals : literalPhrases).add(literal);
         }
       }
     }
   }
-  if (spaced.fts.length) add(...indexed(spaced));
-  if (joinedTerms.size) {
-    const [match, ...matchValues] = indexed(joined);
-    const [substring, ...substringValues] = contains(joinedTerms, true);
-    add(`(${match} OR ${substring})`, ...matchValues, ...substringValues);
+  if (fts.length) add('s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)', fts.join(' AND '));
+  if (withoutNames.length) add(`(${boundedNames} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, withoutNames.join(' AND '));
+  if (joined.size) {
+    // SQLite builds each of these lists once per search, not once per message.
+    const indexed = '(terms.key, x.rowid) IN (SELECT t.key, fts.rowid FROM json_each(?) t CROSS JOIN fts WHERE fts MATCH t.value)';
+    const words = [...joined.values()];
+    contains(words.map(word => word.literal), true, `CASE WHEN ${boundedNames} THEN ${indexed} ELSE ${indexed} END`,
+      JSON.stringify(words.map(word => word.match)), JSON.stringify([...joined.keys()]));
   }
-  if (literals.size) add(...contains(literals, false));
-  if (literalPhrases.size) add(...contains(literalPhrases, true));
-  return { clauses, values, filenames: !!(spaced.fts.length || joinedTerms.size || literals.size || literalPhrases.size) };
+  if (literals.size) contains(literals, false);
+  if (literalPhrases.size) contains(literalPhrases, true);
+  return { clauses, values, filenames: !!(fts.length || joined.size || literals.size || literalPhrases.size) };
 }
 
 export function labels(sql: SqlStorage): Label[] {
