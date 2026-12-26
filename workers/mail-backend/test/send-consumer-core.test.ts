@@ -6,7 +6,7 @@ import { Miniflare } from 'miniflare';
 import type { ProviderResult } from '../src/mailbox-send-dispatch.ts';
 import type { QuotaPort } from '../src/mailbox-send-quota.ts';
 import type { ConsumerMailbox, ConsumerPorts } from '../src/send-consumer.ts';
-import { migrateDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 
 // The mailbox modules use TypeScript syntax Node does not strip, so the core is bundled as the Worker would be.
 const bundled = await build({ entryPoints: [fileURLToPath(new NodeURL('../src/send-consumer.ts', import.meta.url))], bundle: true, format: 'esm',
@@ -162,10 +162,10 @@ test('a stale or gone refusal releases that fence once; a stale ambiguous result
 });
 
 test('storeSendResult fits the migrated send_results table, and a repeated store of one fence keeps the first result', async t => {
-  const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
   t.after(() => mf.dispose());
   const db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
+  await migrateDirectory(directorySetup(mf));
   const store = (attempt: number, result: ProviderResult, createdAt = 1000) => storeSendResult(db,
     { workspaceId: 'w1', mailboxId: 'm', sendId: 's', fence: { epoch: 2, attempt }, result, createdAt });
   const stored = async () => (await db.prepare(`SELECT kind, message_id, detail, suppressed, created_at, notify_after, notify_failures, unapplied
