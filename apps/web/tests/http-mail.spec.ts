@@ -1517,6 +1517,32 @@ for (const target of ['the starred', 'another']) test(`a waiting Inbox Archive i
   expect(changes).toEqual([{ starred: true }]);
 });
 
+test('an Inbox Archive that is dropped after waiting for a star does not keep an earlier success', async ({ page, browser, origins }) => {
+  const { plan, schedule, folders } = await openInbox(page, origins.appOrigin);
+  const changes = recordChanges(page);
+  await page.getByRole('checkbox', { name: 'Select Project schedule' }).check();
+  await page.getByRole('button', { name: 'Archive selected' }).click();
+  const success = page.getByText('Moved to Archive.');
+  await expect(success).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const star = await failChange(page, 'starred', route => route.continue());
+  await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await star.sent;
+  await page.getByRole('button', { name: planRow }).click();
+  const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+  await expect(heading).toBeVisible();
+  await page.getByRole('button', { name: 'Archive', exact: true }).last().click();
+  await trashInAnotherClient(browser, origins.appOrigin);
+  await expect(success).toBeVisible();
+  star.release();
+  await expect(page.getByRole('alert')).toContainText('changed before your action finished');
+  await expect(heading).toHaveCount(0);
+  await expect(success).toHaveCount(0);
+  expect(await folders(plan)).toEqual(['trash']);
+  expect(await folders(schedule)).toEqual(['archive']);
+  expect(changes).toEqual([{ folder: 'archive' }, { starred: true }]);
+});
+
 test('a failed star still warns beside an Inbox row found in Trash', async ({ page, origins }) => {
   const { service, plan, schedule, folders } = await openInbox(page, origins.appOrigin);
   const changes = recordChanges(page);
