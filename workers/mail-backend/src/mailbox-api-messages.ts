@@ -227,14 +227,14 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   const boundedNames = `(EXISTS (SELECT 1 FROM mailbox_api_display WHERE id = s.id)
     OR EXISTS (SELECT 1 FROM mailbox_filename_parts WHERE id = s.id))`;
   const add = (condition: string, ...params: SqlStorageValue[]) => { clauses.push(condition); values.push(...params); };
-  // Every term must match, each in its own way: as text, or by the `or` condition.
-  const contains = (terms: Iterable<string>, bounded: boolean, or = '0', ...params: string[]) =>
+  // Every term must match, each in its own way: by the `indexed` condition, or else as text.
+  const contains = (terms: Iterable<string>, bounded: boolean, indexed = '0', ...params: string[]) =>
     add(`EXISTS (SELECT 1 FROM fts x WHERE x.rowid = s.rowid AND NOT EXISTS (
-      SELECT 1 FROM json_each(?) terms WHERE max(instr(lower(x.subject), terms.value),
+      SELECT 1 FROM json_each(?) terms WHERE CASE WHEN ${indexed} THEN 0 ELSE max(instr(lower(x.subject), terms.value),
         instr(lower(x.addresses), terms.value), instr(lower(x.body), terms.value),
         CASE WHEN instr(terms.value, ?) = 0 ${bounded ? `AND ${boundedNames}` : ''}
-          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0 AND NOT ${or}))`,
-    JSON.stringify([...terms]), ATTACHMENT_SEARCH_BOUNDARY, ...params);
+          THEN instr(lower(x.attachment_names), terms.value) ELSE 0 END) = 0 END))`,
+    JSON.stringify([...terms]), ...params, ATTACHMENT_SEARCH_BOUNDARY);
   const terms = normalizeSearch(query).matchAll(/(before|after|larger):(?=\s|$)|(?:([a-z]+):)?(?:"([^"]*)"|([^\s"]+))/g);
   for (const [, empty, op, quoted, word] of terms) {
     const term = quoted ?? word ?? '';
@@ -289,10 +289,11 @@ function searchWhere(sql: SqlStorage, query: string, timezone: string | undefine
   if (fts.length) add('s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?)', fts.join(' AND '));
   if (withoutNames.length) add(`(${boundedNames} OR s.rowid IN (SELECT rowid FROM fts WHERE fts MATCH ?))`, withoutNames.join(' AND '));
   if (joined.size) {
-    // SQLite builds each of these lists once per search, not once per message.
-    const indexed = '(terms.key, x.rowid) IN (SELECT t.key, fts.rowid FROM json_each(?) t CROSS JOIN fts WHERE fts MATCH t.value)';
+    // SQLite builds this list once per search. Use it only as a plain condition: under NOT, or as a CASE result,
+    // SQLite reads the whole list again for every message that is not in it.
+    const listed = '(terms.key, x.rowid) IN (SELECT t.key, fts.rowid FROM json_each(?) t CROSS JOIN fts WHERE fts MATCH t.value)';
     const words = [...joined.values()];
-    contains(words.map(word => word.literal), true, `CASE WHEN ${boundedNames} THEN ${indexed} ELSE ${indexed} END`,
+    contains(words.map(word => word.literal), true, `${boundedNames} AND ${listed} OR NOT ${boundedNames} AND ${listed}`,
       JSON.stringify(words.map(word => word.match)), JSON.stringify([...joined.keys()]));
   }
   if (literals.size) contains(literals, false);

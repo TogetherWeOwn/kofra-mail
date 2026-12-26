@@ -79,8 +79,11 @@ test('search finds a word inside text that joins its words', async () => {
     ] as const) assert.deepEqual(await search(q), found ? [found] : [], q);
     // Words with spaces keep matching whole words only.
     assert.deepEqual(await search('invoice'), []);
-    // The longest query of one-character words stays within the storage limit on bound values.
+    // The longest queries of one-character words stay within the storage limit on bound values.
     assert.deepEqual(await search(Array(128).fill('会').join(' ')), [japanese, chinese].sort());
+    const characters = Array.from({ length: 128 }, (_, i) => String.fromCodePoint(0x5000 + i));
+    const many = await deliver('漢字表', characters.join(''));
+    assert.deepEqual(await search(characters.join(' ')), [many]);
   } finally { await fixture.close(); }
 });
 
