@@ -35,7 +35,7 @@ function bodyStart(bytes: Uint8Array): number | null {
 }
 
 function headerIds(value: string | undefined): string[] {
-  return value?.slice(0, 8192).match(/<[^<>\s]{1,512}>/g) ?? [];
+  return value?.slice(0, 8192).match(/<[^<>\s]{1,996}>/g) ?? [];
 }
 
 export type MessageDisplay = {
@@ -74,7 +74,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const messageId = headerIds(parsed.messageId)[0] ?? null;
   const bodyDigest = await sha256(raw.subarray(part ?? raw.length));
   const copy = messageId === null ? null : copyKeys(messageId, await readCopyDigest(messageId, raw));
-  const dedupeKey = copy && (part === null ? copy.opaque : copy.named);
+  const dedupeKey = copy && (part === null || copy.named.length > 514 + 65 ? copy.opaque : copy.named);
   const oldKeys = { body: `${messageId}:${bodyDigest}`, bytes: `raw/${key.digest}` };
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();

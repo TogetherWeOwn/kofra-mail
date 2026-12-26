@@ -26,8 +26,9 @@ function bodyStart(bytes: Uint8Array): number | null {
   return null;
 }
 
+// A Message-ID cannot be folded, so with its brackets it fits on one line of 998 characters (RFC 5322).
 function headerIds(value: string | undefined): string[] {
-  return value?.slice(0, 8192).match(/<[^<>\s]{1,512}>/g) ?? [];
+  return value?.slice(0, 8192).match(/<[^<>\s]{1,996}>/g) ?? [];
 }
 
 // A relay adds its headers above the ones it got, so all headers below the last Received line count as the sender's. If a relay rewrites
@@ -72,9 +73,8 @@ function authoredHeaders(raw: Uint8Array, messageId: string | null): { authored:
   }
   const named = fields.map(({ text, bytes }) => {
     const name = text.split(':', 1)[0].trim().toLowerCase();
-    // Text around the ID does not make another message.
-    const id = messageId && name === 'message-id' ? text.match(BRACKETED)?.indexOf(messageId) ?? -1 : -1;
-    if (id >= 0) return { name, bytes: [name, bytes.match(BRACKETED)![id]] };
+    // Text around the ID does not make another message, but another ID does: the first one can be in a comment.
+    if (messageId && name === 'message-id' && text.match(BRACKETED)?.includes(messageId)) return { name, bytes: [name, ...bytes.match(BRACKETED)!] };
     const colon = bytes.indexOf(':');
     const [written, ...value] = (colon < 0 ? [bytes] : [bytes.slice(0, colon), bytes.slice(colon + 1)]).map(trimmed);
     return { name, bytes: [written.replace(/[A-Z]+/g, letters => letters.toLowerCase()), ...value] };
@@ -98,8 +98,7 @@ export async function readCopyDigest(messageId: string, raw: Uint8Array<ArrayBuf
   return copyDigestOf(authored, await sha256(raw.subarray(body)));
 }
 
-// The last 8 digits count the stored copies of a message, so one key leads to all of them. A key outlives a deleted message. It holds the
-// Message-ID only where a restore needs that for threading, as older versions did.
+// The last 8 digits count the stored copies of a message, so one key leads to all of them.
 export const copyKeys = (messageId: string, digest: string, copy = 0) => {
   const key = digest.slice(0, 56) + copy.toString(16).padStart(8, '0');
   return { named: `${messageId}:${key}`, opaque: `copy/${key}` };
@@ -209,7 +208,10 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
   const { authored, body: newBody } = authoredHeaders(raw, messageId);
   const copy = messageId === null ? null
     : copyKeys(messageId, await copyDigestOf(authored, newBody === oldBody ? oldDigest : await sha256(raw.subarray(newBody))));
-  const dedupeKey = copy && (part === null ? copy.opaque : copy.named);
+  // A key outlives a deleted message. It holds the Message-ID, for threading after a restore, only where older versions put it there: not in
+  // mail without a body separator, and not over 512 characters between the brackets.
+  const named = part !== null && messageId !== null && messageId.length <= 514;
+  const dedupeKey = copy && (named ? copy.named : copy.opaque);
   const subject = (parsed.subject ?? '').slice(0, 4096);
   const subjectNorm = subject.normalize('NFC').trim().replace(/^(?:(?:re|fw|fwd):\s*)+/i, '').toLowerCase();
   const subjectKey = await sha256(new Uint8Array(new TextEncoder().encode(subjectNorm)));

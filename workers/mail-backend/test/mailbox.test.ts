@@ -124,6 +124,8 @@ test('keeps identical messages without a Message-ID apart and indexes each deliv
   assert.deepEqual(await messageIds(box), [ids[0], ids[1]]);
 });
 
+// Older versions took no Message-ID of over 512 characters. This one makes 513 between the brackets.
+const longId = 'a'.repeat(500);
 // A relay's own field above its Received line, and a receiver's results below it.
 const relayed = 'X-Relay: 1\r\nReceived: by relay.example.test\r\nARC-Seal: i=1; b=1\r\nX-CF-SpamH-Score: 1\r\n';
 
@@ -133,33 +135,45 @@ test('keeps each message that reuses a Message-ID with another authored header a
     'Cc: other@example.test', 'Date: Wed, 23 Dec 2026 10:00:00 +0000', 'In-Reply-To: <other@example.test>', 'References: <other@example.test>',
     'Content-Type: text/plain; charset=windows-1251', 'Content-Transfer-Encoding: 8bit', 'Content-Disposition: inline',
     'Subject: A  report', 'Sender: other@example.test', 'X-Note: one', 'X-Note: two', 'X-Note: two\r\nX-Note: two', 'X-Other: two',
-    'Subject: A\t\treport', 'X-Spam-Status: one\r\nX-Note: two', 'List-Id: <team.example.test>\r\nSender: other@example.test\r\nX-Note: two'];
+    'Subject: A\t\treport', 'X-Spam-Status: one\r\nX-Note: two', 'List-Id: <team.example.test>\r\nSender: other@example.test\r\nX-Note: two',
+    `Message-ID: <${longId}@example.test>`, `Message-ID: <${longId}@another.test>`, `Message-ID: <${'a'.repeat(983)}@example.test>`,
+    'Message-ID: (via <relay@example.test>) <first@example.test>', 'Message-ID: (via <relay@example.test>) <second@example.test>'];
   const deliveries = Array.from({ length: 2 * lines.length + 2 }, (_, i) => `01KBN8ZJ7G00000000000000${String(i).padStart(2, '0')}`);
   for (const [i, line] of lines.entries()) await box.ingest(deliveries[i], await upload(withHeader(line)));
   for (const [i, line] of lines.entries()) await box.ingest(deliveries[lines.length + i], await upload(withHeader(line, relayed)));
   const fromList = withHeader(`${lines[0]}\r\nList-Id: <team.example.test>\r\nPrecedence: list\r\nSender: team@example.test`, relayed);
   await box.ingest(deliveries.at(-2)!, await upload(fromList));
   await box.ingest(deliveries.at(-1)!, await upload(withHeader(lines[0], `Comments: another\r\n${relayed}`)));
-  assert.deepEqual(await messageIds(box), [...deliveries.slice(0, lines.length), deliveries.at(-1)]);
+  const kept = [...deliveries.slice(0, lines.length), deliveries.at(-1)];
+  assert.deepEqual(await messageIds(box), kept);
+
+  const restored = api.getByName('reused-message-id-restored');
+  await box.publishBackup('reused-message-id', 100);
+  await restored.restoreBackup('reused-message-id', []);
+  for (const [i, line] of lines.entries()) await restored.ingest(deliveries[i].replace('ZJ7G', 'ZJ7H'), await upload(withHeader(line)));
+  assert.deepEqual(await messageIds(restored), kept);
 });
 
-test('mail without a body separator leaves no Message-ID behind after a purge, and its resend stays dropped', async () => {
-  const box = api.getByName('opaque-key');
-  const restored = api.getByName('opaque-key-restored');
-  await box.ingest(ids[0], await upload(bodyless('A report')));
+for (const [label, scope, message, id] of [
+  ['without a body separator', 'opaque-key', (trace = '') => bodyless('A report', trace), 'first@example.test'],
+  ['with a Message-ID of over 512 characters', 'opaque-long-key', (trace = '') => mime(trace, longId), `${longId}@example.test`],
+] as const) test(`mail ${label} leaves no Message-ID behind after a purge, and its resend stays dropped`, async () => {
+  const box = api.getByName(scope);
+  const restored = api.getByName(`${scope}-restored`);
+  await box.ingest(ids[0], await upload(message()));
   await box.label('trash', 'Trash');
   await box.flags(ids[0], 0, ['trash']);
   assert.equal(await box.emptyTrash(), 1);
-  await box.publishBackup('opaque-key', 100);
-  await restored.restoreBackup('opaque-key', []);
-  const resend = await upload(bodyless('A report', relayed));
+  await box.publishBackup(scope, 100);
+  await restored.restoreBackup(scope, []);
+  const resend = await upload(message(relayed));
   for (const mailbox of [box, restored]) {
     await mailbox.ingest(ids[1], resend);
     assert.deepEqual(await messageIds(mailbox), []);
   }
-  await restored.publishBackup('opaque-key', 100, false, true);
-  for (const { key } of (await journal.list({ prefix: 'journal/opaque-key/' })).objects) {
-    assert.ok(!(await readArtifact(key)).bytes.includes('first@example.test'), key);
+  await restored.publishBackup(scope, 100, false, true);
+  for (const { key } of (await journal.list({ prefix: `journal/${scope}/` })).objects) {
+    assert.ok(!(await readArtifact(key)).bytes.includes(id), key);
   }
 });
 
