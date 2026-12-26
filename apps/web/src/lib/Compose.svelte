@@ -134,6 +134,21 @@
     sendUnconfirmed = false;
     return saved;
   }
+  // The server also answers not_found for a missing attachment, so ask for the draft itself.
+  async function draftFailure(cause: unknown) {
+    failure(cause);
+    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return;
+    try { await api.getDraft(form.id); }
+    catch (missing) {
+      if (!isMailApiError(missing, 'not_found')) return;
+      const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
+      form = edits;
+      create.clear();
+      savedInput = undefined;
+      sendUnconfirmed = false;
+      error = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
+    }
+  }
   async function save() {
     if (pending || conflict) return;
     if (sendUnconfirmed && savedInput === JSON.stringify(input())) {
@@ -145,7 +160,7 @@
     try {
       await persist();
       onStatus('Draft saved.'); finish();
-    } catch (cause) { failure(cause); }
+    } catch (cause) { await draftFailure(cause); }
     finally { pending = false; }
   }
   async function send(event: MouseEvent) {
@@ -170,10 +185,10 @@
         if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
           (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
-        failure(cause);
+        await draftFailure(cause);
         if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
       }
-    } catch (cause) { failure(cause); }
+    } catch (cause) { await draftFailure(cause); }
     finally { pending = false; }
   }
   async function reload() {
