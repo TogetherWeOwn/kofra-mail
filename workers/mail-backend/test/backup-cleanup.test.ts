@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
-import { readFile } from 'node:fs/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare } from 'miniflare';
-import type { AlarmPlumbing } from './fixtures/mailbox-alarm-plumbing.ts';
+import { migrateDirectory } from './fixtures/directory-db.ts';
+import type { AlarmPlumbing, CrashPoint } from './fixtures/mailbox-alarm-plumbing.ts';
 import type { FixtureMailbox } from './fixtures/mailbox-worker.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
@@ -21,14 +21,12 @@ async function setup(t: TestContext) {
   r2Buckets: { MAIL_STATE: 'shared-state', STATE: 'shared-state', RAW: 'raw-fixture' }, d1Databases: ['DIRECTORY'] });
   t.after(() => runtime.dispose());
   const db = await runtime.getD1Database('DIRECTORY');
-  for (const file of ['0001_directory.sql', '0002_outbox.sql', '0004_mailbox_replay.sql']) {
-    const sql = await readFile(new URL(`../migrations/${file}`, import.meta.url), 'utf8');
-    await db.batch(sql.replace(/^\s*--.*$/gm, '').split(/;\s*\n(?=\s*(?:CREATE |ALTER |$))/).filter(s => s.trim()).map(s => db.prepare(s)));
-  }
+  await migrateDirectory(db as unknown as D1Database);
+  await db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('mailbox', 'workspace', 'user', 'mailbox@example.test')").run();
   const sources = await runtime.getDurableObjectNamespace('MAILBOX') as unknown as { getByName(name: string): AlarmPlumbing };
   const targets = await runtime.getDurableObjectNamespace('TARGET') as unknown as { getByName(name: string): FixtureMailbox };
   const source = sources.getByName(mailboxName('workspace', 'mailbox'));
-  return { source, restored: targets.getByName('restored'), bucket: await runtime.getR2Bucket('MAIL_STATE'),
+  return { source, reconnect: () => sources.getByName(mailboxName('workspace', 'mailbox')), restored: targets.getByName('restored'), bucket: await runtime.getR2Bucket('MAIL_STATE'),
     doId: await source.setup('ready') };
 }
 
@@ -223,4 +221,119 @@ test('a publish in flight when another incarnation takes the mailbox cannot writ
   const life = await source.lifecycle();
   assert.equal(life?.state, 'restoring');
   assert.equal(life?.incarnation, incarnation);
+});
+
+async function backup(bucket: Awaited<ReturnType<typeof setup>>['bucket'], doId: string) {
+  const prefix = `journal/${doId}/`;
+  const found = await bucket.get(`${prefix}manifest.json`);
+  assert.ok(found);
+  const manifest = await found.json() as MailboxManifest;
+  const keys = async (kind: string) => (await bucket.list({ prefix: `${prefix}${kind}/` })).objects.map(obj => obj.key);
+  return { manifest, snapshots: await keys('snapshots'), deltas: await keys('deltas') };
+}
+
+async function assertOnlyActive(bucket: Awaited<ReturnType<typeof setup>>['bucket'], doId: string, replaced: string) {
+  const { manifest, snapshots, deltas } = await backup(bucket, doId);
+  assert.ok(manifest.snapshot_key && manifest.snapshot_key !== replaced, 'a new snapshot is active');
+  const active = manifest.snapshot_key.slice(0, -'head.json'.length);
+  assert.ok(snapshots.includes(manifest.snapshot_key) && snapshots.includes(`${active}1.json`), 'the active snapshot is whole');
+  assert.deepEqual(snapshots.filter(key => !key.startsWith(active)), [], 'no replaced snapshot is left');
+  assert.deepEqual(deltas, manifest.delta_keys, 'no replaced delta is left');
+}
+
+test('cleanup follows a snapshot that switched at the same timestamp as the last one', async t => {
+  const { source, restored, bucket, doId } = await setup(t);
+  await source.freezeClock(Date.now());
+  await source.addLabel('first');
+  await source.run();
+  const first = (await backup(bucket, doId)).manifest.snapshot_key!;
+  await source.addLabel('second');
+  await source.setSnapshotDeadline(0);
+  await source.run();
+  await source.run();
+  await assertOnlyActive(bucket, doId, first);
+  await source.run();
+  assert.equal(await source.listCalls(), 0, 'finished cleanup leaves no cursor');
+  await source.freezeClock(null);
+  await restored.restoreBackup(doId, []);
+  assert.deepEqual(JSON.parse(await restored.labels()), JSON.parse(await source.labels()));
+});
+
+type CrashState = { instance: string; pending: CrashPoint | null; crashes: CrashPoint[] };
+
+async function crashRun(box: AlarmPlumbing, reconnect: () => AlarmPlumbing, point: CrashPoint) {
+  const before = JSON.parse(await box.crashState()) as CrashState;
+  await box.crashNextAt(point);
+  const error = await box.run().then(() => null, (reason: unknown) => reason);
+  const next = reconnect();
+  const after = JSON.parse(await next.crashState()) as CrashState;
+  assert.deepEqual(after.crashes, [...before.crashes, point], `the crash at ${point} happened`);
+  assert.equal(after.pending, null);
+  assert.ok(error, 'the interrupted alarm failed');
+  assert.notEqual(after.instance, before.instance, 'the mailbox restarted');
+  return next;
+}
+
+// A switch and a deletion each happen once per snapshot, so a repeat interrupts a later step of the recovery.
+for (const sequence of [
+  ['page'], ['manifest'], ['committed'], ['marked'], ['listed'], ['deleted'],
+  ['page', 'page', 'page'],
+  ['manifest', 'committed', 'marked'],
+  ['committed', 'committed', 'committed'],
+  ['marked', 'marked', 'marked'],
+  ['listed', 'listed', 'listed'],
+  ['deleted', 'listed', 'marked'],
+  ['page', 'manifest', 'committed', 'marked', 'listed', 'deleted'],
+] satisfies CrashPoint[][]) {
+  test(`cleanup finishes after a crash at each of: ${sequence.join(', ')}`, async t => {
+    const { source, reconnect, restored, bucket, doId } = await setup(t);
+    await source.addLabel('first');
+    await source.run();
+    const first = (await backup(bucket, doId)).manifest.snapshot_key!;
+    await source.addLabel('second');
+    await source.setSnapshotDeadline(0);
+    let box = source;
+    for (const point of sequence) box = await crashRun(box, reconnect, point);
+    const { crashes } = JSON.parse(await box.crashState()) as CrashState;
+    assert.deepEqual(crashes, sequence);
+    t.diagnostic(`crashed at: ${crashes.join(', ')}`);
+    for (let i = 0; i < 3; i++) await box.run();
+    await assertOnlyActive(bucket, doId, first);
+    await box.run();
+    assert.equal(await box.listCalls(), 0, 'finished cleanup leaves no cursor');
+    await restored.restoreBackup(doId, []);
+    assert.deepEqual(JSON.parse(await restored.labels()), JSON.parse(await box.labels()));
+  });
+}
+
+for (const at of ['mark', 'manifest read'] as const) {
+  test(`cleanup survives a send barrier that publishes at the ${at}`, async t => {
+    const { source, bucket, doId } = await setup(t);
+    await source.addLabel('first');
+    await source.run();
+    const first = (await backup(bucket, doId)).manifest.snapshot_key!;
+    await source.addLabel('second');
+    await source.setSnapshotDeadline(0);
+    await source.commitBarrierBeforeCleanup(at);
+    await source.run();
+    assert.equal((await backup(bucket, doId)).manifest.delta_keys.length, 1, 'the barrier published');
+    await source.run();
+    await assertOnlyActive(bucket, doId, first);
+  });
+}
+
+test('a snapshot upload already under way without a cursor is still cleaned up after a crash', { timeout: 30_000 }, async t => {
+  const { source, reconnect, bucket, doId } = await setup(t);
+  await source.addLabel('first');
+  await source.run();
+  const first = (await backup(bucket, doId)).manifest.snapshot_key!;
+  await source.seedLabels(8193);
+  await source.setSnapshotDeadline(0);
+  await source.run();
+  assert.equal(await source.listCalls(), 0, 'cleanup waits for the snapshot upload');
+  assert.equal((await backup(bucket, doId)).manifest.snapshot_key, first, 'the upload is unfinished');
+  await source.dropCleanupCursor();
+  const box = await crashRun(source, reconnect, 'committed');
+  for (let i = 0; i < 3; i++) await box.run();
+  await assertOnlyActive(bucket, doId, first);
 });
