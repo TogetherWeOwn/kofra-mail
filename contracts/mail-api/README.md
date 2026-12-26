@@ -153,6 +153,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 - Terms are separated by spaces; double quotes group a phrase.
 - All terms must match the same message.
 - A term without an operator matches subject, addresses, the first `searchBodyBytes` of body text and attachment names.
+- Such a term matches whole words. In Chinese, Japanese, Korean, Thai, Lao, Khmer and Burmese it also matches inside longer text, because words there are not separated by spaces.
 
 **Operators:**
 
