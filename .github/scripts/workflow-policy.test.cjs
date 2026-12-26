@@ -38,8 +38,6 @@ const runsProjectCode = (block) =>
 const DEFAULT_JOB_TIMEOUT_MINUTES = 360;
 const STATIC_NUMERIC_EXPRESSION = /^\$\{\{\s*(0[xX][0-9a-fA-F]+|-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)\s*\}\}$/;
 
-const formatMinutes = (minutes) => Number(minutes.toPrecision(12));
-
 function parseTimeoutMinutes(raw, defaultMinutes) {
   if (raw === undefined) {
     return defaultMinutes === undefined ? { kind: "omitted" } : { kind: "known", minutes: defaultMinutes };
@@ -109,23 +107,22 @@ function cutOffJobs(workflow) {
       issues.push(`${name} has invalid step timeout-minutes on ${details}.`);
     }
 
-    const knownTotal = formatMinutes(knownStepTotal);
     if (jobLimit.kind === "known") {
-      const limitMinutes = formatMinutes(jobLimit.minutes);
+      const limitMinutes = jobLimit.minutes;
       if (unknownSteps.length === 0) {
-        if (knownTotal > limitMinutes) {
+        if (knownStepTotal > limitMinutes) {
           issues.push(
-            `${name} stops after ${limitMinutes} minutes, but its known step timeouts total ${knownTotal} minutes. Raise ${name}'s timeout-minutes to at least ${knownTotal} or lower step timeout-minutes.`,
+            `${name} stops after ${limitMinutes} minutes, but its known step timeouts total ${knownStepTotal} minutes. Raise ${name}'s timeout-minutes to at least ${knownStepTotal} or lower step timeout-minutes.`,
           );
         }
-      } else if (knownTotal > limitMinutes) {
+      } else if (knownStepTotal > limitMinutes) {
         issues.push(
-          `${name} stops after ${limitMinutes} minutes, but its known step timeouts already total ${knownTotal} minutes and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be treated as zero. Replace dynamic step timeout-minutes with positive numbers and raise ${name}'s timeout-minutes above ${knownTotal}.`,
+          `${name} stops after ${limitMinutes} minutes, but its known step timeouts already total ${knownStepTotal} minutes and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be treated as zero. Replace dynamic step timeout-minutes with positive numbers and raise ${name}'s timeout-minutes above ${knownStepTotal}.`,
         );
-      } else if (knownTotal > 0) {
-        const remaining = formatMinutes(limitMinutes - knownTotal);
+      } else if (knownStepTotal > 0) {
+        const remaining = limitMinutes - knownStepTotal;
         issues.push(
-          `${name} stops after ${limitMinutes} minutes and known step timeouts reserve ${knownTotal} minutes (${remaining} minutes remaining), so unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified to fit within the job limit. Replace dynamic step timeout-minutes with positive numbers.`,
+          `${name} stops after ${limitMinutes} minutes and known step timeouts reserve ${knownStepTotal} minutes (${remaining} minutes remaining), so unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified to fit within the job limit. Replace dynamic step timeout-minutes with positive numbers.`,
         );
       } else {
         issues.push(
@@ -133,13 +130,13 @@ function cutOffJobs(workflow) {
         );
       }
     } else if (jobLimit.kind === "unknown") {
-      if (knownTotal > 0 && unknownSteps.length > 0) {
+      if (knownStepTotal > 0 && unknownSteps.length > 0) {
         issues.push(
-          `${name} has unknown timeout-minutes (${jobLimit.raw}), known step timeouts total ${knownTotal} minutes, and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified against it. Set positive numeric timeout-minutes on ${name} and its steps.`,
+          `${name} has unknown timeout-minutes (${jobLimit.raw}), known step timeouts total ${knownStepTotal} minutes, and unknown step timeout-minutes (${formatStepDurations(unknownSteps)}) cannot be verified against it. Set positive numeric timeout-minutes on ${name} and its steps.`,
         );
-      } else if (knownTotal > 0) {
+      } else if (knownStepTotal > 0) {
         issues.push(
-          `${name} has unknown timeout-minutes (${jobLimit.raw}), so it cannot be verified to cover known step timeouts totaling ${knownTotal} minutes. Set ${name}'s timeout-minutes to at least ${knownTotal}.`,
+          `${name} has unknown timeout-minutes (${jobLimit.raw}), so it cannot be verified to cover known step timeouts totaling ${knownStepTotal} minutes. Set ${name}'s timeout-minutes to at least ${knownStepTotal}.`,
         );
       } else if (unknownSteps.length > 0) {
         issues.push(
@@ -236,7 +233,12 @@ test("the timeout check adds up known step limits and knows GitHub's default job
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: '${{ 15 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
+    [true, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 17.00000000001 }] }"],
+    [true, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 18 }] }"],
+    [true, "{ timeout-minutes: '${{ 17 }}', steps: [{ timeout-minutes: '${{ 17.00000000001 }}' }] }"],
+    [true, "{ steps: [{ timeout-minutes: 180 }, { timeout-minutes: 180.00000000001 }] }"],
     [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
+    [false, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 17 }] }"],
     [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
     [false, "{ timeout-minutes: 25, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
     [false, "{ timeout-minutes: '${{ 25 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
@@ -277,6 +279,51 @@ jobs:
     assert.match(issues[0], /unknown/i);
     assert.doesNotMatch(issues[0], /steps may use 10\b/);
   }
+
+  const smallOverrun = cutOffJobs(
+    parse("jobs: { deploy: { timeout-minutes: 17, steps: [{ timeout-minutes: 17.00000000001 }] } }"),
+  );
+  assert.equal(smallOverrun.length, 1);
+  assert.match(smallOverrun[0], /\b17 minutes\b/);
+  assert.match(smallOverrun[0], /\b17\.00000000001 minutes\b/);
+  assert.match(smallOverrun[0], /at least 17\.00000000001\b/);
+
+  const smallOverrunWithUnknown = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: 17
+    steps:
+      - name: Deploy
+        timeout-minutes: 17.00000000001
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: \${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}
+        run: echo rollback
+`),
+  );
+  assert.equal(smallOverrunWithUnknown.length, 1);
+  assert.match(smallOverrunWithUnknown[0], /\b17\.00000000001 minutes\b/);
+  assert.match(smallOverrunWithUnknown[0], /above 17\.00000000001\b/);
+  assert.ok(smallOverrunWithUnknown[0].includes("${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}"));
+
+  const exactFitWithUnknown = cutOffJobs(
+    parse(`
+jobs:
+  deploy:
+    timeout-minutes: 17
+    steps:
+      - name: Deploy
+        timeout-minutes: 17
+        run: echo deploy
+      - name: Roll back
+        timeout-minutes: \${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}
+        run: echo rollback
+`),
+  );
+  assert.equal(exactFitWithUnknown.length, 1);
+  assert.match(exactFitWithUnknown[0], /\b0 minutes remaining\b/);
+  assert.ok(exactFitWithUnknown[0].includes("${{ fromJSON(vars.ROLLBACK_TIMEOUT) }}"));
 
   const alreadyOver = cutOffJobs(
     parse(`
