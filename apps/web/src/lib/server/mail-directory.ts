@@ -224,16 +224,25 @@ export class Directory {
         const prior = await this.byId(params.mailboxId);
         if (!prior) return fail('not_found');
         const statements: Statement[] = [];
-        if (input.ownerUserId !== undefined) {
-          const owner = await this.requireMember(input.ownerUserId);
-          const existing = await this.byUser(owner);
-          if (existing && existing.id !== prior.id) return fail('address_taken');
+        const owner = input.ownerUserId === undefined ? undefined : await this.requireMember(input.ownerUserId);
+        const requireFreeOwner = async () => {
+          const existing = owner === undefined ? null : await this.byUser(owner);
+          if (existing && existing.id !== prior.id) fail('address_taken');
+        };
+        if (owner !== undefined) {
+          await requireFreeOwner();
           statements.push(this.prep('UPDATE mailboxes SET user_id = ? WHERE workspace_id = ? AND id = ?', owner, this.ws, prior.id));
         }
         if (input.displayName !== undefined) statements.push(this.prep(`INSERT INTO mailbox_profiles (workspace_id,mailbox_id,display_name)
           VALUES (?,?,?) ON CONFLICT(workspace_id,mailbox_id) DO UPDATE SET display_name=excluded.display_name`,
         this.ws, prior.id, text(input.displayName, '/displayName', LIMITS.displayNameBytes)));
-        if (statements.length) await this.db.batch(statements);
+        if (statements.length) {
+          try { await this.db.batch(statements); } catch (error) {
+            // Another request can give this member a mailbox after the check above.
+            await requireFreeOwner();
+            throw error;
+          }
+        }
         return { body: await this.asMailbox((await this.byId(prior.id)) ?? prior) };
       }
       case 'deleteAlias':
