@@ -1,9 +1,9 @@
 import { MailApiError, problem, LIMITS } from '@riaklo/mail-contract';
 import type { LinkLocation, MailErrorCode, Operation, Problem } from '@riaklo/mail-contract';
 import {
-  checkLinkLocation, deploymentLocations, keyedFingerprint, linkKek, LinkStorageStore, locationFields, matchesFingerprint, MAX_WORKSPACE_LOCATIONS,
+  checkLinkLocation, deploymentLocations, keyedFingerprint, linkKek, LinkProbeStore, LinkStorageStore, locationFields, matchesFingerprint, MAX_WORKSPACE_LOCATIONS,
   newLocationId,
-  refusedZones, S3Credentials, type Fetcher, type LinkDatabase, type LinkLocationFields, type LinkLocationUsage, type StoredLocation,
+  refusedZones, S3Credentials, type Fetcher, type LinkDatabase, type LinkKek, type LinkLocationFields, type LinkLocationUsage, type StoredLocation,
 } from '@riaklo/mail-link-storage';
 import type { DirectoryDatabase } from './mail-directory.ts';
 import type { OperationResult } from './mail-api.ts';
@@ -84,8 +84,10 @@ export async function runLinkStorage(op: Operation, ctx: LinkStorageContext): Pr
   const store = new LinkStorageStore(db);
   const ws = ctx.workspaceId;
   const now = ctx.now ?? Date.now();
-  const check = (fields: LinkLocationFields, credentials: { read: S3Credentials; write: S3Credentials }, zones: string[]) =>
-    checkLinkLocation(fields, credentials, zones, { fetch: ctx.fetch });
+  // Rejects only when the probe row cannot be saved; nothing was written to the bucket then.
+  const check = (kek: LinkKek, fields: LinkLocationFields, credentials: { read: S3Credentials; write: S3Credentials }, zones: string[]) =>
+    checkLinkLocation(fields, credentials, zones, { fetch: ctx.fetch, journal: new LinkProbeStore(db).journal(kek, ws, credentials.write) })
+      .catch(() => fail('unavailable'));
 
   switch (op) {
     case 'listLinkLocations':
@@ -125,7 +127,7 @@ export async function runLinkStorage(op: Operation, ctx: LinkStorageContext): Pr
         return (await replay()) ?? fail('unavailable');
       }
       try {
-        const verdict = await check(parsed.fields, credentials, zones);
+        const verdict = await check(kek, parsed.fields, credentials, zones);
         if (!verdict.ok) return fail('storage_check_failed', { reason: verdict.reason });
         const locationId = newLocationId();
         const body = asLinkLocation({ ...parsed.fields, workspaceId: ws, locationId, current: true, state: 'active',
@@ -159,7 +161,7 @@ export async function runLinkStorage(op: Operation, ctx: LinkStorageContext): Pr
       const location = locationIdPattern.test(locationId) ? await store.get(ws, locationId) : null;
       if (!location) return fail('not_found');
       const credentials = credentialPair(ctx.input);
-      const verdict = await check(location, credentials, zones);
+      const verdict = await check(kek, location, credentials, zones);
       if (!verdict.ok) return fail('storage_check_failed', { reason: verdict.reason });
       const rotated = await store.rotate(kek, ws, locationId, credentials, (ctx.clock ?? (() => ctx.now ?? Date.now()))());
       return rotated ? { body: asLinkLocation(rotated) } : fail('not_found');
