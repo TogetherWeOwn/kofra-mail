@@ -204,7 +204,7 @@ const families: Record<string, (d: Draft) => string> = {
   },
   invitation(d) {
     d.file('text/calendar; charset=utf-8; method=REQUEST', 'invite.ics', `BEGIN:VCALENDAR${CRLF}VERSION:2.0${CRLF}METHOD:REQUEST${CRLF}BEGIN:VEVENT${CRLF}UID:${d.index}@sender.example${CRLF}DTSTART:20261224T090000Z${CRLF}SUMMARY:Planning${CRLF}END:VEVENT${CRLF}END:VCALENDAR${CRLF}`);
-    return page('', `<table cellpadding="8" style="border:1px solid #dadce0;border-radius:8px"><tr><td colspan="2"><h2>${d.say()}</h2></td></tr><tr><td>${d.say('When')}</td><td>${d.say()}</td></tr><tr><td>${d.say('Where')}</td><td>${d.say()}</td></tr></table><p>${d.link('Yes')} ${d.link('No')} ${d.link('Maybe')}</p>`);
+    return page('', `<table cellpadding="8" style="border:1px solid #dadce0;border-radius:8px"><tr><td colspan="2" style="background-image:${d.background()}"><h2>${d.say()}</h2></td></tr><tr><td>${d.say('When')}</td><td>${d.say()}</td></tr><tr><td>${d.say('Where')}</td><td>${d.say()}</td></tr></table><p>${d.link('Yes')} ${d.link('No')} ${d.link('Maybe')}</p>`);
   },
   photos(d) {
     return `<div dir="${d.dir}">${paragraph(d)}${times(count(d.rand, 1, 6), () => `<div>${d.cid(' alt="Photo" style="max-width:100%;height:auto"')}<br><i>${d.say()}</i></div>`)}</div>`;

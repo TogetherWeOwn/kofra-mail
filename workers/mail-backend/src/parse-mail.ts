@@ -7,6 +7,8 @@ import { parseObjectKey } from './object-key.ts';
 import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../contracts/mail-api/src/wire.ts';
+import { sanitiseCss } from '../../mail-content/src/css.ts';
+import { kept as keptElements, maxStyleBytes, removed as removedElements } from '../../mail-content/src/elements.ts';
 
 
 const EXTERNAL_ATTACHMENT_BYTES = 256 * 1024;
@@ -32,7 +34,7 @@ function headerIds(value: string | undefined): string[] {
 
 export type MessageDisplay = {
   from: WireAddress; to: WireAddress[]; cc: WireAddress[]; replyTo: WireAddress[];
-  hasHtml: boolean; remoteImages: boolean; textTruncated: boolean;
+  hasHtml: boolean; remoteImages: boolean; backgroundsRead?: true; textTruncated: boolean;
   inline: number[]; syntheticPart?: number; replyHeaders: ThreadingHeaders;
   searchFrom: string; searchTo: string; searchSubject: string;
 };
@@ -225,18 +227,45 @@ export function srcsetReader(): ValueReader {
   };
 }
 
+function styleReader(): ValueReader {
+  let css = '';
+  return {
+    add(piece) { if (css.length <= maxStyleBytes) css += piece; },
+    value: () => css.length > maxStyleBytes ? '' : css,
+  };
+}
+
 export const imageAttributes = (name: string, tag: string): AttributeUse =>
-  name === 'src' && tag === 'img' ? 'start' : name === 'srcset' && (tag === 'img' || tag === 'source') ? srcsetReader() : 'none';
+  name === 'src' && tag === 'img' ? 'start' : name === 'srcset' && (tag === 'img' || tag === 'source') ? srcsetReader()
+    : name === 'style' && keptElements.has(tag) ? styleReader() : 'none';
+
+const remoteBackground = (css: string, inline: boolean): boolean =>
+  /url\(/i.test(css) && sanitiseCss(css, inline).some(part => typeof part !== 'string');
+
+const trackedElements = new Set([...removedElements, 'style']);
 
 function hasRemoteImages(html: Iterable<string>): boolean {
   let remote = false;
+  let removed = 0;
+  let sheet: ValueReader | null = null;
   const parser = new ChunkedHtmlParser({
     onopentag(name, attrs) {
-      if (name !== 'img' && name !== 'source') return;
-      remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) || remoteSrcset(attrs.srcset ?? '');
+      remote = (name === 'img' && remoteImageUrl.test(attrs.src?.trimStart() ?? '')) || remoteSrcset(attrs.srcset ?? '') ||
+        (!removed && remoteBackground(attrs.style ?? '', true));
+      if (remote) parser.pause();
+      else if (removedElements.has(name)) removed++;
+      else if (name === 'style' && !removed) sheet = styleReader();
+    },
+    ontext(text) { sheet?.add(text); },
+    onclosetag(name, implied) {
+      if (removedElements.has(name)) removed--;
+      if (name !== 'style' || !sheet) return;
+      // The content Worker drops a style element that never ends.
+      remote = !implied && remoteBackground(sheet.value(), false);
+      sheet = null;
       if (remote) parser.pause();
     },
-  }, imageAttributes);
+  }, imageAttributes, 0, trackedElements);
   for (const chunk of html) {
     parser.write(chunk);
     if (remote) return true;
@@ -270,7 +299,7 @@ function buildDisplay(parsed: Email, text: TextResult, html: TextResult, subject
   const encoder = new TextEncoder();
   return {
     from, to, cc, replyTo: wireAddresses(parsed.replyTo), hasHtml: !!parsed.html,
-    remoteImages: !!parsed.html && hasRemoteImages(html.chunks()),
+    remoteImages: !!parsed.html && hasRemoteImages(html.chunks()), backgroundsRead: true,
     textTruncated: parsed.text
       ? textOverflows(text.chunks(), LIMITS.messageTextBytes)
       : encoder.encode(body).byteLength >= LIMITS.messageTextBytes - 3,

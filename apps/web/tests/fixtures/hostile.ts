@@ -42,7 +42,7 @@ const entry = `
       card.append(frame);
       continue;
     }
-    const message = { id: item.id, subject: item.subject, text: item.text, hasHtml: true, textTruncated: false, remoteImages: true };
+    const message = { id: item.id, subject: item.subject, text: item.text, hasHtml: true, textTruncated: false, remoteImages: true, verdict: { level: 'none', reasons: [] } };
     mount(MessageContent, { target: card, props: { message, origin, api: { getBodyUrl: async (_, { remoteImages }) => item.links[remoteImages ? 1 : 0] } } });
   }
 `;
