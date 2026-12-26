@@ -77,6 +77,7 @@ class World implements ContentPorts {
   messages = new Map<string, MessageRecord>();
   calls: string[][] = [];
   broken = false;
+  epochDown = false;
   add(ids: Ids, ep = 1) {
     this.epochs.set(ids.sub, ep);
     this.owners.set(`${ids.ws}/${ids.mb}`, ids.sub);
@@ -87,7 +88,7 @@ class World implements ContentPorts {
   record(ids: Ids) { return this.messages.get(`${ids.ws}/${ids.mb}/${ids.msg}`); }
   async credentialEpoch(sub: string) {
     this.calls.push(['credentialEpoch', sub]);
-    if (this.broken) throw new Error(`port failed for ${sub}`);
+    if (this.broken || this.epochDown) throw new Error(`port failed for ${sub}`);
     return this.epochs.get(sub) ?? null;
   }
   async mailboxOwner(ws: string, mb: string) {
@@ -395,6 +396,75 @@ s('authorisation: a newer token refreshes a stale cached epoch, which then refus
   const ahead = await mintAny(k.keys, 'body', { ...ids, ep: 3, ri: false }, NOW + 7);
   ctx.sensitive(ahead);
   await refused(verifier.verify('body', ahead, NOW + 7), 'an epoch ahead of the account service');
+});
+
+s('authorisation: a newer token whose epoch lookup fails still revokes the older one at once', async (ctx) => {
+  const { world, ids, verifier, k, issue } = await setup(ctx);
+  const old = await issue('body', { ri: false });
+  await accepted(verifier.verify('body', old, NOW), 'old epoch, now cached');
+  world.epochs.set(ids.sub, 2);
+  const renewed = await mintAny(k.keys, 'body', { ...ids, ep: 2, ri: false }, NOW + 5);
+  ctx.sensitive(renewed);
+  world.epochDown = true;
+  await refused(verifier.verify('body', renewed, NOW + 5), 'the newer token while the lookup fails');
+  await refused(verifier.verify('body', old, NOW + 6), 'the old token while the lookup fails');
+  world.epochDown = false;
+  await refused(verifier.verify('body', old, NOW + 7), 'the old token once the lookup recovers');
+  await accepted(verifier.verify('body', renewed, NOW + 7), 'the newer token once the lookup recovers');
+});
+
+s('authorisation: a newer token whose epoch lookup answers null revokes the older one at once', async (ctx) => {
+  const { world, ids, verifier, k, issue } = await setup(ctx);
+  const old = await issue('body', { ri: false });
+  await accepted(verifier.verify('body', old, NOW), 'old epoch, now cached');
+  const renewed = await mintAny(k.keys, 'body', { ...ids, ep: 2, ri: false }, NOW + 5);
+  ctx.sensitive(renewed);
+  world.epochs.delete(ids.sub);
+  await refused(verifier.verify('body', renewed, NOW + 5), 'the newer token while the lookup answers null');
+  await refused(verifier.verify('body', old, NOW + 6), 'the old token while the lookup answers null');
+  world.epochs.set(ids.sub, 2);
+  await accepted(verifier.verify('body', renewed, NOW + 7), 'the newer token once the lookup recovers');
+  await refused(verifier.verify('body', old, NOW + 7), 'the old token once the lookup recovers');
+});
+
+s('authorisation: a failed refresh drops the epoch it started from, not a newer one', async (ctx) => {
+  ctx.sensitive(newIds().sub);
+  const slowFailure = (cache: EpochCache) => {
+    let fail!: (error: Error) => void;
+    const result = cache.refresh('a', NOW + 1, () => new Promise<number>((_, reject) => { fail = reject; }));
+    return { result, fail: () => fail(new Error('down')) };
+  };
+  const notAsked = async () => { throw new Error('not asked'); };
+
+  const cache = new EpochCache();
+  await cache.refresh('a', NOW, async () => 1);
+  await cache.refresh('b', NOW, async () => 1);
+  await throws(() => cache.refresh('a', NOW + 1, async () => { throw new Error('down'); }), 'the failure propagates');
+  check(cache.size === 1 && await cache.epoch('b', NOW + 1, notAsked) === 1, 'only the failed user is dropped');
+  check(await cache.epoch('a', NOW + 2, async () => 2) === 2, 'the next request asks again');
+
+  const newer = new EpochCache();
+  await newer.refresh('a', NOW, async () => 1);
+  const overtaken = slowFailure(newer);
+  await newer.refresh('a', NOW + 2, async () => 2);
+  overtaken.fail();
+  await throws(() => overtaken.result, 'the overtaken lookup fails');
+  check(await newer.epoch('a', NOW + 3, notAsked) === 2, 'the newer epoch stays cached');
+
+  const same = new EpochCache();
+  await same.refresh('a', NOW, async () => 1);
+  const stale = slowFailure(same);
+  await same.refresh('a', NOW + 2, async () => 1);
+  stale.fail();
+  await throws(() => stale.result, 'the lookup fails');
+  check(same.size === 0, 'the same epoch stored again is dropped');
+
+  const cold = new EpochCache();
+  const first = slowFailure(cold);
+  await cold.refresh('a', NOW + 2, async () => 2);
+  first.fail();
+  await throws(() => first.result, 'the first lookup fails');
+  check(await cold.epoch('a', NOW + 3, notAsked) === 2, 'an epoch stored during a first lookup stays cached');
 });
 
 s('authorisation: the epoch cache is keyed by sub, bounded, and expires', async (ctx) => {
