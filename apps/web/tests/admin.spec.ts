@@ -1,6 +1,60 @@
 import AxeBuilder from '@axe-core/playwright';
 import { createHttpMailService } from '@riaklo/mail-contract';
+import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
+
+declare global { interface Window { lateClose?: () => void } }
+
+// Saves a domain that will be refused, and lets Escape close the dialog meanwhile. The browser queues the dialog's
+// close event, so it can arrive at any later moment. The test holds it back until it calls `lateClose`.
+async function escapeDuringSave(page: Page) {
+  const refusal = Promise.withResolvers<void>();
+  await page.route('**/api/v1/admin/domains', async (route) => {
+    if (route.request().method() !== 'POST') return route.continue();
+    await refusal.promise;
+    await route.fulfill({ status: 409, json: { type: 'urn:kofra-mail:problem:domain_exists', title: 'domain exists', status: 409, code: 'domain_exists' } });
+  });
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await page.evaluate(() => { location.hash = '#mail-admin'; });
+  await page.getByRole('button', { name: 'Add domain', exact: true }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add domain' });
+  await dialog.getByLabel('Domain name').fill('taken.example.com');
+  await dialog.getByRole('button', { name: 'Save domain' }).click();
+  await page.evaluate(() => window.addEventListener('close', (event) => {
+    event.stopImmediatePropagation();
+    const { target } = event;
+    window.lateClose = () => { target?.dispatchEvent(new Event('close')); };
+  }, { capture: true, once: true }));
+  await page.keyboard.press('Escape');
+  await page.keyboard.press('Escape');
+  await page.waitForFunction(() => window.lateClose);
+  const refused = page.waitForResponse((res) => new URL(res.url()).pathname === '/api/v1/admin/domains' && res.status() === 409);
+  return { dialog, refuse: async () => { refusal.resolve(); await refused; } };
+}
+
+test('a refused save stays visible when the refusal arrives before the close event', async ({ page }) => {
+  const { dialog, refuse } = await escapeDuringSave(page);
+  await refuse();
+  await expect(dialog.getByRole('alert')).toHaveText('domain exists');
+  await page.evaluate(() => window.lateClose?.());
+  await expect(dialog.getByLabel('Domain name')).toHaveValue('taken.example.com');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+});
+
+test('going back during a save that Escape closed causes no page error', async ({ page }) => {
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  const { dialog, refuse } = await escapeDuringSave(page);
+  await page.goBack();
+  await expect(page.getByRole('button', { name: 'Back to mail' })).toHaveCount(0);
+  await page.evaluate(() => window.lateClose?.());
+  await refuse();
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+  await expect(dialog).toHaveCount(0);
+  expect(errors).toEqual([]);
+});
 
 test('a refused save stays visible when Escape is pressed twice while it runs', async ({ page, origins }) => {
   await page.goto('/#mail-admin');

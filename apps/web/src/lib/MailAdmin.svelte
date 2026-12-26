@@ -56,6 +56,10 @@
       });
   });
   async function select(value: Panel) { panel = value; await tick(); heading.focus(); }
+  // A repeated Escape or Back closes a dialog even when its cancel event was prevented, and its close event can arrive
+  // after the save was refused or after Mail admin was left.
+  function stayOpen() { if (dialog?.isConnected && !dialog.open) dialog.showModal(); }
+  function refused(cause: unknown) { error = failure(cause); stayOpen(); }
   async function open(value: Action) {
     if (loading || busy) return;
     action = value; name = ''; email = ''; owner = ''; mailbox = mailboxes[0]?.id ?? '';
@@ -65,7 +69,7 @@
     if (value === 'mailbox') {
       busy = true;
       try { await loadMembers(); }
-      catch (cause) { error = failure(cause); }
+      catch (cause) { refused(cause); }
       finally { busy = false; }
     }
   }
@@ -80,7 +84,7 @@
     if (!memberCursor || busy) return;
     busy = true; error = '';
     try { await loadMembers(true); }
-    catch (cause) { error = failure(cause); }
+    catch (cause) { refused(cause); }
     finally { busy = false; }
   }
   async function save(event: SubmitEvent) {
@@ -102,7 +106,7 @@
         mailboxes = mailboxes.map((item) => item.id === alias.mailboxId ? { ...item, aliases: [...item.aliases, alias] } : item);
       }
       create.clear(); dialog.close();
-    } catch (cause) { error = failure(cause); }
+    } catch (cause) { refused(cause); }
     finally { busy = false; }
   }
 </script>
@@ -133,8 +137,7 @@
   </section>
 </div>
 
-<!-- A repeated Escape or Back closes a dialog even when its cancel event was prevented. Reopen it, so a refused save is not hidden. -->
-<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" onclose={() => { if (busy) dialog.showModal(); }} oncancel={(event) => { if (busy) event.preventDefault(); }}>
+<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" onclose={() => { if (busy) stayOpen(); }} oncancel={(event) => { if (busy) event.preventDefault(); }}>
   <form onsubmit={save}>
     <h2 id="admin-dialog-heading">Add {action ?? 'item'}</h2>
     {#if action === 'domain'}
