@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { hasHeaderControl, indexedAttachmentName, isSafeMessageId, LIMITS, MESSAGE_ID_MAX, threadingHeaders } from './index.ts';
+import { hasHeaderControl, indexedAttachmentName, isSafeMessageId, LIMITS, MESSAGE_ID_MAX, shortenedAttachmentName, threadingHeaders } from './index.ts';
 
 const id = (n: number, bytes = 20) => {
   const tail = `.${n}@example.net>`;
@@ -61,4 +61,25 @@ test('third-party attachment names lose controls and path separators', () => {
   const started = performance.now();
   assert.equal(Buffer.byteLength(indexedAttachmentName('x'.repeat(1 << 20))), 255);
   assert.ok(performance.now() - started < 1000, 'trimming is linear');
+});
+
+test('a received attachment name that is too long keeps its extension', () => {
+  const report = '報告書'.repeat(40);
+  assert.equal(shortenedAttachmentName(`${report}.pdf`), `${report.slice(0, 83)}.pdf`);
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}.tar.gz`), `${'x'.repeat(252)}.gz`);
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}.e\u202exe/`), `${'x'.repeat(251)}.exe`);
+  // A dot or a space before the extension does not hide it.
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)}....pdf`), `${'x'.repeat(251)}.pdf`);
+  assert.equal(shortenedAttachmentName(`${'x'.repeat(300)} .pdf`), `${'x'.repeat(251)}.pdf`);
+  for (const name of [`${report}.pdf`, `${'😀'.repeat(80)}.docx`, `a${'é'.repeat(200)}.xlsx`]) {
+    const short = shortenedAttachmentName(name);
+    assert.ok(Buffer.byteLength(short) <= 255 && Buffer.byteLength(short) > 250);
+    assert.equal(indexedAttachmentName(short), short);
+  }
+  // Nothing to keep: a short name, no extension, a sentence that ends in a dot or a last word that is not an extension.
+  for (const name of ['a/b.pdf', 'plain.txt', '', '..', 'x'.repeat(300), `${'x'.repeat(300)}.`, `.${'x'.repeat(300)}`, `${'x'.repeat(300)}. end of it`,
+    `${'x'.repeat(300)}.${'y'.repeat(17)}`]) assert.equal(shortenedAttachmentName(name), name);
+  const started = performance.now();
+  shortenedAttachmentName('x.'.repeat(1 << 19));
+  assert.ok(performance.now() - started < 1000, 'shortening is linear');
 });

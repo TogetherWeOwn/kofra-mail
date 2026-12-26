@@ -3,7 +3,7 @@ import PostalMime, { addressParser, type Address } from 'postal-mime';
 import { sha256 } from '../../src/bytes.ts';
 import { bodyForIndex } from '../../src/mail-text.ts';
 import { parseObjectKey } from '../../src/object-key.ts';
-import { indexedAttachmentName, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../../contracts/mail-api/src/headers.ts';
+import { indexedAttachmentName, isSafeMessageId, shortenedAttachmentName, threadingHeaders, type ThreadingHeaders } from '../../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../../contracts/mail-api/src/limits.ts';
 import type { Address as WireAddress } from '../../../../contracts/mail-api/src/wire.ts';
 
@@ -82,7 +82,7 @@ export async function parseMail(raw: Uint8Array<ArrayBuffer>, rawKey: string, ma
     const bytes = decodedAttachment(attachment.content);
     return {
       part: index + 1,
-      name: mailApiEnabled ? indexedAttachmentName(attachment.filename ?? '') : (attachment.filename ?? '').slice(0, 512),
+      name: mailApiEnabled ? indexedAttachmentName(shortenedAttachmentName(attachment.filename ?? '')) : (attachment.filename ?? '').slice(0, 512),
       mimeType: attachment.mimeType.slice(0, 255),
       size: bytes.byteLength,
       external: bytes.byteLength >= EXTERNAL_ATTACHMENT_BYTES ? bytes : null,
