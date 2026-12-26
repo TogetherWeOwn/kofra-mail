@@ -10,6 +10,27 @@ function isOrigins(value: unknown): value is Origins {
     && typeof value.appOrigin === 'string' && typeof value.contentOrigin === 'string';
 }
 
+/** Runs one mail app process for as long as `use` takes. */
+export async function withMailApp(flags: string[], use: (origins: Origins) => Promise<void>) {
+  const child = fork(fileURLToPath(new URL('./mail-app.mjs', import.meta.url)), flags, {
+    cwd: fileURLToPath(new URL('../../', import.meta.url)),
+  });
+  const exited = once(child, 'exit');
+  try {
+    const origins = await Promise.race([
+      once(child, 'message').then(([value]: unknown[]) => {
+        if (!isOrigins(value)) throw new Error('Expected loopback Mail fixture origins.');
+        return value;
+      }),
+      exited.then(([code, signal]) => { throw new Error(`Mail app exited before listening (${code ?? signal}).`); }),
+    ]);
+    await use(origins);
+  } finally {
+    if (child.connected) child.disconnect();
+    await exited;
+  }
+}
+
 export const test = playwright.extend<{ origins: Origins; contentOriginEnabled: boolean; realContent: boolean; inlineCids: boolean; fileLinks: boolean; sending: boolean; draftUploads: boolean; drive: boolean }>({
   contentOriginEnabled: [true, { option: true }],
   realContent: [false, { option: true }],
@@ -21,23 +42,7 @@ export const test = playwright.extend<{ origins: Origins; contentOriginEnabled: 
   origins: async ({ contentOriginEnabled, realContent, inlineCids, fileLinks, sending, draftUploads, drive }, use) => {
     const flags = [...(contentOriginEnabled ? [] : ['--plain']), ...(realContent ? ['--real-content'] : []), ...(inlineCids ? ['--inline-cids'] : []),
       ...(fileLinks ? ['--file-links'] : []), ...(sending ? ['--sending'] : []), ...(draftUploads ? ['--draft-uploads'] : []), ...(drive ? ['--drive'] : [])];
-    const child = fork(fileURLToPath(new URL('./mail-app.mjs', import.meta.url)), flags, {
-      cwd: fileURLToPath(new URL('../../', import.meta.url)),
-    });
-    const exited = once(child, 'exit');
-    try {
-      const origins = await Promise.race([
-        once(child, 'message').then(([value]: unknown[]) => {
-          if (!isOrigins(value)) throw new Error('Expected loopback Mail fixture origins.');
-          return value;
-        }),
-        exited.then(([code, signal]) => { throw new Error(`Mail app exited before listening (${code ?? signal}).`); }),
-      ]);
-      await use(origins);
-    } finally {
-      if (child.connected) child.disconnect();
-      await exited;
-    }
+    await withMailApp(flags, use);
   },
   baseURL: async ({ origins }, use) => { await use(origins.appOrigin); },
 });
