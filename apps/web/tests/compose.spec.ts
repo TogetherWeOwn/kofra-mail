@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { LIMITS } from '@riaklo/mail-contract';
-import type { Page } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 async function noSeriousIssues(page: Page) {
@@ -104,6 +104,32 @@ test.describe('real outbound compose', () => {
     await drafts(page);
     await page.getByRole('button', { name: 'Open draft First draft' }).click();
     await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
+  });
+
+  for (const action of ['Save draft', 'Send']) test(`${action} keeps edits to a draft that another tab already sent`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Open twice');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    const other = await context.newPage();
+    await other.goto('/');
+    for (const tab of [page, other]) {
+      await drafts(tab);
+      await tab.getByRole('button', { name: 'Open draft Open twice' }).click();
+    }
+    await submit(other);
+    await compose.getByLabel('Message body').fill('Edits in the first tab.');
+    await compose.getByRole('button', { name: action, exact: true }).click();
+    await expect(compose.getByRole('alert')).toHaveText(/This draft was already sent or discarded/);
+    await expect(compose.getByLabel('Message body')).toHaveValue('Edits in the first tab.');
+    await compose.getByRole('button', { name: 'Close and save draft' }).click();
+    await expect(compose).toBeHidden();
+    await page.getByRole('button', { name: 'Open draft Open twice' }).click();
+    await expect(compose.getByLabel('Message body')).toHaveValue('Edits in the first tab.');
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(1);
   });
 
   test('shows transient undo feedback alongside the retry action', async ({ page }) => {
@@ -220,6 +246,40 @@ test.describe('real outbound compose', () => {
     await expect(page.getByText('Message sent.', { exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Undo send' })).toBeHidden();
   });
+
+  test('a send with a lost reply stays one message after the session expires', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Only once');
+    let id: string;
+    let key: string;
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      const committed = await route.fetch();
+      expect(committed.status()).toBe(202);
+      id = (await committed.json()).id;
+      key = route.request().headers()['idempotency-key'];
+      await route.abort();
+    }, { times: 1 });
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: {
+      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated',
+    } }), { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(compose).toHaveCount(0);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(compose.getByLabel('Subject')).toHaveValue('Only once');
+    await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+    const replay = page.waitForResponse(res => res.url().endsWith('/send') && res.status() === 202);
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    const result = await replay;
+    expect(result.request().headers()['idempotency-key']).toBe(key!);
+    expect((await result.json()).id).toBe(id!);
+    await expect(compose).toBeHidden();
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(1);
+  });
 });
 
 test.describe('independent upload flag', () => {
@@ -313,6 +373,36 @@ test('locks draft fields while a save is in flight', async ({ page }) => {
   await expect(editor).toBeHidden();
 });
 
+// Assertions count as user activation in Playwright, which hides this. Use only keys and network events between the two presses.
+for (const slow of [false, true]) test(`a second Escape keeps the message when a ${slow ? 'slow ' : ''}save fails`, async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: 'New message' });
+  await editor.getByLabel('Subject').fill('Kept draft');
+  await editor.getByLabel('Message body').fill('Text that must survive.');
+  let drop: () => void = () => {};
+  const dropped = new Promise<void>((resolve) => { drop = resolve; });
+  if (!slow) drop();
+  await page.route('**/api/v1/drafts', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await dropped;
+    await route.abort();
+  });
+  const isCreate = (req: Request) => req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/drafts');
+  const saving = slow ? page.waitForRequest(isCreate) : page.waitForEvent('requestfailed', isCreate);
+  await page.keyboard.press('Escape');
+  await saving;
+  await page.keyboard.press('Escape');
+  drop();
+  await expect(editor.getByRole('alert')).toBeVisible();
+  await expect(editor.getByLabel('Message body')).toHaveValue('Text that must survive.');
+  await page.unroute('**/api/v1/drafts');
+  await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(editor).toBeHidden();
+  await drafts(page);
+  await expect(page.getByRole('button', { name: 'Open draft Kept draft' })).toBeVisible();
+});
+
 test('browser Back from settings restores the open conversation', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
@@ -341,6 +431,8 @@ test('patches only the changed setting and preserves reply and forwarded attachm
   await noSeriousIssues(page);
   await page.getByRole('button', { name: 'Back to mail' }).click();
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.getByLabel('To', { exact: true })).toHaveValue('mira@example.net');
   await expect(page.getByLabel('Message body')).toHaveValue(/Regards, Alex/);

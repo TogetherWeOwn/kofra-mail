@@ -5,7 +5,7 @@ import { MailboxWork } from './mailbox-work.ts';
 import { parseObjectKey, type ObjectKind } from './object-key.ts';
 import { DELIVERY_HOLDER, Outbox } from './outbox.ts';
 import { RETENTION_MS } from './reconcile.ts';
-import { PROVISIONAL_TTL, REVIEW_MS, SweepLedger, type ConfirmAnswer, type ConfirmEntry, type HoldTarget,
+import { MESSAGE_HOLDER, PROVISIONAL_TTL, REVIEW_MS, SweepLedger, type ConfirmAnswer, type ConfirmEntry, type HoldTarget,
   type SendHolders, type SendRegistration, type SendReleaseMode } from './sweep-ledger.ts';
 import { enabled, type Env } from './worker.ts';
 
@@ -55,17 +55,19 @@ export class Sweeper extends DurableObject<Env> {
   }
   async confirm(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]> { return this.ledger().confirm(entries, Date.now()); }
   async release(key: string, holder: string, caseRetention = false): Promise<void> {
-    if (caseRetention && (this.ctx.id.name !== this.env.MAIL_STAFF_WORKSPACE_ID || !holder.startsWith('message:'))) {
+    const deletedMessage = holder.startsWith(MESSAGE_HOLDER);
+    if (caseRetention && (this.ctx.id.name !== this.env.MAIL_STAFF_WORKSPACE_ID || !deletedMessage)) {
       throw new Error('Invalid case retention release');
     }
     const ledger = this.ledger();
     await this.alarms.run(async () => {
       const now = Date.now();
-      if (parseObjectKey(key)) {
+      if (deletedMessage || parseObjectKey(key)) {
         const due = Math.min(caseRetention ? now : now + RETENTION_MS, ledger.nextSweepAt() ?? Infinity);
         await this.arm(this.env.MAIL_SWEEP_ENABLED === 'on' ? due : Math.max(due, now + DISABLED_RECHECK_MS));
       }
-      ledger.release(key, holder, now, caseRetention);
+      if (deletedMessage) ledger.releaseDeletedMessage(holder, now, caseRetention);
+      else ledger.release(key, holder, now);
     });
   }
 

@@ -1425,9 +1425,12 @@ export class Mailbox extends DurableObject<Env> {
       } catch { next = Math.min(next, Date.now() + HELD_RECHECK_MS); continue; }
       const sentAt = Date.now();
       sql.exec('UPDATE mailbox_alerts SET sent_at = ? WHERE code = ?', sentAt, code);
-      if (code === 'restore_skipped' && index && life?.state === 'ready') index.setLifecycle({ ...life, restoreSkipped: 0 });
-      const current = index?.lifecycle<Lifecycle>();
-      if (code === 'restore_refused' && index && current?.state === 'ready') index.setLifecycle({ ...current, restoreRefused: 0 });
+      const field = code === 'restore_skipped' ? 'restoreSkipped' : code === 'restore_refused' ? 'restoreRefused' : null;
+      if (field && index && life?.state === 'ready') index.transaction(() => {
+        const current = index.lifecycle<Lifecycle>();
+        if (current?.state !== 'ready' || current.incarnation !== life.incarnation) return;
+        index.setLifecycle({ ...current, [field]: Math.max(0, (current[field] ?? 0) - (life[field] ?? 0)) });
+      });
       next = Math.min(next, sentAt + ALERT_COOLDOWN_MS);
     }
     const pendingPage = 12;
@@ -1466,7 +1469,6 @@ export class Mailbox extends DurableObject<Env> {
         now: Date.now,
         fence: () => outbox.bumpRecoveryEpoch(workspaceId, mailboxId),
         replayPage: after => outbox.replayPage(workspaceId, mailboxId, after),
-        release: (key, holder) => refs.release(key, holder),
         confirm: async entries => {
           const answers = await this.beforeDeadline(deadline, () => refs.confirm(entries));
           if (!answers) throw new Error('Holder confirmation exceeded restore slice');
@@ -1533,10 +1535,32 @@ export class Mailbox extends DurableObject<Env> {
     } finally { clearTimeout(timeout); }
   }
 
+  // Stored before a snapshot can switch, so a crash at any later step still leaves the cleanup owed.
+  private async oweCleanup(incarnation: string): Promise<void> {
+    if (await this.ctx.storage.get<CleanupCursor>('backupCleanup')) return;
+    await this.ctx.storage.put<CleanupCursor>('backupCleanup', { incarnation, snapshot: null, snapshots: '', deltas: '' });
+  }
+
+  private async cleanBackup(index: MailboxIndex, recovery: MailboxRecovery): Promise<boolean> {
+    const prior = await this.ctx.storage.get<CleanupCursor>('backupCleanup');
+    const life = index.lifecycle<Lifecycle>();
+    if (!prior || life?.state !== 'ready' || life.upload) return false;
+    const next = await recovery.cleanup(life, prior);
+    if (next) {
+      await this.ctx.storage.put('backupCleanup', next);
+      return true;
+    }
+    // Cleanup also returns null when a send barrier replaced the manifest under it, and that is not a finished cleanup.
+    if ((await recovery.read())?.etag !== life.etag) return true;
+    await this.ctx.storage.delete('backupCleanup');
+    return false;
+  }
+
   private async backupSlice(index: MailboxIndex, life: ReadyLife, now: number): Promise<number> {
     const outbox = new Outbox(this.env.DIRECTORY);
     const { workspaceId, mailboxId } = life.scope;
     const recovery = this.recovery(index);
+    if (life.upload) await this.oweCleanup(life.incarnation);
     const mark = await this.work.run(async () => {
       const cursor = await outbox.deliveryCursor(workspaceId, mailboxId);
       return { cursor, seq: index.journal.revision() };
@@ -1550,6 +1574,7 @@ export class Mailbox extends DurableObject<Env> {
           ? { ...stored, nextSnapshotAt: now } : stored;
         return recovery.publish(life, now, () => this.work.run(async () => {
           const deliveryCursor = await outbox.deliveryCursor(workspaceId, mailboxId);
+          await this.oweCleanup(life.incarnation);
           return { deliveryCursor, seq: index.captureSnapshot() };
         }), () => outbox.resetBackupWatermark(workspaceId, mailboxId).catch(() => {}));
       });
@@ -1571,21 +1596,8 @@ export class Mailbox extends DurableObject<Env> {
     let current = published.life;
     let cleanupPending = false;
     let cleanupRetry = false;
-    try {
-      let prior = await this.ctx.storage.get<CleanupCursor>('backupCleanup');
-      const switched = current.upload === null && (life.upload !== null || current.lastSnapshotAt !== life.lastSnapshotAt);
-      if (switched && !prior) {
-        prior = { incarnation: current.incarnation, snapshot: null, snapshots: '', deltas: '' };
-        await this.ctx.storage.put('backupCleanup', prior);
-      }
-      const next = prior ? await recovery.cleanup(current, prior) : null;
-      if (next) {
-        await this.ctx.storage.put('backupCleanup', next);
-        cleanupPending = true;
-      } else if (prior) await this.ctx.storage.delete('backupCleanup');
-    } catch {
-      cleanupRetry = true;
-    }
+    try { cleanupPending = await this.cleanBackup(index, recovery); }
+    catch { cleanupRetry = true; }
     const reindexDue = (current.reindexRetryAt ?? 0) <= Date.now();
     const pending = reindexDue ? index.unindexed(current.reindexAfter, this.reindexBatch) : [];
     let reindexError: unknown = null;
