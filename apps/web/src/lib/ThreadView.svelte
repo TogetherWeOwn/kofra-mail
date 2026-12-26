@@ -16,13 +16,14 @@
   import MessageContent from './MessageContent.svelte';
   import SuppressedRecipients from './SuppressedRecipients.svelte';
   import { sendStatusLabel } from './send-status';
+  import { toQuotableMessage, type ComposeMode, type QuotableMessage } from './compose-quote';
 
   let { conversation, view, labels, api, contentOrigin, drive, m3, staffInbox = false, onBack, onUpdate, onDownload, onSaveToDrive, onCompose }: {
     api: MailService; contentOrigin?: string; drive: boolean; m3: boolean; staffInbox?: boolean;
     conversation: Conversation; view: View; labels: Label[]; onBack: () => void;
     onUpdate: (update: ThreadChange) => void; onDownload: (messageId: string, file: MessageAttachment) => void;
     onSaveToDrive: (messageId: string, file: MessageAttachment) => void;
-    onCompose: (mode: 'reply' | 'forward', message: Conversation['messages'][number]) => void;
+    onCompose: (mode: ComposeMode, message: QuotableMessage) => void;
   } = $props();
   const thread = $derived(conversation.thread);
   let showLabels = $state(false);
@@ -97,7 +98,7 @@
             </ul>
           {/if}
           {#if !staffInbox && !unsafeFolder}
-            <div class="reply-actions"><button class="pill" onclick={() => onCompose('reply', message)}><Reply size={17} /> Reply</button><button class="pill" onclick={() => onCompose('forward', message)}><Forward size={17} /> Forward</button></div>
+            <div class="reply-actions"><button class="pill" onclick={() => onCompose('reply', toQuotableMessage(message))}><Reply size={17} /> Reply</button><button class="pill" onclick={() => onCompose('forward', toQuotableMessage(message))}><Forward size={17} /> Forward</button></div>
           {/if}
         </div>
       </details>

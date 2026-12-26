@@ -14,8 +14,8 @@
   import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { initial, restoredEdits, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
-    initial: ComposeDraft; restoredEdits?: DraftEdits; identities: Identity[]; api: MailService; m3: boolean;
+  let { initial, restoredEdits, quotedTextTruncated, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
+    initial: ComposeDraft; restoredEdits?: DraftEdits; quotedTextTruncated: boolean; identities: Identity[]; api: MailService; m3: boolean;
     draftUploads: boolean; fileLinks?: boolean; limits?: Limits;
     onClose: () => void; onStatus: (message: string) => void;
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
@@ -239,6 +239,9 @@
         {/each}
       </ul>
     {/if}
+    {#if quotedTextTruncated}
+      <p id="quoted-truncated" class="notice warning form-error" role="status">The quoted text was cut off. The end of the original message is not included.</p>
+    {/if}
     {#if error}<p class="notice warning form-error" role="alert">{error}</p>{/if}
     {#if conflict}<button class="pill" type="button" disabled={pending} onclick={reload}>Reload saved draft</button>{/if}
     {#if budgetWarning}
@@ -248,7 +251,7 @@
     {@render sendNotices()}
     <footer class="compose-actions">
       <button class="pill primary" type="button" disabled={!m3 || pending || conflict}
-        aria-describedby={!m3 ? 'send-availability' : budgetWarning ? 'attachment-budget' : undefined}
+        aria-describedby={[!m3 ? 'send-availability' : '', budgetWarning ? 'attachment-budget' : '', quotedTextTruncated ? 'quoted-truncated' : ''].filter(Boolean).join(' ') || undefined}
         onclick={send}>{sendUnconfirmed ? 'Retry send' : 'Send'}</button>
       <label class="file-picker icon" title="Upload attachments"><Paperclip size={20} /><input type="file" multiple aria-label="Upload attachments" disabled={pending || (!draftUploads && !fileLinks)} onchange={addFiles} /></label>
       <button class="icon" type="button" aria-label="Attach from Drive" disabled><HardDrive size={20} /></button>
