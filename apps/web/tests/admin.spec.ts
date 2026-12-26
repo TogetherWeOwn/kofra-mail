@@ -44,9 +44,10 @@ test('a refused save stays visible when the refusal arrives before the close eve
 });
 
 test('going back during a save that Escape closed causes no page error', async ({ page }) => {
+  const { dialog, refuse } = await escapeDuringSave(page);
+  // Listen from here on. The development server reports its own closed WebSocket while the page loads.
   const errors: string[] = [];
   page.on('pageerror', (error) => errors.push(error.message));
-  const { dialog, refuse } = await escapeDuringSave(page);
   await page.goBack();
   await expect(page.getByRole('button', { name: 'Back to mail' })).toHaveCount(0);
   await page.evaluate(() => window.lateClose?.());
