@@ -111,8 +111,8 @@
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
-  let lastSaved: { ticket: number; change: string } | undefined;
-  let pendingUpdate: Promise<void> | undefined;
+  type SavedUpdate = { scope: number; ids: string[]; change: string };
+  let pendingUpdate: Promise<SavedUpdate | undefined> | undefined;
   let listMayMissChange = false;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
@@ -845,15 +845,19 @@
     const scope = access;
     const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const requested = JSON.stringify(change);
+    let satisfied = false;
     function reportClosed() {
       // A second click on the same action waits behind the first. Once that one is saved, nothing was cancelled.
-      if (scope !== access || (lastSaved?.ticket === ticket && lastSaved.change === requested)) return;
+      if (scope !== access || satisfied) return;
       showUpdateError(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
     }
     let waited = false;
     while (shown && mutating) {
       waited = true;
-      await pendingUpdate;
+      const prior = await pendingUpdate;
+      if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
+        satisfied = prior.change === requested;
+      }
     }
     if (waited && scope === access && discardedTicket === ticket) { showUpdateError(conversationChanged); return; }
     if (waited && ticket !== threadRequest) { reportClosed(); return; }
@@ -869,8 +873,9 @@
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
     if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
     mutating = true;
-    let settle = () => {};
+    let settle: (saved?: SavedUpdate) => void = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
+    let saved: SavedUpdate | undefined;
     const listTicket = request;
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
@@ -894,7 +899,7 @@
         else if (conversation) reportClosed();
         return;
       }
-      if (shown) lastSaved = { ticket, change: requested };
+      saved = { scope, ids, change: requested };
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
       const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
@@ -935,7 +940,7 @@
     } finally {
       pendingChanges.delete(pending);
       if (scope === access) mutating = false;
-      settle();
+      settle(saved);
     }
   }
   async function createLabel(event: SubmitEvent) {

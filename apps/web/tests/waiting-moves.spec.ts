@@ -268,3 +268,110 @@ for (const waiting of [false, true]) test(`Search results: going back during the
   expect(changes).toEqual([]);
   expect((await service.getThread(id)).thread).toMatchObject({ folders: ['inbox'], labelIds: [] });
 });
+
+async function openList(page: Page, origin: string, list: List) {
+  const service = serviceAt(origin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  const targetId = items.find(({ subject }) => subject === target)!.id;
+  const otherId = items.find(({ subject }) => subject === other)!.id;
+  await service.updateThreads({ ids: items.map(item => item.id), set: { unread: false } });
+  const changes: ThreadChange[] = [];
+  page.on('request', request => {
+    const set = changeIn(request);
+    if (set && set.starred === undefined && set.unread === undefined) changes.push(set);
+  });
+  await page.goto('/');
+  await expect(row(page, target)).toBeVisible();
+  if (list === 'Search results') {
+    const search = page.getByRole('searchbox');
+    await search.fill('from:mira@example.net');
+    await search.press('Enter');
+    await expect(page.locator('button.open-mail')).toHaveCount(3);
+  }
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  async function holdMove(folder: Folder) {
+    const held = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let used = false;
+    await page.route('**/api/v1/threads/update?bound=1', async route => {
+      if (used || changeIn(route.request())?.folder !== folder) return route.fallback();
+      used = true;
+      held.resolve();
+      await release.promise;
+      await route.continue();
+    });
+    return { held: held.promise, release: release.resolve };
+  }
+  const act = (name: string) => page.getByRole('button', { name, exact: true }).click();
+  return { service, targetId, otherId, changes, holdMove, act };
+}
+
+for (const list of lists) {
+  for (const action of ['Archive', 'Delete'] as const) for (const leave of [true, false]) {
+    test(`${list}: ${action} from the list then again in the opened conversation (leave=${leave}) reports no cancelled move`, oncePerLayout, async ({ page, origins }) => {
+      const { service, targetId, changes, holdMove, act } = await openList(page, origins.appOrigin, list);
+      const { folder, text } = actions[action];
+      const move = await holdMove(folder);
+      await page.getByRole('checkbox', { name: `Select ${target}` }).check();
+      await act(`${action} selected`);
+      await move.held;
+      await row(page, target).click();
+      await expect(heading(page, target)).toBeVisible();
+      await act(action);
+      if (leave) await back(page);
+      move.release();
+      await requestsToStop(page);
+      await expect(cancelled(page)).toHaveCount(0);
+      if (leave || list === 'Search results') {
+        await expect(page.getByText(`Moved to ${text}.`)).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+      }
+      expect(changes).toEqual([{ folder }]);
+      expect((await service.getThread(targetId)).thread.folders).toEqual([folder]);
+    });
+
+    test(`${list}: ${action}, back, reopen, ${action} again (leave=${leave}) reports no cancelled move`, oncePerLayout, async ({ page, origins }) => {
+      const { service, targetId, changes, holdMove, act } = await openList(page, origins.appOrigin, list);
+      const { folder, text } = actions[action];
+      const move = await holdMove(folder);
+      await row(page, target).click();
+      await expect(heading(page, target)).toBeVisible();
+      await act(action);
+      await move.held;
+      await back(page);
+      await row(page, target).click();
+      await expect(heading(page, target)).toBeVisible();
+      await act(action);
+      if (leave) await back(page);
+      move.release();
+      await requestsToStop(page);
+      await expect(cancelled(page)).toHaveCount(0);
+      if (leave || list === 'Search results') {
+        await expect(page.getByText(`Moved to ${text}.`)).toBeVisible();
+        await expect(page.getByRole('alert')).toHaveCount(0);
+      }
+      expect(changes).toEqual([{ folder }]);
+      expect((await service.getThread(targetId)).thread.folders).toEqual([folder]);
+    });
+  }
+
+  test(`${list}: an Archive saved from the list still reports a waiting Archive on another conversation`, oncePerLayout, async ({ page, origins }) => {
+    const { service, targetId, otherId, changes, holdMove, act } = await openList(page, origins.appOrigin, list);
+    const move = await holdMove('archive');
+    await page.getByRole('checkbox', { name: `Select ${target}` }).check();
+    await act('Archive selected');
+    await move.held;
+    await row(page, other).click();
+    await expect(heading(page, other)).toBeVisible();
+    await act('Archive');
+    await back(page);
+    move.release();
+    await expect(page.getByText('Moved to Archive.')).toBeVisible();
+    await expect(notice(page, 'Archive')).toBeVisible();
+    await requestsToStop(page);
+    await expect(page.getByRole('alert')).toHaveCount(1);
+    expect(changes).toEqual([{ folder: 'archive' }]);
+    expect((await service.getThread(targetId)).thread.folders).toEqual(['archive']);
+    expect((await service.getThread(otherId)).thread.folders).toEqual(['inbox']);
+  });
+}
