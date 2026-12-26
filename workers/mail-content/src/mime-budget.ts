@@ -15,6 +15,12 @@ export class MimeBusy extends Error {
 
 export function mimeBudgetUsage() { return rustMimeBudget.usage() ?? { inFlight: held, peak }; }
 
+function adjustHeld(delta: number) {
+  held += delta;
+  if (delta < 0) drain();
+  else peak = Math.max(peak, held);
+}
+
 function drain() {
   while (waiting.length) {
     const waiter = waiting[0];
@@ -25,21 +31,19 @@ function drain() {
     }
     if (held + waiter.bytes > WORKING_SET_BYTES) break;
     waiting.shift();
-    held += waiter.bytes;
-    peak = Math.max(peak, held);
+    adjustHeld(waiter.bytes);
     let released = false;
     waiter.grant(() => {
       if (released) return;
       released = true;
-      held -= waiter.bytes;
-      drain();
+      adjustHeld(-waiter.bytes);
     });
   }
 }
 
 /** Grants queue space only; it never transfers a stream or I/O across requests. Claim immediately before reading. */
 export async function reserveMime(bytes: number, signal: AbortSignal, waitMs = mimeAdmissionMs): Promise<Claim> {
-  const rust = rustMimeBudget.begin(MimeBusy, bytes, signal, waitMs);
+  const rust = rustMimeBudget.begin(MimeBusy, adjustHeld, bytes, signal, waitMs);
   if (rust) { try { return await rust.promise; } finally { rust.settled(); } }
   if (!Number.isSafeInteger(bytes) || bytes < 1 || bytes > WORKING_SET_BYTES) throw new Error('invalid MIME size');
   signal.throwIfAborted();
