@@ -726,8 +726,8 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       },
       async updateThreads(update) {
         const box = mailbox();
-        fields(update, ['ids', 'set']);
-        const { ids, set } = update;
+        fields(update, ['ids', 'set', 'ifFolders']);
+        const { ids, set, ifFolders } = update;
         fields(set, ['folder', 'unread', 'starred', 'addLabelIds', 'removeLabelIds'], '/set');
         if (!Array.isArray(ids)) invalid('/ids');
         if (ids.length > limits.batchThreads) invalid('/ids', 'too_many');
@@ -735,7 +735,19 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
         for (const field of ['unread', 'starred'] as const) {
           if (set[field] !== undefined && typeof set[field] !== 'boolean') invalid(`/set/${field}`);
         }
-        const rows = [...new Set(ids)].flatMap((threadId) => need(box.threads.get(threadId)));
+        const threadIds = [...new Set(ids)];
+        const threads = threadIds.map((threadId) => need(box.threads.get(threadId)));
+        const rows = threads.flat();
+        if (ifFolders !== undefined) {
+          fields(ifFolders, threadIds, '/ifFolders');
+          const moved = threadIds.filter((threadId, i) => {
+            const seen = ifFolders[threadId];
+            if (!Array.isArray(seen) || seen.some((folder) => !folders.includes(folder))) invalid(`/ifFolders/${threadId}`);
+            const current = new Set(threads[i].map(({ message }) => message.folder));
+            return seen.some((folder) => !current.has(folder)) || [...current].some((folder) => hidden(folder) && !seen.includes(folder));
+          });
+          if (moved.length && rows.some(({ message }) => message.folder !== set.folder)) fail('revision_mismatch');
+        }
         for (const [field, labels] of [['addLabelIds', set.addLabelIds], ['removeLabelIds', set.removeLabelIds]] as const) {
           if (labels !== undefined && !Array.isArray(labels)) invalid(`/set/${field}`);
           for (const [i, label] of (labels ?? []).entries()) if (!box.labels.has(label)) invalid(`/set/${field}/${i}`);
