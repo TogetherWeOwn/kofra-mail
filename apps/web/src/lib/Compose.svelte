@@ -47,8 +47,8 @@
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
-  const unconfirmedSend = 'Send could not be confirmed. Retry send to check its status.';
-  let error = $state(lostSend ? unconfirmedSend : '');
+  const startError = lostSend ? 'Send could not be confirmed. Retry send to check its status.' : '';
+  let error = $state(startError);
   let conflict = $state(false);
   let modal: HTMLDialogElement;
   const create = mailAction(lostSave);
@@ -65,7 +65,7 @@
   void lostSend?.refused?.then(refused => {
     if (!refused || sendRefused !== lostSend.refused) return;
     sendUnconfirmed = false;
-    if (error === unconfirmedSend) error = '';
+    if (error === startError) error = '';
   });
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
   const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
@@ -255,7 +255,7 @@
         if (!wasRefused(cause)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
         await draftFailure(cause);
-        if (sendUnconfirmed && !conflict) error = unconfirmedSend;
+        if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
       }
     } catch (cause) { await draftFailure(cause); }
     finally { pending = false; }
