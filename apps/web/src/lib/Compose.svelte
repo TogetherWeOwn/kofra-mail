@@ -122,7 +122,10 @@
     else if (!draftUploads && form.attachments.length && isMailApiError(cause, 'not_implemented')) error = 'Draft attachments are not available yet. Remove the attachments to save this draft.';
     else error = cause instanceof Error ? cause.message : 'This action did not complete.';
   }
-  function finish() { modal.close(); onClose(); }
+  let finished = false;
+  function finish() { finished = true; modal.close(); onClose(); }
+  // A repeated Escape or Back closes a dialog even when its cancel event was prevented.
+  function stayOpen() { if (!finished) modal.showModal(); }
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
@@ -199,7 +202,7 @@
   }
 </script>
 
-<dialog class="modal compose" aria-labelledby="compose-title" bind:this={modal} oncancel={(event) => { event.preventDefault(); if (conflict && !pending) finish(); else void save(); }}>
+<dialog class="modal compose" aria-labelledby="compose-title" bind:this={modal} onclose={stayOpen} oncancel={(event) => { event.preventDefault(); if (conflict && !pending) finish(); else void save(); }}>
   <form onsubmit={(event) => event.preventDefault()}>
     <header class="compose-head"><h2 id="compose-title">New message</h2><button class="icon" type="button" aria-label={conflict ? 'Close without saving changes' : 'Close and save draft'} disabled={pending} onclick={() => conflict ? finish() : save()}><X size={19} /></button></header>
     <div class="compose-fields">
