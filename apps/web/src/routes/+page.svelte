@@ -46,6 +46,7 @@
   let labelId = $state<string>();
   let navOpen = $state(false);
   let navCollapsed = $state(false);
+  let mounted = $state(false);
   let session = $state<Session>();
   const api = createHttpMailService({
     // Navigation can outlive a session check or run while a save prepares
@@ -162,7 +163,8 @@
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
-      view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
+      view = 'inbox'; labelId = undefined; searchText = ''; query = '';
+      if (session) navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
@@ -450,6 +452,7 @@
     finally { checkingForChanges = false; }
   }
   onMount(() => {
+    mounted = true;
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
@@ -964,7 +967,7 @@
 <svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
-<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
+<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={mounted ? toggleNav : undefined} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
   {#snippet search()}
     <form class="search" role="search" onsubmit={submitSearch}>
       <Search size={20} /><input id="mail-search" type="search" aria-label="Search mail" placeholder="Search mail" disabled={!canUseMail} bind:value={searchText} />
