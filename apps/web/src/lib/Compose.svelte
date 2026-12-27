@@ -221,10 +221,11 @@
     finally { pending = false; }
   }
   async function reload() {
-    if (pending || !('id' in form)) return;
+    const id = 'id' in form ? form.id : lostSend?.draft?.id;
+    if (pending || !id) return;
     pending = true;
     try {
-      form = start(await api.getDraft(form.id));
+      form = start(await api.getDraft(id));
       savedInput = undefined;
       sendUnconfirmed = false;
       ccVisible = !!form.ccText || !!form.bccText;
