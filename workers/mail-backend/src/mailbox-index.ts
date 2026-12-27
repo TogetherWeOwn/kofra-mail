@@ -50,6 +50,7 @@ export type ApiDraftRef = { id: string; rawKey: string; holder: string; revision
 export type PendingConfirmation = ConfirmEntry & { seq: number; publishedAt: number | null };
 export type HolderConfirmationCursor = [seq: number, key: string, holder: string];
 export const HOLDER_CONFIRM_BATCH = 64;
+const BACKGROUND_READ_MS = 2000;
 const trashLabel = 'trash';
 
 const SUBJECT_KEY = /^[a-f0-9]{64}$/;
@@ -236,11 +237,11 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM fingerprints WHERE key = ?', key).toArray().length > 0;
   }
 
-  private async parse(key: string): Promise<ParsedMail> {
+  private async parse(key: string, late?: Promise<never>): Promise<ParsedMail> {
     if (!key.startsWith('raw/') || !isObjectKey(key)) throw new PermanentMailError('Invalid raw key');
     let content: Uint8Array<ArrayBuffer>;
     try {
-      content = await this.objects.get(key);
+      content = await (late ? Promise.race([this.objects.get(key), late]) : this.objects.get(key));
     } catch (error) {
       if (error instanceof ObjectMissingError) throw new MissingMailError('Raw message object does not exist');
       if (error instanceof ObjectInvalidError) throw new PermanentMailError('Invalid mailbox object size');
@@ -373,10 +374,10 @@ export class MailboxIndex {
       }
       return;
     }
-    const kept = this.storage.transactionSync(() => {
+    this.storage.transactionSync(() => {
       const row = this.sql.exec<{ rowid: number; threadId: string; attKeys: string }>(
         'SELECT rowid, thread_id AS threadId, att_keys AS attKeys FROM messages WHERE id = ? AND indexed = 0', id).toArray()[0];
-      if (!row) return false;
+      if (!row) return;
       const attKeys = new Set<string>(JSON.parse(row.attKeys) as string[]);
       for (const a of prepared.attachments) if (a.key) attKeys.add(a.key);
       this.sql.exec(`UPDATE messages SET size = ?, sent_date = ?, sender = ?, recipients = ?, cc = ?, subject = ?, snippet = ?,
@@ -385,12 +386,7 @@ export class MailboxIndex {
       this.insertDerived(id, row.rowid, prepared);
       this.sql.exec(`UPDATE threads SET subject_norm = CASE WHEN subject_norm = '' THEN ?1 ELSE subject_norm END,
         subject_key = CASE WHEN subject_key = '' THEN ?2 ELSE subject_key END WHERE id = ?3`, prepared.subjectNorm, prepared.subjectKey, row.threadId);
-      return true;
     });
-    if (!kept && !this.sql.exec('SELECT 1 FROM messages WHERE id = ?', id).toArray().length) {
-      const keys = new Set([rawKey, ...prepared.attachments.flatMap(a => a.key ? [a.key] : [])]);
-      for (const key of keys) await this.objects.release(key, this.referenceFor(id));
-    }
   }
 
   search(query: string): string[] {
@@ -409,14 +405,7 @@ export class MailboxIndex {
     if (!Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('Invalid purge limit');
     const candidates = this.sql.exec<{ id: string }>(`SELECT m.id FROM message_labels l
       JOIN messages m ON m.id = l.message_id WHERE l.label_id = ? ORDER BY l.message_id LIMIT ?`, trashLabel, limit).toArray();
-    const releases = this.storage.transactionSync(() => candidates.map(({ id }) => {
-      const keys = this.messageObjectKeys(id);
-      const event = { type: 'purge', id } as const;
-      this.apply(event);
-      this.journal.append(event);
-      return { id, keys: new Set(keys) };
-    }));
-    for (const { id, keys } of releases) for (const key of keys) await this.objects.release(key, this.referenceFor(id));
+    this.changeMany(candidates.map(({ id }) => ({ type: 'purge', id })));
     return candidates.length;
   }
 
@@ -479,6 +468,21 @@ export class MailboxIndex {
         this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0, revision = revision + ?', changed ? 1 : 0);
       }
     });
+  }
+
+  // Rows stored before the parser read CSS backgrounds. A slow or failed read never stops the thread from opening.
+  async readBackgrounds(rows: { id: string; raw_key: string }[]): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Background read timed out')), BACKGROUND_READ_MS); });
+    try {
+      for (const { id, raw_key } of rows) {
+        try {
+          const { display } = await this.parse(raw_key, late);
+          this.sql.exec(`UPDATE mailbox_api_display SET data = json_set(data, '$.remoteImages', json(?), '$.backgroundsRead', json('true')) WHERE id = ?`,
+            String(!!display?.remoteImages), id);
+        } catch (error) { if (!(error instanceof PermanentMailError)) return; }
+      }
+    } finally { clearTimeout(timer); }
   }
 
   async prepareApiDraft(id: string, bytes: Uint8Array<ArrayBuffer>, updatedAt: number, attachmentKeys: string[] = []): Promise<ApiDraftRef> {
@@ -781,9 +785,9 @@ export class MailboxIndex {
       case 'purge': {
         const row = this.sql.exec<{ rowid: number; threadId: string; fingerprint: string }>(
           'SELECT rowid, thread_id AS threadId, dedupe_key AS fingerprint FROM messages WHERE id = ?', event.id).one();
-        if (event.caseRetention && !snapshot) {
-          const seq = this.journal.revision() + 1;
-          for (const key of this.messageObjectKeys(event.id)) this.enqueueRelease(seq, key, this.referenceFor(event.id));
+        const seq = this.journal.revision() + 1;
+        for (const key of this.messageObjectKeys(event.id)) this.enqueueRelease(seq, key, this.referenceFor(event.id));
+        if (event.caseRetention) {
           this.sql.exec('DELETE FROM fingerprints WHERE key = ?', row.fingerprint);
           this.sql.exec('INSERT OR REPLACE INTO mailbox_case_purge_checkpoint VALUES (1, ?)', seq);
         }
@@ -1207,27 +1211,20 @@ export class MailboxIndex {
     }
   }
 
-  replayRow(row: JournalRow): Array<{ key: string; holder: string }> {
+  replayRow(row: JournalRow): void {
     if (row.seq <= this.journal.revision()) {
       if (!this.journal.has(row.seq, row.event)) throw new Error('Conflicting mailbox journal');
-      return [];
+      return;
     }
     if (row.seq !== this.journal.revision() + 1) throw new Error('Mailbox journal gap');
     const event = JSON.parse(row.event) as JournalEvent;
-    let releases: Array<{ key: string; holder: string }> = [];
     if (event.type === 'message') {
       validMessage(event);
       this.upsertThread(event.threadId, '', event.subjectKey, event.createdAt);
       this.insertRestoredMessage(event);
-    } else {
-      if (event.type === 'purge' && !event.caseRetention) releases = this.messageObjectKeys(event.id).map(key => ({ key, holder: this.referenceFor(event.id) }));
-      this.apply(event);
-    }
+    } else this.apply(event);
     this.journal.appendEncoded(row.seq, row.event);
-    return releases;
   }
 
-  async replay(row: JournalRow): Promise<void> {
-    for (const { key, holder } of this.storage.transactionSync(() => this.replayRow(row))) await this.objects.release(key, holder);
-  }
+  replay(row: JournalRow): void { this.storage.transactionSync(() => this.replayRow(row)); }
 }

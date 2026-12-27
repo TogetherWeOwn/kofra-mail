@@ -115,6 +115,7 @@ export function sendConsumerFixture(mailboxNow: (env: never) => number) {
       await this.seam(run, `before:${name}`);
       this.failure(name);
       const value = await call();
+      this.failure(`after:${name}`);
       await this.seam(run, `after:${name}`);
       return value;
     }
