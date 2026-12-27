@@ -13,6 +13,12 @@ function serviceAt(origin: string) {
 
 const planRow = /^Mira Chen.*Floor plan revisions/;
 
+// When a page's last route is used up, Playwright turns interception off and can lose
+// the event of a request sent at that moment. A route that stays keeps it on.
+async function keepStarRequestsVisible(page: Page) {
+  await page.route('**/api/v1/threads/update?*', route => route.fallback());
+}
+
 async function expireSession(page: Page) {
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
   await page.route('**/api/v1/session', (route) => route.fulfill({ status: 401, json: {
@@ -178,6 +184,7 @@ for (const read of ['before', 'after']) test(`a delayed star stays out of both m
 
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  await keepStarRequestsVisible(page);
   await page.route('**/api/v1/session', async route => {
     const response = read === 'before' ? await route.fetch() : undefined;
     started.resolve();
@@ -222,6 +229,7 @@ async function starWithDelayedCheck(page: Page, answerCheck = (route: Route) => 
   await expect(page.locator('button.open-mail')).toHaveCount(1);
   const checking = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  await keepStarRequestsVisible(page);
   await page.route('**/api/v1/session', async route => {
     checking.resolve();
     await release.promise;
