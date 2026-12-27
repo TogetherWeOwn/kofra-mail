@@ -647,11 +647,10 @@ test('sender setup and root install timeouts reserve time for rollback', () => {
   assert.equal(steps.find(step => step.run === 'npm ci --ignore-scripts --no-audit --no-fund')['timeout-minutes'], 5);
 });
 
-test('every push to main deploys production with no switch, gate or approval ahead of it', () => {
+test('a production deploy starts by hand only, in one job that no switch or approval holds up', () => {
   const source = readFileSync(new URL('../../.github/workflows/deploy-production.yml', import.meta.url), 'utf8');
   const workflow = parse(source);
-  assert.deepEqual(Object.keys(workflow.on).sort(), ['push', 'workflow_dispatch']);
-  assert.deepEqual(workflow.on.push, { branches: ['main'] });
+  assert.deepEqual(Object.keys(workflow.on), ['workflow_dispatch']);
   assert.equal(workflow.on.workflow_dispatch?.inputs, undefined);
   assert.equal(workflow.concurrency, undefined);
   assert.deepEqual(Object.keys(workflow.jobs), ['deploy']);
@@ -660,7 +659,7 @@ test('every push to main deploys production with no switch, gate or approval ahe
   assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
   assert.equal(job.needs, undefined);
   assert.deepEqual(job.environment, { name: 'production' });
-  assert.deepEqual(job.permissions, { contents: 'read', statuses: 'write' });
+  assert.deepEqual(job.permissions, { checks: 'read', contents: 'read', statuses: 'write' });
   assert.doesNotMatch(source, /MAIL_DEPLOY|workflow_run|schedule:|mail-send|secrets\.inherit|check-ci|check-main|handoff/);
   const apply = job.steps.find(step => step.id === 'apply');
   assert.equal(apply['timeout-minutes'], 4);
