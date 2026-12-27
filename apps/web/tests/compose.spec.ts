@@ -106,6 +106,32 @@ test.describe('real outbound compose', () => {
     await expect(compose.getByLabel('To', { exact: true })).toHaveValue('friend@example.net');
   });
 
+  for (const action of ['Save draft', 'Send']) test(`${action} keeps edits to a draft that another tab already sent`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Open twice');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    const other = await context.newPage();
+    await other.goto('/');
+    for (const tab of [page, other]) {
+      await drafts(tab);
+      await tab.getByRole('button', { name: 'Open draft Open twice' }).click();
+    }
+    await submit(other);
+    await compose.getByLabel('Message body').fill('Edits in the first tab.');
+    await compose.getByRole('button', { name: action, exact: true }).click();
+    await expect(compose.getByRole('alert')).toHaveText(/This draft was already sent or discarded/);
+    await expect(compose.getByLabel('Message body')).toHaveValue('Edits in the first tab.');
+    await compose.getByRole('button', { name: 'Close and save draft' }).click();
+    await expect(compose).toBeHidden();
+    await page.getByRole('button', { name: 'Open draft Open twice' }).click();
+    await expect(compose.getByLabel('Message body')).toHaveValue('Edits in the first tab.');
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(1);
+  });
+
   test('shows transient undo feedback alongside the retry action', async ({ page }) => {
     await page.goto('/');
     const send = await queue(page, 'Try undo again');
