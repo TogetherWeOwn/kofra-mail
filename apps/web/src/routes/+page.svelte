@@ -46,7 +46,12 @@
   let labelId = $state<string>();
   let navOpen = $state(false);
   let navCollapsed = $state(false);
-  let session = $state<Session>();
+  // A refused request takes the mailbox away until a session read confirms the change. The type keeps that state apart from a known mailbox.
+  type PageSession = Session & (
+    | { mailbox: NonNullable<Session['mailbox']>; mailboxUnconfirmed?: undefined }
+    | { mailbox?: undefined; mailboxUnconfirmed?: true }
+  );
+  let session = $state<PageSession>();
   const api = createHttpMailService({
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
@@ -118,7 +123,6 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = $state(false);
-  let mailboxUnconfirmed = $state(false);
   const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
@@ -150,7 +154,7 @@
   async function restoreRetainedDraft() {
     if (matchingDraft(session)) await compose();
   }
-  function applySession(next: Session | undefined): boolean {
+  function applySession(next: PageSession | undefined): boolean {
     if (next && !matchingDraft(next)) forgetRetainedDraft();
     truncatedQuotes.sync(next);
     const changed = session?.user.id !== next?.user.id || session?.workspace.id !== next?.workspace.id ||
@@ -168,7 +172,6 @@
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
-    mailboxUnconfirmed = false;
     if (next?.workspace.role !== 'admin') admin = false;
     return changed;
   }
@@ -216,8 +219,7 @@
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
-        applySession({ ...session, mailbox: undefined });
-        mailboxUnconfirmed = true;
+        applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
         void recoverSession();
       }
       return;
@@ -499,7 +501,7 @@
   async function mailboxCreated({ id, primaryAddress, ownerUserId }: AdminMailbox) {
     if (!session || session.mailbox || session.user.id !== ownerUserId) return;
     // A changed mailbox closes Mail admin, so set the known one before the session is read again.
-    session = { ...session, mailbox: { id, primaryAddress } };
+    session = { ...session, mailbox: { id, primaryAddress }, mailboxUnconfirmed: undefined };
     const scope = access;
     // A failed check must not leave an inbox that never loaded. The refresh shows its own error.
     await checkMailbox().catch(() => undefined);
@@ -987,7 +989,7 @@
     {:else if !session}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Mail unavailable</h1>
       <button class="pill" onclick={initialize}>Try again</button>
-    {:else if mailboxUnconfirmed}
+    {:else if session.mailboxUnconfirmed}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Mailbox not confirmed</h1>
       <p class="empty" role="status">{recoveringAccess ? 'Checking your mailbox…' : 'Your mail stays hidden until Mail can check your mailbox.'}</p>
       <p class="empty"><button class="pill" aria-disabled={recoveringAccess} onclick={retryMailbox}>Try again</button></p>
