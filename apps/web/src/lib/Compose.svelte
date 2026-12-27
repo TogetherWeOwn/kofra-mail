@@ -6,7 +6,7 @@
   export type DraftEdits = FormEdits & { lostSave?: MailAttempt; lostSend?: LostSend };
   type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
   /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
-  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined };
+  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined; refused: Promise<boolean> | undefined };
 </script>
 
 <script lang="ts">
@@ -15,7 +15,7 @@
   import Trash2 from '@lucide/svelte/icons/trash';
   import X from '@lucide/svelte/icons/x';
   import { onMount, type Snippet } from 'svelte';
-  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@riaklo/mail-contract';
+  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailApiError, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
   let { initial, restoredEdits, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
@@ -41,13 +41,14 @@
     return {
       ...$state.snapshot(form),
       ...(saveOpen && { lostSave: create.current() }),
-      ...(sendOpen && { lostSend: { savedInput, attempt: submission.current() } }),
+      ...(sendOpen && { lostSend: { savedInput, attempt: submission.current(), refused: sendRefused } }),
     };
   }
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
-  let error = $state(lostSend ? 'Send could not be confirmed. Retry send to check its status.' : '');
+  const unconfirmedSend = 'Send could not be confirmed. Retry send to check its status.';
+  let error = $state(lostSend ? unconfirmedSend : '');
   let conflict = $state(false);
   let modal: HTMLDialogElement;
   const create = mailAction(lostSave);
@@ -58,6 +59,14 @@
   let sending = false;
   let closed = false;
   let sendUnconfirmed = $state(!!lostSend);
+  /** Whether the server refused the latest send while no earlier one was open, so that nothing went out. */
+  let sendRefused = lostSend?.refused;
+  // The reply can arrive after Compose closed and reopened.
+  void lostSend?.refused?.then(refused => {
+    if (!refused || sendRefused !== lostSend.refused) return;
+    sendUnconfirmed = false;
+    if (error === unconfirmedSend) error = '';
+  });
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
   const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
   const linkCount = $derived(form.attachments.filter(file => file.kind === 'file_link').length);
@@ -134,6 +143,11 @@
       attachments: form.attachments.map(attachmentRef),
     };
   }
+  /** Without a definite refusal, the server may have done what was asked. */
+  function wasRefused(cause: unknown): cause is MailApiError {
+    return isMailApiError(cause) && cause.code !== 'internal' && cause.code !== 'idempotency_in_progress' &&
+      (cause.status < 500 || cause.status === 501);
+  }
   async function createDraft(body: DraftInput) {
     creating = true;
     try {
@@ -141,22 +155,24 @@
       createUnconfirmed = false;
       return saved;
     } catch (cause) {
-      if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
-        (cause.status >= 500 && cause.status !== 501)) createUnconfirmed = true;
+      if (!wasRefused(cause)) createUnconfirmed = true;
       // The server answers 401, 403 and 429 before it looks at the key, so they say nothing about an earlier try.
       else if (![401, 403, 429].includes(cause.status)) createUnconfirmed = false;
       throw cause;
     } finally { creating = false; }
   }
-  /** The earlier text may already be a draft. Finish that save, so that newer text replaces it instead of adding a second draft. */
+  /**
+   * The earlier text may already be a draft. Finish that save, so that this text replaces it instead of adding a second draft.
+   * The server repeats its first answer, even when another tab has since changed or removed the draft. Only the replace shows that.
+   */
   async function finishEarlierSave(fingerprint: string) {
     const earlier = create.current();
-    if ('id' in form || !createUnconfirmed || !earlier || earlier.fingerprint === fingerprint) return;
+    if ('id' in form || !createUnconfirmed || !earlier) return;
     try {
       const { id, revision, updatedAt } = await createDraft(JSON.parse(earlier.fingerprint));
       form = { ...form, id, revision, updatedAt };
       savedInput = earlier.fingerprint;
-    } catch (cause) { if (createUnconfirmed) throw cause; }
+    } catch (cause) { if (createUnconfirmed || earlier.fingerprint === fingerprint) throw cause; }
     if (closed) throw new Error('Compose closed before the draft was saved.');
   }
   function failure(cause: unknown) {
@@ -172,8 +188,8 @@
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
-    if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
     await finishEarlierSave(fingerprint);
+    if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
     const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
       : await createDraft(body);
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
@@ -228,16 +244,18 @@
       if (closed) return;
       try {
         sending = true;
-        const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
+        const earlierOpen = sendUnconfirmed;
+        const reply = api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
+        sendRefused = reply.then(() => false, cause => !earlierOpen && wasRefused(cause));
+        const sent = await reply;
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
         sending = false;
-        if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
-          (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
+        if (!wasRefused(cause)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
         await draftFailure(cause);
-        if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
+        if (sendUnconfirmed && !conflict) error = unconfirmedSend;
       }
     } catch (cause) { await draftFailure(cause); }
     finally { pending = false; }

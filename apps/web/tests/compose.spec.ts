@@ -360,7 +360,7 @@ test.describe('real outbound compose', () => {
       if (edited) await compose.getByLabel('Message body').fill('Added after Compose reopened.');
       await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
       await expect(compose).toBeHidden();
-      expect(writes).toEqual(edited ? ['POST', 'POST', 'PUT'] : ['POST', 'POST']);
+      expect(writes).toEqual(['POST', 'POST', 'PUT']);
       const saved = await items(page, 'drafts');
       expect(saved).toHaveLength(1);
       expect(saved[0]).toMatchObject({ subject: 'Saved once', ...(edited && { body: 'Added after Compose reopened.' }) });
@@ -385,6 +385,41 @@ test.describe('real outbound compose', () => {
       expect(await items(page, 'drafts')).toEqual([]);
     });
   }
+
+  for (const action of ['Discard draft', 'Save draft', 'Send']) test(`text saved again after ${action} in another tab is not lost`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Two tabs');
+    await compose.getByLabel('Message body').fill('First tab.');
+    const save = compose.getByRole('button', { name: 'Save draft', exact: true });
+    const reply = await holdReply(page, '**/api/v1/drafts');
+    await save.click();
+    await reply.reached;
+    await interrupt(page, compose, 401);
+    await reply.release();
+
+    const other = await context.newPage();
+    await other.goto('/');
+    await expect(other.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await drafts(other);
+    await other.getByRole('button', { name: 'Open draft Two tabs' }).click();
+    const second = other.getByRole('dialog', { name: 'New message' });
+    if (action === 'Save draft') await second.getByLabel('Message body').fill('Second tab.');
+    await second.getByRole('button', { name: action, exact: true }).click();
+    await expect(second).toBeHidden();
+
+    await save.click();
+    const changed = action === 'Save draft';
+    await expect(compose.getByRole('alert')).toHaveText(changed ? /This draft changed elsewhere/ : /This draft was already sent or discarded/);
+    await expect(compose.getByLabel('Message body')).toHaveValue('First tab.');
+    if (!changed) {
+      await save.click();
+      await expect(compose).toBeHidden();
+    }
+    expect(await items(page, 'drafts')).toMatchObject([{ body: changed ? 'Second tab.' : 'First tab.' }]);
+    expect(await items(page, 'sends')).toHaveLength(action === 'Send' ? 1 : 0);
+  });
 
   test('a Compose that closed while Send was saving does not send by itself', async ({ page }) => {
     await page.goto('/');
@@ -435,6 +470,35 @@ test.describe('real outbound compose', () => {
     await expect(compose.getByRole('alert')).toHaveCount(lost ? 1 : 0);
     expect(await items(page, 'sends')).toHaveLength(lost ? 1 : 0);
     await compose.getByRole('button', { name: lost ? 'Retry send' : 'Send', exact: true }).click();
+    await expect(compose).toBeHidden();
+    expect(await items(page, 'sends')).toHaveLength(1);
+  });
+
+  for (const status of [401, 403] as const) test(`a send refused after a ${status} reopened Compose shows as not sent`, async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Refused late');
+    const reached = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<void>();
+    let refused = false;
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      if (refused) return route.fallback();
+      refused = true;
+      reached.resolve();
+      await released.promise;
+      await route.fulfill(forbidden);
+    });
+    const send = compose.getByRole('button', { name: 'Send', exact: true });
+    await send.click();
+    await reached.promise;
+    await interrupt(page, compose, status);
+    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    released.resolve();
+    await expect(send).toBeEnabled();
+    await expect(compose.getByRole('alert')).toHaveCount(0);
+    expect(await items(page, 'sends')).toEqual([]);
+    await send.click();
     await expect(compose).toBeHidden();
     expect(await items(page, 'sends')).toHaveLength(1);
   });
