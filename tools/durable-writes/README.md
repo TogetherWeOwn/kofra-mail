@@ -35,8 +35,8 @@ This package uses the TypeScript Compiler API (`tools/durable-writes/analyzer.ts
 ## Integration Notes
 
 - **`#117` (`packages/link-storage/src/check.ts` and web D1 probe journal)**: `#117` owns `packages/link-storage/src/check.ts` (`eng/own0949-kofra-mail-117`) and web D1/scheduled probe recovery. `crash-link-storage-check` proves recovery after a lost `CompleteMultipartUpload` reply only; recovery after an abrupt process kill requires `#117`'s D1 probe journal and scheduled cleanup as separate evidence. Land only `#117`'s `check.ts` hunk at integration.
-- **`#99` (`MailboxIndex.readBackgrounds`)**: PR `#99` adds `MailboxIndex.readBackgrounds` writing `mailbox_api_display` via `do_sql` in `workers/mail-backend/src/mailbox-index.ts`. Register `workers/mail-backend/src/mailbox-index.ts#MailboxIndex.readBackgrounds` in `tools/durable-writes/inventory.ts` when integrating with `#99`.
-- **`#114` (`Mailbox.oweCleanup` / `Mailbox.cleanBackup`)**: Standalone `#118` keeps `#114` tracked gaps (`Mailbox.backupSlice`, `Mailbox.checkBackupAlerts`) and the exact `r2OrphanBackupCount: 1` exception in `crash-snapshot`. When integrating with `#114`, register `Mailbox.oweCleanup` and `Mailbox.cleanBackup`, retire the `#114` tracked gaps, and remove the `r2OrphanBackupCount` exception.
+- **`#99` (`MailboxIndex.readBackgrounds`)**: Integrated. Registered in `tools/durable-writes/inventory.ts` with `mailbox_api_display.data` recovery record (`$.backgroundsRead`) and verified by `crash-read-backgrounds`.
+- **`#114` / `#140` (`Mailbox.oweCleanup` / `Mailbox.cleanBackup`)**: Integrated. Registered `Mailbox.oweCleanup` and `Mailbox.cleanBackup`, retired the `#114` tracked gaps (`Mailbox.backupSlice`, `Mailbox.checkBackupAlerts`), removed the `r2OrphanBackupCount` exception, and verified multi-page cleanup stops via `crash-backup-cleanup` and `crash-snapshot`.
 
 ## Commands
 

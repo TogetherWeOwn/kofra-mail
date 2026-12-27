@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { attachmentDisposition } from '../../../contracts/mail-api/src/headers.ts';
+import { attachmentDisposition, shortenedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
 import { sha256 } from '../../mail-backend/src/bytes.ts';
 import rustContentModule from './rust/riaklo_mail_content.wasm';
 import { serveImage } from './image-handler.ts';
@@ -148,7 +148,7 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
     headers.set('content-disposition', 'inline');
   } else {
     headers.set('content-type', 'application/octet-stream');
-    headers.set('content-disposition', attachmentDisposition(attachment.filename ?? ''));
+    headers.set('content-disposition', attachmentDisposition(shortenedAttachmentName(attachment.filename ?? '')));
   }
   if (part.size < EXTERNAL_PART_BYTES) return part.head(part.size);
   return entry.objectKey ? proveAttachment(entry.objectKey, part) : null;
