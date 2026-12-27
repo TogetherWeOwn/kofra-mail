@@ -103,6 +103,17 @@ try {
       }
       return;
     }
+    if (req.method === 'POST' && req.url === '/__fixture/deliver-reply' && backend) {
+      try {
+        const { inReplyTo } = JSON.parse(await new Response(Readable.toWeb(req)).text());
+        const delivered = await backend.deliver({ from: { name: 'Mira Chen', email: 'mira@example.net' },
+          to: [{ name: 'Alex Morgan', email: 'hello@example.com' }], subject: 'Re: Floor plan revisions', text: 'One more change.', inReplyTo }, 'demo');
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(delivered));
+      } catch (cause) {
+        res.writeHead(500).end(String(cause));
+      }
+      return;
+    }
     if (req.method === 'POST' && req.url === '/__fixture/release-upload' && process.argv.includes('--file-links') && backend) {
       try {
         const mail = backend.as('demo');
