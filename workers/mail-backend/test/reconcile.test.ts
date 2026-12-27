@@ -10,19 +10,20 @@ import { mailAlert } from '../src/alerts.ts';
 import { LEASE_MS, Outbox, RECONCILE_PAGE } from '../src/outbox.ts';
 import { reconcile, RETENTION_MS } from '../src/reconcile.ts';
 import { handleScheduled, type Env } from '../src/worker.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 
-const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['OUTBOX'] });
+const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['OUTBOX'] }, 'OUTBOX'));
+const directory = directorySetup(mf);
 let db: D1Database;
 let outbox: Outbox;
 const id = (n: number) => `01KBN8ZJ7G${n.toString().padStart(16, '0')}`;
 before(async () => {
   db = await mf.getD1Database('OUTBOX') as unknown as D1Database;
-  await migrateDirectory(db);
-  await seedDirectory(db, 'workspace', ['mailbox']);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, 'workspace', ['mailbox']);
   outbox = new Outbox(db);
 });
-beforeEach(async () => { await db.batch([db.prepare('DELETE FROM deliveries'), db.prepare('DELETE FROM mail_alerts')]); });
+beforeEach(async () => { await directory.batch([directory.prepare('DELETE FROM deliveries'), directory.prepare('DELETE FROM mail_alerts')]); });
 after(() => mf.dispose());
 
 async function insert(n: number, createdAt = 100) {
