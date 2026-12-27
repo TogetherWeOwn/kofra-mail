@@ -4,7 +4,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { build } from 'esbuild';
 import { Miniflare, Response, type Request } from 'miniflare';
 import type { TimerMailbox } from './fixtures/mailbox-timers.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
 
 type Row = { due_at: number; kind: string; ref: string };
@@ -19,7 +19,7 @@ async function setup(t: TestContext) {
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   const alerts: unknown[] = [];
   const alertGate: { entered?: PromiseWithResolvers<void>; release?: PromiseWithResolvers<void> } = {};
-  const runtime = new Miniflare({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
+  const runtime = new Miniflare(withDirectorySetup({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
     compatibilityDate: '2025-06-01', durableObjects: {
       MAILBOX: { className: 'TimerMailbox', useSQLite: true }, SWEEPER: { className: 'UnusedSweeper', useSQLite: true },
     },
@@ -32,11 +32,11 @@ async function setup(t: TestContext) {
       await alertGate.release?.promise;
       return new Response(null, { status: 202 });
     } },
-  });
+  }));
   t.after(() => runtime.dispose());
-  const db = await runtime.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
-  await seedDirectory(db, scope[0], [scope[1]]);
+  const directory = directorySetup(runtime);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, scope[0], [scope[1]]);
   const boxes = await runtime.getDurableObjectNamespace('MAILBOX') as unknown as { getByName(name: string): TimerMailbox };
   const stub = () => boxes.getByName(mailboxName(...scope));
   const box = stub();

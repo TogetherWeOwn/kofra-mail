@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import { LIMITS } from '@riaklo/mail-contract';
-import type { Page } from '@playwright/test';
+import type { Page, Request } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 async function noSeriousIssues(page: Page) {
@@ -612,6 +612,36 @@ test('locks draft fields while a save is in flight', async ({ page }) => {
   await expect(editor).toBeHidden();
 });
 
+// Assertions count as user activation in Playwright, which hides this. Use only keys and network events between the two presses.
+for (const slow of [false, true]) test(`a second Escape keeps the message when a ${slow ? 'slow ' : ''}save fails`, async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: 'Compose', exact: true }).click();
+  const editor = page.getByRole('dialog', { name: 'New message' });
+  await editor.getByLabel('Subject').fill('Kept draft');
+  await editor.getByLabel('Message body').fill('Text that must survive.');
+  let drop: () => void = () => {};
+  const dropped = new Promise<void>((resolve) => { drop = resolve; });
+  if (!slow) drop();
+  await page.route('**/api/v1/drafts', async (route) => {
+    if (route.request().method() !== 'POST') return route.fallback();
+    await dropped;
+    await route.abort();
+  });
+  const isCreate = (req: Request) => req.method() === 'POST' && new URL(req.url()).pathname.endsWith('/drafts');
+  const saving = slow ? page.waitForRequest(isCreate) : page.waitForEvent('requestfailed', isCreate);
+  await page.keyboard.press('Escape');
+  await saving;
+  await page.keyboard.press('Escape');
+  drop();
+  await expect(editor.getByRole('alert')).toBeVisible();
+  await expect(editor.getByLabel('Message body')).toHaveValue('Text that must survive.');
+  await page.unroute('**/api/v1/drafts');
+  await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(editor).toBeHidden();
+  await drafts(page);
+  await expect(page.getByRole('button', { name: 'Open draft Kept draft' })).toBeVisible();
+});
+
 test('browser Back from settings restores the open conversation', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
@@ -640,6 +670,8 @@ test('patches only the changed setting and preserves reply and forwarded attachm
   await noSeriousIssues(page);
   await page.getByRole('button', { name: 'Back to mail' }).click();
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await expect(page.getByLabel('To', { exact: true })).toHaveValue('mira@example.net');
   await expect(page.getByLabel('Message body')).toHaveValue(/Regards, Alex/);

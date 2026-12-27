@@ -18,8 +18,8 @@
   import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailApiError, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { initial, restoredEdits, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
-    initial: ComposeDraft; restoredEdits?: DraftEdits; identities: Identity[]; api: MailService; m3: boolean;
+  let { initial, restoredEdits, quotedTextTruncated, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
+    initial: ComposeDraft; restoredEdits?: DraftEdits; quotedTextTruncated: boolean; identities: Identity[]; api: MailService; m3: boolean;
     draftUploads: boolean; fileLinks?: boolean; limits?: Limits;
     onClose: () => void; onStatus: (message: string) => void;
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
@@ -184,7 +184,10 @@
     else if (!draftUploads && form.attachments.length && isMailApiError(cause, 'not_implemented')) error = 'Draft attachments are not available yet. Remove the attachments to save this draft.';
     else error = cause instanceof Error ? cause.message : 'This action did not complete.';
   }
-  function finish() { modal.close(); onClose(); }
+  let finished = false;
+  function finish() { finished = true; modal.close(); onClose(); }
+  // A repeated Escape or Back closes a dialog even when its cancel event was prevented.
+  function stayOpen() { if (!finished) modal.showModal(); }
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
@@ -283,7 +286,7 @@
   }
 </script>
 
-<dialog class="modal compose" aria-labelledby="compose-title" bind:this={modal} oncancel={(event) => { event.preventDefault(); if (conflict && !pending) finish(); else void save(); }}>
+<dialog class="modal compose" aria-labelledby="compose-title" bind:this={modal} onclose={stayOpen} oncancel={(event) => { event.preventDefault(); if (conflict && !pending) finish(); else void save(); }}>
   <form onsubmit={(event) => event.preventDefault()}>
     <header class="compose-head"><h2 id="compose-title">New message</h2><button class="icon" type="button" aria-label={conflict ? 'Close without saving changes' : 'Close and save draft'} disabled={pending} onclick={() => conflict ? finish() : save()}><X size={19} /></button></header>
     <div class="compose-fields">
@@ -323,6 +326,9 @@
         {/each}
       </ul>
     {/if}
+    {#if quotedTextTruncated}
+      <p id="quoted-truncated" class="notice warning form-error" role="status">The quoted text was cut off. The end of the original message is not included.</p>
+    {/if}
     {#if error}<p class="notice warning form-error" role="alert">{error}</p>{/if}
     {#if conflict}<button class="pill" type="button" disabled={pending} onclick={reload}>Reload saved draft</button>{/if}
     {#if budgetWarning}
@@ -332,7 +338,7 @@
     {@render sendNotices()}
     <footer class="compose-actions">
       <button class="pill primary" type="button" disabled={!m3 || pending || conflict}
-        aria-describedby={!m3 ? 'send-availability' : budgetWarning ? 'attachment-budget' : undefined}
+        aria-describedby={[!m3 ? 'send-availability' : '', budgetWarning ? 'attachment-budget' : '', quotedTextTruncated ? 'quoted-truncated' : ''].filter(Boolean).join(' ') || undefined}
         onclick={send}>{sendUnconfirmed ? 'Retry send' : 'Send'}</button>
       <label class="file-picker icon" title="Upload attachments"><Paperclip size={20} /><input type="file" multiple aria-label="Upload attachments" disabled={pending || (!draftUploads && !fileLinks)} onchange={addFiles} /></label>
       <button class="icon" type="button" aria-label="Attach from Drive" disabled><HardDrive size={20} /></button>

@@ -61,7 +61,16 @@ export class EpochCache {
   }
 
   async refresh(sub: string, now: number, load: (sub: string) => Promise<number | null>): Promise<number | null> {
-    const ep = await load(sub);
+    const before = this.#entries.get(sub);
+    let ep: number | null;
+    try {
+      ep = await load(sub);
+    } catch (error) {
+      // The caller may hold proof that the cached epoch is stale, so drop it, but keep a newer one stored meanwhile.
+      const current = this.#entries.get(sub);
+      if (before && current && current.ep <= before.ep) this.#entries.delete(sub);
+      throw error;
+    }
     if (typeof ep !== 'number' || !Number.isSafeInteger(ep)) {
       this.#entries.delete(sub);
       return ep === null ? null : Number.NaN;
