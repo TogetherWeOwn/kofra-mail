@@ -1020,6 +1020,21 @@ export class CrashMailbox extends Mailbox {
     return this.rawSql.exec<{ id: string; subject: string }>('SELECT id, subject FROM messages ORDER BY id').toArray();
   }
 
+  async forgetAllBackgrounds() {
+    this.rawSql.exec(
+      "UPDATE mailbox_api_display SET data = json_set(json_remove(data, '$.backgroundsRead'), '$.remoteImages', json('false'))",
+    );
+  }
+
+  async inspectDisplayBackgrounds() {
+    return this.rawSql.exec<{ snippet: string; remoteImages: number | null; backgroundsRead: number | null }>(
+      `SELECT m.snippet,
+        json_extract(d.data, '$.remoteImages') AS remoteImages,
+        json_extract(d.data, '$.backgroundsRead') AS backgroundsRead
+      FROM messages m JOIN mailbox_api_display d ON d.id = m.id ORDER BY m.internal_date ASC, m.id ASC`,
+    ).toArray();
+  }
+
   async forceSnapshotDue() {
     this.rawSql.exec("UPDATE lifecycle SET value = json_set(value, '$.nextSnapshotAt', 0) WHERE id = 1");
     new TimerTable(this.rawSql).lower(JOURNAL_FLUSH, JOURNAL_FLUSH_REF, simNow ?? realDateNow());
@@ -1396,15 +1411,37 @@ export default {
           return Response.json({ value: value ?? null });
         }
         case '/__control/r2': {
-          const body = (await request.json()) as { op: 'list' | 'getJson' | 'deletePrefix'; prefix?: string; key?: string };
+          const body = (await request.json()) as {
+            op: 'list' | 'getJson' | 'deletePrefix' | 'putMany';
+            prefix?: string;
+            key?: string;
+            entries?: Array<{ key: string; value: string }>;
+          };
+          const listAllKeys = async (prefix?: string) => {
+            const keys: string[] = [];
+            let cursor: string | undefined;
+            for (;;) {
+              const page = await env.MAIL_STATE.list({ prefix, cursor });
+              for (const obj of page.objects) keys.push(obj.key);
+              if (!page.truncated || !page.cursor) break;
+              cursor = page.cursor;
+            }
+            return keys.sort();
+          };
           if (body.op === 'list') {
-            const list = await env.MAIL_STATE.list({ prefix: body.prefix });
-            return Response.json({ keys: list.objects.map((o) => o.key).sort() });
+            return Response.json({ keys: await listAllKeys(body.prefix) });
+          }
+          if (body.op === 'putMany') {
+            for (const entry of body.entries ?? []) {
+              await env.MAIL_STATE.put(entry.key, entry.value);
+            }
+            return Response.json({ written: (body.entries ?? []).length });
           }
           if (body.op === 'deletePrefix') {
-            const list = await env.MAIL_STATE.list({ prefix: body.prefix });
-            const keys = list.objects.map((o) => o.key);
-            if (keys.length) await env.MAIL_STATE.delete(keys);
+            const keys = await listAllKeys(body.prefix);
+            for (let i = 0; i < keys.length; i += 100) {
+              await env.MAIL_STATE.delete(keys.slice(i, i + 100));
+            }
             return Response.json({ deleted: keys.length });
           }
           const obj = await env.MAIL_STATE.get(body.key!);

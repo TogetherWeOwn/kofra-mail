@@ -282,11 +282,11 @@ test('crash-delete-112-post-restore: deleting a restored message whose attachmen
     },
     snapshot: async ({ ws, mb }) => {
       const s = await lab.snapshotState(ws, mb);
-      // Omit r2OrphanBackupCount here (backupCleanup drop bug is separately asserted by crash-snapshot & tracked by issue).
       return {
         mailbox: s.mailbox,
         sweeper: s.sweeper,
         kofraObjectCount: s.storage.kofraObjectCount,
+        r2OrphanBackupCount: s.storage.r2OrphanBackupCount,
         r2ManifestPresent: s.storage.r2ManifestPresent,
         d1: s.d1,
       };
@@ -376,4 +376,121 @@ test('crash-delete-case-retention: staff closed-case expiry purges immediately a
   } finally {
     await staffLab.close();
   }
+});
+
+function makeHtmlMime(options: {
+  messageId: string;
+  inReplyTo?: string;
+  subject: string;
+  to: string;
+  html: string;
+}): string {
+  const headers = [
+    `Message-ID: ${options.messageId}`,
+    ...(options.inReplyTo ? [`In-Reply-To: ${options.inReplyTo}`, `References: ${options.inReplyTo}`] : []),
+    'From: sender@example.net',
+    `To: ${options.to}`,
+    `Subject: ${options.subject}`,
+    'Date: Tue, 01 Dec 2026 12:00:00 +0000',
+    'MIME-Version: 1.0',
+    'Content-Type: text/html; charset=utf-8',
+  ];
+  return `${headers.join('\r\n')}\r\n\r\n${options.html}\r\n`;
+}
+
+test('crash-read-backgrounds: multi-message legacy CSS background scan stops after every row write 1..N and double-crash', async (t) => {
+  const report = await lab.runSweep({
+    name: 'read-backgrounds',
+    signal: t.signal,
+    setup: async (id) => {
+      const ws = `ws-${id}`;
+      const mb = `mb-${id}`;
+      const userId = `u-${id}`;
+      const domain = `${id}.example.test`;
+      const to = `alice@${domain}`;
+      await lab.seedWorkspace(ws, domain, [{ id: mb, userId, local: 'alice' }]);
+      const rootMsgId = `<bg-1-${id}@example.test>`;
+      await lab.ingestEmail(to, makeHtmlMime({
+        messageId: rootMsgId,
+        subject: 'Legacy CSS Thread',
+        to,
+        html: '<p style="background:url(https://example.test/bg-1.png)">First</p>',
+      }));
+      await lab.settleDeliveries(ws);
+      await lab.advanceClock(1_000);
+      await lab.ingestEmail(to, makeHtmlMime({
+        messageId: `<bg-2-${id}@example.test>`,
+        inReplyTo: rootMsgId,
+        subject: 'Re: Legacy CSS Thread',
+        to,
+        html: '<p>Plain HTML without remote backgrounds</p>',
+      }));
+      await lab.settleDeliveries(ws);
+      await lab.advanceClock(1_000);
+      await lab.ingestEmail(to, makeHtmlMime({
+        messageId: `<bg-3-${id}@example.test>`,
+        inReplyTo: rootMsgId,
+        subject: 'Re: Legacy CSS Thread',
+        to,
+        html: '<style>.hero{background-image:url(https://example.test/bg-3.png)}</style><div class="hero">Third</div>',
+      }));
+      await lab.settleDeliveries(ws);
+      await lab.flushMailbox(ws, mb);
+      const list = await lab.mailApi(ws, userId, 'GET', '/threads?view=inbox');
+      assert.equal(list.status, 200, JSON.stringify(list.body));
+      const items = (list.body as { items: Array<{ id: string }> }).items;
+      assert.equal(items.length, 1, 'All three HTML messages must share one thread');
+      await lab.box(ws, mb).forgetAllBackgrounds();
+      return { ws, mb, userId, threadId: items[0].id };
+    },
+    execute: async ({ ws, userId, threadId }) => {
+      await lab.mailApi(ws, userId, 'GET', `/threads/${threadId}`);
+    },
+    recover: async ({ ws, userId, threadId }) => {
+      const res = await lab.mailApi(ws, userId, 'GET', `/threads/${threadId}`);
+      if (lab.stopped) return;
+      assert.equal(res.status, 200, JSON.stringify(res.body));
+    },
+    snapshot: async ({ ws, mb, userId, threadId }) => {
+      const prevMode = lab.mode;
+      lab.mode = 'off';
+      try {
+        const display = await lab.box(ws, mb).inspectDisplayBackgrounds();
+        const thread = await lab.mailApi(ws, userId, 'GET', `/threads/${threadId}`);
+        assert.equal(thread.status, 200, JSON.stringify(thread.body));
+        const messages = ((thread.body as { messages: Array<{ text: string; remoteImages: boolean }> }).messages)
+          .map((m) => ({ text: m.text.trim(), remoteImages: m.remoteImages }));
+        return { display, messages };
+      } finally {
+        lab.mode = prevMode;
+      }
+    },
+  });
+  printReport(reports, report);
+  assertStopIntegrity(report);
+  assert.equal(report.baselineWrites.length, 3, 'Expected one mailbox_api_display update per legacy HTML message');
+  const base = report.baselineState as {
+    display: Array<{ snippet: string; remoteImages: number | null; backgroundsRead: number | null }>;
+    messages: Array<{ text: string; remoteImages: boolean }>;
+  };
+  assert.deepEqual(base.display, [
+    { snippet: 'First', remoteImages: 1, backgroundsRead: 1 },
+    { snippet: 'Plain HTML without remote backgrounds', remoteImages: 0, backgroundsRead: 1 },
+    { snippet: 'Third', remoteImages: 1, backgroundsRead: 1 },
+  ]);
+  assert.deepEqual(base.messages, [
+    { text: 'First', remoteImages: true },
+    { text: 'Plain HTML without remote backgrounds', remoteImages: false },
+    { text: 'Third', remoteImages: true },
+  ]);
+  // Verify a repeat open performs zero durable writes now that backgroundsRead is persisted.
+  const list = await lab.mailApi('ws-read-backgrounds-base', 'u-read-backgrounds-base', 'GET', '/threads?view=inbox');
+  const threadId = (list.body as { items: Array<{ id: string }> }).items[0].id;
+  lab.setMode('trace');
+  const repeat = await lab.mailApi('ws-read-backgrounds-base', 'u-read-backgrounds-base', 'GET', `/threads/${threadId}`);
+  const repeatWrites = [...lab.writes];
+  lab.setMode('off');
+  assert.equal(repeat.status, 200);
+  assert.deepEqual(repeatWrites, [], 'Completed readBackgrounds must not rewrite mailbox_api_display on repeat opens');
+  assert.deepEqual(report.counterexamples, []);
 });

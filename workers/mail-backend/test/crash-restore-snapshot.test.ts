@@ -143,26 +143,93 @@ test('crash-snapshot: snapshot capture, upload, manifest switch, prune and R2 cl
   assertStopIntegrity(report);
   const baseSnap = await lab.snapshotState('ws-snapshot-base', 'mb-snapshot-base');
   assert.equal(baseSnap.storage.r2OrphanBackupCount, 0, 'Baseline snapshot must clean up superseded R2 backup objects');
-  // Known #114 gap: crash after manifest switch (`UPDATE state SET flushed` / `markBackedUp`) before `cleanup()`
-  // drops in-memory superseded keys and leaves exactly 1 orphan R2 backup object.
-  // Allows fixed outcomes (0 counterexamples when #114 is integrated) and rejects any other point or field diff.
-  const manifestPutIdx = report.baselineWrites.findIndex((w) => w.store === 'r2' && w.op === 'put' && w.detail.endsWith('/manifest.json')) + 1;
-  const flushedIdx = report.baselineWrites.findIndex((w, i) => i + 1 > manifestPutIdx && w.store === 'do_sql' && w.detail.includes('UPDATE state SET flushed')) + 1;
-  const markBackedUpIdx = report.baselineWrites.findIndex((w, i) => i + 1 > flushedIdx && w.store === 'd1' && w.detail.includes('UPDATE mailboxes SET backup_initialized')) + 1;
-  assert.ok(manifestPutIdx >= 1 && flushedIdx > manifestPutIdx && markBackedUpIdx > flushedIdx,
-    `Expected manifestPut/flushed/markBackedUp sequence in snapshot baseline, got ${manifestPutIdx}/${flushedIdx}/${markBackedUpIdx}`);
-  const allowedPoints = new Set([`k=${flushedIdx}`, `k=${markBackedUpIdx}`]);
-  const expectedOrphan = {
-    ...(report.baselineState as Record<string, unknown>),
-    r2OrphanBackupCount: 1,
-  };
-  for (const ce of report.counterexamples) {
-    assert.equal(ce.kind, 'state_diff', `Non-state counterexample at ${ce.point}: ${ce.detail}`);
-    const isExpectedPoint = allowedPoints.has(ce.point) || ce.point.startsWith(`k1=${manifestPutIdx},`);
-    assert.ok(isExpectedPoint, `Unexpected snapshot counterexample point ${ce.point} [${JSON.stringify(ce.write)}]`);
-    assert.deepEqual(ce.actualState, expectedOrphan, `Unexpected snapshot state diff at ${ce.point}: must differ only by r2OrphanBackupCount=1`);
-  }
-  if (report.counterexamples.length > 0) {
-    console.log(`[crash-lab] snapshot reproduced ${report.counterexamples.length} real R2 backupCleanup counterexample(s)!`);
-  }
+  assert.deepEqual(report.counterexamples, []);
+});
+
+test('crash-backup-cleanup: oweCleanup and multi-page cleanBackup (r2.delete, cursor put, cursor delete) stop after every write 1..N and double-crash', { timeout: 240_000 }, async (t) => {
+  const report = await lab.runSweep({
+    name: 'backup-cleanup',
+    signal: t.signal,
+    setup: async (id) => {
+      const ws = `ws-${id}`;
+      const mb = `mb-${id}`;
+      const domain = `${id}.example.test`;
+      await lab.seedWorkspace(ws, domain, [{ id: mb, userId: `u-${id}`, local: 'alice' }]);
+      const to = `alice@${domain}`;
+      await lab.ingestEmail(to, makeMime({ messageId: `<clean-1-${id}@example.test>`, subject: 'Cleanup Msg 1' }));
+      await lab.settleDeliveries(ws);
+      await lab.flushMailbox(ws, mb, 20);
+      const doId = await lab.boxDoId(ws, mb);
+      const orphanPrefix = `journal/${doId}/snapshots/00000000-0000-4000-8000-000000000000/`;
+      const entries = Array.from({ length: 105 }, (_, i) => ({
+        key: `${orphanPrefix}${String(i + 1).padStart(3, '0')}.json`,
+        value: 'unused',
+      }));
+      entries.push({
+        key: `journal/${doId}/deltas/00000000-0000-4000-8000-000000000000/0000000000000001-0000000000000001.json`,
+        value: '[]',
+      });
+      const seedRes = await lab.dispatch('/__control/r2', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ op: 'putMany', entries }),
+      });
+      assert.equal(seedRes.status, 200);
+      await lab.ingestEmail(to, makeMime({ messageId: `<clean-2-${id}@example.test>`, subject: 'Cleanup Msg 2' }));
+      await lab.settleDeliveries(ws);
+      await lab.flushMailbox(ws, mb, 20);
+      await lab.box(ws, mb).forceSnapshotDue();
+      await lab.advanceClock(HOUR);
+      return { ws, mb };
+    },
+    execute: async ({ ws, mb }) => {
+      const b = lab.box(ws, mb);
+      for (let i = 0; i < 10; i++) {
+        if (lab.stopped) return;
+        await b.runMailboxAlarm();
+        if (lab.stopped) return;
+        const info = await b.isSettled();
+        if (info.lifecycleState === 'ready' && !info.hasUpload && !info.hasCleanup) break;
+      }
+    },
+    recover: async ({ ws, mb }) => {
+      await lab.flushMailbox(ws, mb, 30);
+    },
+    snapshot: async ({ ws, mb }) => {
+      const beforeRestore = await lab.snapshotState(ws, mb);
+      const prevMode = lab.mode;
+      lab.mode = 'off';
+      try {
+        const b = lab.box(ws, mb);
+        const rawState = JSON.parse(await b.inspectState(ws)) as { backupCleanup: unknown };
+        await b.wipeForRestore();
+        await b.restoreFromBackup(ws, mb);
+        await lab.flushMailbox(ws, mb, 25);
+        const afterRestore = await lab.snapshotState(ws, mb);
+        return {
+          beforeRestore: beforeRestore.mailbox,
+          afterRestore: afterRestore.mailbox,
+          backupCleanup: rawState.backupCleanup,
+          r2OrphanBackupCount: beforeRestore.storage.r2OrphanBackupCount,
+          r2ManifestPresent: beforeRestore.storage.r2ManifestPresent,
+          kofraObjectCount: beforeRestore.storage.kofraObjectCount,
+          sweeper: beforeRestore.sweeper,
+        };
+      } finally {
+        lab.mode = prevMode;
+      }
+    },
+  });
+  printReport(reports, report);
+  assertStopIntegrity(report);
+  const kvPuts = report.baselineWrites.filter((w) => w.store === 'do_kv' && w.op === 'put' && w.detail.includes('backupCleanup'));
+  const kvDeletes = report.baselineWrites.filter((w) => w.store === 'do_kv' && w.op === 'delete' && w.detail.includes('backupCleanup'));
+  const r2Deletes = report.baselineWrites.filter((w) => w.store === 'r2' && w.op === 'delete');
+  assert.ok(kvPuts.length >= 2, `Expected oweCleanup + multi-page cleanBackup cursor puts, got ${kvPuts.length}`);
+  assert.ok(r2Deletes.length >= 2, `Expected multi-page cleanBackup R2 deletes, got ${r2Deletes.length}`);
+  assert.ok(kvDeletes.length >= 1, `Expected final cleanBackup cursor delete, got ${kvDeletes.length}`);
+  const base = report.baselineState as { r2OrphanBackupCount: number; backupCleanup: unknown };
+  assert.equal(base.r2OrphanBackupCount, 0, 'Multi-page backup cleanup must leave 0 orphan R2 objects');
+  assert.equal(base.backupCleanup, null, 'Completed backup cleanup must delete the backupCleanup KV cursor');
+  assert.deepEqual(report.counterexamples, []);
 });
