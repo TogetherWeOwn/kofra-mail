@@ -23,6 +23,8 @@ type LookupEnv = Omit<Env, 'MAILBOX'> & {
 export type FileLinkHandle = { ws: string; mb: string; linkId: string };
 export type FileLinkView = Extract<LinkTarget, { status: 'live' }> & { handle: FileLinkHandle; fields: LinkLocationFields | null };
 type Gone = { status: 'gone' | 'unavailable' | 'limit' };
+type ContentRead = MailboxContentRecord & { reportViewRefusal?(reason: unknown): Promise<boolean> };
+const authorizedRead = Symbol();
 
 const accountId = (value: unknown): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= 256 && !/\p{Cc}/u.test(value);
@@ -42,10 +44,15 @@ export class ContentLookup extends WorkerEntrypoint<LookupEnv> {
     return owner(this.env, ws, mb);
   }
 
-  async messageRecord(ws: unknown, mb: unknown, sub: unknown, msg: unknown): Promise<MailboxContentRecord | null> {
+  async messageRecord(ws: unknown, mb: unknown, sub: unknown, msg: unknown, withReporter = false): Promise<ContentRead | null> {
     if (typeof ws !== 'string' || !isId(mb) || !accountId(sub) || !isId(msg) || await owner(this.env, ws, mb) !== sub) return null;
     const row = await this.env.MAILBOX.getByName(mailboxName(ws, mb)).contentRecord(ws, mb, msg);
-    return row && { rawKey: row.rawKey, attachments: row.attachments.map(({ part, objectKey }) => ({ part, objectKey })), verdict: row.verdict };
+    if (!row) return null;
+    const record: ContentRead = {
+      rawKey: row.rawKey, attachments: row.attachments.map(({ part, objectKey }) => ({ part, objectKey })), verdict: row.verdict,
+    };
+    if (withReporter) record.reportViewRefusal = reason => this.reportViewRefusal(ws, mb, sub, msg, reason, authorizedRead);
+    return record;
   }
 
   async linkReadCredential(ws: unknown, locationId: unknown): Promise<LinkReadCredential | null> {
@@ -77,9 +84,12 @@ export class ContentLookup extends WorkerEntrypoint<LookupEnv> {
     return this.env.MAILBOX.getByName(mailboxName(ws, mb)).chargeFileLink(ws, mb, linkId, bytes);
   }
 
-  async reportViewRefusal(ws: unknown, mb: unknown, sub: unknown, msg: unknown, reason: unknown): Promise<boolean> {
+  async reportViewRefusal(ws: unknown, mb: unknown, sub: unknown, msg: unknown, reason: unknown, read?: unknown): Promise<boolean> {
     if (typeof reason !== 'string' || !(VIEW_REFUSED_REASONS as readonly string[]).includes(reason)) return false;
-    if (!await this.messageRecord(ws, mb, sub, msg)) return false;
+    // Only the callback bound to a successful read can report after message expiry.
+    if (read === authorizedRead) {
+      if (await owner(this.env, ws, mb) !== sub) return false;
+    } else if (!await this.messageRecord(ws, mb, sub, msg)) return false;
     await new MailAlerts(this.env.DIRECTORY).recordViewRefused(reason, msg as string, Date.now());
     return true;
   }
