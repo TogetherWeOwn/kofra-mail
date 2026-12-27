@@ -108,9 +108,10 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       body = call.upload.bytes;
     }
 
-    const init: RequestInit & { credentials: 'same-origin'; mode: 'same-origin' } = {
+    // Under the page's no-referrer policy, Firefox and Safari send `Origin: null` with these requests and the API refuses it.
+    const init: RequestInit & { credentials: 'same-origin'; mode: 'same-origin'; referrerPolicy: 'same-origin' } = {
       method: route.method, headers, body,
-      credentials: 'same-origin', mode: 'same-origin', redirect: 'error', cache: 'no-store',
+      credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'error', cache: 'no-store',
     };
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;

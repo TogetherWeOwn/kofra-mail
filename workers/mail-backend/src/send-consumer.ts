@@ -12,6 +12,9 @@ export const ABANDON_RETRY_MS = 60_000;
 export const INVALID_RETRY_MS = 60 * 60_000;
 export const STORED_NOTIFY_MS = 5 * 60_000;
 export const UNCODED = 'uncoded';
+// Outage codes for attempts that spent no provider time: the mailbox gives neither the provider's backoff nor its alert.
+export const UNSENT = 'dispatch_unsent';
+export const DAILY_LIMIT = 'E_DAILY_LIMIT_EXCEEDED';
 
 export type ResultNotice = { kind: 'result'; ws: string; mb: string; sendId: string; fence: SendFence };
 
@@ -69,7 +72,6 @@ const REJECTED: Readonly<Record<string, string>> = {
   E_HEADERS_TOO_MANY: 'invalid_header',
 };
 const AMBIGUOUS = new Set(['E_INTERNAL_SERVER_ERROR']);
-const DAILY_LIMIT = 'E_DAILY_LIMIT_EXCEEDED';
 
 export type SettledSend = { ok: true; value: unknown } | { ok: false; error: unknown };
 export type SendClass = ProviderResult | { kind: 'provider_daily' };
@@ -146,6 +148,16 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
     catch (error) { log(ports, 'send_abandon_failed', error); }
     return { ack: true, step: 'abandoned', fence, cause };
   };
+  // Only this consumer knows that an authorized attempt sent nothing. Unless that reaches the mailbox or D1, the attempt
+  // counts as ambiguous and its quota charge stays.
+  const recordUnsent = (code: string) => record(message, ports, mailbox, fence, { kind: 'outage', code });
+  const abandonAuthorized = async (cause: string): Promise<DispatchOutcome> => {
+    try {
+      const abandoned = await mailbox.abandonClaim(ws, mb, sendId, fence, ports.now() + ABANDON_RETRY_MS);
+      if (abandoned.status === 'ok') return { ack: true, step: 'abandoned', fence, cause };
+    } catch (error) { log(ports, 'send_abandon_failed', error); }
+    return recordUnsent(UNSENT);
+  };
   const delayForGate = async (resetAt: number): Promise<DispatchOutcome> => {
     let delayed: DelayAnswer;
     try { delayed = await mailbox.delaySend(ws, mb, sendId, fence, 'gate', resetAt); }
@@ -202,7 +214,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   try { authorized = await mailbox.authorizeDispatch(ws, mb, sendId, fence, recipients, confirmed.dayEnd); }
   catch (error) {
     log(ports, 'send_authorize_failed', error);
-    return abandon('authorize');
+    return abandonAuthorized('authorize');
   }
   if (authorized.status === 'quota_window') return abandon('quota_window', authorized.retryAfter);
   if (authorized.status !== 'ok') return stale();
@@ -210,7 +222,7 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   const deadline = t0 + authorized.remainingMs;
   if (!(ports.now() < deadline)) {
     log(ports, 'send_deadline_missed');
-    return abandon('deadline');
+    return abandonAuthorized('deadline');
   }
   let call: Promise<unknown>;
   try { call = email.send(built.request); }
@@ -222,11 +234,9 @@ export async function dispatchSend(message: unknown, ports: ConsumerPorts): Prom
   if (classified.kind === 'provider_daily') {
     try {
       const delayed = await mailbox.delaySend(ws, mb, sendId, fence, 'provider_daily');
-      return delayed.status === 'delayed' ? { ack: true, step: 'delayed', fence } : stale();
-    } catch (error) {
-      log(ports, 'send_delay_failed', error);
-      return stale();
-    }
+      if (delayed.status === 'delayed') return { ack: true, step: 'delayed', fence };
+    } catch (error) { log(ports, 'send_delay_failed', error); }
+    return recordUnsent(DAILY_LIMIT);
   }
   return record(message, ports, mailbox, fence, classified);
 }

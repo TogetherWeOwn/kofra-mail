@@ -111,7 +111,7 @@ function declarations(items: Statement[]): CssPart[] {
     const property = statement.slice(0, colon).trim().toLowerCase();
     if (!/^-?[a-z][a-z\d-]*$/.test(property) || property === 'behavior' || property === '-moz-binding') continue;
     let value = statement.slice(colon + 1).trim();
-    const important = /\s*!\s*important$/i.exec(value);
+    const important = /!\s*important$/i.exec(value);
     if (important) value = value.slice(0, important.index).trimEnd();
     if (!value) continue;
     if (property === 'position') {
@@ -142,7 +142,7 @@ function rules(items: Statement[], level = 0): CssPart[] {
     if (close === items.length) break;
     const block = items.slice(i + 1, close + 1);
     i = close;
-    const media = /^@media\s*([\w\s.:()/,%-]+)$/i.exec(value);
+    const media = /^@media\s*([\w.:()/,%-][\w\s.:()/,%-]*)$/i.exec(value);
     if (media && level < 4) {
       const nested = rules(block.slice(0, -1), level + 1);
       if (nested.length) {
