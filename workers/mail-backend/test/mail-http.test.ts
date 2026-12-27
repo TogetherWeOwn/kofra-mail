@@ -48,6 +48,45 @@ test('search phrases match within a filename, not across filenames', async () =>
   } finally { await fixture.close(); }
 });
 
+test('search finds a word inside text that joins its words', async () => {
+  const fixture = await startMailHttpFixture();
+  try {
+    const mail = fixture.as('member');
+    const search = async (q: string) => (await mail.listThreads({ view: 'inbox', q })).items.map(({ id }) => id).sort();
+    const deliver = async (subject: string, text = 'Notes', name = 'Sender', file?: string) => (await fixture.deliver({
+      from: { name, email: 'sender@example.net' }, to: [], subject, text,
+      ...(file && { attachments: [{ name: file, type: 'application/pdf', bytes: new Uint8Array([42]) }] }),
+    })).threadId;
+    const japanese = await deliver('明日の会議について', '来週の請求書を送ります。\n会議、資料', '山田太郎', '見積書最終版.pdf');
+    const chinese = await deliver('会议纪要请查收');
+    const korean = await deliver('회의록을 보내드립니다');
+    const thai = await deliver('นัดประชุมวันจันทร์');
+    const khmer = await deliver('ការប្រជុំថ្ងៃច័ន្ទ');
+    await deliver('Invoices');
+    // The first word is inside the subject's text. The phrase matches only through the index, across punctuation.
+    const from = { name: 'Sender', email: 'sender@example.net' };
+    const { threadId: mixed, messageId } = await fixture.deliver({ from, to: [], subject: '十二月分の納品書です', text: '見学、日程' });
+    await fixture.deliver({ from, to: [], subject: 'Re: 十二月分の納品書です', text: '来月の交通費を精算', inReplyTo: messageId });
+    for (const [q, found] of [
+      ['納品書', mixed], ['"見学 日程"', mixed], ['納品書 "見学 日程"', mixed], ['"見学 日程" 納品書', mixed],
+      ['納品書 "見学 日程" invoices', undefined], ['納品書 "会議 資料"', undefined], ['請求書 "見学 日程"', undefined],
+      // All words must be in one message, not spread over its conversation.
+      ['交通費', mixed], ['納品書 交通費', mixed], ['"見学 日程" 交通費', undefined],
+      ['会議', japanese], ['"会議"', japanese], ['請求書', japanese], ['山田', japanese], ['見積書', japanese], ['最終版.pdf', japanese],
+      ['会議 請求書 notfound', undefined], ['会議 請求書', japanese], ['pdf 会議', japanese], ['invoices 会議', undefined],
+      // A phrase still matches across punctuation, as it does for words with spaces.
+      ['"会議 資料"', japanese], ['纪要', chinese], ['회의록', korean], ['회의', korean], ['ประชุม', thai], ['ប្រជុំ', khmer], ['会議室', undefined],
+    ] as const) assert.deepEqual(await search(q), found ? [found] : [], q);
+    // Words with spaces keep matching whole words only.
+    assert.deepEqual(await search('invoice'), []);
+    // The longest queries of one-character words stay within the storage limit on bound values.
+    assert.deepEqual(await search(Array(128).fill('会').join(' ')), [japanese, chinese].sort());
+    const characters = Array.from({ length: 128 }, (_, i) => String.fromCodePoint(0x5000 + i));
+    const many = await deliver('漢字表', characters.join(''));
+    assert.deepEqual(await search(characters.join(' ')), [many]);
+  } finally { await fixture.close(); }
+});
+
 test('the interactive demo mints fresh content URLs after its initial clock expires', async () => {
   const fixture = await startMailHttpFixture({ demo: true, startedAt: Date.now() - 660_000 });
   try {
