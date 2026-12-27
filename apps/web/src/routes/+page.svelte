@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';
@@ -32,6 +32,7 @@
   import { mailAction } from '#lib/mail-action.ts';
   import { driveSaveKey, driveSaveSettled } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
+  import { composeDraft, createTruncatedQuoteTracker, type ComposeMode, type QuotableMessage } from '#lib/compose-quote.ts';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -68,6 +69,7 @@
   let query = $state('');
   let status = $state('');
   let error = $state('');
+  let updateErrors = $state<string[]>([]);
   let selected = $state<string[]>([]);
   let newLabel = $state('');
   let labelError = $state('');
@@ -76,6 +78,7 @@
   const savingToDrive = new Set<string>();
   // The key each attachment's next save sends, once this page saw an earlier save of it answered.
   const driveKeys = new Map<string, string>();
+  const truncatedQuotes = createTruncatedQuoteTracker();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
   let recentSends = $state.raw<MailSend[]>([]);
@@ -101,6 +104,12 @@
   let request = 0;
   let access = 0;
   let threadRequest = 0;
+  const starUnconfirmed = 'The star change could not be confirmed. Check the star before you try again.';
+  const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
+  let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
+  let pendingUpdate: Promise<void> | undefined;
+  let pendingRead: Promise<void> | undefined;
+  let newestRefresh: Promise<void> | undefined;
   let threadRefresh = 0;
   let loadedPages = 1;
   let listState: string | undefined;
@@ -123,7 +132,10 @@
     if (view === 'search') return { view: 'all', q: query, tz: Intl.DateTimeFormat().resolvedOptions().timeZone };
     return { view: view === 'drafts' ? 'inbox' : view };
   }
-  function showError(cause: unknown) { error = cause instanceof Error ? cause.message : 'This action did not complete.'; }
+  const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
+  function showError(cause: unknown) { error = errorMessage(cause); }
+  function clearErrors() { error = ''; updateErrors = []; }
+  function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
   function matchingDraft(current: Session | undefined): RetainedDraft | undefined {
     const saved = retainedDraft;
     return saved && current && current.user.id === saved.userId && current.workspace.id === saved.workspaceId &&
@@ -135,6 +147,7 @@
   }
   function applySession(next: Session | undefined): boolean {
     if (next && !matchingDraft(next)) forgetRetainedDraft();
+    truncatedQuotes.sync(next);
     const changed = session?.user.id !== next?.user.id || session?.workspace.id !== next?.workspace.id ||
       session?.mailbox?.id !== next?.mailbox?.id;
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
@@ -146,7 +159,7 @@
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
       view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
-      error = ''; status = ''; newLabel = ''; labelError = '';
+      clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
@@ -268,6 +281,7 @@
   async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto'): Promise<void> {
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
+    if (mode === 'manual') clearErrors();
     if (view === 'search') error = '';
     busy = true;
     moreBusy = false;
@@ -333,7 +347,7 @@
     const isDrafts = view === 'drafts';
     const existingIds = new Set((isDrafts ? drafts : rows).map(({ id }) => id));
     let focusId: string | undefined;
-    moreBusy = true; error = '';
+    moreBusy = true; clearErrors();
     try {
       if (isDrafts) {
         const next = await api.listDrafts({ cursor });
@@ -364,7 +378,7 @@
     finally { if (ticket === request) moreBusy = false; }
   }
   async function initialize() {
-    initializing = true; error = '';
+    initializing = true; clearErrors();
     const scope = access;
     try {
       const next = await api.getSession();
@@ -427,7 +441,7 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { clearSendActivity(); forgetRetainedDraft(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => { clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
   });
   $effect(() => {
     if (!session?.features.m3) return;
@@ -455,7 +469,7 @@
   function syncHash() {
     if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
-      settings = undefined; admin = true; navOpen = false; error = ''; void focusHeading();
+      settings = undefined; admin = true; navOpen = false; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
     }
@@ -469,9 +483,9 @@
     replaceState('#mail', page.state);
     void focusHeading();
   }
-  async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
+  async function compose(event?: { mode: ComposeMode; message: QuotableMessage }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
-    error = ''; undoFeedback = ''; navOpen = false;
+    clearErrors(); undoFeedback = ''; navOpen = false;
     openingCompose = true;
     const scope = access;
     try {
@@ -506,24 +520,15 @@
         if (!current || retainedDraft !== saved) return;
         reconcileSearch(current.state);
       }
-      const active = identities.filter((identity) => identity.sendAs === 'active');
-      const isOwn = (email: string) => active.some((identity) => identity.email.toLowerCase() === email.toLowerCase());
-      const message = event?.message;
-      const reply = event?.mode === 'reply';
-      const prefix = reply ? 'Re:' : 'Fwd:';
-      const subject = message ? (message.subject.toLowerCase().startsWith(prefix.toLowerCase()) ? message.subject : `${prefix} ${message.subject}`) : '';
-      const signature = preferences.signature ? `\n\n${preferences.signature}` : '';
-      const quote = message ? `\n\n${reply ? `On ${shortDate.format(new Date(message.date))}, ${message.from.name} wrote:` : `Forwarded message from ${message.from.name} <${message.from.email}>`}\n${message.text.split('\n').map((line) => `> ${line}`).join('\n')}` : '';
-      const to = message && reply ? (message.sent ? message.to.slice(0, 1) : message.replyTo?.length ? message.replyTo : [message.from]) : [];
-      const preferred = message?.sent && reply ? message.from : message && reply && preferences.replyFromReceivedAddress ? [...message.to, ...message.cc].find((address) => isOwn(address.email)) : undefined;
-      const from = active.find((identity) => identity.email.toLowerCase() === preferred?.email.toLowerCase())?.email ?? preferences.defaultFrom;
+      const composed = composeDraft(event, identities, preferences, (date) => shortDate.format(date));
       restoredEdits = saved?.edits;
       if (saved) forgetRetainedDraft();
-      draft = {
-        from, to, cc: [], bcc: [], subject, body: signature + quote,
-        inReplyTo: reply ? message?.id : undefined, forwardOf: reply ? undefined : message?.id,
-        attachments: message && !reply ? message.attachments.map((file) => ({ kind: 'message', messageId: message.id, ...file })) : [],
-      };
+      if (composed.quotedTextTruncated) {
+        truncatedQuotes.remember(session, composed.sourceMessageId);
+        draft = composed.preview;
+      } else {
+        draft = composed.full;
+      }
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (scope === access) openingCompose = false; }
   }
@@ -597,22 +602,29 @@
     const latest = await api.getThread(id);
     if (ticket !== threadRequest) return;
     if (view === 'search' && !await checkMailbox()) return;
+    truncatedQuotes.observe(session, latest.messages);
     return latest;
   }
-  async function refreshOpenThread() {
+  function refreshOpenThread() {
+    newestRefresh = readOpenThread();
+    return newestRefresh;
+  }
+  async function readOpenThread(): Promise<void> {
     const id = thread?.thread.id;
     if (!id) return;
     const ticket = threadRequest;
     const refreshTicket = ++threadRefresh;
     try {
       const latest = await readThread(id, ticket);
-      if (latest && ticket === threadRequest && refreshTicket === threadRefresh && thread?.thread.id === id) {
+      if (ticket === threadRequest && refreshTicket !== threadRefresh) return newestRefresh;
+      if (latest && ticket === threadRequest && thread?.thread.id === id) {
         thread = latest;
         reconcileSearch(latest.state);
         if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
       }
     } catch (cause) {
-      if (ticket !== threadRequest || refreshTicket !== threadRefresh) return;
+      if (ticket !== threadRequest) return;
+      if (refreshTicket !== threadRefresh) return newestRefresh;
       if (isMailApiError(cause, 'not_found')) await closeThread();
       else showError(cause);
     }
@@ -624,8 +636,8 @@
   }
   async function navigate(next: UiView, id?: string) {
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
-    threadRequest++;
-    navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; error = ''; selected = [];
+    threadRequest++; latestOpen = undefined;
+    navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
     await refresh(); await focusHeading();
@@ -638,45 +650,99 @@
     if (!filter.endsWith(':')) { query = searchText; void navigate('search'); }
     else document.getElementById('mail-search')?.focus();
   }
-  async function updateThreads(ids: string[], set: ThreadChange) {
+  function sameContents(a: Conversation, b: Conversation) {
+    const contents = ({ thread, messages }: Conversation) => JSON.stringify([thread.id, thread.folders, messages.map(({ id }) => id)]);
+    return contents(a) === contents(b);
+  }
+  async function updateThreads(ids: string[], set: ThreadChange, conversation?: Conversation, recheck = true): Promise<{ state: string; checkedState?: string } | undefined> {
+    let checkedState: string | undefined;
     if (view === 'search') {
+      const scope = access;
       const listTicket = request;
       const ticket = threadRequest;
       const next = await checkMailbox();
-      if (!next || listTicket !== request || ticket !== threadRequest) return;
-      if (next.state !== listState) {
-        reconcileSearch(next.state);
-        return;
+      if (!next || scope !== access) return;
+      checkedState = next.state;
+      if (conversation) {
+        if (ticket !== threadRequest) return;
+        if (next.state !== conversation.state) {
+          reconcileSearch(next.state);
+          await refreshOpenThread();
+          if (!recheck || !thread || ticket !== threadRequest || thread.state === conversation.state || !sameContents(thread, conversation)) return;
+          return updateThreads(ids, set, thread, false);
+        }
+      } else {
+        const listChanged = listTicket !== request;
+        const starOutlivesList = listChanged && set.starred !== undefined;
+        if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
+        if (!listChanged && next.state !== listState) {
+          reconcileSearch(next.state);
+          return;
+        }
       }
     }
-    return api.updateThreads({ ids, set });
+    return { ...await api.updateThreads({ ids, set }), checkedState };
   }
-  async function open(id: string, button: HTMLButtonElement) {
+  async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    const listTicket = request;
-    const scope = access;
-    lastOpen = button; error = '';
+    lastOpen = button; clearErrors();
+    latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
-      if (view === 'search' && latest.state !== listState) {
+      if (view === 'search' && latest.state !== (revision ?? listState)) {
+        await pendingUpdate;
+        if (ticket !== threadRequest) return;
         invalidateSearchPages();
         return refresh();
       }
+      if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
       thread = latest;
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
-      if (ticket !== threadRequest || !latest.thread.unread) return;
-      const changed = await updateThreads([id], { unread: false });
-      if (!changed || scope !== access) return;
-      if (ticket === threadRequest && thread?.thread.id === id) {
-        thread = { ...thread, state: changed.state, thread: { ...thread.thread, unread: false } };
-      }
-      reconcileSearch(changed.state);
-      if (listTicket !== request) return;
-      rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
-      if (view === 'search') void refresh(true);
-      else void refreshViewCounts(listTicket);
-    } catch (cause) { if (ticket === threadRequest) showError(cause); }
+      if (ticket === threadRequest) await markRead();
+    } catch (cause) {
+      if (ticket !== threadRequest) return;
+      if (thread?.thread.id !== id) latestOpen = undefined;
+      showError(cause);
+    }
+  }
+  function markRead() {
+    const read = markConversationRead();
+    pendingRead = read.catch(() => {});
+    return read;
+  }
+  async function markConversationRead() {
+    const conversation = thread;
+    if (!conversation?.thread.unread) return;
+    const { id } = conversation.thread;
+    const ticket = threadRequest;
+    const listTicket = request;
+    const scope = access;
+    const changed = await updateThreads([id], { unread: false }, conversation);
+    if (!changed || scope !== access) return;
+    if (ticket === threadRequest && thread?.thread.id === id) {
+      thread = { ...thread, state: changed.state, thread: { ...thread.thread, unread: false } };
+    }
+    reconcileSearch(changed.state);
+    if (listTicket !== request) return;
+    rows = rows.map((row) => row.id === id ? { ...row, unread: false } : row);
+    if (view === 'search') void refresh(true);
+    else void refreshViewCounts(listTicket);
+  }
+  async function finishNewerOpen(target: NonNullable<typeof latestOpen>, revision: string, sameResults: boolean) {
+    const scope = access;
+    await refresh(true);
+    if (scope !== access || latestOpen !== target) return;
+    if (thread?.thread.id !== target.id) {
+      const listed = searchFailure ? sameResults : rows.some(row => row.id === target.id);
+      if (listed) void open(target.id, target.button, searchFailure && revision);
+      return;
+    }
+    await refreshOpenThread();
+    void pendingRead?.then(async () => {
+      if (scope !== access || latestOpen !== target || thread?.thread.id !== target.id) return;
+      try { await markRead(); } catch (cause) { if (scope === access && latestOpen === target) showError(cause); }
+    });
   }
   async function refreshViewCounts(ticket: number) {
     try {
@@ -687,7 +753,7 @@
     } catch (cause) { if (ticket === request) showError(cause); }
   }
   async function closeThread() {
-    threadRequest++;
+    threadRequest++; latestOpen = undefined;
     const id = thread?.thread.id;
     thread = undefined;
     await tick();
@@ -696,21 +762,49 @@
     else await focusHeading();
   }
   async function update(ids: string[], change: ThreadChange) {
-    if (mutating || !ids.length || refreshingSearch) return;
-    if (view === 'search') {
-      if (listState === undefined || views?.state !== listState) return;
-      if (thread ? thread.state !== listState : ids.some(id => !rows.some(row => row.id === id))) return;
-    }
-    const maximum = session?.limits.batchThreads;
-    if (maximum !== undefined && ids.length > maximum) { error = `Select no more than ${maximum} conversations at once.`; return; }
-    error = ''; mutating = true;
+    if (!ids.length) return;
+    const shown = thread;
     const ticket = threadRequest;
+    let waited = false;
+    while (shown && mutating) {
+      waited = true;
+      await pendingUpdate;
+    }
+    if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
+    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
+    const conversation = view === 'search' ? thread : undefined;
+    if (view === 'search' && !conversation) {
+      if (listState === undefined || views?.state !== listState) return;
+      if (ids.some(id => !rows.some(row => row.id === id))) return;
+    }
+    if (!waited) clearErrors();
+    const maximum = session?.limits.batchThreads;
+    if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
+    mutating = true;
+    let settle = () => {};
+    pendingUpdate = new Promise(resolve => { settle = resolve; });
+    const listTicket = request;
     const scope = access;
     try {
-      const changed = await updateThreads(ids, change);
-      if (!changed || scope !== access) return;
+      if (waited && shown && !conversation) {
+        const latest = await readThread(shown.thread.id, ticket);
+        if (!latest || scope !== access || ticket !== threadRequest) return;
+        if (!sameContents(latest, shown)) {
+          thread = latest;
+          showUpdateError(conversationChanged);
+          return;
+        }
+      }
+      const changed = await updateThreads(ids, change, conversation);
+      if (scope !== access) return;
+      if (!changed) {
+        if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
+        return;
+      }
+      const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
+      const sameResults = listState !== undefined && (listState === changed.checkedState || listState === changed.state);
       if (view === 'search') {
-        if (pausedSearch || change.folder || moreBusy) invalidateSearchPages();
+        if (pausedSearch || change.folder || (moreBusy && !newerOpen)) invalidateSearchPages();
         else if (changed.state !== listState) clearSearchResults();
       }
       if (change.folder) {
@@ -720,11 +814,16 @@
         const closeTicket = view === 'search' ? threadRequest : ticket;
         await refresh();
         if (closeTicket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
+      } else if (newerOpen) {
+        await finishNewerOpen(newerOpen, changed.state, sameResults);
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
-    } catch (cause) { if (scope === access) showError(cause); }
-    finally { if (scope === access) mutating = false; }
+    } catch (cause) { if (scope === access) showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed); }
+    finally {
+      if (scope === access) mutating = false;
+      settle();
+    }
   }
   async function createLabel(event: SubmitEvent) {
     event.preventDefault();
@@ -740,22 +839,30 @@
     finally { if (scope === access) labelSaving = false; }
   }
   async function download(messageId: string, file: MessageAttachment) {
-    error = '';
+    clearErrors();
     const scope = access;
     try {
       const link = await api.getAttachmentUrl(messageId, file.part);
       if (scope !== access) return;
       const url = contentFrameUrl(link.url, data.contentOrigin);
       if (!url || !(Date.parse(link.expiresAt) > Date.now())) throw new Error('The attachment download link is unavailable.');
-      const a = document.createElement('a');
-      a.href = url; a.download = file.name; a.rel = 'noreferrer noopener'; a.referrerPolicy = 'no-referrer'; a.click();
+      // A refused download answers with a page instead of a file. A frame keeps that page from replacing Mail, and
+      // loads only then: a file starts a download and never loads.
+      const frame = document.createElement('iframe');
+      frame.hidden = true; frame.referrerPolicy = 'no-referrer'; frame.src = url;
+      frame.onload = () => {
+        frame.remove();
+        if (scope === access) showError(new Error(`${file.name} could not be downloaded. Try again.`));
+      };
+      document.body.append(frame);
+      setTimeout(() => frame.remove(), Date.parse(link.expiresAt) - Date.now());
     } catch (cause) { if (scope === access) showError(cause); }
   }
   async function saveToDrive(messageId: string, file: MessageAttachment) {
     const ref = `${messageId}:${file.part}`;
     if (!session?.features.drive || savingToDrive.has(ref)) return;
     // A new save replaces the last save's notice, so a failure never shows beside an earlier "already in Drive".
-    error = ''; status = ''; savingToDrive.add(ref);
+    clearErrors(); status = ''; savingToDrive.add(ref);
     const scope = access;
     // Both keys are ready before the request leaves. Mail may answer with a later save of this attachment, and then the
     // next click follows that save.
@@ -786,7 +893,7 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={forgetRetainedDraft} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
 <TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
@@ -816,6 +923,7 @@
   </nav>
   <main id="mail-content" class="card" bind:this={headingHost} tabindex="-1" aria-busy={initializing || busy}>
     {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
+    {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} />
     {:else if initializing}
@@ -927,7 +1035,9 @@
 </div>
 {#if draft}
   {@const activeDraft = draft}
-  <Compose bind:this={composer} initial={activeDraft} {restoredEdits} {identities} {api} m3={session?.features.m3 === true}
+  <Compose bind:this={composer} initial={activeDraft} {restoredEdits}
+    quotedTextTruncated={truncatedQuotes.isQuotedTruncated(session, restoredEdits ?? activeDraft)}
+    {identities} {api} m3={session?.features.m3 === true}
     draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
     fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}
     onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(); } }}

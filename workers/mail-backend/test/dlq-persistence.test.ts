@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { Miniflare } from 'miniflare';
 import { RETENTION_MS } from '../src/reconcile.ts';
-import { migrateDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import { handleQueue, handleScheduled, type Env } from '../src/worker.ts';
 
 const deliveryId = '01KBN8ZJ7G0000000000000000';
@@ -12,10 +12,10 @@ const expected = (key: string) => ['POST', '/v1/alert', {
 }];
 
 async function setup(t: TestContext) {
-  const runtime = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  const runtime = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
   t.after(() => runtime.dispose());
   const db = await runtime.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
+  await migrateDirectory(directorySetup(runtime));
   const calls: unknown[] = [];
   const receiver = { status: 503, refused: new Set<string>() };
   const env = {

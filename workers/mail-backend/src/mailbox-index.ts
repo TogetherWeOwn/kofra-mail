@@ -50,6 +50,7 @@ export type ApiDraftRef = { id: string; rawKey: string; holder: string; revision
 export type PendingConfirmation = ConfirmEntry & { seq: number; publishedAt: number | null };
 export type HolderConfirmationCursor = [seq: number, key: string, holder: string];
 export const HOLDER_CONFIRM_BATCH = 64;
+const BACKGROUND_READ_MS = 2000;
 const trashLabel = 'trash';
 
 const SUBJECT_KEY = /^[a-f0-9]{64}$/;
@@ -236,11 +237,11 @@ export class MailboxIndex {
     return this.sql.exec('SELECT 1 FROM fingerprints WHERE key = ?', key).toArray().length > 0;
   }
 
-  private async parse(key: string): Promise<ParsedMail> {
+  private async parse(key: string, late?: Promise<never>): Promise<ParsedMail> {
     if (!key.startsWith('raw/') || !isObjectKey(key)) throw new PermanentMailError('Invalid raw key');
     let content: Uint8Array<ArrayBuffer>;
     try {
-      content = await this.objects.get(key);
+      content = await (late ? Promise.race([this.objects.get(key), late]) : this.objects.get(key));
     } catch (error) {
       if (error instanceof ObjectMissingError) throw new MissingMailError('Raw message object does not exist');
       if (error instanceof ObjectInvalidError) throw new PermanentMailError('Invalid mailbox object size');
@@ -479,6 +480,21 @@ export class MailboxIndex {
         this.sql.exec('UPDATE mailbox_filename_reindex SET rescan = 0, check_visibility = 0, revision = revision + ?', changed ? 1 : 0);
       }
     });
+  }
+
+  // Rows stored before the parser read CSS backgrounds. A slow or failed read never stops the thread from opening.
+  async readBackgrounds(rows: { id: string; raw_key: string }[]): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Background read timed out')), BACKGROUND_READ_MS); });
+    try {
+      for (const { id, raw_key } of rows) {
+        try {
+          const { display } = await this.parse(raw_key, late);
+          this.sql.exec(`UPDATE mailbox_api_display SET data = json_set(data, '$.remoteImages', json(?), '$.backgroundsRead', json('true')) WHERE id = ?`,
+            String(!!display?.remoteImages), id);
+        } catch (error) { if (!(error instanceof PermanentMailError)) return; }
+      }
+    } finally { clearTimeout(timer); }
   }
 
   async prepareApiDraft(id: string, bytes: Uint8Array<ArrayBuffer>, updatedAt: number, attachmentKeys: string[] = []): Promise<ApiDraftRef> {

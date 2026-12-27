@@ -701,6 +701,10 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(delivered.remoteImages, true);
       const inline = await h.deliver(message('Inline only', { html: '<img srcset="data:image/svg+xml,https://local-payload 1x">' }));
       assert.equal((await mail.getThread(inline.threadId)).messages[0].remoteImages, false);
+      const background = await h.deliver(message('Background only', { html: '<p style="background:url(https://example.net/image.png)">Formatted</p>', remoteImages: true }));
+      assert.equal((await mail.getThread(background.threadId)).messages[0].remoteImages, true);
+      const legacy = await h.deliver(message('Legacy background', { html: '<table background="https://example.net/image.png"><tr><td>Formatted</td></tr></table>' }));
+      assert.equal((await mail.getThread(legacy.threadId)).messages[0].remoteImages, false);
       const now = Date.parse(delivered.receivedAt);
       const [{ part }] = delivered.attachments;
       const without = await mail.getBodyUrl(html.messageId, { remoteImages: false });

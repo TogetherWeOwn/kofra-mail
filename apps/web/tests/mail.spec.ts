@@ -53,6 +53,8 @@ test('a long unbroken label fits the actual viewport', async ({ page }) => {
 test('downloads a message attachment through a signed content-origin URL', async ({ page, origins }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   const minted = page.waitForResponse((response) => /\/api\/v1\/messages\/[^/]+\/attachments\/\d+\/url$/.test(new URL(response.url()).pathname));
   const download = page.waitForEvent('download');
   await page.getByRole('button', { name: 'Download floor-plan-notes.txt' }).click();
@@ -67,11 +69,15 @@ test.describe('with Drive', () => {
   test.use({ drive: true });
 
   test('a save whose reply was lost keeps its one Drive file when retried in a new tab after the browser cleared its storage', async ({ page }) => {
-    const thread = (tab: Page) => tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ });
+    const open = async (tab: Page) => {
+      await tab.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+      // The formatted body replaces the plain text and moves the attachments down, so an earlier click can land on it.
+      await expect(tab.locator('iframe')).toBeVisible();
+    };
     const save = (tab: Page) => tab.getByRole('button', { name: 'Save floor-plan-notes.txt to Drive' });
     const saved = (tab: Page) => tab.waitForResponse(response => response.url().endsWith('/save-to-drive?bound=1'));
     await page.goto('/');
-    await thread(page).click();
+    await open(page);
     let lost: { driveFileId: string } | undefined;
     await page.route('**/save-to-drive?bound=1', async route => {
       lost = await (await route.fetch()).json();
@@ -82,7 +88,7 @@ test.describe('with Drive', () => {
     await page.evaluate(() => localStorage.clear());
     const tab = await page.context().newPage();
     await tab.goto('/');
-    await thread(tab).click();
+    await open(tab);
     const retry = saved(tab);
     await save(tab).click();
     expect(await (await retry).json()).toEqual(lost);
@@ -104,6 +110,42 @@ test('searches and can star the result', async ({ page }) => {
   await page.getByRole('button', { name: 'Star Floor plan revisions' }).click();
   await mailbox(page, 'Starred');
   await expect(page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).first()).toBeVisible();
+  await accessible(page);
+});
+
+for (const destination of ['view', 'search']) test(`a star on a search result survives opening another ${destination} during a slow mailbox check`, async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  const plan = page.locator('.mail-row').filter({ hasText: 'Floor plan revisions' });
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(plan).toHaveCount(1);
+
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/session', async route => {
+    started.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  await plan.getByRole('button', { name: 'Star Floor plan revisions' }).click();
+  await started.promise;
+  if (destination === 'view') {
+    await mailbox(page, 'Starred');
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+  } else {
+    await search.fill('from:mira@example.net');
+    await search.press('Enter');
+    await expect(page.locator('.mail-row').filter({ hasText: 'Project schedule' })).toBeVisible();
+  }
+  release.resolve();
+  const unstar = plan.getByRole('button', { name: 'Unstar Floor plan revisions' });
+  await expect(unstar).toBeVisible();
+
+  await page.reload();
+  await search.fill('floor');
+  await search.press('Enter');
+  await expect(unstar).toBeVisible();
   await accessible(page);
 });
 
