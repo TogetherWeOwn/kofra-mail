@@ -97,7 +97,7 @@
   let restoredEdits = $state.raw<DraftEdits>();
   type RetainedDraft = { userId: string; workspaceId: string; mailboxId: string; edits: DraftEdits };
   let retainedDraft: RetainedDraft | undefined;
-  let composer = $state.raw<{ snapshotEdits(refused?: Operation): DraftEdits }>();
+  let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
@@ -206,8 +206,8 @@
   }
   // A second refusal can arrive after the first has closed Compose. The edits
   // kept by the first must outlive it.
-  function unsavedDraft(refused?: Operation): RetainedDraft | undefined {
-    const edits = draft && composer?.snapshotEdits(refused);
+  function unsavedDraft(): RetainedDraft | undefined {
+    const edits = draft && composer?.snapshotEdits();
     if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
     return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
   }
@@ -218,7 +218,7 @@
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      const unsaved = operation === 'getSession' ? undefined : unsavedDraft(operation);
+      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         applySession({ ...session, mailbox: undefined });

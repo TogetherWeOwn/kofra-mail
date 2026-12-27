@@ -1385,6 +1385,72 @@ test('edits to a saved draft survive a second refusal while the mailbox recovers
   expect((await service.listDrafts({})).items).toMatchObject([{ id: saved.id, inReplyTo: input.inReplyTo, body }]);
 });
 
+test.describe('mailbox recovery after an accepted write', () => {
+  test.use({ sending: true });
+
+  for (const action of ['Save draft', 'Send']) for (const reply of ['lost', 'delayed']) {
+    test(`${action} happens once when its reply is ${reply} across a refusal`, async ({ page, origins }) => {
+      const service = serviceAt(origins.appOrigin);
+      const sending = action === 'Send';
+      const stored = async () => (await (sending ? service.listSends({}) : service.listDrafts({}))).items;
+      const path = sending ? '**/api/v1/drafts/*/send' : '**/api/v1/drafts';
+      const refused = { status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } };
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Compose', exact: true }).click();
+      const editor = page.getByRole('dialog', { name: 'New message' });
+      await editor.getByLabel('To', { exact: true }).fill('friend@example.net');
+      await editor.getByLabel('Message body').fill('Only once');
+      const submit = editor.getByRole('button', { name: sending ? /^(Retry send|Send)$/ : 'Save draft', exact: true });
+      const writes: string[] = [];
+      page.on('request', request => {
+        if (request.method() === 'POST' && request.url().endsWith(sending ? '/send' : '/drafts')) {
+          writes.push(request.headers()['idempotency-key']);
+        }
+      });
+      if (reply === 'lost') {
+        await page.route(path, async route => {
+          expect((await route.fetch()).status()).toBe(sending ? 202 : 201);
+          await route.abort();
+        }, { times: 1 });
+        await submit.click();
+        await expect(editor.getByRole('alert')).toBeVisible();
+        const [original] = await stored();
+        await page.route(path, route => route.fulfill(refused), { times: 1 });
+        const checked = page.waitForResponse('**/api/v1/session');
+        await submit.click();
+        await checked;
+        await expect(editor.getByLabel('Message body')).toHaveValue('Only once');
+        expect(writes).toHaveLength(2);
+        await submit.click();
+        await expect(editor).toHaveCount(0);
+        expect(await stored()).toMatchObject([{ id: original.id }]);
+        expect(writes).toEqual([writes[0], writes[0], writes[0]]);
+      } else {
+        const write = hold(() => true, { saveFirst: true });
+        await page.route(path, write.handle);
+        await submit.click();
+        await write.reached;
+        expect(await stored()).toHaveLength(1);
+        await page.route('**/api/v1/views*', route => route.fulfill(refused), { times: 1 });
+        const denied = page.waitForResponse('**/api/v1/views*');
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        expect((await denied).status()).toBe(403);
+        // The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose.
+        await expect(editor.getByLabel('Message body')).toBeEnabled();
+        const answer = page.waitForResponse(path);
+        write.release();
+        expect((await answer).status()).toBe(sending ? 202 : 201);
+        await expect(editor.getByLabel('Message body')).toHaveValue('Only once');
+        const [original] = await stored();
+        await submit.click();
+        await expect(editor).toHaveCount(0);
+        expect(await stored()).toMatchObject([{ id: original.id }]);
+        expect(writes).toEqual([writes[0], writes[0]]);
+      }
+    });
+  }
+});
+
 test('outbound, upload and undo routes return typed 501 without removing a draft', async ({ origins }) => {
   const api = createHttpMailService({
     baseUrl: `${origins.appOrigin}/api/v1`,

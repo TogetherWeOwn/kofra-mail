@@ -391,6 +391,40 @@ test.describe('real outbound compose', () => {
     });
   }
 
+  for (const status of [401, 403] as const) test(`a late refusal of a send that a ${status} interrupted does not free the newer send`, async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Sent once');
+    await compose.getByLabel('Message body').fill('First text');
+    let sends = 0;
+    const refuse = Promise.withResolvers<void>();
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      if (sends++) return route.fallback();
+      await refuse.promise;
+      await route.fulfill(forbidden);
+    });
+    const first = page.waitForRequest(request => request.url().endsWith('/send'));
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await first;
+    await interrupt(page, compose, status);
+
+    await compose.getByLabel('Message body').fill('Newer text');
+    const reply = await holdReply(page, '**/api/v1/drafts/*/send');
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    await reply.reached;
+    const refused = page.waitForResponse(response => response.url().endsWith('/send') && response.status() === 403);
+    refuse.resolve();
+    await refused;
+    await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+    await expect(compose.getByLabel('Message body')).toHaveValue('Newer text');
+    await reply.release();
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    await expect(compose).toBeHidden();
+    expect(await items(page, 'sends')).toHaveLength(1);
+    expect(await items(page, 'drafts')).toEqual([]);
+  });
+
   for (const action of ['Discard draft', 'Save draft', 'Send']) test(`text saved again after ${action} in another tab is not lost`, async ({ page, context }) => {
     await page.goto('/');
     const compose = await editor(page);

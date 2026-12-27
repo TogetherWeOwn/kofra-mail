@@ -1,5 +1,5 @@
 <script module lang="ts">
-  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput, Operation } from '@riaklo/mail-contract';
+  import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
   import type { MailAttempt } from './mail-action';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
@@ -35,9 +35,9 @@
   const { lostSave, lostSend, edits } = startInitial();
   let form = $state<FormEdits>(edits);
   /** The edits, with the keys of a first save and a send that the server may have accepted. */
-  export function snapshotEdits(refused?: Operation): DraftEdits {
-    const saveOpen = !('id' in form) && ((creating && refused !== 'createDraft') || createUnconfirmed);
-    const sendOpen = (sending && refused !== 'sendDraft') || sendUnconfirmed;
+  export function snapshotEdits(): DraftEdits {
+    const saveOpen = !('id' in form) && (creating || createUnconfirmed);
+    const sendOpen = sending || sendUnconfirmed;
     return {
       ...$state.snapshot(form),
       ...(saveOpen && { lostSave: create.current() }),
@@ -154,7 +154,7 @@
   async function createDraft(body: DraftInput) {
     creating = true;
     try {
-      const saved = await api.createDraft(body, create.options(body));
+      const saved = await api.createDraft(body, { ...create.options(body), onAnswer: () => { creating = false; } });
       createUnconfirmed = false;
       return saved;
     } catch (cause) {
@@ -263,7 +263,7 @@
       try {
         sending = true;
         const earlierOpen = sendUnconfirmed;
-        const reply = api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
+        const reply = api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision, onAnswer: () => { sending = false; } });
         sendRefused = reply.then(() => false, cause => !earlierOpen && wasRefused(cause));
         const sent = await reply;
         onSent(sent, body.subject, event.detail === 0);
