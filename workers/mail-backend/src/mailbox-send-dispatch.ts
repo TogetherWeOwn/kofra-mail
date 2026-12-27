@@ -4,6 +4,7 @@ import { senderActive } from './mailbox-send-sender.ts';
 import { linkFloorBelow } from './file-links.ts';
 import { SendStalls } from './mailbox-send-stalls.ts';
 import { stageSendEvent, stageSendSuppression, type SendEventCode } from './send-alert-events.ts';
+import { DAILY_LIMIT, UNSENT } from './send-consumer.ts';
 import { NOTICE_BACKOFF_MAX_MS, NOTICE_BACKOFF_MS, RESTORING_NOTICE_MS } from './send-result-backoff.ts';
 import {
   dispatchRow, fenceRows, ledger, markRows, releaseList, SEND_DRIVE, sendRow, sentCopyId, TERMINAL, validErrorCode, validProviderId, validReason,
@@ -33,6 +34,7 @@ export const STUCK_FAILURES = 8;
 export const RECHECK_LEASE_MS = 5 * 60_000;
 export const GATE_RESET_MAX_MS = 32 * 24 * 60 * 60_000;
 export const RELEASE_BATCH = 64;
+const QUOTA_DAY_MS = 24 * 60 * 60_000;
 
 export type ProviderResult =
   | { kind: 'accepted'; messageId: string | null; suppressed?: number[] }
@@ -572,6 +574,8 @@ export class SendDispatcher {
     if (!validFence(fence)) throw new Error('Invalid send fence');
     checkResult(result);
     if (!await this.readyFor(scope)) return { status: 'restoring' };
+    const code = result.kind === 'outage' ? result.code : null;
+    const reset = code === DAILY_LIMIT ? await this.quotaReset() : null;
     await ports.beforeRecord?.(fence);
     const alerts: SendEventCode[] = [];
     let alertAt: number | undefined;
@@ -592,6 +596,8 @@ export class SendDispatcher {
         .filter(idx => m.recipient(idx)?.state === 'attempting' && sameFence(m.attemptingFence(idx), fence));
       let next: number | null = null;
       let refused = false;
+      let outcome: SendFenceOutcome = result.kind;
+      let unfinished = 0;
       switch (result.kind) {
         case 'accepted': {
           const suppressed = new Set(result.suppressed ?? []);
@@ -614,12 +620,26 @@ export class SendDispatcher {
         case 'try_later':
         case 'outage': {
           for (const idx of attempting) m.setRecipient(idx, 'pending');
+          m.addRelease(fence);
+          refused = true;
+          if (code === UNSENT) {
+            outcome = 'abandoned';
+            unfinished = m.d.unfinished + 1;
+            next = m.d.nextAttemptAt = Math.max(ctx.now, row.leaseUntil + ctx.skew);
+            break;
+          }
+          if (reset !== null) {
+            outcome = 'delayed';
+            m.state = 'delayed';
+            const refusedToday = row.leaseUntil >= reset - QUOTA_DAY_MS;
+            next = m.d.delayedUntil = refusedToday ? Math.max(ctx.now, reset + ctx.skew) : ctx.now;
+            this.stalls.release(id, ctx.now, false, next);
+            break;
+          }
           const wait = refusalBackoff(result.kind === 'try_later' ? m.d.refusals++ : m.d.outages++);
           next = m.d.nextAttemptAt = ctx.now + wait;
           if (result.kind === 'try_later') m.d.providerWait += wait;
           else alerts.push('send_outage');
-          m.addRelease(fence);
-          refused = true;
           break;
         }
         case 'ambiguous':
@@ -632,9 +652,9 @@ export class SendDispatcher {
           if (result.code !== undefined && result.code !== 'timeout') alerts.push('send_unknown_error');
           break;
       }
-      m.putFence({ ...row, outcome: result.kind });
+      m.putFence({ ...row, outcome });
       m.endLease();
-      m.d.unfinished = 0;
+      m.d.unfinished = unfinished;
       let driveAt = next ?? ctx.now;
       if (m.d.ambiguous >= AMBIGUOUS_CAP || m.d.providerWait >= DEADLINE_MS) {
         alerts.push(m.d.ambiguous >= AMBIGUOUS_CAP ? 'send_ambiguous_cap' : 'send_deadline');
@@ -682,18 +702,7 @@ export class SendDispatcher {
       if (resetAt! <= now || resetAt! > now + GATE_RESET_MAX_MS) throw new Error('Invalid quota reset');
     }
     if (!await this.readyFor(scope)) return { status: 'restoring' };
-    let reset = resetAt;
-    if (reset === undefined) {
-      try {
-        const quota = ports.quota();
-        if (!quota) throw new Error('Send quota binding missing');
-        reset = await quota.resetAt();
-      } catch (error) {
-        await this.alert('send_quota_failed');
-        throw error;
-      }
-    }
-    const until = reset + ports.clockSkewMs;
+    const until = (resetAt ?? await this.quotaReset()) + ports.clockSkewMs;
     const answer = await ports.local(timers => this.report(id, fence, timers, cause === 'provider_daily', (m, ctx) => {
       m.state = 'delayed';
       m.d.delayedUntil = Math.max(until, ctx.now);
@@ -702,6 +711,17 @@ export class SendDispatcher {
     if (answer.status !== 'done') return answer.status === 'ok' ? { status: 'stale' } : { status: answer.status };
     await this.releaseNow(scope, id, fence);
     return { status: 'delayed', until: answer.at };
+  }
+
+  private async quotaReset(): Promise<number> {
+    try {
+      const quota = this.ports.quota();
+      if (!quota) throw new Error('Send quota binding missing');
+      return await quota.resetAt();
+    } catch (error) {
+      await this.alert('send_quota_failed');
+      throw error;
+    }
   }
 
   async abandon(scope: DispatchScope, id: string, fence: SendFence, retryAt: number): Promise<AbandonAnswer> {

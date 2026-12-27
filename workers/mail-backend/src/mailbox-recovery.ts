@@ -88,7 +88,6 @@ export type RestorePorts = {
   now(): number;
   fence(): Promise<number | null>;
   replayPage(after: number): Promise<ReplayDelivery[]>;
-  release(key: string, holder: string): Promise<void>;
   confirm?(entries: ConfirmEntry[]): Promise<ConfirmAnswer[]>;
   rebuild?(now: number): void;
 };
@@ -472,14 +471,11 @@ export class MailboxRecovery {
         }
         const key = manifest.delta_keys[life.delta];
         const rows = await readDelta(this.bucket, key, deltaRange(this.prefix, key)!);
-        let releases: Array<{ key: string; holder: string }> = [];
         const through = rows[rows.length - 1].seq;
-        const next = save({ ...life, delta: life.delta + 1, confirmationAfter: undefined }, () => {
-          releases = rows.flatMap(row => this.index.replayRow(row));
+        return save({ ...life, delta: life.delta + 1, confirmationAfter: undefined }, () => {
+          for (const row of rows) this.index.replayRow(row);
           this.index.coverConfirmations(through, ports.now());
         });
-        for (const release of releases) await ports.release(release.key, release.holder);
-        return next;
       }
       case 'deliveries': {
         const rows = await ports.replayPage(life.after);
