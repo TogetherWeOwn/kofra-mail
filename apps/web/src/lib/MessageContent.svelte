@@ -13,6 +13,7 @@
   const phishing = $derived(message.verdict.level === 'phishing');
   const allowedOrigin = $derived(formatted || message.textTruncated ? origin : undefined);
   const frameSrc = $derived(contentFrameUrl(src, allowedOrigin));
+  const expectFrame = $derived(Boolean(allowedOrigin && formatted && !unavailable));
   let revision = 0;
   let expiry: ReturnType<typeof setTimeout> | undefined;
   function cancel() { revision++; clearTimeout(expiry); }
@@ -55,8 +56,8 @@
 {#if message.remoteImages}
   <div class="notice image-notice"><ImageOff size={18} /><span>{phishing ? 'Remote images stay blocked because this message may be phishing.'
     : images ? 'Remote images shown for this message' : 'Remote images blocked'}</span>
-    {#if !phishing && allowedOrigin && (frameSrc || pending)}
-      <button class="pill" disabled={pending} onclick={() => load(!images)}>{images ? 'Hide images' : 'Show images'}</button>
+    {#if !phishing && allowedOrigin && (frameSrc || pending || expectFrame)}
+      <button class="pill" disabled={pending || !frameSrc} onclick={() => load(!images)}>{images ? 'Hide images' : 'Show images'}</button>
     {/if}
   </div>
 {/if}
@@ -65,8 +66,12 @@
   <p class="plain-message">{message.text}</p>
   {#if message.textTruncated}<p class="muted">This message preview is truncated.</p>{/if}
 {/snippet}
-{#if frameSrc}
-  <iframe title={`${message.hasHtml ? 'Formatted message' : 'Full message'}: ${message.subject}`} src={frameSrc} sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
+{#if frameSrc || expectFrame}
+  {#if frameSrc}
+    <iframe class="message-frame" title={`${message.hasHtml ? 'Formatted message' : 'Full message'}: ${message.subject}`} src={frameSrc} sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>
+  {:else}
+    <div class="message-frame loading" role="status"><p class="muted">Loading formatted message…</p></div>
+  {/if}
   <details class="text-fallback"><summary>{message.textTruncated ? 'View plain text preview' : 'View plain text'}</summary>{@render plainText()}</details>
 {:else}
   {@render plainText()}
@@ -74,7 +79,8 @@
 {/if}
 
 <style>
-  iframe { display: block; width: 100%; min-height: 12rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+  .message-frame { display: block; width: 100%; height: 12rem; border: 1px solid var(--line); border-radius: 6px; background: var(--surface); }
+  .loading { display: grid; place-items: center; }
   .image-notice span { flex: 1; }
   .text-fallback { margin-top: 10px; }
   summary { cursor: pointer; color: var(--accent); }
