@@ -10,6 +10,7 @@
   let pending = $state(false);
   let unavailable = $state(false);
   const formatted = $derived(message.hasHtml);
+  const phishing = $derived(message.verdict.level === 'phishing');
   const allowedOrigin = $derived(formatted || message.textTruncated ? origin : undefined);
   const frameSrc = $derived(contentFrameUrl(src, allowedOrigin));
   let revision = 0;
@@ -52,8 +53,9 @@
 </script>
 
 {#if message.remoteImages}
-  <div class="notice image-notice"><ImageOff size={18} /><span>{images ? 'Remote images shown for this message' : 'Remote images blocked'}</span>
-    {#if allowedOrigin && (frameSrc || pending)}
+  <div class="notice image-notice"><ImageOff size={18} /><span>{phishing ? 'Remote images stay blocked because this message may be phishing.'
+    : images ? 'Remote images shown for this message' : 'Remote images blocked'}</span>
+    {#if !phishing && allowedOrigin && (frameSrc || pending)}
       <button class="pill" disabled={pending} onclick={() => load(!images)}>{images ? 'Hide images' : 'Show images'}</button>
     {/if}
   </div>

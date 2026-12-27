@@ -7,19 +7,20 @@ import { lookupRecipient } from '../src/directory.ts';
 import { receive } from '../src/inbound.ts';
 import { Outbox } from '../src/outbox.ts';
 import { handleEmail, handleQueue, type Env } from '../src/worker.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 
 const bytes = new TextEncoder().encode('Authentication-Results: mx.cloudflare.net; dmarc=fail\r\nAuthentication-Results: mx.cloudflare.net; dmarc=pass\r\n\r\nhello\n');
 const digest = createHash('sha256').update(bytes).digest('hex');
 const id = '01KBN8ZJ7G0000000000000000';
 const rawKey = `raw/${digest}/${id}`;
 const recipient = { workspaceId: 'workspace', mailboxId: 'box' };
-const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
 let db: D1Database;
 before(async () => {
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
-  await seedDirectory(db, 'workspace', ['box', 'cursor']);
+  const directory = directorySetup(mf);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, 'workspace', ['box', 'cursor']);
 });
 after(() => mf.dispose());
 

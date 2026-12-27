@@ -363,7 +363,7 @@ test('five consumer crashes after the authorization hold the send; it never fail
   for (let round = 0; round < 5; round++) {
     await crashAt(h, 'after:authorizeDispatch');
     const crashed = await consume(h, id);
-    assert.equal(step(crashed), 'crashed:abandoned');
+    assert.equal(step(crashed), 'crashed:store_failed', 'the dead consumer could not report that it sent nothing');
     await until(h, await leaseOf(h, id, crashed) + SKEW);
   }
   assert.deepEqual(await consume(h, id), { ack: true, step: 'not_now' });
@@ -1296,3 +1296,192 @@ test('real quota: two mailboxes with the same sendId and recipient have independ
   assert.deepEqual((await calls(h)).map(({ mb, to }) => ({ mb, to })),
     [MB, otherMessage.mb].map(mb => ({ mb, to: ['friend@example.net'] })));
 }, { ...realQuota, fixedSendId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }));
+
+const crashQuota = { ...realQuota, startedAt: Date.parse('2026-11-17T16:00:00Z') };
+const chargesOf = async (h: Fixture, id: string) => (await h.quota<{ sendId: string; charges: number }[]>('balances'))
+  .filter(row => row.sendId === id).reduce((sum, row) => sum + row.charges, 0);
+const retryUntilSent = async (h: Fixture, id: string) => {
+  for (const wait of [LEASE + SKEW + minute, minute]) {
+    await h.advance(wait);
+    await drain(h);
+  }
+  await h.advance(minute);
+  assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
+};
+
+for (const [name, failures] of [
+  ['the authorization commits and its reply is lost', ['after:authorizeDispatch']],
+  ['the abandon fails too', ['after:authorizeDispatch', 'abandonClaim']],
+  ['the mailbox stays unreachable', ['after:authorizeDispatch', 'abandonClaim', 'recordResult']],
+  ['the authorization never commits and the mailbox stays unreachable', ['authorizeDispatch', 'abandonClaim', 'recordResult']],
+] as const) {
+  test(`no provider call ran, ${name}: one copy and one quota charge`, () => withConsumer(async (h, mail, from) => {
+    const id = await queued(h, mail, from, 'unsent');
+    for (const method of failures) await h.consumer('failNext', method);
+    await consume(h, id);
+    for (const method of failures) await h.consumer('failNext', method, 0);
+    assert.equal((await calls(h)).length, 0);
+    await retryUntilSent(h, id);
+    assert.equal((await calls(h)).length, 1);
+    assert.equal(await chargesOf(h, id), 1);
+    assert.equal(logged(h, 'send_ambiguous_retry').length, 0, 'a call that never ran is no ambiguous event');
+    assert.deepEqual(await h.directoryRows('SELECT 1 FROM send_results WHERE send_id = ?', id), []);
+  }, crashQuota));
+}
+
+test('a consumer that dies just before or just after the provider accepts leaves the same evidence: nothing is sent within the lease, and each authorized attempt keeps its charge', () => withConsumer(async (h, mail, from) => {
+  const evidence = [];
+  for (const [point, accepted] of [['after:authorizeDispatch', 0], ['before:recordResult', 1]] as const) {
+    const to = `${accepted ? 'after' : 'before'}@example.net`;
+    const id = await queued(h, mail, from, `dies-${accepted}`, { to: [{ email: to }] });
+    await crashAt(h, point);
+    const lost = await consume(h, id);
+    const sentTo = async () => (await calls(h)).filter(call => call.to.includes(to)).length;
+    assert.equal(await sentTo(), accepted);
+    const state = await h.sendState(id);
+    evidence.push({ ledger: ledgerOf(state), fences: state.fences.map(({ marked, authorized, outcome }) => ({ marked, authorized, outcome })),
+      stored: await h.directoryRows('SELECT 1 FROM send_results WHERE send_id = ?', id), charges: await chargesOf(h, id) });
+    await until(h, await leaseOf(h, id, lost) + SKEW - 1);
+    assert.deepEqual(await consume(h, id), { ack: true, step: 'not_now' });
+    assert.equal(await sentTo(), accepted);
+    await retryUntilSent(h, id);
+    assert.equal(await sentTo(), accepted + 1);
+    assert.equal(await chargesOf(h, id), 2);
+  }
+  assert.deepEqual(evidence[0], evidence[1], 'only the provider knows which call ran');
+}, crashQuota));
+
+const nextDrive = async (h: Fixture, id: string) => until(h, Math.min(...(await h.sendState(id)).drive));
+const failOnce = async (h: Fixture, methods: readonly string[], run: () => Promise<unknown>) => {
+  for (const method of methods) await h.consumer('failNext', method);
+  await run();
+  for (const method of methods) await h.consumer('failNext', method, 0);
+};
+const UNSENT = [['the mailbox answers the report', ['after:authorizeDispatch', 'abandonClaim']],
+  ['the report is stored', ['after:authorizeDispatch', 'abandonClaim', 'recordResult']]] as const;
+
+for (const [name, failures] of UNSENT) {
+  test(`five attempts in a row that never reached the provider hold the send, and ${name}: no failure, no kept charge`, () => withConsumer(async (h, mail, from) => {
+    const id = await queued(h, mail, from, 'stalls');
+    for (let round = 1; round <= 80 && !(await h.sendState(id)).dispatch?.held_at; round++) {
+      await failOnce(h, failures, () => consume(h, id));
+      const state = await h.sendState(id);
+      assert.deepEqual(ledgerOf(state).filter(s => s.startsWith('failed')), [], `round ${round}, provider wait ${state.dispatch?.provider_wait}`);
+      if (!state.dispatch?.held_at) await nextDrive(h, id);
+    }
+    const state = await h.sendState(id);
+    assert.equal(state.dispatch?.provider_wait, 0);
+    assert.ok(state.dispatch?.held_at, 'held for an operator');
+    assert.equal(state.fences.length, 5);
+    assert.equal(logged(h, 'send_held').length, 1);
+    assert.equal(logged(h, 'send_outage').length, 0, 'the provider was never asked');
+    assert.equal((await calls(h)).length, 0);
+    assert.equal(await chargesOf(h, id), 0);
+  }, crashQuota));
+}
+
+test('an attempt that never reached the provider keeps an earlier crash streak, and a later success ends it', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'streak');
+  await crashAt(h, 'after:authorizeDispatch');
+  await until(h, await leaseOf(h, id, await consume(h, id)) + SKEW);
+  await failOnce(h, UNSENT[0][1], () => consume(h, id));
+  const state = await h.sendState(id);
+  assert.equal(state.dispatch?.unfinished, 2);
+  assert.deepEqual(state.drive, [state.fences.at(-1)!.lease_until + SKEW], 'the retry comes when the lease would have ended');
+  await retryUntilSent(h, id);
+  assert.equal((await h.sendState(id)).dispatch?.unfinished, 0);
+  assert.equal((await calls(h)).length, 1);
+  assert.equal(await chargesOf(h, id), 2, 'the crash keeps its charge, the unsent attempt does not');
+}, crashQuota));
+
+for (const failures of [['delaySend'], ['delaySend', 'recordResult']]) {
+  test(`daily-limit refusals whose ${failures.join(' and ')} fail wait for each quota reset and never fail the send`, () => withConsumer(async (h, mail, from) => {
+    const id = await queued(h, mail, from, 'daily-loop');
+    const rounds = 80;
+    for (let round = 1; round <= rounds; round++) {
+      const reset = await h.quota<number>('resetAt');
+      await script(h, { result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' });
+      await failOnce(h, failures, () => consume(h, id));
+      if (failures.includes('recordResult')) await h.advance(LEASE + SKEW);
+      const state = await h.sendState(id);
+      assert.deepEqual(ledgerOf(state), ['pending'], `round ${round}`);
+      assert.equal(state.row?.state, 'delayed');
+      assert.equal(state.dispatch?.delayed_until, reset + SKEW);
+      assert.equal(state.dispatch?.provider_wait, 0);
+      assert.equal(state.dispatch?.unfinished, 0, 'the provider answered');
+      assert.equal(await chargesOf(h, id), 0);
+      await until(h, reset + SKEW);
+    }
+    await consume(h, id);
+    await h.advance(minute);
+    assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
+    assert.equal((await calls(h)).length, rounds + 1);
+    assert.equal(logged(h, 'send_ambiguous_retry').length, 0, 'a refusal is no ambiguous event');
+    assert.equal(await chargesOf(h, id), 1);
+    assert.equal(logged(h, 'send_outage').length, 0);
+  }, crashQuota));
+}
+
+test('a daily-limit refusal recorded only after its quota day ended is retried at once', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'daily-late');
+  const reset = await h.quota<number>('resetAt');
+  await until(h, reset - 20 * minute);
+  await script(h, { result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' });
+  await failOnce(h, ['delaySend'], async () => {
+    await h.quota('failNext', 'resetAt', 1);
+    assert.equal(step(await consume(h, id)), 'stored', 'the reset time is unknown while the quota object fails');
+  });
+  await h.quota('failNext', 'resetAt', 1000);
+  await until(h, reset + minute);
+  assert.equal((await calls(h)).length, 1, 'nothing is sent while the refusal is unrecorded');
+  assert.deepEqual(ledgerOf(await h.sendState(id)), ['attempting']);
+  await h.quota('failNext', 'resetAt', 0);
+  await h.advance(hour);
+  await drain(h);
+  await h.advance(minute);
+  assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
+  assert.equal(await chargesOf(h, id), 1);
+}, crashQuota));
+
+test('a daily-limit refusal in the last minutes before the quota reset, applied after it, is retried at once', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'daily-edge');
+  const reset = await h.quota<number>('resetAt');
+  await until(h, reset - 2 * minute);
+  await script(h, { result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' });
+  await failOnce(h, ['delaySend', 'recordResult'], async () => assert.equal(step(await consume(h, id)), 'stored'));
+  const [{ lease_until: leaseUntil }] = (await h.sendState(id)).fences;
+  assert.ok(leaseUntil > reset, 'the lease ends in the next quota day');
+  await until(h, leaseUntil + SKEW + minute);
+  await drain(h);
+  await h.advance(minute);
+  assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
+  assert.equal((await calls(h)).length, 2);
+  assert.equal(await chargesOf(h, id), 1);
+}, crashQuota));
+
+test('close to the provider deadline, own stalls and daily limits leave it alone, and the provider\'s next rate limit still ends the send', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'near-deadline');
+  const limited = async () => {
+    await script(h, { result: 'reject', code: 'E_RATE_LIMIT_EXCEEDED' });
+    assert.equal(step(await consume(h, id)), 'recorded');
+  };
+  const waited = async () => Number((await h.sendState(id)).dispatch?.provider_wait ?? 0);
+  while (await waited() < 71 * hour) {
+    await limited();
+    await nextDrive(h, id);
+  }
+  const before = await waited();
+  assert.ok(before < 72 * hour && before + hour >= 72 * hour);
+  await failOnce(h, UNSENT[0][1], () => consume(h, id));
+  await nextDrive(h, id);
+  await script(h, { result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' });
+  await failOnce(h, ['delaySend'], () => consume(h, id));
+  assert.deepEqual(ledgerOf(await h.sendState(id)), ['pending']);
+  assert.equal(await waited(), before);
+  await nextDrive(h, id);
+  await limited();
+  await h.advance(minute);
+  assert.deepEqual(ledgerOf(await finished(h, id)), ['failed:delivery_error']);
+  assert.equal(logged(h, 'send_deadline').length, 1);
+  assert.equal(await chargesOf(h, id), 0);
+}, crashQuota));
