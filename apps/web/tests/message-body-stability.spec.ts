@@ -1,3 +1,4 @@
+import type { Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 test('keeps buttons below a formatted message stationary and clickable while the body loads', async ({ page }) => {
@@ -56,6 +57,21 @@ test('keeps Reply clickable when a press starts before the formatted body loads'
   await page.mouse.down();
   releaseBody.resolve();
   await expect(page.locator('iframe[title="Formatted message: Floor plan revisions"]')).toBeVisible();
+  await page.mouse.up();
+  await expect(page.getByRole('dialog', { name: 'New message' })).toBeVisible();
+});
+
+test('keeps Reply clickable when the formatted body URL fails mid-press', async ({ page }) => {
+  const body = Promise.withResolvers<Route>();
+  await page.route('**/body-url?*', body.resolve, { times: 1 });
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  const route = await body.promise;
+
+  await page.getByRole('button', { name: 'Reply', exact: true }).hover();
+  await page.mouse.down();
+  await route.fulfill({ status: 500 });
+  await expect(page.getByText('Formatted message unavailable. Showing plain text.')).toBeVisible();
   await page.mouse.up();
   await expect(page.getByRole('dialog', { name: 'New message' })).toBeVisible();
 });
