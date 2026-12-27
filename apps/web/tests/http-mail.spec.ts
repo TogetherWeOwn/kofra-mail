@@ -13,6 +13,12 @@ function serviceAt(origin: string) {
 
 const planRow = /^Mira Chen.*Floor plan revisions/;
 
+// When a page's last route is used up, Playwright turns interception off and can lose
+// the event of a request sent at that moment. A route that stays keeps it on.
+async function keepStarRequestsVisible(page: Page) {
+  await page.route('**/api/v1/threads/update?*', route => route.fallback());
+}
+
 async function expireSession(page: Page) {
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
   await page.route('**/api/v1/session', (route) => route.fulfill({ status: 401, json: {
@@ -178,6 +184,7 @@ for (const read of ['before', 'after']) test(`a delayed star stays out of both m
 
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  await keepStarRequestsVisible(page);
   await page.route('**/api/v1/session', async route => {
     const response = read === 'before' ? await route.fetch() : undefined;
     started.resolve();
@@ -222,6 +229,7 @@ async function starWithDelayedCheck(page: Page, answerCheck = (route: Route) => 
   await expect(page.locator('button.open-mail')).toHaveCount(1);
   const checking = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  await keepStarRequestsVisible(page);
   await page.route('**/api/v1/session', async route => {
     checking.resolve();
     await release.promise;
@@ -1270,6 +1278,8 @@ test.describe('Drive attachment ownership', () => {
     await search.press('Enter');
     await expect(page.locator('button.open-mail')).toHaveCount(1);
     await page.getByRole('button', { name: planRow }).click();
+    // The message body moves the button when it loads.
+    await expect(page.locator('iframe')).toBeVisible();
     await page.evaluate(() => {
       const digest = crypto.subtle.digest.bind(crypto.subtle);
       crypto.subtle.digest = async (...args) => {
@@ -1434,6 +1444,8 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   await page.route('**/api/v1/drafts', (route) => route.continue({
     headers: { ...route.request().headers(), 'x-csrf-token': 'invalid-fixture-token' },
   }), { times: 1 });
+  // This route stays. When the one-time route above ends, Playwright turns interception off and can miss the session read that follows.
+  await page.route('**/api/v1/session', (route) => route.continue());
   const denied = page.waitForResponse((response) => response.url().endsWith('/api/v1/drafts') && response.status() === 403);
   const renewed = page.waitForResponse((response) => response.url().endsWith('/api/v1/session') && response.ok(), { timeout: 5_000 }).catch(() => null);
   await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
@@ -1473,6 +1485,8 @@ test('restores expired draft edits only for the same verified mailbox binding', 
   const compose = page.getByRole('button', { name: 'Compose', exact: true });
   await page.goto('/');
   await page.getByRole('button', { name: planRow }).click();
+  // The message body moves the button when it loads.
+  await expect(page.locator('iframe')).toBeVisible();
   await page.getByRole('button', { name: 'Reply', exact: true }).click();
   await editor.getByLabel('To', { exact: true }).fill('draft-recipient@example.com');
   await editor.getByLabel('Subject').fill('Unsaved reply');
@@ -1590,6 +1604,8 @@ for (const action of ['Reply', 'Forward']) test(`${action} saves the same draft 
   const editor = page.getByRole('dialog', { name: 'New message' });
   const saved = async (expire: boolean) => {
     await page.getByRole('button', { name: planRow }).click();
+    // The message body moves the button when it loads.
+    await expect(page.locator('iframe')).toBeVisible();
     await page.getByRole('button', { name: action, exact: true }).click();
     await editor.getByLabel('Subject').fill('Edited subject');
     if (expire) {

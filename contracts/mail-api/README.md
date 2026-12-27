@@ -154,6 +154,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 - Terms are separated by spaces; double quotes group a phrase.
 - All terms must match the same message.
 - A term without an operator matches subject, addresses, the first `searchBodyBytes` of body text and attachment names.
+- Such a term matches whole words. In Chinese, Japanese, Korean, Thai, Lao, Khmer and Burmese it also matches inside longer text, because words there are not separated by spaces.
 
 **Operators:**
 
@@ -184,7 +185,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 
 **Attachment references:**
 - `upload`: an unexpired upload of this mailbox.
-- `message`: an attachment part of a message in this mailbox (forwarding). Its name is the one the index stored: names from third-party mail and Drive have control characters, `/` and `\` removed when indexed (`indexedAttachmentName`), and the outbound MIME encodes every name that is not a plain token (RFC 2231). The draft holds a reference on that part, so Trash expiry of the source message cannot remove it before the draft is sent or deleted.
+- `message`: an attachment part of a message in this mailbox (forwarding). Its name is the one the index stored: names from third-party mail and Drive have control characters, `/` and `\` removed and are cut to 255 UTF-8 bytes when indexed (`indexedAttachmentName`), a received name before its extension (`shortenedAttachmentName`), and the outbound MIME encodes every name that is not a plain token (RFC 2231). The draft holds a reference on that part, so Trash expiry of the source message cannot remove it before the draft is sent or deleted.
 - `link`: a credential-free `https:` URL; it is sent as a link in the body and does not count toward `attachmentsPerMessage`.
 - `file_link`: a completed link upload of this mailbox, sent as a revocable download link (section 8.8). It does not count toward `attachmentsPerMessage`; a draft has at most `fileLinksPerMessage` of them. A draft whose encoded size exceeds `outboundMessageBytes` is refused at send with `message_too_large`; the client then offers to send large files as file links (when `features.fileLinks` is on), to remove them or, when `features.drive` is on, to share them as a Drive link (workspace members only).
 - An upload referred to by a draft does not expire.
