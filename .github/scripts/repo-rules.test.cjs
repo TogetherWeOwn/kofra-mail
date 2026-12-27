@@ -111,3 +111,7 @@ test("apps/web adds no imports of Worker internals", () => {
   const gone = WEB_IMPORTS_OF_WORKERS.filter((edge) => !found.includes(edge));
   assert.deepEqual(gone, [], "These imports are gone. Delete them from WEB_IMPORTS_OF_WORKERS.");
 });
+
+test("every multi-step durable write has a schema-verified recovery record", () => {
+  execFileSync(process.execPath, ["tools/durable-writes/check.ts"], { cwd: ROOT, encoding: "utf8" });
+});
