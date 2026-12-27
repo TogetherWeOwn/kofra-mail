@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type AdminMailbox, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';
@@ -46,6 +46,7 @@
   let labelId = $state<string>();
   let navOpen = $state(false);
   let navCollapsed = $state(false);
+  let mounted = $state(false);
   let session = $state<Session>();
   const api = createHttpMailService({
     // Navigation can outlive a session check or run while a save prepares
@@ -59,6 +60,7 @@
   let thread = $state<Conversation>();
   let cursor = $state<string | null>(null);
   let initializing = $state(true);
+  let opened = false;
   let busy = $state(false);
   let moreBusy = $state(false);
   let searchFailure = $state<'refresh' | 'more' | 'error'>();
@@ -104,8 +106,11 @@
   let access = 0;
   let threadRequest = 0;
   const starUnconfirmed = 'The star change could not be confirmed. Check the star before you try again.';
+  const conversationMoved = 'A conversation moved before your action finished, so nothing was changed. Check it and try again.';
+  const conversationPartlyInTrash = 'Nothing was moved because a conversation has messages in Trash. Restore it from Trash first, then try again.';
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
+  let discardedTicket: number | undefined;
   let pendingUpdate: Promise<void> | undefined;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
@@ -114,6 +119,7 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = false;
+  const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
   const staffInbox = $derived(session?.features.staffInbox === true);
@@ -156,7 +162,8 @@
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
-      view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
+      view = 'inbox'; labelId = undefined; searchText = ''; query = '';
+      if (session) navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
@@ -385,8 +392,11 @@
       applySession(next);
       await refresh();
       syncHash();
-    } catch (cause) { showError(cause); }
-    finally { initializing = false; }
+    } catch (cause) {
+      // Only loading the page can lead to the sign-in page. The first load never reloads itself, so this cannot loop.
+      if (opened && !retainedDraft && isMailApiError(cause, 'unauthenticated')) location.reload();
+      showError(cause);
+    } finally { initializing = false; opened = true; }
     await restoreRetainedDraft();
   }
   function reconcileSearch(state: string) {
@@ -428,6 +438,7 @@
     finally { checkingForChanges = false; }
   }
   onMount(() => {
+    mounted = true;
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
@@ -478,6 +489,16 @@
     settings = undefined; admin = false;
     replaceState('#mail', page.state);
     void focusHeading();
+  }
+  // An administrator can create their own mailbox here. The session was read before it existed.
+  async function mailboxCreated({ id, primaryAddress, ownerUserId }: AdminMailbox) {
+    if (!session || session.mailbox || session.user.id !== ownerUserId) return;
+    // A changed mailbox closes Mail admin, so set the known one before the session is read again.
+    session = { ...session, mailbox: { id, primaryAddress } };
+    const scope = access;
+    // A failed check must not leave an inbox that never loaded. The refresh shows its own error.
+    await checkMailbox().catch(() => undefined);
+    if (scope === access) await refresh();
   }
   async function compose(event?: { mode: ComposeMode; message: QuotableMessage }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
@@ -616,7 +637,7 @@
       if (latest && ticket === threadRequest && thread?.thread.id === id) {
         thread = latest;
         reconcileSearch(latest.state);
-        if (view === 'search' && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) await closeThread();
+        await closeDiscarded();
       }
     } catch (cause) {
       if (ticket !== threadRequest) return;
@@ -677,7 +698,11 @@
         }
       }
     }
-    return { ...await api.updateThreads({ ids, set }), checkedState };
+    const seen = conversation ? [conversation.thread] : rows;
+    const ifFolders = checksMoves && set.folder && set.folder !== 'trash'
+      // The server refuses to move messages out of Trash when Trash is not listed. Report spam restores nothing, so it lists Trash.
+      ? Object.fromEntries(seen.filter(({ id }) => ids.includes(id)).map(({ id, folders }) => [id, folders.filter(folder => folder !== 'trash' || set.folder === 'spam')])) : undefined;
+    return { ...await api.updateThreads({ ids, set, ifFolders }), checkedState };
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
@@ -692,7 +717,16 @@
         invalidateSearchPages();
         return refresh();
       }
-      if (revision && latest.thread.folders.every(folder => folder === 'trash' || folder === 'spam')) return;
+      if (isDiscarded(latest)) {
+        if (revision) return;
+        if (checksMoves && view !== 'search') {
+          error = `This conversation was moved to ${latest.thread.folders.includes('trash') ? 'Trash' : 'Spam'}. Open it there to change it.`;
+          await refresh(true);
+          await tick();
+          if (ticket === threadRequest && document.activeElement === document.body) await focusHeading();
+          return;
+        }
+      }
       thread = latest;
       if (document.activeElement === button || document.activeElement === document.body) await focusHeading();
       if (ticket === threadRequest) await markRead();
@@ -748,6 +782,14 @@
       views = next;
     } catch (cause) { if (ticket === request) showError(cause); }
   }
+  function isDiscarded({ thread }: Conversation) {
+    return thread.folders.every(folder => folder === 'trash' || folder === 'spam');
+  }
+  async function closeDiscarded() {
+    if (!checksMoves || !thread || !isDiscarded(thread)) return;
+    discardedTicket = threadRequest;
+    await closeThread();
+  }
   async function closeThread() {
     threadRequest++; latestOpen = undefined;
     const id = thread?.thread.id;
@@ -757,17 +799,22 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
+  function clearMoved(change: ThreadChange) {
+    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+  }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
     const shown = thread;
     const ticket = threadRequest;
+    const scope = access;
     let waited = false;
     while (shown && mutating) {
       waited = true;
       await pendingUpdate;
     }
+    if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
     if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
-    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
+    if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
@@ -776,11 +823,12 @@
     if (!waited) clearErrors();
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
+    clearMoved(change);
     mutating = true;
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
-    const scope = access;
+    const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -788,10 +836,11 @@
         if (!sameContents(latest, shown)) {
           thread = latest;
           showUpdateError(conversationChanged);
+          await closeDiscarded();
           return;
         }
       }
-      const changed = await updateThreads(ids, change, conversation);
+      const changed = await updateThreads(ids, change, conversation ?? shown);
       if (scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
@@ -815,8 +864,14 @@
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
-    } catch (cause) { if (scope === access) showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed); }
-    finally {
+    } catch (cause) {
+      if (scope !== access) return;
+      if (!isMailApiError(cause, 'revision_mismatch')) return showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed);
+      showUpdateError(partlyInTrash ? conversationPartlyInTrash : conversationMoved);
+      if (view === 'search') invalidateSearchPages();
+      await refresh(true);
+      await refreshOpenThread();
+    } finally {
       if (scope === access) mutating = false;
       settle();
     }
@@ -892,7 +947,7 @@
 <svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
-<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
+<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={mounted ? toggleNav : undefined} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
   {#snippet search()}
     <form class="search" role="search" onsubmit={submitSearch}>
       <Search size={20} /><input id="mail-search" type="search" aria-label="Search mail" placeholder="Search mail" disabled={!canUseMail} bind:value={searchText} />
@@ -921,7 +976,7 @@
     {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
-      <MailAdmin {api} onBack={returnToMail} />
+      <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />
     {:else if initializing}
       <p class="empty" role="status">Loading mail…</p>
     {:else if !session}

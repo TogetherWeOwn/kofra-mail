@@ -402,6 +402,50 @@ export function defineConformance(name: string, makeHarness: () => Promise<Confo
       assert.equal(await unread('trash'), count - 1);
     });
 
+    run('7a. a folder move with ifFolders is refused as a whole when a thread moved', async (h, mail) => {
+      const [a, b] = [await h.deliver(message('First')), await h.deliver(message('Second'))].map(({ threadId }) => threadId);
+      const foldersOf = async (id: string) => (await mail.getThread(id)).thread.folders;
+      const inbox = ['inbox' as const];
+      const both = { ids: [a, b], set: { folder: 'archive' as const }, ifFolders: { [a]: inbox, [b]: inbox } };
+      for (const folder of ['trash', 'spam', 'archive'] as const) {
+        await mail.updateThreads({ ids: [a], set: { folder } });
+        const before = await mail.getThread(a);
+        await rejects(mail.updateThreads(both), 'revision_mismatch');
+        assert.deepEqual(await mail.getThread(a), before);
+        assert.deepEqual(await foldersOf(b), ['inbox']);
+      }
+      await mail.updateThreads({ ids: [a], set: { folder: 'inbox' } });
+      await rejects(mail.updateThreads({ ...both, ifFolders: { [a]: inbox } }), 'invalid_request');
+
+      await mail.updateThreads({ ids: [b], set: { starred: true } });
+      const moved = await mail.updateThreads(both);
+      assert.deepEqual([await foldersOf(a), await foldersOf(b)], [['archive'], ['archive']]);
+      assert.deepEqual(await mail.updateThreads(both), moved);
+
+      await mail.updateThreads({ ids: [a], set: { folder: 'trash' } });
+      await mail.updateThreads({ ids: [a], set: { folder: 'archive' }, ifFolders: { [a]: ['trash'] } });
+      assert.deepEqual(await foldersOf(a), ['archive']);
+    });
+
+    run('7b. ifFolders allows a message filed in Archive since, but not one moved to Trash', async (h, mail) => {
+      const first = await h.deliver(message('Plan'));
+      const id = first.threadId;
+      const archive = { ids: [id], set: { folder: 'archive' as const }, ifFolders: { [id]: ['inbox' as const] } };
+      await mail.updateThreads({ ids: [id], set: { folder: 'archive' } });
+      const next = await h.deliver(message('Re: Plan', { inReplyTo: first.messageId }));
+      assert.equal(next.threadId, id);
+      assert.deepEqual((await mail.getThread(id)).thread.folders, ['inbox', 'archive']);
+      await mail.updateThreads(archive);
+      assert.deepEqual((await mail.getThread(id)).thread.folders, ['archive']);
+
+      await mail.updateThreads({ ids: [id], set: { folder: 'trash' } });
+      await h.deliver(message('Re: Plan', { inReplyTo: first.messageId }));
+      const partlyTrashed = await mail.getThread(id);
+      assert.deepEqual(partlyTrashed.thread.folders, ['inbox', 'trash']);
+      await rejects(mail.updateThreads(archive), 'revision_mismatch');
+      assert.deepEqual(await mail.getThread(id), partlyTrashed);
+    });
+
     run('8. Trash expires on schedule unless the message moved out first', async (h, mail) => {
       const { limits } = await mail.getSession();
       const a = await h.deliver(message('Expire'));
