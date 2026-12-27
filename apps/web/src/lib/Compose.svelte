@@ -6,7 +6,11 @@
   export type DraftEdits = FormEdits & { lostSend?: LostSend };
   type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
   /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
-  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined };
+  type LostSend = {
+    savedInput: string;
+    attempt: MailAttempt | undefined;
+    draft?: Pick<Draft, 'id' | 'revision' | 'updatedAt'>;
+  };
 </script>
 
 <script lang="ts">
@@ -35,7 +39,11 @@
   const { lostSend, edits } = startInitial();
   let form = $state<FormEdits>(edits);
   export function snapshotEdits(): DraftEdits {
-    return { ...$state.snapshot(form), ...((sending || sendUnconfirmed) && { lostSend: { savedInput, attempt: submission.current() } }) };
+    const snapshot: DraftEdits = $state.snapshot(form);
+    if (sending || sendUnconfirmed) {
+      snapshot.lostSend = savedInput ? { savedInput, attempt: submission.current() } : lostSend;
+    }
+    return snapshot;
   }
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
@@ -45,7 +53,7 @@
   let modal: HTMLDialogElement;
   const create = mailAction();
   const submission = mailAction(lostSend?.attempt);
-  let savedInput = lostSend?.savedInput;
+  let savedInput: string | undefined;
   let sending = false;
   let sendUnconfirmed = $state(!!lostSend);
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
@@ -137,7 +145,11 @@
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
-    if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
+    if (reuseSaved) {
+      const retry = sendUnconfirmed && !savedInput ? lostSend : undefined;
+      if (retry?.draft) form = { ...form, ...retry.draft };
+      if ('id' in form && (savedInput ?? retry?.savedInput) === fingerprint) return form;
+    }
     const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
       : await api.createDraft(body, create.options(body));
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };

@@ -221,6 +221,17 @@ test.describe('real outbound compose', () => {
     await expect(page.getByRole('button', { name: 'Undo send' })).toBeHidden();
   });
 
+  async function expireAfterSend(page: Page) {
+    const compose = page.getByRole('dialog', { name: 'New message' });
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: {
+      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated',
+    } }), { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(compose).toHaveCount(0);
+  }
+
   test('a send with a lost reply stays one message after the session expires', async ({ page }) => {
     await page.goto('/');
     const compose = await editor(page);
@@ -235,13 +246,7 @@ test.describe('real outbound compose', () => {
       key = route.request().headers()['idempotency-key'];
       await route.abort();
     }, { times: 1 });
-    await compose.getByRole('button', { name: 'Send', exact: true }).click();
-    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
-    await page.route('**/api/v1/session', route => route.fulfill({ status: 401, json: {
-      type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated',
-    } }), { times: 1 });
-    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-    await expect(compose).toHaveCount(0);
+    await expireAfterSend(page);
     await page.getByRole('button', { name: 'Try again' }).click();
     await expect(compose.getByLabel('Subject')).toHaveValue('Only once');
     await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
@@ -253,6 +258,50 @@ test.describe('real outbound compose', () => {
     await expect(compose).toBeHidden();
     const sends = await (await page.request.get('/api/v1/sends')).json();
     expect(sends.items).toHaveLength(1);
+  });
+
+  async function recoverUnsentDraft(page: Page, change: 'delete' | 'edit') {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Unconfirmed');
+    await compose.getByLabel('Message body').fill('Local text');
+    await page.route('**/api/v1/drafts/*/send', route => route.abort(), { times: 1 });
+    await expireAfterSend(page);
+
+    const other = await page.context().newPage();
+    await other.goto('/');
+    await expect(other.getByRole('searchbox')).toBeEnabled();
+    await drafts(other);
+    await other.getByRole('button', { name: 'Open draft Unconfirmed' }).click();
+    if (change === 'edit') await other.getByLabel('Message body').fill('Other tab');
+    await other.getByRole('button', { name: change === 'edit' ? 'Save draft' : 'Discard draft', exact: true }).click();
+    await expect(other.getByRole('dialog')).toHaveCount(0);
+    await other.close();
+
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(compose.getByLabel('Message body')).toHaveValue('Local text');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    return compose;
+  }
+
+  test('Save after an unconfirmed send keeps the text when another tab deleted the draft', async ({ page }) => {
+    const compose = await recoverUnsentDraft(page, 'delete');
+    await expect(compose).toBeHidden();
+    const saved = await (await page.request.get('/api/v1/drafts')).json();
+    expect(saved.items).toMatchObject([{ body: 'Local text' }]);
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(0);
+  });
+
+  test('Save after an unconfirmed send shows a conflict when another tab edited the draft', async ({ page }) => {
+    const compose = await recoverUnsentDraft(page, 'edit');
+    await expect(compose.getByRole('alert')).toContainText('This draft changed elsewhere');
+    await expect(compose.getByLabel('Message body')).toHaveValue('Local text');
+    await compose.getByRole('button', { name: 'Reload saved draft' }).click();
+    await expect(compose.getByLabel('Message body')).toHaveValue('Other tab');
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(0);
   });
 });
 

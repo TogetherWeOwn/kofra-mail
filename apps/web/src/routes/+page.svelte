@@ -476,12 +476,6 @@
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
       const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
-      if (saved && reference?.lostSend) {
-        // A missing draft may mean that the send went through. Compose repeats that send instead of starting a new one.
-        restoredEdits = draft = reference;
-        forgetRetainedDraft();
-        return;
-      }
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;
@@ -489,7 +483,9 @@
         catch (cause) {
           if (!saved || !reference || !isMailApiError(cause) || cause.status !== 404) throw cause;
           if (scope !== access || retainedDraft !== saved) return;
-          const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = reference;
+          const { id, revision, updatedAt, ...edits } = reference;
+          // A send may have consumed the draft. Only Retry should still target it.
+          if (edits.lostSend) edits.lostSend = { ...edits.lostSend, draft: { id, revision, updatedAt } };
           saved = { ...saved, edits };
           retainedDraft = saved;
         }
