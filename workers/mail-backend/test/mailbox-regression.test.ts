@@ -525,6 +525,38 @@ test('mail API hydrates legacy indexed M1 messages from verified MIME once', wor
   assert.equal(reads, 2, 'the digest-verified metadata is persisted in the derived index');
 });
 
+test('a stored message gains its background image flag on open, and still opens when its raw object cannot be read', workerdTest, async t => {
+  const wire = new TextEncoder().encode('From: sender@example.test\r\nSubject: Stored\r\nContent-Type: text/html\r\n\r\n' +
+    '<p style="background:url(https://example.test/image.png)">Stored body</p>');
+  const key = `raw/${sha256(wire)}/${id}`;
+  let reads = 0;
+  let storage: 'up' | 'down' | 'stalled' = 'up';
+  const stalled = Promise.withResolvers<Response>();
+  const { box, db } = await setup(t, () => {
+    reads++;
+    if (storage === 'down') return new Response(null, { status: 503 });
+    return storage === 'stalled' ? stalled.promise : new Response(wire, { headers: { 'content-length': String(wire.byteLength) } });
+  });
+  await box.prepare();
+  await new Outbox(db as unknown as D1Database).insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: key,
+    envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
+  assert.equal(await box.deliver(id), 'indexed');
+  const open = async () => {
+    const { body, error } = await box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: ['member@example.test'] });
+    assert.equal(error, undefined);
+    return (body as { messages: { remoteImages: boolean }[] }).messages.map(row => row.remoteImages);
+  };
+  assert.deepEqual(await open(), [true]);
+  await box.forgetBackgrounds(id);
+  for (storage of ['down', 'stalled'] as const) assert.deepEqual(await open(), [false], storage);
+  stalled.resolve(new Response(null, { status: 503 }));
+  storage = 'up';
+  assert.deepEqual(await open(), [true]);
+  const after = reads;
+  assert.deepEqual(await open(), [true]);
+  assert.equal(reads, after, 'a message is read again only once');
+});
+
 test('mail API keeps healthy legacy thread rows when one raw object is confirmed missing', workerdTest, async t => {
   const replyId = `${id.slice(0, -1)}1`;
   const first = new TextEncoder().encode('From: Healthy Sender <first@example.test>\r\nSubject: Legacy thread\r\n' +
