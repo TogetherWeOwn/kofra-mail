@@ -43,6 +43,13 @@ test('defaults to a same-origin session request with no cache or redirects', asy
   assert.deepEqual(await createHttpMailService({ fetch }).getSession(), session);
 });
 
+test('a change carries the app origin although the page sends no referrer', async () => {
+  // Firefox and Safari take `Origin` from the referrer policy here. Chromium does not, so the browser tests cannot see it.
+  const { requests, fetch } = recording(() => json(session), () => json({ url: 'https://content.example.net/v1/body/x' }));
+  await createHttpMailService({ fetch }).getBodyUrl('message-1', { remoteImages: false });
+  assert.deepEqual(requests.map(({ method, referrerPolicy }) => [method, referrerPolicy]), [['GET', 'same-origin'], ['POST', 'same-origin']]);
+});
+
 test('uses an explicit base and preserves query values without adding absent fields', async () => {
   const { fetch } = recording(
     (request) => {
