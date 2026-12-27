@@ -7,16 +7,16 @@ import { driveSaveKey } from '../../../apps/web/src/lib/drive-saves.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { DRIVE_SAVE_SWEEP_LIMIT, sweepDriveSaves } from '../src/drive-save-sweep.ts';
 import { handleScheduled, type Env } from '../src/worker.ts';
-import { directoryMigrationBatches } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 
 const minute = 60_000;
 const retention = LIMITS.idempotencyRetentionSeconds * 1000;
 
 test('the scheduled sweep deletes expired Drive save records in bounded batches and leaves every other record', async (t) => {
-  const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
   t.after(() => mf.dispose());
   const d1 = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  for (const statements of await directoryMigrationBatches()) await d1.batch(statements.map((s) => d1.prepare(s)));
+  await migrateDirectory(directorySetup(mf));
   const db = d1 as unknown as LinkDatabase;
   // Like Drive: one file per operation id, and a reply that can be lost after the file is stored.
   const files = new Map<string, string>();
@@ -68,10 +68,10 @@ test('the scheduled sweep deletes expired Drive save records in bounded batches 
 });
 
 test('the cron runs the sweep on the full migration chain and reports only a real sweep failure', async (t) => {
-  const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+  const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
   t.after(() => mf.dispose());
   const d1 = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  for (const statements of await directoryMigrationBatches()) await d1.batch(statements.map((s) => d1.prepare(s)));
+  await migrateDirectory(directorySetup(mf));
   const errors: unknown[] = [];
   t.mock.method(console, 'error', (entry: unknown) => { errors.push(entry); });
   const env = { DIRECTORY: d1, DELIVERY_QUEUE_NAME: 'inbound', DEAD_LETTER_QUEUE_NAME: 'dlq', MAIL_BACKEND_ENABLED: 'on' } as unknown as Env;

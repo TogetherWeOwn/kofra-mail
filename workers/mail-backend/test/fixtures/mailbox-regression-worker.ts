@@ -139,6 +139,10 @@ export class RegressionMailbox extends Mailbox {
       BEGIN SELECT raise(IGNORE); END`);
   }
 
+  async forgetBackgrounds(id: string) {
+    this.ctx.storage.sql.exec(`UPDATE mailbox_api_display SET data = json_set(json_remove(data, '$.backgroundsRead'), '$.remoteImages', json('false')) WHERE id = ?`, id);
+  }
+
   async seedClippedFilenames(prefix: string, hydratedId?: string) {
     const sql = this.ctx.storage.sql;
     sql.exec('DROP TRIGGER IF EXISTS legacy_names');

@@ -3,7 +3,8 @@ import { rustGeneration, takeResult, withRust, type Exports } from './rust-conte
 
 type Release = () => void;
 type Claim = () => Release;
-type Pending = { grant(release: Release): void; fail(reason: unknown): void };
+type Pending = { grant(): void; fail(reason: unknown): void };
+type AdjustHeld = (delta: number) => void;
 type BudgetApi = {
   rmc_budget_init(limit: number): number;
   rmc_budget_reset(): void;
@@ -22,6 +23,8 @@ const BUSY = -2;
 
 let mode: 'rust' | 'ts' | undefined;
 let busy: new () => Error;
+let adjustTsHeld: AdjustHeld;
+let rustHeld = 0;
 let bound = 0;
 let epoch = 0;
 const pending = new Map<number, Pending>();
@@ -35,7 +38,8 @@ function call<T>(fn: (rust: Exports & BudgetApi) => T, own?: Own): T | undefined
 
 function lose(own?: Own): void {
   mode = 'ts';
-  epoch++;
+  adjustTsHeld(rustHeld);
+  rustHeld = 0;
   const waiters = [...pending];
   pending.clear();
   for (const [id, entry] of waiters) entry.fail(own && own[0] === id ? own[1] : new busy());
@@ -47,32 +51,36 @@ function apply(events: string): void {
     const entry = pending.get(id);
     if (!entry) continue;
     pending.delete(id);
-    if (events.charCodeAt(at) === GRANTED) entry.grant(releaseOf(id));
+    if (events.charCodeAt(at) === GRANTED) entry.grant();
     else entry.fail(new busy());
   }
 }
 
-function releaseOf(id: number): Release {
+function releaseOf(id: number, bytes: number): Release {
   const owner = epoch;
   let released = false;
   return () => {
     if (released) return;
     released = true;
     if (owner !== epoch) return;
+    if (mode === 'ts') return adjustTsHeld(-bytes);
+    // If release detects a lost module, transfer only the surviving grants.
+    rustHeld -= bytes;
     const events = call(rust => { rust.rmc_budget_release(id, Date.now()); return takeResult(rust); });
     if (events !== undefined) apply(events);
   };
 }
 
-function latch(Busy: new () => Error): void {
+function latch(Busy: new () => Error, adjustHeld: AdjustHeld): void {
   if (mode !== undefined) return;
   busy = Busy;
+  adjustTsHeld = adjustHeld;
   mode = withRust(rust => (rust as Exports & BudgetApi).rmc_budget_init(WORKING_SET_BYTES) === 1 ? 'rust' as const : 'ts' as const) ?? 'ts';
   bound = rustGeneration();
 }
 
-function begin(Busy: new () => Error, bytes: number, signal: AbortSignal, waitMs: number): RustReservation | undefined {
-  latch(Busy);
+function begin(Busy: new () => Error, adjustHeld: AdjustHeld, bytes: number, signal: AbortSignal, waitMs: number): RustReservation | undefined {
+  latch(Busy, adjustHeld);
   if (mode !== 'rust') return undefined;
   const valid = typeof bytes === 'number' ? call(rust => rust.rmc_budget_check(bytes)) : 0;
   if (valid === undefined) return undefined;
@@ -92,8 +100,10 @@ function begin(Busy: new () => Error, bytes: number, signal: AbortSignal, waitMs
   let granted: Release | undefined;
   const entry: Pending = {
     fail: reject,
-    grant(release) {
+    grant() {
       // Grants may come from another request; only the owner touches its signal.
+      rustHeld += bytes;
+      const release = releaseOf(id, bytes);
       granted = release;
       resolve(() => {
         signal.removeEventListener('abort', cancel);
@@ -151,6 +161,7 @@ export const rustMimeBudget = { begin, usage };
 export function resetRustMimeBudgetForTests(): void {
   mode = undefined;
   epoch++;
+  rustHeld = 0;
   pending.clear();
   withRust(rust => { (rust as Exports & BudgetApi).rmc_budget_reset(); return true; });
 }

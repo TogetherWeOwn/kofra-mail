@@ -1,3 +1,4 @@
+import { readFile } from 'node:fs/promises';
 import type { Page } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -56,4 +57,36 @@ test('direct-open of a signed body has an opaque origin and runs no message scri
     await expect(direct.locator('script')).toHaveCount(0);
     expect(await direct.evaluate(() => Object.hasOwn(globalThis, 'messageScriptRan'))).toBe(false);
   } finally { await direct.close(); }
+});
+
+test('a refused download keeps Mail open and says so, and the next click downloads the file', async ({ page, origins }) => {
+  await page.goto('/');
+  await page.getByRole('button', { name: /^Mira Chen.*Floor plan revisions/ }).click();
+  const click = () => page.getByRole('button', { name: 'Download floor-plan-notes.txt' }).click();
+  const alert = page.getByRole('alert');
+  const failed = 'floor-plan-notes.txt could not be downloaded. Try again.';
+  // The Worker answers 404 to a link whose signature does not match.
+  await page.route('**/attachments/1/url?*', async route => {
+    const response = await route.fetch();
+    const link = await response.json();
+    await route.fulfill({ response, json: { ...link, url: link.url.slice(0, -4) + 'AAAA' } });
+  }, { times: 1 });
+  const refused = page.waitForResponse(response => response.url().startsWith(`${origins.contentOrigin}/v1/att/`));
+  await click();
+  expect((await refused).status()).toBe(404);
+  await expect(alert).toHaveText(failed);
+  await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+
+  // It answers 503 while it has no room for another message.
+  await page.route(`${origins.contentOrigin}/v1/att/**`, route => route.fulfill({ status: 503, headers: { 'retry-after': '1' } }), { times: 1 });
+  await click();
+  await expect(alert).toHaveText(failed);
+  expect(page.url()).toBe(`${origins.appOrigin}/`);
+
+  const downloading = page.waitForEvent('download');
+  await click();
+  const download = await downloading;
+  expect(download.suggestedFilename()).toBe('floor-plan-notes.txt');
+  expect(await readFile((await download.path())!, 'utf8')).toBe('Kitchen measurements revised.');
+  await expect(alert).toHaveCount(0);
 });
