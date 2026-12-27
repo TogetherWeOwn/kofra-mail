@@ -34,7 +34,7 @@
   }
   const { lostSave, lostSend, edits } = startInitial();
   let form = $state<FormEdits>(edits);
-  /** The edits, with the keys of a first save and a send that the server may have accepted. It just refused `refused`. */
+  /** The edits, with the keys of a first save and a send that the server may have accepted. */
   export function snapshotEdits(refused?: Operation): DraftEdits {
     const saveOpen = !('id' in form) && ((creating && refused !== 'createDraft') || createUnconfirmed);
     const sendOpen = (sending && refused !== 'sendDraft') || sendUnconfirmed;
@@ -54,10 +54,13 @@
   const create = mailAction(lostSave);
   const submission = mailAction(lostSend?.attempt);
   let savedInput = lostSend?.savedInput;
+  // Only an answer to this Compose's own request ends these. An earlier Compose's request can still be refused meanwhile.
   let creating = false;
   let createUnconfirmed = !!lostSave;
   let sending = false;
   let closed = false;
+  /** Whether an earlier Compose sent the stored draft, so that it may be gone or changed since. */
+  let recovered = !!lostSend;
   let sendUnconfirmed = $state(!!lostSend);
   /** Whether the server refused the latest send while no earlier one was open, so that nothing went out. */
   let sendRefused = lostSend?.refused;
@@ -197,36 +200,48 @@
       : await createDraft(body);
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
     savedInput = fingerprint;
-    sendUnconfirmed = false;
+    sendUnconfirmed = recovered = false;
     return saved;
   }
+  const draftGoneError = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
   // The server also answers not_found for a missing attachment, so ask for the draft itself.
+  async function forgetMissingDraft(cause: unknown): Promise<boolean> {
+    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return false;
+    try { await api.getDraft(form.id); return false; }
+    catch (missing) { if (!isMailApiError(missing, 'not_found')) return false; }
+    const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
+    form = edits;
+    create.clear();
+    savedInput = undefined;
+    sendUnconfirmed = recovered = false;
+    return true;
+  }
   async function draftFailure(cause: unknown) {
     failure(cause);
-    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return;
-    try { await api.getDraft(form.id); }
-    catch (missing) {
-      if (!isMailApiError(missing, 'not_found')) return;
-      const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
-      form = edits;
-      create.clear();
-      savedInput = undefined;
-      sendUnconfirmed = false;
-      error = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
-    }
+    if (await forgetMissingDraft(cause)) error = draftGoneError;
   }
   async function save() {
     if (pending || conflict) return;
-    if (sendUnconfirmed && savedInput === JSON.stringify(input())) {
+    if (sendUnconfirmed && !recovered && savedInput === JSON.stringify(input())) {
       onStatus('Send status could not be confirmed. Check Sent or Drafts.');
       finish();
       return;
     }
     pending = true; error = '';
+    let replacesMissing = false;
     try {
-      await persist();
+      try { await persist(); }
+      catch (cause) {
+        // Compose already said that the send is unconfirmed, so this click may keep the text as a new draft.
+        replacesMissing = recovered && await forgetMissingDraft(cause);
+        if (!replacesMissing) throw cause;
+        await persist();
+      }
       onStatus('Draft saved.'); finish();
-    } catch (cause) { await draftFailure(cause); }
+    } catch (cause) {
+      await draftFailure(cause);
+      if (replacesMissing) error = draftGoneError;
+    }
     finally { pending = false; }
   }
   async function send(event: MouseEvent) {
