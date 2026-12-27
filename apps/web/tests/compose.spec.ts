@@ -286,6 +286,29 @@ test.describe('real outbound compose', () => {
     expect(sends.items).toHaveLength(1);
   });
 
+  test('Save draft works on the first click after a recovered send retry loses its reply', async ({ page }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await page.route('**/api/v1/drafts/*/send', async route => {
+      expect((await route.fetch()).status()).toBe(202);
+      await route.abort();
+    }, { times: 1 });
+    await expireAfterSend(page);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.route('**/api/v1/drafts/*/send', route => route.abort(), { times: 1 });
+    const dropped = page.waitForEvent('requestfailed', request => request.url().endsWith('/send'));
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    await dropped;
+    await compose.getByLabel('Message body').fill('Keep me');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    const saved = await (await page.request.get('/api/v1/drafts')).json();
+    expect(saved.items).toMatchObject([{ body: 'Keep me' }]);
+    const sends = await (await page.request.get('/api/v1/sends')).json();
+    expect(sends.items).toHaveLength(1);
+  });
+
   async function recoverUnsentDraft(page: Page, change: 'delete' | 'edit') {
     await page.goto('/');
     const compose = await editor(page);

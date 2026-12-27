@@ -145,15 +145,12 @@
   function finish() { finished = true; modal.close(); onClose(); }
   // A repeated Escape or Back closes a dialog even when its cancel event was prevented.
   function stayOpen() { if (!finished) modal.showModal(); }
-  async function persist(reuseSaved = false) {
+  async function persist(reuseInput?: string, retryDraft?: LostSend['draft']) {
     const body = input();
     const fingerprint = JSON.stringify(body);
-    if (reuseSaved) {
-      const retry = sendUnconfirmed && !savedInput ? lostSend : undefined;
-      if (retry?.draft) form = { ...form, ...retry.draft };
-      if ('id' in form && (savedInput ?? retry?.savedInput) === fingerprint) return form;
-    }
-    const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
+    const target = retryDraft ?? form;
+    if ('id' in target && reuseInput === fingerprint) return target;
+    const saved = 'id' in target ? await api.replaceDraft(target.id, body, { ifMatch: target.revision })
       : await api.createDraft(body, create.options(body));
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
     savedInput = fingerprint;
@@ -161,14 +158,17 @@
     return saved;
   }
   // The server also answers not_found for a missing attachment, so ask for the draft itself.
-  async function draftFailure(cause: unknown) {
+  async function draftFailure(cause: unknown, retryId?: string) {
     failure(cause);
-    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return;
-    try { await api.getDraft(form.id); }
+    const id = 'id' in form ? form.id : retryId;
+    if (!id || !isMailApiError(cause, 'not_found')) return;
+    try { await api.getDraft(id); }
     catch (missing) {
       if (!isMailApiError(missing, 'not_found')) return;
-      const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
-      form = edits;
+      if ('id' in form) {
+        const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
+        form = edits;
+      }
       create.clear();
       savedInput = undefined;
       sendUnconfirmed = false;
@@ -201,8 +201,9 @@
       return;
     }
     pending = true; error = '';
+    const retry = sendUnconfirmed && !savedInput ? lostSend : undefined;
     try {
-      const { id, revision } = await persist(true);
+      const { id, revision } = await persist(savedInput ?? retry?.savedInput, retry?.draft);
       try {
         sending = true;
         const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
@@ -213,10 +214,10 @@
         if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
           (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
-        await draftFailure(cause);
+        await draftFailure(cause, id);
         if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
       }
-    } catch (cause) { await draftFailure(cause); }
+    } catch (cause) { await draftFailure(cause, retry?.draft?.id); }
     finally { pending = false; }
   }
   async function reload() {
