@@ -11,7 +11,7 @@ import type { Lifecycle, MailboxManifest } from '../src/mailbox-recovery.ts';
 import { Outbox } from '../src/outbox.ts';
 import { mailboxName } from '../src/mailbox-name.ts';
 import { ATTACHMENT_SEARCH_BOUNDARY, MAILBOX_SCHEMA, upgradeMailboxSchema } from '../src/mailbox-schema.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import type { RegressionMailbox } from './fixtures/mailbox-regression-worker.ts';
 
 const scope = ['workspace', 'mailbox'] as const;
@@ -27,7 +27,7 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
     bundle: true, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   const alerts: unknown[] = [];
   const draftObjects = new Map<string, ArrayBuffer>();
-  const runtime = new Miniflare({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
+  const runtime = new Miniflare(withDirectorySetup({ modules: [{ type: 'ESModule', path: 'worker.mjs', contents: bundle.outputFiles[0].text }],
     compatibilityDate: '2025-06-01', durableObjects: { MAILBOX: { className: 'RegressionMailbox', useSQLite: true },
       SWEEPER: { className: 'Sweeper', useSQLite: true } },
     bindings: { MAIL_BACKEND_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on', MAIL_LOCAL_API: 'on', KOFRA_S3_ENDPOINT: 'https://object-store.example.test',
@@ -54,11 +54,12 @@ async function setup(t: TestContext, getRaw?: (path: string) => Response | Promi
       draftObjects.set(pathname, bytes);
       return new Response(null, { status: 201 });
     },
-  });
+  }));
   t.after(() => runtime.dispose());
   const db = await runtime.getD1Database('DIRECTORY');
-  await migrateDirectory(db);
-  await seedDirectory(db, scope[0], [scope[1]]);
+  const directory = directorySetup(runtime);
+  await migrateDirectory(directory);
+  await seedDirectory(directory, scope[0], [scope[1]]);
   const boxes = await runtime.getDurableObjectNamespace('MAILBOX');
   const objectId = boxes.idFromName(mailboxName(...scope));
   const stub = () => boxes.get(objectId) as unknown as RegressionMailbox;
@@ -523,6 +524,38 @@ test('mail API hydrates legacy indexed M1 messages from verified MIME once', wor
   assert.equal(reads, 2);
   assert.deepEqual((await thread()).body, result.body);
   assert.equal(reads, 2, 'the digest-verified metadata is persisted in the derived index');
+});
+
+test('a stored message gains its background image flag on open, and still opens when its raw object cannot be read', workerdTest, async t => {
+  const wire = new TextEncoder().encode('From: sender@example.test\r\nSubject: Stored\r\nContent-Type: text/html\r\n\r\n' +
+    '<p style="background:url(https://example.test/image.png)">Stored body</p>');
+  const key = `raw/${sha256(wire)}/${id}`;
+  let reads = 0;
+  let storage: 'up' | 'down' | 'stalled' = 'up';
+  const stalled = Promise.withResolvers<Response>();
+  const { box, db } = await setup(t, () => {
+    reads++;
+    if (storage === 'down') return new Response(null, { status: 503 });
+    return storage === 'stalled' ? stalled.promise : new Response(wire, { headers: { 'content-length': String(wire.byteLength) } });
+  });
+  await box.prepare();
+  await new Outbox(db as unknown as D1Database).insert({ id, workspaceId: scope[0], mailboxId: scope[1], rawKey: key,
+    envelopeFrom: 'sender@example.test', envelopeTo: 'member@example.test', createdAt: 1000, authResults: null });
+  assert.equal(await box.deliver(id), 'indexed');
+  const open = async () => {
+    const { body, error } = await box.mailApi(...scope, 'getThread', { threadId: id }, undefined, { canSendAs: ['member@example.test'] });
+    assert.equal(error, undefined);
+    return (body as { messages: { remoteImages: boolean }[] }).messages.map(row => row.remoteImages);
+  };
+  assert.deepEqual(await open(), [true]);
+  await box.forgetBackgrounds(id);
+  for (storage of ['down', 'stalled'] as const) assert.deepEqual(await open(), [false], storage);
+  stalled.resolve(new Response(null, { status: 503 }));
+  storage = 'up';
+  assert.deepEqual(await open(), [true]);
+  const after = reads;
+  assert.deepEqual(await open(), [true]);
+  assert.equal(reads, after, 'a message is read again only once');
 });
 
 test('mail API keeps healthy legacy thread rows when one raw object is confirmed missing', workerdTest, async t => {
