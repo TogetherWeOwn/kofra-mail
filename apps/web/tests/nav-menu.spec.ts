@@ -36,6 +36,7 @@ test('keeps mobile navigation open through initial session load and closes it on
 
   await page.getByRole('button', { name: 'Navigation menu' }).click();
   await expect(drafts).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
   await page.route('**/api/v1/session', (route) => route.fulfill({
     status: 401,
     json: { type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated' },
