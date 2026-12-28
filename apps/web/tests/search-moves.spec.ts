@@ -295,3 +295,31 @@ test('the search results are cleared when a result fails to load after an Archiv
   await expect(page.getByText('Refresh mail to try the search again.')).toBeVisible();
   await expect(page.locator('button.open-mail')).toHaveCount(0);
 });
+
+test('the search results are cleared when a result fails to load after an external move and a cancelled Delete', oncePerLayout, async ({ page, origins }) => {
+  const { service, id, moves, folders, releaseCheck } = await moveDuringCheck(page, origins.appOrigin, 'Delete', 'results');
+  const read = await failNextRead(page);
+  const moved = await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
+  const check = page.waitForResponse('**/api/v1/session');
+  await row(page, other).click();
+  expect(await (await check).json()).toMatchObject({ state: moved.state });
+  await read.reached;
+  releaseCheck();
+  await expect(notice(page, 'Delete')).toBeVisible();
+  read.fail();
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await requestsToStop(page);
+  await expect(page.locator('button.open-mail')).toHaveCount(0);
+  await expect(page.getByText('Refresh mail to try the search again.')).toBeVisible();
+  await expect(notice(page, 'Delete')).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  expect(moves).toEqual([]);
+  expect(await folders()).toEqual(['trash']);
+  await page.getByRole('button', { name: 'Refresh mail' }).click();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await expect(notice(page, 'Delete')).toBeVisible();
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await expect(page.locator('button.open-mail')).toHaveCount(2);
+  await expect(row(page, target)).toHaveCount(0);
+  await expect(row(page, other)).toBeVisible();
+});

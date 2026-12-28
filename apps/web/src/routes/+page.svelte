@@ -805,7 +805,9 @@
     } catch (cause) {
       if (ticket !== threadRequest) return;
       if (thread?.thread.id !== id) {
-        if (view === 'search' && (listMayMissChange || updateErrors.some(message => !cancelledNotices.has(message)) || changesInScope().length)) {
+        const expectedState = revision ?? listState;
+        const listStale = expectedState !== undefined && session !== undefined && session.state !== expectedState;
+        if (view === 'search' && (listMayMissChange || updateErrors.some(message => !cancelledNotices.has(message)) || changesInScope().length || listStale)) {
           invalidateSearchPages(true);
           searchFailure ??= 'error';
           target.ticket = threadRequest; target.waiting = true;
