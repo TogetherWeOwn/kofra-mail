@@ -102,8 +102,8 @@ jobs:
         # 52243460667, from before a deploy marked its versions.
         run: |
           scripts/shared-check live-base --worker mail-backend --worker kofra-mail-web \
-            --known 3bbc4070-953b-41e6-80f4-fa83b9da3c4b=e90385ca4e961942f702d8ce038565cf6ef67fd8 \
-            --known 15447c13-73ab-401e-a847-5741943b28cb=e90385ca4e961942f702d8ce038565cf6ef67fd8 \
+            --known 185e2390-928e-4518-b1bf-1fd8654372bf=b1f14ec0ead92a65789bbcd814f483af09ae8245 \
+            --known 8fa1d129-f0f7-49b3-9dd1-9de61d944167=b1f14ec0ead92a65789bbcd814f483af09ae8245 \
             --d1 "workers/mail-backend/migrations/=$CLOUDFLARE_D1_DATABASE_ID" -- \
             node .github/scripts/check-migration-safety.cjs {base} workers/mail-backend/migrations/
       - id: apply
