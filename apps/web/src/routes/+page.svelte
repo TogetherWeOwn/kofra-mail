@@ -125,6 +125,8 @@
   type SavedUpdate = { scope: number; ids: string[]; change: string };
   let pendingUpdate: Promise<SavedUpdate | undefined> | undefined;
   let listMayMissChange = false;
+  // Notices for changes that Mail cancelled before it sent them, so no list can miss them.
+  const cancelledNotices = new Set<string>();
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
   let threadRefresh = 0;
@@ -153,7 +155,16 @@
   const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
   function showError(cause: unknown) { error = errorMessage(cause); }
   function clearErrors() { error = ''; updateErrors = []; }
-  function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
+  function showUpdateError(message: string) {
+    cancelledNotices.delete(message);
+    if (!updateErrors.includes(message)) updateErrors.push(message);
+  }
+  function showCancelled(message: string) {
+    if (!updateErrors.includes(message)) {
+      cancelledNotices.add(message);
+      updateErrors.push(message);
+    }
+  }
   function matchingMailbox<T extends { userId: string; workspaceId: string; mailboxId: string }>(saved: T | undefined, current: Session | undefined): T | undefined {
     return saved && current && current.user.id === saved.userId && current.workspace.id === saved.workspaceId &&
       current.mailbox?.id === saved.mailboxId ? saved : undefined;
@@ -806,7 +817,9 @@
     } catch (cause) {
       if (ticket !== threadRequest) return;
       if (thread?.thread.id !== id) {
-        if (view === 'search' && (listMayMissChange || updateErrors.length || changesInScope().length)) {
+        const expectedState = revision ?? listState;
+        const listStale = expectedState !== undefined && session !== undefined && session.state !== expectedState;
+        if (view === 'search' && (listMayMissChange || updateErrors.some(message => !cancelledNotices.has(message)) || changesInScope().length || listStale)) {
           invalidateSearchPages(true);
           searchFailure ??= 'error';
           target.ticket = threadRequest; target.waiting = true;
@@ -892,7 +905,7 @@
     function reportClosed() {
       // A second click on the same action waits behind the first. Once that one is saved, nothing was cancelled.
       if (scope !== access || satisfied) return;
-      showUpdateError(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
+      showCancelled(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
     }
     let waited = false;
     while (shown && mutating) {
@@ -939,7 +952,7 @@
       if (pending.scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
-        else if (change.folder) showUpdateError(`The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (change.folder) showCancelled(`The move to ${destination} was cancelled. Check your search results and try again.`);
         else if (conversation) reportClosed();
         return;
       }
@@ -971,7 +984,10 @@
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
       if (pending.scope !== access) {
-        if (heldSearch?.changes.includes(pending) && !heldSearch.errors.includes(message)) heldSearch.errors.push(message);
+        if (heldSearch?.changes.includes(pending) && !heldSearch.errors.includes(message)) {
+          cancelledNotices.delete(message);
+          heldSearch.errors.push(message);
+        }
         return;
       }
       listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;

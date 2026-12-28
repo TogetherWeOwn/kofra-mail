@@ -45,6 +45,17 @@ export const test = playwright.extend<{ origins: Origins; contentOriginEnabled: 
     await withMailApp(flags, use);
   },
   baseURL: async ({ origins }, use) => { await use(origins.appOrigin); },
+  // Playwright 1.65 can hide the replies to requests that start while the last route is removed,
+  // as it is after `times: 1` or `unroute`. A page that uses routes therefore keeps one.
+  page: async ({ page }, use) => {
+    const route = page.route.bind(page);
+    let kept: Promise<unknown> | undefined;
+    page.route = async (...args) => {
+      await (kept ??= route('**/__kept-route', (request) => request.fallback()));
+      return route(...args);
+    };
+    await use(page);
+  },
 });
 
 export { expect } from '@playwright/test';
