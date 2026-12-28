@@ -659,7 +659,7 @@ test('a production deploy starts by hand only, in one job that no switch or appr
   assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
   assert.equal(job.needs, undefined);
   assert.deepEqual(job.environment, { name: 'production' });
-  assert.deepEqual(job.permissions, { checks: 'read', contents: 'read', statuses: 'write' });
+  assert.deepEqual(job.permissions, { actions: 'read', checks: 'read', contents: 'read', statuses: 'write' });
   assert.doesNotMatch(source, /MAIL_DEPLOY|workflow_run|schedule:|mail-send|secrets\.inherit|check-ci|check-main|handoff/);
   const apply = job.steps.find(step => step.id === 'apply');
   assert.equal(apply['timeout-minutes'], 4);
