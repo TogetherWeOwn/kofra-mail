@@ -174,7 +174,6 @@
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
     session = next;
-    mailboxUnconfirmed = false;
     if (next?.workspace.role !== 'admin') admin = false;
     return changed;
   }

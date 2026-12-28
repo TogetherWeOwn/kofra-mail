@@ -279,13 +279,12 @@
     finally { pending = false; }
   }
   async function reload() {
-    const id = 'id' in form ? form.id : lostSend?.draft?.id;
-    if (pending || !id) return;
+    if (pending || !('id' in form)) return;
     pending = true;
     try {
-      form = start(await api.getDraft(id));
+      form = start(await api.getDraft(form.id));
       savedInput = undefined;
-      sendUnconfirmed = false;
+      sendUnconfirmed = recovered = false;
       ccVisible = !!form.ccText || !!form.bccText;
       error = ''; conflict = false;
     } catch (cause) { error = cause instanceof Error ? cause.message : 'Could not reload the draft.'; }
