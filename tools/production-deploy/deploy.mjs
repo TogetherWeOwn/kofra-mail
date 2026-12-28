@@ -8,7 +8,6 @@ export const versionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const LEDGER_SQL = 'SELECT name FROM d1_migrations ORDER BY id';
 export const EMPTY_DATABASE_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
 export class DeployError extends Error {}
-export class StaleTipError extends DeployError {}
 const refuse = (message) => { throw new DeployError(message); };
 const targetPattern = /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/;
 const runPattern = /^mail-ci-\d+\.\d+$/;
@@ -114,7 +113,7 @@ function validSnapshot(snapshot, role) {
   }
   return snapshot;
 }
-export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target, staff = false }, ports) {
+export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target, staff = false, sending = false }, ports) {
   if (!validRoles(roles) || !['s2', 'bootstrap', 'verified'].includes(phase) ||
       (phase === 's2') === roles.includes('content') || !runPattern.test(message) || !targetPattern.test(target) ||
       `${target} ${message}`.length > 120) refuse('Invalid deployment plan');
@@ -127,6 +126,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   if (priorTag !== null && !baseline.some(entry => entry.tag === priorTag)) refuse('Unknown active Durable Object migration tag');
   if (staff && previous.backend.staffPlacement !== true) refuse('Stage staff mailbox storage with access off before activation');
   if (phase === 'verified' || staff) await ports.verifyRoutePreflight();
+  if (sending) await ports.verifySender();
   for (const role of roles) ports.log(`${role}: rollback target ${previous[role].version ?? 'none'}`);
   const state = { roles, previous, attempted: [], message, target };
   const annotation = `${target} ${message}`;

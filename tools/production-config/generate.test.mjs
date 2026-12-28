@@ -265,11 +265,11 @@ test('Wrangler accepts the four generated configs without API credentials', () =
   }
 });
 
-test('each Worker of a production deploy carries its commit in the variable that the next deploy reads', () => {
+test('each Worker carries its commit in the variable that the next deploy reads', () => {
   const commit = 'c'.repeat(40);
   const { configs } = generateProductionConfigs(templates(), { ...inputs, GITHUB_SHA: commit });
   for (const [role, { vars }] of Object.entries(configs)) {
-    assert.equal(vars?.RELEASE_SHA, role === 'send' ? undefined : commit, role);
+    assert.equal(vars?.RELEASE_SHA, commit, role);
   }
   assert.throws(() => generateProductionConfigs(templates(), { ...inputs, GITHUB_SHA: 'main' }), { message: 'GITHUB_SHA: expected full commit' });
 });

@@ -38,6 +38,6 @@ test('the workflow fetches the exact SHA from a real origin that the tip check c
     const shell = args => execFileSync('bash', args, { cwd: checkout, env: fixtureEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     shell(['-e', '-c', step.run]);
     assert.equal(git('-C', checkout, 'rev-parse', 'HEAD'), sha);
-    shell([fileURLToPath(new URL('../sender-allowlist/check-main.sh', import.meta.url)), '--classify']);
+    shell([fileURLToPath(new URL('../sender-allowlist/check-main.sh', import.meta.url))]);
   } finally { rmSync(dir, { recursive: true }); }
 });
