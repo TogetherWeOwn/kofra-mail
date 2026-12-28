@@ -29,19 +29,23 @@ async function requestsToStop(page: Page) {
   page.off('request', requested);
 }
 
-async function holdNext(page: Page, url: string) {
+async function holdNext(page: Page, url: string, fail = false) {
   const reached = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
+  let held = false;
+  // A route with a limit can let other held requests through when it expires.
   await page.route(url, async route => {
+    if (held) return route.fallback();
+    held = true;
     reached.resolve();
     await release.promise;
-    await route.continue();
-  }, { times: 1 });
+    await (fail ? route.abort() : route.continue());
+  });
   return { reached: reached.promise, release: release.resolve };
 }
 
-/** Starts a move whose conversation is read again, and has another result refused while that read is held. */
-async function refuseNextResult(page: Page, origin: string, action: Action) {
+/** Holds a move while its conversation is read again or while it is sent, and has another result refused meanwhile. */
+async function refuseNextResult(page: Page, origin: string, action: Action, held: 'read' | 'write' = 'read') {
   const service = serviceAt(origin);
   const session = await service.getSession();
   const mailbox = session.mailbox!;
@@ -69,10 +73,11 @@ async function refuseNextResult(page: Page, origin: string, action: Action) {
   await requestsToStop(page);
 
   // A change elsewhere makes the move read its conversation again.
-  await service.updateThreads({ ids: [otherId], set: { starred: true } });
-  const reread = await holdNext(page, `**/api/v1/threads/${id}?bound=1`);
+  if (held === 'read') await service.updateThreads({ ids: [otherId], set: { starred: true } });
+  const heldPath = held === 'read' ? `/api/v1/threads/${id}?bound=1` : '/api/v1/threads/update?bound=1';
+  const first = await holdNext(page, `**${heldPath}`, held === 'write');
   await page.getByRole('button', { name: action, exact: true }).click();
-  await reread.reached;
+  await first.reached;
   await page.getByRole('button', { name: 'Back to list' }).click();
   await expect(row(page, other)).toBeEnabled();
   await requestsToStop(page);
@@ -91,19 +96,19 @@ async function refuseNextResult(page: Page, origin: string, action: Action) {
     giveBack: () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id }),
     assignSecond: () => service.updateMailbox(second.id, { ownerUserId: session.user.id }),
     returnSecond: () => service.updateMailbox(second.id, { ownerUserId: second.ownerUserId }),
-    async finishReread() {
-      const answered = page.waitForResponse(response => response.url().endsWith(`/api/v1/threads/${id}?bound=1`));
-      reread.release();
-      await (await answered).finished();
+    async finishFirst() {
+      const ended = page.waitForEvent(held === 'read' ? 'requestfinished' : 'requestfailed', request => request.url().endsWith(heldPath));
+      first.release();
+      await ended;
       await requestsToStop(page);
     },
   };
 }
 
 for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled before Mail confirms the same mailbox again is reported once`, oncePerLayout, async ({ page, origins }) => {
-  const { moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, action);
+  const { moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, action);
   await giveBack();
-  await finishReread();
+  await finishFirst();
   await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
   confirm();
@@ -120,7 +125,7 @@ for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled b
 });
 
 for (const order of ['after the retry finishes', 'while the retry is sent'] as const) test(`a retried Delete is the only outcome when the first one is cancelled ${order}`, oncePerLayout, async ({ page, origins }) => {
-  const { id, moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await giveBack();
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
@@ -130,10 +135,10 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   const write = await holdNext(page, '**/api/v1/threads/update?bound=1');
   await page.getByRole('button', { name: 'Delete selected' }).click();
   await write.reached;
-  if (order === 'while the retry is sent') await finishReread();
+  if (order === 'while the retry is sent') await finishFirst();
   write.release();
   await expect(moved(page, 'Delete')).toBeVisible();
-  if (order === 'after the retry finishes') await finishReread();
+  if (order === 'after the retry finishes') await finishFirst();
   await requestsToStop(page);
   await expect(moved(page, 'Delete')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
@@ -144,15 +149,33 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   expect(await folders()).toEqual(['trash']);
 });
 
+test('a retried Delete is the only outcome when the first one fails after it', oncePerLayout, async ({ page, origins }) => {
+  const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write');
+  await giveBack();
+  confirm();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await requestsToStop(page);
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await page.getByRole('checkbox', { name: `Select ${target}` }).check();
+  await page.getByRole('button', { name: 'Delete selected' }).click();
+  await expect(moved(page, 'Delete')).toBeVisible();
+  await finishFirst();
+  await expect(moved(page, 'Delete')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  // The first request failed before it reached the server.
+  expect(moves).toEqual([{ ids: [id], folder: 'trash' }, { ids: [id], folder: 'trash' }]);
+  expect(await folders()).toEqual(['trash']);
+});
+
 test('a cancelled Delete is still reported after another conversation moves', oncePerLayout, async ({ page, origins }) => {
-  const { otherId, moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { otherId, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await giveBack();
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
   await requestsToStop(page);
   await page.getByRole('button', { name: 'Archive', exact: true }).click();
   await expect(moved(page, 'Archive')).toBeVisible();
-  await finishReread();
+  await finishFirst();
   await expect(notice(page, 'Delete')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(1);
   expect(moves).toEqual([{ ids: [otherId], folder: 'archive' }]);
@@ -160,7 +183,7 @@ test('a cancelled Delete is still reported after another conversation moves', on
 });
 
 for (const order of ['before', 'after'] as const) test(`a move cancelled ${order} Mail finds another mailbox is never reported there`, oncePerLayout, async ({ page, origins }) => {
-  const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await page.evaluate(() => {
     const seen: string[] = [];
     Object.assign(window, { seenAlerts: seen });
@@ -169,10 +192,10 @@ for (const order of ['before', 'after'] as const) test(`a move cancelled ${order
     }).observe(document.body, { childList: true, subtree: true, characterData: true });
   });
   await assignSecond();
-  if (order === 'before') await finishReread();
+  if (order === 'before') await finishFirst();
   confirm();
   await expect(page.getByText('No conversations here.')).toBeVisible();
-  if (order === 'after') await finishReread();
+  if (order === 'after') await finishFirst();
   await requestsToStop(page);
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
   await expect(page.getByRole('searchbox')).toHaveValue('');
