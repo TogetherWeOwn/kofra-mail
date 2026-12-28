@@ -109,6 +109,7 @@
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
+  let openingSettings: number | undefined;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
@@ -121,7 +122,8 @@
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
-  let pendingUpdate: Promise<void> | undefined;
+  type SavedUpdate = { scope: number; ids: string[]; change: string };
+  let pendingUpdate: Promise<SavedUpdate | undefined> | undefined;
   let listMayMissChange = false;
   // Notices for changes that Mail cancelled before it sent them, so no list can miss them.
   const cancelledNotices = new Set<string>();
@@ -499,7 +501,15 @@
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
-      if (!(event.target instanceof Element) || !event.target.closest('a[href="#mail"]')) return;
+      if (!(event.target instanceof Element)) return;
+      // A link to the current hash fires no hashchange, so a failed settings
+      // read would leave the link dead.
+      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings) {
+        clearErrors();
+        syncHash();
+        return;
+      }
+      if (!event.target.closest('a[href="#mail"]')) return;
       event.preventDefault();
       if ((settings || admin) && location.hash !== '#mail') pushState('#mail', page.state);
       void navigate('inbox');
@@ -521,6 +531,7 @@
   async function openSettings() {
     if (staffInbox) return;
     const scope = access;
+    openingSettings = scope;
     try {
       const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
       if (scope !== access || location.hash !== '#mail-settings') return;
@@ -529,10 +540,11 @@
       admin = false;
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
+    finally { if (openingSettings === scope) openingSettings = undefined; }
   }
   function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings && openingSettings !== access) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
       dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
@@ -887,13 +899,25 @@
     const shown = thread;
     const ticket = threadRequest;
     const scope = access;
+    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
+    const requested = JSON.stringify(change);
+    let satisfied = false;
+    function reportClosed() {
+      // A second click on the same action waits behind the first. Once that one is saved, nothing was cancelled.
+      if (scope !== access || satisfied) return;
+      showCancelled(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
+    }
     let waited = false;
     while (shown && mutating) {
       waited = true;
-      await pendingUpdate;
+      const prior = await pendingUpdate;
+      if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
+        satisfied = prior.change === requested;
+      }
     }
     if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
-    if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
+    if (waited && ticket !== threadRequest) { reportClosed(); return; }
+    if (mutating || (!shown && refreshingSearch)) return;
     if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
@@ -905,10 +929,10 @@
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
     clearMoved(change);
     mutating = true;
-    let settle = () => {};
+    let settle: (saved?: SavedUpdate) => void = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
+    let saved: SavedUpdate | undefined;
     const listTicket = request;
-    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
     pendingChanges.add(pending);
@@ -916,7 +940,7 @@
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
-        if (!latest || scope !== access || ticket !== threadRequest) return;
+        if (!latest || scope !== access || ticket !== threadRequest) { reportClosed(); return; }
         if (!sameContents(latest, shown)) {
           thread = latest;
           showUpdateError(conversationChanged);
@@ -929,8 +953,10 @@
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
         else if (change.folder) showCancelled(`The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (conversation) reportClosed();
         return;
       }
+      saved = { scope, ids, change: requested };
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
       const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
@@ -975,7 +1001,7 @@
     } finally {
       pendingChanges.delete(pending);
       if (scope === access) mutating = false;
-      settle();
+      settle(saved);
     }
   }
   async function createLabel(event: SubmitEvent) {

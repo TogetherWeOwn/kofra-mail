@@ -323,3 +323,46 @@ test('the search results are cleared when a result fails to load after an extern
   await expect(row(page, target)).toHaveCount(0);
   await expect(row(page, other)).toBeVisible();
 });
+
+test('the search results stay when a result fails to load after closing a conversation cancels a label change', oncePerLayout, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  await service.updateThreads({ ids: items.map(item => item.id), set: { unread: false } });
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await row(page, target).click();
+  await expect(page.getByRole('heading', { name: target })).toBeVisible();
+  const checking = Promise.withResolvers<void>();
+  const releaseCheck = Promise.withResolvers<void>();
+  let checked = false;
+  await page.route('**/api/v1/session', async route => {
+    if (checked) return route.fallback();
+    checked = true;
+    checking.resolve();
+    await releaseCheck.promise;
+    await route.continue();
+  });
+  await page.getByRole('button', { name: 'Manage labels' }).click();
+  await page.getByRole('checkbox', { name: 'Finance' }).click();
+  await checking.promise;
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  const read = await failNextRead(page);
+  await row(page, other).click();
+  await read.reached;
+  releaseCheck.resolve();
+  const cancelledLabel = page.getByRole('alert').filter({ hasText: 'Your change was cancelled because that conversation was closed.' });
+  await expect(cancelledLabel).toBeVisible();
+  read.fail();
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await requestsToStop(page);
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(0);
+  await expect(cancelledLabel).toBeVisible();
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await row(page, other).click();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+});
