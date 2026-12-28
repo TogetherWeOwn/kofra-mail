@@ -130,3 +130,77 @@ test('admin adds a domain, assigns a mailbox to a workspace member and creates a
   await page.goBack();
   await expect(page.getByRole('heading', { name: 'Domains', exact: true })).toBeVisible();
 });
+
+test.describe('an administrator without a mailbox', () => {
+  test.use({ draftUploads: true });
+
+  for (const check of ['succeeds', 'fails']) test(`can use Mail right after creating their own mailbox when the session check ${check}`, async ({ page }) => {
+    expect((await page.request.post('/__fixture/sign-in-new-admin')).status()).toBe(204);
+    await page.goto('/');
+    const unassigned = page.getByRole('heading', { name: 'No mailbox assigned' });
+    await expect(unassigned).toBeVisible();
+    const admin = page.getByRole('button', { name: 'Mail admin', exact: true });
+    if (!(await admin.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await admin.click();
+    await page.getByRole('button', { name: 'Mailboxes and aliases', exact: true }).click();
+    await page.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+    await page.getByLabel('Display name').fill('New admin');
+    await page.getByLabel('Mailbox address').fill('first-admin@example.com');
+    await page.getByRole('combobox', { name: 'Workspace member' }).selectOption('new-admin');
+    if (check === 'fails') await page.route('**/api/v1/session', (route) => route.abort(), { times: 1 });
+    const checked = page.waitForRequest((request) => new URL(request.url()).pathname === '/api/v1/session');
+    const loaded = ['threads', 'labels', 'views'].map((name) => page.waitForResponse((res) => new URL(res.url()).pathname === `/api/v1/${name}`));
+    await page.getByRole('button', { name: 'Save mailbox' }).click();
+    const session = await (await checked).response();
+    if (check === 'succeeds') expect((await session!.json()).mailbox.primaryAddress).toBe('first-admin@example.com');
+    else expect(session).toBeNull();
+    for (const response of await Promise.all(loaded)) expect(response.status()).toBe(200);
+    await expect(page.getByRole('row', { name: /New admin.*first-admin@example\.com/ })).toBeVisible();
+    await page.getByRole('button', { name: 'Back to mail' }).click();
+    await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+    await expect(unassigned).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeEnabled();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('sees the inbox after losing a mailbox and creating a new one while both session checks fail', async ({ page, origins }) => {
+    const service = createHttpMailService({ baseUrl: `${origins.appOrigin}/api/v1`, fetch: (input, init) => {
+      const request = new Request(input, init);
+      if (request.method !== 'GET') request.headers.set('Origin', origins.appOrigin);
+      return fetch(request);
+    } });
+    const { user, mailbox } = await service.getSession();
+    const nextOwner = (await service.listMembers({})).items.find((member) => !member.hasMailbox)!;
+    await page.goto('/');
+    const star = page.getByRole('button', { name: 'Star Floor plan revisions' });
+    await expect(star).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await service.updateMailbox(mailbox!.id, { ownerUserId: nextOwner.id });
+    const failNextCheck = () => page.route('**/api/v1/session', (route) => route.abort(), { times: 1 });
+    await failNextCheck();
+    await star.click();
+    const unconfirmed = page.getByRole('heading', { name: 'Mailbox not confirmed' });
+    await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+    await expect(unconfirmed).toBeVisible();
+
+    const admin = page.getByRole('button', { name: 'Mail admin', exact: true });
+    if (!(await admin.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await admin.click();
+    await page.getByRole('button', { name: 'Mailboxes and aliases', exact: true }).click();
+    await page.getByRole('button', { name: 'Add mailbox', exact: true }).click();
+    await page.getByLabel('Display name').fill('Second mailbox');
+    await page.getByLabel('Mailbox address').fill('second@example.com');
+    await page.getByRole('combobox', { name: 'Workspace member' }).selectOption(user.id);
+    await failNextCheck();
+    const checkFailed = page.waitForEvent('requestfailed', (request) => new URL(request.url()).pathname === '/api/v1/session');
+    const loaded = page.waitForResponse((response) => new URL(response.url()).pathname === '/api/v1/threads');
+    await page.getByRole('button', { name: 'Save mailbox' }).click();
+    await checkFailed;
+    expect((await loaded).status()).toBe(200);
+    await page.getByRole('button', { name: 'Back to mail' }).click();
+    await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeVisible();
+    await expect(unconfirmed).toHaveCount(0);
+    await expect(page.getByText('No conversations here.')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeEnabled();
+  });
+});

@@ -1899,10 +1899,28 @@
       "subject": "Quarterly plan",
       "unread": true
     },
+    "ThreadUpdate.bad_folder": {
+      "ids": [
+        "th_01"
+      ],
+      "ifFolders": {
+        "th_01": [
+          "sent"
+        ]
+      },
+      "set": {}
+    },
     "ThreadUpdate.missing_set": {
       "ids": [
         "th_01"
       ]
+    },
+    "ThreadUpdate.null_folders": {
+      "ids": [
+        "th_01"
+      ],
+      "ifFolders": null,
+      "set": {}
     },
     "ThreadUpdate.unknown_field": {
       "extra": 1,
@@ -4015,6 +4033,23 @@
       "ids": [
         "th_01",
         "th_02"
+      ],
+      "ifFolders": {
+        "th_01": [
+          "inbox"
+        ],
+        "th_02": [
+          "inbox",
+          "archive"
+        ]
+      },
+      "set": {
+        "folder": "archive"
+      }
+    },
+    "ThreadUpdate.unconditional": {
+      "ids": [
+        "th_01"
       ],
       "set": {
         "unread": true

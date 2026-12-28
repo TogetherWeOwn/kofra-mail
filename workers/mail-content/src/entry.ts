@@ -21,7 +21,7 @@ installRustContent(rustContentModule);
 export interface AccountEpochPort { credentialEpoch(sub: string): Promise<number | null> }
 export interface MailLookupPort {
   mailboxOwner(ws: string, mb: string): Promise<string | null>;
-  messageRecord(ws: string, mb: string, sub: string, msg: string): Promise<unknown>;
+  messageRecord(ws: string, mb: string, sub: string, msg: string, withReporter?: boolean): Promise<unknown>;
   /** A stored message this viewer refused to parse in bounded memory: one operator alert per message and reason. */
   reportViewRefusal?(ws: string, mb: string, sub: string, msg: string, reason: string): Promise<boolean>;
 }
@@ -95,10 +95,11 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
     prepared = await objects.withMime(message.rawKey, claims.sub, purpose,
       mail => prepareMailbox(verified, entry, mail, env, keys, origins, headers, now));
   } catch (error) {
-    if (error instanceof MailParseRefused && env.MAIL_LOOKUP.reportViewRefusal) {
-      const report = env.MAIL_LOOKUP.reportViewRefusal(claims.ws, claims.mb, claims.sub, claims.msg, error.reason)
-        .then(() => {}, () => { console.error(JSON.stringify({ code: 'mail_view_refusal_unreported' })); });
-      if (ctx) ctx.waitUntil(report); else await report;
+    if (error instanceof MailParseRefused) {
+      const report = (message.reportViewRefusal?.(error.reason) ??
+        env.MAIL_LOOKUP.reportViewRefusal?.(claims.ws, claims.mb, claims.sub, claims.msg, error.reason))
+        ?.then(() => {}, () => { console.error(JSON.stringify({ code: 'mail_view_refusal_unreported' })); });
+      if (ctx && report) ctx.waitUntil(report); else await report;
     }
     throw error;
   }
@@ -106,7 +107,13 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
   if (prepared instanceof Uint8Array) return { response: new Response(prepared, { headers }), bytes: prepared.byteLength };
   const stream = await objects.attachment(prepared);
   const output = new FixedLengthStream(prepared.size);
-  void stream.pipeTo(output.writable).catch(() => {});
+  const pump = stream.pipeTo(output.writable).catch((error: unknown) => {
+    console.error(JSON.stringify({
+      code: 'mail_attachment_pipe_failed',
+      error: error instanceof Error ? error.name : 'unknown',
+    }));
+  });
+  if (ctx) ctx.waitUntil(pump); else void pump;
   return { response: new Response(output.readable, { headers }), bytes: prepared.size };
 }
 
@@ -186,7 +193,7 @@ async function handleContent(request: Request, env: ContentEnv, io: Runtime,
       const verifier = createVerifier({ keys, epochs, ports: {
         credentialEpoch: sub => env.ACCOUNT_EPOCH.credentialEpoch(sub),
         mailboxOwner: (ws, mb) => env.MAIL_LOOKUP.mailboxOwner(ws, mb),
-        message: async (ws, mb, msg, sub) => checkedRecord(await env.MAIL_LOOKUP.messageRecord(ws, mb, sub, msg)),
+        message: async (ws, mb, msg, sub) => checkedRecord(await env.MAIL_LOOKUP.messageRecord(ws, mb, sub, msg, true)),
       } });
       const verified = await verifier.verify(purpose, token, now);
       if (verified.ok) {

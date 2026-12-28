@@ -1,28 +1,50 @@
 # Production deploy
 
-> For maintainers with production access. Merging to `main` is a production release; read this before merging or changing the deploy pipeline.
+> For maintainers with production access. Merging to `main` releases nothing; a production release is a manual run. Read this before you start one or change the deploy pipeline.
 
 ## How a deploy happens
 
-Every merge to `main` deploys production through [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no switch, approval, staging run or wait: the push starts the workflow, which runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+Start a deploy of the head of `main` once its `Check` is green:
 
-A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced push never deploys. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
+```sh
+gh workflow run deploy-production.yml --ref main
+```
 
-The deploy does not wait for CI. The required checks gate the merge, not the deploy; no approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
+No push, schedule or other event starts [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no approval and no staging run. `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. The workflow runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+
+A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced deploy never runs. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
+
+The deploy does not wait for CI: it stops when `Check` on the commit has not passed yet. No approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
 
 `MAIL_S3_PHASE` selects the phase: leave it unset for S2 (setting it to `s2` is rejected), or set `bootstrap` or `verified`. In S2, stage the staff inbox storage scope with access off first; every deploy checks that the staff mailbox stays in its configured scope.
 
 ### Database changes
 
-A deploy cannot be undone by redeploying the previous commit once a migration has run, so migrations are expand/contract. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`) and stop writing the old one; drop or rename the old one in a later release, once no code at the live release names it. While a release can still be rolled back, keep writing both the old and the new representation (backfill existing rows) until rollback to the old code is no longer needed; only then stop writing the old one.
+A deploy cannot be undone by redeploying the previous commit once a migration has run, so a migration only adds. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`). While a release can still be rolled back, keep writing both the old and the new representation (backfill existing rows) until rollback to the old code is no longer needed; only then stop writing the old one. The old table or column then stays unused: the deploy refuses every migration file that contains the word `DROP` or `RENAME`, also in a comment, and a `-- rollback-safe:` comment does not change that. Replace a rename: add the new name and move the code to it.
 
-The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement. The checker detects only those cases: table or column drops, renames, and `NOT NULL` without `DEFAULT`. It does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
+The `Rollback-safe migrations` job in CI compares a pull request with `main` and only warns, because `main` can be ahead of production. It reports a changed, renamed or removed migration, a dropped or renamed table or column that code outside `migrations/` and docs still names, and a `NOT NULL` column without a default. A reviewed exception for a `NOT NULL` column takes a `-- rollback-safe: <reason>` comment on the statement. The check does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
+
+A deploy ships every merge since the live release. So before it changes anything, `scripts/shared-check live-base` asks two questions. Cloudflare says which commit `mail-backend` and `kofra-mail-web` serve, also after a rollback by hand, and D1 says which migrations it has. The same check then runs on the pending migrations, with the serving code and with the new code, and here a finding stops the deploy. It also stops when a pending `CREATE ... IF NOT EXISTS` would be skipped because the name is taken, or when production gives no clear answer. `mail-observability` and `mail-content` have no database, so it does not ask about them.
+
+**Take out or change a merged migration.** This works while production does not have it:
+
+1. In one pull request, change the file, or delete it and renumber every later migration so that the numbers have no gap. With `0002_drop.sql` and `0003_history.sql` waiting, delete the first and rename the second to `0002_history.sql`.
+2. CI warns that these files already ran in production. It only knows `main`, so that can be wrong. Merge when `Check` is green.
+3. Start a deploy. It stops before it changes anything if production already has one of these migrations.
+
+A migration that production has stays as it is, with its name and its text. Put the file back and add a new migration.
+
+**When the check stops the deploy**, production is unchanged. Read the error of the step:
+
+- A pending migration is not safe: change it or take it out as above, then start a new deploy.
+- A Worker serves a version that no deploy marked with its commit: somebody uploaded it by hand. Roll back to a version from a deploy, then start a new one. Each deploy marks its versions with the commit, as the variable `RELEASE_SHA` and as the version tag.
+- An applied migration had more than one text on `main`: D1 records only names, and an earlier deploy stopped between its migrations and the upload. Compare the production schema and data with each version of the file (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 
 ### Rolling back
 
-Watch errors and health after each deploy. To undo a bad release, merge a revert (it deploys like any change) or fix forward. A failed deploy already rolls itself back, but automatic rollback does not restore a backend whose Durable Object migration tag advanced: Durable Object migrations cannot be undone. In that case read the rollback log, then fix forward or merge a revert.
+Watch errors and health after each deploy. To undo a bad release, merge a revert and deploy it, or fix forward. A failed deploy already rolls itself back, but automatic rollback does not restore a backend whose Durable Object migration tag advanced: Durable Object migrations cannot be undone. In that case read the rollback log, then deploy a fix or a revert.
 
-Drive saves roll back in a fixed order. A Mail release from before derived Drive save keys cannot replay a save whose reply was lost, and it misreads the save records later releases write. First merge and deploy a change that removes the `DRIVE` service binding from `apps/web/wrangler.jsonc`. The Save to Drive button goes away, and saves answer 501 without reading those records. Then merge the revert. To go forward, deploy the fixed release while the binding is still off, then add the binding back in a deploy of its own. A save younger than `idempotencyRetentionSeconds` whose reply was lost then returns its one file ([Mail API contract](../../contracts/mail-api/README.md)). If that deploy fails, its automatic rollback returns to a release that reads these records.
+Drive saves roll back in a fixed order. A Mail release from before derived Drive save keys cannot replay a save whose reply was lost, and it misreads the save records later releases write. First merge and deploy a change that removes the `DRIVE` service binding from `apps/web/wrangler.jsonc`. The Save to Drive button goes away, and saves answer 501 without reading those records. Then merge and deploy the revert. To go forward, deploy the fixed release while the binding is still off, then add the binding back in a deploy of its own. A save younger than `idempotencyRetentionSeconds` whose reply was lost then returns its one file ([Mail API contract](../../contracts/mail-api/README.md)). If that deploy fails, its automatic rollback returns to a release that reads these records.
 
 ### Previews
 
@@ -54,9 +76,9 @@ A denied inventory request, inconsistent listing or unverifiable pull request st
 
 ## Merging
 
-- Keep this repository outside auto-merge. Merge one change at a time: each merge deploys production, and the deploy queues behind the run in progress (one pending run per group; see above).
+- Keep this repository outside auto-merge. A deploy ships everything merged since the last one, so keep a change that needs its own release apart from others.
 - Before merging, confirm the required checks and the reviews for the exact change. For a production data or schema change, make sure the migration is rollback-safe and write down how to undo it.
-- After the merge, monitor errors and health. On a regression, merge a revert or fix forward.
+- After the deploy, monitor errors and health. On a regression, deploy a revert or a fix.
 
 ## Approvals
 
