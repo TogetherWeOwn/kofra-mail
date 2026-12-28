@@ -36,7 +36,7 @@ const runsProjectCode = (block) =>
   );
 
 const DEFAULT_JOB_TIMEOUT_MINUTES = 360;
-const STATIC_NUMERIC_EXPRESSION = /^\$\{\{\s*(0[xX][0-9a-fA-F]+|-?\d+(?:\.\d+)?(?:[eE]-?\d+)?)\s*\}\}$/;
+const STATIC_NUMERIC_EXPRESSION = /^\$\{\{\s*(0[xX][0-9a-fA-F]+|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*\}\}$/;
 
 function parseTimeoutMinutes(raw, defaultMinutes) {
   if (raw === undefined) {
@@ -88,11 +88,18 @@ function cutOffJobs(workflow) {
       issues.push(`${name} has invalid timeout-minutes (${jobLimit.raw}), which ${jobLimit.reason}.`);
     }
 
+    const jobSteps = job.steps ?? [];
+    if (!Array.isArray(jobSteps)) return [...issues, `${name} steps must be a list. Start each step with a dash.`];
+
     let knownStepTotal = 0;
     const unknownSteps = [];
     const invalidSteps = [];
-    for (const [index, step] of (Array.isArray(job.steps) ? job.steps : []).entries()) {
-      const duration = parseTimeoutMinutes(step?.["timeout-minutes"]);
+    for (const [index, step] of jobSteps.entries()) {
+      if (step === null) {
+        issues.push(`${name} step ${index + 1} is empty. Complete the step or remove its dash.`);
+        continue;
+      }
+      const duration = parseTimeoutMinutes(step["timeout-minutes"]);
       if (duration.kind === "known") {
         knownStepTotal += duration.minutes;
       } else if (duration.kind === "unknown") {
@@ -232,6 +239,7 @@ test("the timeout check adds up known step limits and knows GitHub's default job
   for (const [cutOff, job] of [
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
+    [true, "{ timeout-minutes: 21, steps: [{ timeout-minutes: '${{ 1.2e+1 }}' }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: '${{ 15 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 17.00000000001 }] }"],
     [true, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 18 }] }"],
@@ -240,12 +248,25 @@ test("the timeout check adds up known step limits and knows GitHub's default job
     [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
     [false, "{ timeout-minutes: 17, steps: [{ timeout-minutes: 17 }] }"],
     [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
+    [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: '${{ 1.2e+1 }}' }, { timeout-minutes: 10 }] }"],
     [false, "{ timeout-minutes: 25, steps: [{ timeout-minutes: '${{ 12 }}' }, { timeout-minutes: 10 }] }"],
     [false, "{ timeout-minutes: '${{ 25 }}', steps: [{ timeout-minutes: 12 }, { timeout-minutes: 10 }] }"],
     [false, "{ timeout-minutes: '${{ fromJSON(vars.JOB_LIMIT) }}', steps: [{ run: build }] }"],
     [false, "{ steps: [{ timeout-minutes: 160 }, { timeout-minutes: 200 }] }"],
     [false, "{ uses: ./.github/workflows/build.yml }"],
   ]) assert.equal(cutOffJobs(parse(`jobs: { deploy: ${job} }`)).length > 0, cutOff, job);
+});
+
+test("the timeout check rejects steps written without a list dash", () => {
+  const issues = cutOffJobs(parse("jobs: { deploy: { timeout-minutes: 15, steps: { run: echo, timeout-minutes: 15 } } }"));
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /deploy.*steps.*list/);
+});
+
+test("the timeout check identifies an empty step in the list", () => {
+  const issues = cutOffJobs(parse("jobs: { deploy: { timeout-minutes: 15, steps: [{ run: echo, timeout-minutes: 15 }, null] } }"));
+  assert.equal(issues.length, 1);
+  assert.match(issues[0], /deploy.*step 2/);
 });
 
 test("the timeout check distinguishes known and unknown durations with actionable diagnostics", () => {
