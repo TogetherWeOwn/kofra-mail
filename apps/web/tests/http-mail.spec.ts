@@ -1729,6 +1729,161 @@ test('retains a new unsaved draft whose only content is a Bcc recipient', async 
   expect((await serviceAt(origins.appOrigin).listDrafts({})).items).toEqual([]);
 });
 
+for (const outcome of ['the same mailbox', 'another mailbox', 'no mailbox']) for (const retried of [false, true]) {
+  test(`a refused save that recovers to ${outcome}${retried ? ' after a failed session read' : ''} ${outcome === 'the same mailbox' ? 'keeps' : 'drops'} the unsaved text`, async ({ page, origins }) => {
+    const service = serviceAt(origins.appOrigin);
+    const { user, mailbox } = await service.getSession();
+    const next = (await service.listMembers({})).items.find((member) => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find((box) => box.id !== mailbox!.id)!;
+    const edits = { To: 'unsaved-to@example.com', Subject: 'Unsaved subject', 'Message body': 'Text typed before the refusal.' };
+    const editor = page.getByRole('dialog', { name: 'New message' });
+    const compose = page.getByRole('button', { name: 'Compose', exact: true });
+    await page.goto('/');
+    await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    await compose.click();
+    for (const [field, value] of Object.entries(edits)) await editor.getByLabel(field, { exact: true }).fill(value);
+    const writes: number[] = [];
+    page.on('response', (response) => {
+      if (response.request().method() !== 'GET' && response.url().includes('/api/v1/drafts')) writes.push(response.status());
+    });
+    await page.route('**/api/v1/drafts', async (route) => {
+      await service.updateMailbox(mailbox!.id, { ownerUserId: next.id });
+      const response = await route.fetch();
+      if (outcome === 'the same mailbox') await service.updateMailbox(mailbox!.id, { ownerUserId: user.id });
+      if (outcome === 'another mailbox') await service.updateMailbox(other.id, { ownerUserId: user.id });
+      await route.fulfill({ response });
+    }, { times: 1 });
+    if (retried) await page.route('**/api/v1/session', (route) => route.fulfill({ status: 500, json: {
+      type: 'about:blank', title: 'Internal error', status: 500, code: 'internal',
+    } }), { times: 1 });
+    const checked = page.waitForResponse('**/api/v1/session');
+    await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await checked;
+    if (retried) {
+      await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+      await expect(editor).toHaveCount(0);
+      await expect(compose).toBeDisabled();
+      await page.getByRole('button', { name: 'Try again', exact: true }).click();
+    }
+
+    if (outcome === 'the same mailbox') {
+      await expect(editor).toBeVisible();
+      for (const [field, value] of Object.entries(edits)) await expect(editor.getByLabel(field, { exact: true })).toHaveValue(value);
+      expect(writes).toEqual([403]);
+      expect((await service.listDrafts({})).items).toEqual([]);
+      await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await expect(editor).toHaveCount(0);
+      expect(writes).toEqual([403, 201]);
+      expect((await service.listDrafts({})).items).toMatchObject([{ to: [{ email: edits.To }], subject: edits.Subject, body: edits['Message body'] }]);
+      return;
+    }
+    const expectBlankCompose = async () => {
+      await compose.click();
+      for (const field of Object.keys(edits)) await expect(editor.getByLabel(field, { exact: true })).toHaveValue('');
+    };
+    if (outcome === 'another mailbox') {
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+      await expect(editor).toHaveCount(0);
+      await expectBlankCompose();
+      await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+    } else await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
+    await service.updateMailbox(mailbox!.id, { ownerUserId: user.id });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    await expect(editor).toHaveCount(0);
+    await expectBlankCompose();
+    expect(writes).toEqual([403]);
+    expect((await service.listDrafts({})).items).toEqual([]);
+  });
+}
+
+test('edits to a saved draft survive a second refusal while the mailbox recovers', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { input, saved } = await existingReply(service);
+  await page.goto('/');
+  const editor = await openSavedDraft(page, saved.subject);
+  const body = 'Edits refused twice.';
+  await editor.getByLabel('Message body').fill(body);
+  const refuse = { status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } };
+  await page.route(`**/api/v1/drafts/${saved.id}`, (route) => route.fulfill(refuse), { times: 1 });
+  await page.route('**/api/v1/labels*', (route) => route.fulfill(refuse), { times: 1 });
+  await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+  await expect(editor).toHaveCount(0);
+  await page.getByRole('button', { name: 'Try again', exact: true }).click();
+  await expect(editor.getByLabel('Message body')).toHaveValue(body);
+  expect((await service.listDrafts({})).items).toEqual([saved]);
+  await editor.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(editor).toHaveCount(0);
+  expect((await service.listDrafts({})).items).toMatchObject([{ id: saved.id, inReplyTo: input.inReplyTo, body }]);
+});
+
+test.describe('mailbox recovery after an accepted write', () => {
+  test.use({ sending: true });
+
+  for (const action of ['Save draft', 'Send']) for (const reply of ['lost', 'delayed']) {
+    test(`${action} happens once when its reply is ${reply} across a refusal`, async ({ page, origins }) => {
+      const service = serviceAt(origins.appOrigin);
+      const sending = action === 'Send';
+      const stored = async () => (await (sending ? service.listSends({}) : service.listDrafts({}))).items;
+      const path = sending ? '**/api/v1/drafts/*/send' : '**/api/v1/drafts';
+      const refused = { status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } };
+      await page.goto('/');
+      await page.getByRole('button', { name: 'Compose', exact: true }).click();
+      const editor = page.getByRole('dialog', { name: 'New message' });
+      await editor.getByLabel('To', { exact: true }).fill('friend@example.net');
+      await editor.getByLabel('Message body').fill('Only once');
+      const submit = editor.getByRole('button', { name: sending ? /^(Retry send|Send)$/ : 'Save draft', exact: true });
+      const writes: string[] = [];
+      page.on('request', request => {
+        if (request.method() === 'POST' && request.url().endsWith(sending ? '/send' : '/drafts')) {
+          writes.push(request.headers()['idempotency-key']);
+        }
+      });
+      if (reply === 'lost') {
+        await page.route(path, async route => {
+          expect((await route.fetch()).status()).toBe(sending ? 202 : 201);
+          await route.abort();
+        }, { times: 1 });
+        await submit.click();
+        await expect(editor.getByRole('alert')).toBeVisible();
+        const [original] = await stored();
+        await page.route(path, route => route.fulfill(refused), { times: 1 });
+        const checked = page.waitForResponse('**/api/v1/session');
+        await submit.click();
+        await checked;
+        await expect(editor.getByLabel('Message body')).toHaveValue('Only once');
+        expect(writes).toHaveLength(2);
+        await submit.click();
+        await expect(editor).toHaveCount(0);
+        expect(await stored()).toMatchObject([{ id: original.id }]);
+        expect(writes).toEqual([writes[0], writes[0], writes[0]]);
+      } else {
+        const write = hold(() => true, { saveFirst: true });
+        await page.route(path, write.handle);
+        await submit.click();
+        await write.reached;
+        expect(await stored()).toHaveLength(1);
+        await page.route('**/api/v1/views*', route => route.fulfill(refused), { times: 1 });
+        const denied = page.waitForResponse('**/api/v1/views*');
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        expect((await denied).status()).toBe(403);
+        // The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose.
+        await expect(editor.getByLabel('Message body')).toBeEnabled();
+        const answer = page.waitForResponse(path);
+        write.release();
+        expect((await answer).status()).toBe(sending ? 202 : 201);
+        await expect(editor.getByLabel('Message body')).toHaveValue('Only once');
+        const [original] = await stored();
+        await submit.click();
+        await expect(editor).toHaveCount(0);
+        expect(await stored()).toMatchObject([{ id: original.id }]);
+        expect(writes).toEqual([writes[0], writes[0]]);
+      }
+    });
+  }
+});
+
 test('outbound, upload and undo routes return typed 501 without removing a draft', async ({ origins }) => {
   const api = createHttpMailService({
     baseUrl: `${origins.appOrigin}/api/v1`,

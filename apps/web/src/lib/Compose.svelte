@@ -1,8 +1,12 @@
 <script module lang="ts">
   import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
+  import type { MailAttempt } from './mail-action';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
-  export type DraftEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  export type DraftEdits = FormEdits & { lostSave?: MailAttempt; lostSend?: LostSend };
+  type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
+  /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
+  type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined; refused: Promise<boolean> | undefined };
 </script>
 
 <script lang="ts">
@@ -11,7 +15,7 @@
   import Trash2 from '@lucide/svelte/icons/trash';
   import X from '@lucide/svelte/icons/x';
   import { onMount, type Snippet } from 'svelte';
-  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailService, type Send } from '@riaklo/mail-contract';
+  import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailApiError, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
   let { initial, restoredEdits, quotedTextTruncated, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
@@ -21,22 +25,51 @@
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
   } = $props();
   const addressText = (items: AddressInput[]) => items.map(({ email }) => email).join(', ');
-  function start(value: ComposeDraft): DraftEdits {
+  function start(value: ComposeDraft): FormEdits {
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
-  function startInitial() { return restoredEdits ?? start(initial); }
-  let form = $state(startInitial());
-  export function snapshotEdits(): DraftEdits { return $state.snapshot(form); }
+  function startInitial() {
+    const { lostSave, lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
+    return { lostSave, lostSend, edits };
+  }
+  const { lostSave, lostSend, edits } = startInitial();
+  let form = $state<FormEdits>(edits);
+  /** The edits, with the keys of a first save and a send that the server may have accepted. */
+  export function snapshotEdits(): DraftEdits {
+    const saveOpen = !('id' in form) && (creating || createUnconfirmed);
+    const sendOpen = sending || sendUnconfirmed;
+    return {
+      ...$state.snapshot(form),
+      ...(saveOpen && { lostSave: create.current() }),
+      ...(sendOpen && { lostSend: { savedInput, attempt: submission.current(), refused: sendRefused } }),
+    };
+  }
   function initiallyShowCc() { return Boolean(form.ccText || form.bccText); }
   let ccVisible = $state(initiallyShowCc());
   let pending = $state(false);
-  let error = $state('');
+  const startError = lostSend ? 'Send could not be confirmed. Retry send to check its status.' : '';
+  let error = $state(startError);
   let conflict = $state(false);
   let modal: HTMLDialogElement;
-  const create = mailAction();
-  const submission = mailAction();
-  let savedInput: string | undefined;
-  let sendUnconfirmed = $state(false);
+  const create = mailAction(lostSave);
+  const submission = mailAction(lostSend?.attempt);
+  let savedInput = lostSend?.savedInput;
+  // Only an answer to this Compose's own request ends these. An earlier Compose's request can still be refused meanwhile.
+  let creating = false;
+  let createUnconfirmed = !!lostSave;
+  let sending = false;
+  let closed = false;
+  /** Whether an earlier Compose sent the stored draft, so that it may be gone or changed since. */
+  let recovered = !!lostSend;
+  let sendUnconfirmed = $state(!!lostSend);
+  /** Whether the server refused the latest send while no earlier one was open, so that nothing went out. */
+  let sendRefused = lostSend?.refused;
+  // The reply can arrive after Compose closed and reopened.
+  void lostSend?.refused?.then(refused => {
+    if (!refused || sendRefused !== lostSend.refused) return;
+    sendUnconfirmed = false;
+    if (error === startError) error = '';
+  });
   const inline = $derived(form.attachments.filter(file => file.kind === 'upload' || file.kind === 'message'));
   const inlineBytes = $derived(inline.reduce((n, file) => n + file.size, 0));
   const linkCount = $derived(form.attachments.filter(file => file.kind === 'file_link').length);
@@ -94,7 +127,7 @@
     if (value === addressText(original)) return original.map((item) => ({ ...item }));
     return value.split(/[,;\n]/).map((item) => item.trim()).filter(Boolean).map((email) => ({ email }));
   }
-  onMount(() => { modal.showModal(); });
+  onMount(() => { modal.showModal(); return () => { closed = true; }; });
 
   function attachmentRef(attachment: DraftAttachment): DraftAttachmentRef {
     if (attachment.kind === 'upload') return { kind: attachment.kind, uploadId: attachment.uploadId };
@@ -113,6 +146,38 @@
       attachments: form.attachments.map(attachmentRef),
     };
   }
+  /** Without a definite refusal, the server may have done what was asked. */
+  function wasRefused(cause: unknown): cause is MailApiError {
+    return isMailApiError(cause) && cause.code !== 'internal' && cause.code !== 'idempotency_in_progress' &&
+      (cause.status < 500 || cause.status === 501);
+  }
+  async function createDraft(body: DraftInput) {
+    creating = true;
+    try {
+      const saved = await api.createDraft(body, { ...create.options(body), onAnswer: () => { creating = false; } });
+      createUnconfirmed = false;
+      return saved;
+    } catch (cause) {
+      if (!wasRefused(cause)) createUnconfirmed = true;
+      // The server answers 401, 403 and 429 before it looks at the key, so they say nothing about an earlier try.
+      else if (![401, 403, 429].includes(cause.status)) createUnconfirmed = false;
+      throw cause;
+    } finally { creating = false; }
+  }
+  /**
+   * The earlier text may already be a draft. Finish that save, so that this text replaces it instead of adding a second draft.
+   * The server repeats its first answer, even when another tab has since changed or removed the draft. Only the replace shows that.
+   */
+  async function finishEarlierSave(fingerprint: string) {
+    const earlier = create.current();
+    if ('id' in form || !createUnconfirmed || !earlier) return;
+    try {
+      const { id, revision, updatedAt } = await createDraft(JSON.parse(earlier.fingerprint));
+      form = { ...form, id, revision, updatedAt };
+      savedInput = earlier.fingerprint;
+    } catch (cause) { if (createUnconfirmed || earlier.fingerprint === fingerprint) throw cause; }
+    if (closed) throw new Error('Compose closed before the draft was saved.');
+  }
   function failure(cause: unknown) {
     conflict = isMailApiError(cause, 'revision_mismatch');
     if (conflict) error = 'This draft changed elsewhere. Copy any edits you want to keep before reloading the saved draft.';
@@ -129,41 +194,54 @@
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
+    await finishEarlierSave(fingerprint);
     if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
     const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
-      : await api.createDraft(body, create.options(body));
+      : await createDraft(body);
     form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
     savedInput = fingerprint;
-    sendUnconfirmed = false;
+    sendUnconfirmed = recovered = false;
     return saved;
   }
+  const draftGoneError = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
   // The server also answers not_found for a missing attachment, so ask for the draft itself.
+  async function forgetMissingDraft(cause: unknown): Promise<boolean> {
+    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return false;
+    try { await api.getDraft(form.id); return false; }
+    catch (missing) { if (!isMailApiError(missing, 'not_found')) return false; }
+    const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
+    form = edits;
+    create.clear();
+    savedInput = undefined;
+    sendUnconfirmed = recovered = false;
+    return true;
+  }
   async function draftFailure(cause: unknown) {
     failure(cause);
-    if (!('id' in form) || !isMailApiError(cause, 'not_found')) return;
-    try { await api.getDraft(form.id); }
-    catch (missing) {
-      if (!isMailApiError(missing, 'not_found')) return;
-      const { id: _id, revision: _revision, updatedAt: _updatedAt, ...edits } = form;
-      form = edits;
-      create.clear();
-      savedInput = undefined;
-      sendUnconfirmed = false;
-      error = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
-    }
+    if (await forgetMissingDraft(cause)) error = draftGoneError;
   }
   async function save() {
     if (pending || conflict) return;
-    if (sendUnconfirmed && savedInput === JSON.stringify(input())) {
+    if (sendUnconfirmed && !recovered && savedInput === JSON.stringify(input())) {
       onStatus('Send status could not be confirmed. Check Sent or Drafts.');
       finish();
       return;
     }
     pending = true; error = '';
+    let replacesMissing = false;
     try {
-      await persist();
+      try { await persist(); }
+      catch (cause) {
+        // Compose already said that the send is unconfirmed, so this click may keep the text as a new draft.
+        replacesMissing = recovered && await forgetMissingDraft(cause);
+        if (!replacesMissing) throw cause;
+        await persist();
+      }
       onStatus('Draft saved.'); finish();
-    } catch (cause) { await draftFailure(cause); }
+    } catch (cause) {
+      await draftFailure(cause);
+      if (replacesMissing) error = draftGoneError;
+    }
     finally { pending = false; }
   }
   async function send(event: MouseEvent) {
@@ -180,13 +258,19 @@
     pending = true; error = '';
     try {
       const { id, revision } = await persist(true);
+      // Compose handed its text over when it closed, so only a new click may send it.
+      if (closed) return;
       try {
-        const sent = await api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision });
+        sending = true;
+        const earlierOpen = sendUnconfirmed;
+        const reply = api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision, onAnswer: () => { sending = false; } });
+        sendRefused = reply.then(() => false, cause => !earlierOpen && wasRefused(cause));
+        const sent = await reply;
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
-        if (!isMailApiError(cause) || cause.code === 'internal' || cause.code === 'idempotency_in_progress' ||
-          (cause.status >= 500 && cause.status !== 501)) sendUnconfirmed = true;
+        sending = false;
+        if (!wasRefused(cause)) sendUnconfirmed = true;
         else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
         await draftFailure(cause);
         if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
@@ -200,7 +284,7 @@
     try {
       form = start(await api.getDraft(form.id));
       savedInput = undefined;
-      sendUnconfirmed = false;
+      sendUnconfirmed = recovered = false;
       ccVisible = !!form.ccText || !!form.bccText;
       error = ''; conflict = false;
     } catch (cause) { error = cause instanceof Error ? cause.message : 'Could not reload the draft.'; }
