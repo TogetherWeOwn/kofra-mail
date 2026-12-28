@@ -104,7 +104,7 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; newerMoves: Map<string, PendingChange> };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<void>; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -889,7 +889,7 @@
     const listTicket = request;
     const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending: PendingChange = { scope, folder: change.folder, saved: false, newerMoves: new Map() };
+    const pending: PendingChange = { scope, folder: change.folder, saved: false, ended: pendingUpdate, newerMoves: new Map() };
     if (change.folder) {
       // Restored access allows a newer move before this one ends.
       for (const earlier of pendingChanges) for (const id of ids) earlier.newerMoves.set(id, pending);
@@ -901,6 +901,7 @@
       const newer = pending.newerMoves.get(id);
       return newer && (changedNothing || (newer.saved && newer.folder === change.folder));
     });
+    const unfinishedRetry = () => ids.map(id => pending.newerMoves.get(id)).find(newer => newer && newer.folder === change.folder && !newer.saved && pendingChanges.has(newer));
     pendingChanges.add(pending);
     try {
       if (waited && shown && !conversation) {
@@ -947,10 +948,11 @@
     } catch (cause) {
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
+      if (pending.scope === access) listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
+      // A retry that is still being sent decides whether this warning matters.
+      if (change.folder && !moved) for (let newer = unfinishedRetry(); newer; newer = unfinishedRetry()) await newer.ended;
       if (!change.folder || !replaced(moved)) reportUpdate(pending, message);
-      if (pending.scope !== access) return;
-      listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
-      if (!moved) return;
+      if (pending.scope !== access || !moved) return;
       const newerOpen = view === 'search' && ticket !== threadRequest && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
       if (view === 'search') invalidateSearchPages(!!newerOpen);
       if (newerOpen) return await finishNewerOpen(newerOpen);

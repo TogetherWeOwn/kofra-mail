@@ -156,13 +156,18 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   expect(await folders()).toEqual(['trash']);
 });
 
-test('a retried Delete is the only outcome when the first one fails after it', oncePerLayout, async ({ page, origins }) => {
+for (const order of ['after the retry finishes', 'while the retry is sent'] as const) test(`a retried Delete is the only outcome when the first one fails ${order}`, oncePerLayout, async ({ page, origins }) => {
   const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write', 'never sent');
   await giveBack();
+  const write = await holdNext(page, '**/api/v1/threads/update?bound=1');
   confirm();
   await moveFromResults(page, 'Delete');
+  await write.reached;
+  if (order === 'while the retry is sent') await finishFirst();
+  write.release();
   await expect(moved(page, 'Delete')).toBeVisible();
-  await finishFirst();
+  if (order === 'after the retry finishes') await finishFirst();
+  await requestsToStop(page);
   await expect(moved(page, 'Delete')).toBeVisible();
   await expect(page.getByRole('alert')).toHaveCount(0);
   // The first request failed before it reached the server.
@@ -182,7 +187,7 @@ test('a Delete that may arrive after a newer Archive keeps its warning', oncePer
   await expect(page.getByRole('alert')).toHaveCount(1);
 });
 
-test('a Delete that may have arrived keeps its warning when the retry is cancelled', oncePerLayout, async ({ page, origins }) => {
+for (const order of ['after', 'before'] as const) test(`a Delete that may have arrived ${order} its retry is cancelled keeps its warning`, oncePerLayout, async ({ page, origins }) => {
   const { folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write', 'reply lost');
   await giveBack();
   confirm();
@@ -192,9 +197,10 @@ test('a Delete that may have arrived keeps its warning when the retry is cancell
   await moveFromResults(page, 'Delete');
   await check.reached;
   await row(page, other).click();
+  if (order === 'before') await finishFirst();
   check.release();
   await expect(notice(page, 'Delete')).toBeVisible();
-  await finishFirst();
+  if (order === 'after') await finishFirst();
   expect(await folders()).toEqual(['trash']);
   await expect(page.getByRole('alert')).toHaveCount(2);
 });
