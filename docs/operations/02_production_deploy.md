@@ -24,7 +24,7 @@ A deploy cannot be undone by redeploying the previous commit once a migration ha
 
 The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement. The checker detects only those cases: table or column drops, renames, and `NOT NULL` without `DEFAULT`. It does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
 
-A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release and every later commit whose deploy may have changed production, and the same check runs against each before anything migrates. When it stops the deploy, revert the migration that drops or renames, deploy, and merge it again.
+A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and the same check runs against each before anything migrates. When it stops the deploy, revert the migration that drops or renames, deploy, and merge it again.
 
 ### Rolling back
 
