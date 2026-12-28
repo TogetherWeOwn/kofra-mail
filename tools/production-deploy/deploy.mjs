@@ -75,7 +75,8 @@ export function ensureDirectory(names, run, assertCurrent = () => {}) {
   if (!same(readRows(run(query(LEDGER_SQL))), names)) refuse('Applied migration ledger is incomplete');
 }
 
-export const uploadArgs = message => ['deploy', '--strict', '--message', message];
+// The tag and the variable RELEASE_SHA tell the next deploy which commit serves.
+export const uploadArgs = (message, commit) => ['deploy', '--strict', '--message', message, '--tag', commit];
 
 const commandOutput = result => `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
 export function checkUploadResult(role, result) {

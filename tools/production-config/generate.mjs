@@ -428,6 +428,12 @@ export function generateProductionConfigs(templates, input) {
     configs[role] = config;
   }
   const settings = readInputs(input, roles);
-  for (const role of roles) configs[role] = render(role, configs[role], input, settings);
+  const commit = input.GITHUB_SHA;
+  if (commit !== undefined && !/^[0-9a-f]{40}$/.test(commit)) refuse('GITHUB_SHA: expected full commit');
+  for (const role of roles) {
+    configs[role] = render(role, configs[role], input, settings);
+    // The next production deploy asks Cloudflare for this mark. The sender deploy uploads `send` without the matching tag.
+    if (commit && role !== 'send') configs[role].vars = { ...configs[role].vars, RELEASE_SHA: commit };
+  }
   return { configs, warnings: settings.warnings };
 }
