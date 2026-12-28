@@ -404,6 +404,7 @@ test("closed pipes fail promptly with nonzero exit on passing, failing and drain
       [["--test", "--test-timeout=15000", "--test-force-exit", "--require", PRELOAD, passing], { mode: "close", pauseMs: 400 }, 1],
       [["--require", PRELOAD, "-e", 'process.stdout.write("A".repeat(120000)); process.exit(0);'], { mode: "close", pauseMs: 150 }, 1],
       [["--require", PRELOAD, "-e", 'process.stdout.write("A".repeat(120000)); process.exit(2);'], { mode: "close", pauseMs: 150 }, 2],
+      [["--require", PRELOAD, "-e", 'process.stdout.write("A".repeat(120000)); process.stdout.destroy(); process.exit(0);'], { mode: "pause-then-drain", pauseMs: 150 }, 1],
     ];
 
     for (const [args, opts, expectedCode] of cases) {
@@ -417,15 +418,96 @@ test("closed pipes fail promptly with nonzero exit on passing, failing and drain
   }
 });
 
+test("a forced exit stops the caller even with a large diagnostic pending", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "flush-abort-"));
+  try {
+    const marker = path.join(dir, "continued");
+    const suite = path.join(dir, "abort.test.cjs");
+    fs.writeFileSync(suite, `
+      require("node:test")("abort", () => {
+        process.stdout.write("X".repeat(1000000) + "TAIL\\n");
+        process.exit(1);
+        require("node:fs").writeFileSync(${JSON.stringify(marker)}, "continued");
+      });
+    `);
+    const res = await runWithPipe(["--test", "--test-force-exit", "--require", PRELOAD, suite]);
+    assert.equal(res.code, 1, res.stderr);
+    assert.equal(res.stdout.includes("TAIL"), true);
+    assert.equal(fs.existsSync(marker), false, "caller continued after exit");
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a saved stdout logger cannot append output after exit", async () => {
+  const res = await runWithPipe(
+    ["--require", PRELOAD, "-e", `
+      const log = process.stdout.write.bind(process.stdout);
+      setTimeout(() => log("LATE"), 1);
+      log("X".repeat(1000000) + "TAIL");
+      process.exit(0);
+    `],
+    { mode: "pause-then-drain", pauseMs: 200, timeoutMs: 10000 },
+  );
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.includes("LATE"), false);
+  assert.equal(res.stdout.endsWith("TAIL"), true);
+  assert.equal(res.stdout.length, 1000004);
+});
+
+test("a throwing timer cannot change a successful exit during a paused write", async () => {
+  const res = await runWithPipe(
+    ["--require", PRELOAD, "-e", `
+      setTimeout(() => { throw Error("late timer"); }, 1);
+      process.stdout.write("X".repeat(1000000) + "TAIL");
+      process.exit(0);
+    `],
+    { mode: "pause-then-drain", pauseMs: 200, timeoutMs: 10000 },
+  );
+  assert.equal(res.code, 0, res.stderr);
+  assert.equal(res.stdout.endsWith("TAIL"), true);
+});
+
+test("a normal stdout.end preserves the complete report and successful status", async () => {
+  const res = await runWithPipe(
+    ["--require", PRELOAD, "-e", 'process.stdout.end("X".repeat(1000000) + "TAIL"); process.exit(0);'],
+    { mode: "pause-then-drain", pauseMs: 200, timeoutMs: 10000 },
+  );
+  assert.equal(res.stdout.length, 1000004);
+  assert.equal(res.stdout.endsWith("TAIL"), true);
+  assert.equal(res.code, 0, res.stderr);
+});
+
+test("a forced exit writes the pending part of a corked batch and the following bytes exactly once", async () => {
+  const res = await runWithPipe(
+    ["--require", PRELOAD, "-e", `
+      process.stdout.cork();
+      process.stdout.cork();
+      process.stdout.write(Buffer.from("START"));
+      process.stdout.write(Buffer.from("雪".repeat(100000)));
+      process.stdout.uncork();
+      process.stdout.uncork();
+      process.stdout.write("c3", "hex");
+      process.stdout.write(Buffer.from([0xa9]));
+      process.stdout.write("TAIL");
+      process.exit(6);
+    `],
+    { mode: "pause-then-drain", pauseMs: 200, timeoutMs: 10000 },
+  );
+  assert.equal(res.code, 6, res.stderr);
+  assert.equal(res.stdout === "START" + "雪".repeat(100000) + "éTAIL", true);
+});
+
 test("preserves exit codes, drops post-exit stdout spam, and supports file redirects", async () => {
   const exitCases = [
     ["process.exitCode = 1; process.exit()", 1],
     ["process.exitCode = 2; process.exit()", 2],
     ["process.exitCode = 1; process.exit(0)", 0],
     ["process.exit(0); process.exitCode = 2", 0],
-    ["process.exit(0); process.exitCode = 2; process.exit()", 2],
-    ["process.exit(0); process.exit(1)", 1],
-    ["process.exit(2); process.exit(0)", 2],
+    // Reentrant requests come from listeners. The original caller cannot resume.
+    ['process.stdout.once("drain", () => { process.exitCode = 2; process.exit(); }); process.exit(0)', 2],
+    ['process.stdout.once("drain", () => process.exit(1)); process.exit(0)', 1],
+    ['process.stdout.once("drain", () => process.exit(0)); process.exit(2)', 2],
     ["process.exitCode = 7; process.exit(undefined)", 0],
     ["process.exitCode = 7; process.exit(null)", 0],
     ['process.exit("0")', 0],
@@ -595,7 +677,11 @@ test("preserves native exit validation and reentrant exit failures under --test-
         "--require",
         PRELOAD,
         "-e",
-        'process.stdout.write("A".repeat(120000)); process.exit(0); try { process.exit("ENOENT"); } catch (e) { process.stderr.write(e.code); }',
+        `process.stdout.write("A".repeat(120000));
+         process.stdout.once("drain", () => {
+           try { process.exit("ENOENT"); } catch (e) { process.stderr.write(e.code); }
+         });
+         process.exit(0);`,
       ],
       { mode: "pause-then-drain", pauseMs: 100, timeoutMs: 10000 },
     );
@@ -693,6 +779,10 @@ test("stalled pipes fail in bounded time without progress and leave no processes
       ),
       runWithPipe(
         ["--require", PRELOAD, "-e", 'setInterval(() => process.stdout.write("W".repeat(4096)), 500); process.stdout.write("A".repeat(120000));'],
+        { mode: "stall", timeoutMs: 42000 },
+      ),
+      runWithPipe(
+        ["--require", PRELOAD, "-e", 'process.stdout.write("A".repeat(120000)); setTimeout(() => process.exit(0), 10000);'],
         { mode: "stall", timeoutMs: 42000 },
       ),
     ]);
