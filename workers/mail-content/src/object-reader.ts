@@ -14,7 +14,7 @@ const levels = new Set<VerdictLevel>(['none', 'spam', 'suspicious', 'phishing'])
 
 export function checkedRecord(value: unknown): MessageRecord | null {
   if (!value || typeof value !== 'object') return null;
-  const { rawKey, attachments, verdict } = value as Record<string, unknown>;
+  const { rawKey, attachments, verdict, reportViewRefusal } = value as Partial<MessageRecord>;
   if (!keyOf(rawKey, 'raw') || !Array.isArray(attachments) || typeof verdict !== 'string') return null;
   const parts = new Set<number>();
   const list: MessageRecord['attachments'][number][] = [];
@@ -25,7 +25,9 @@ export function checkedRecord(value: unknown): MessageRecord | null {
     parts.add(part);
     list.push({ part, objectKey });
   }
-  return { rawKey, attachments: list, verdict: levels.has(verdict as VerdictLevel) ? verdict : 'phishing' };
+  const record: MessageRecord = { rawKey, attachments: list, verdict: levels.has(verdict as VerdictLevel) ? verdict : 'phishing' };
+  if (typeof reportViewRefusal === 'function') record.reportViewRefusal = reportViewRefusal;
+  return record;
 }
 
 export type ContentStoreConfig = Partial<Record<

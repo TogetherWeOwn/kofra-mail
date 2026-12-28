@@ -533,9 +533,11 @@ class MeasuringDecoder {
       const spec = { charset: params.charset, flowed: /^flowed$/i.test(params.format ?? ''), delSp: /^yes$/i.test(params.delsp ?? '') };
       // A calendar part is never decoded whole: PostalMime's rewrite of its
       // trailing newlines (/\n*$/) is quadratic.
-      const whole = this.kind !== 'calendar' && (context.whole.has(ordinal) || cost <= context.pool);
+      // On retry, stream unreserved text so encoded forwards can use the remaining pool.
+      const retry = context.whole.size > 0;
+      const whole = this.kind !== 'calendar' && (retry ? context.whole.has(ordinal) : cost <= context.pool);
       if (whole) {
-        if (!context.whole.has(ordinal)) context.pool -= cost;
+        if (!retry) context.pool -= cost;
         if (this.size && spec.flowed) {
           // PostalMime's decodeFlowedText is quadratic (it re-joins the text
           // per line).
@@ -762,7 +764,8 @@ class BoundedParser extends PostalMime {
         if (parent.contentType.multipart === 'alternative') { selector = parent; break; }
       }
       const entry = self.textMap?.get(selector);
-      return entry !== undefined && !entry.plain;
+      // Whole HTML wraps the decoded string. Streamed HTML is a token or ''.
+      return entry !== undefined && !entry.plain && String(node.getTextContent()) !== '';
     });
     if (needed.some(({ token }) => token)) throw new WholeTextNeeded(needed);
   }

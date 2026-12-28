@@ -50,6 +50,7 @@ export function mailAlert(binding?: AlertBinding) {
       const key = 'key' in event ? event.key
         : event.deliveryId ? (event.occurrence ? `${event.deliveryId}:${event.occurrence}` : event.deliveryId) : 'invalid-delivery';
       if (event.code === 'view_refused') headers['idempotency-key'] = key;
+      if (event.code === 'delivery_failed' || event.code === 'delivery_stuck') headers['idempotency-key'] = `${source}:${key}`;
       body = { source, key, title: TITLE[event.code] };
     }
     const response = await binding.fetch('https://alerts.internal/v1/alert', {
