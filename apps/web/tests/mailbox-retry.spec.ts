@@ -216,3 +216,17 @@ for (const refusal of [
     expect(reads).toBe(1);
   });
 }
+
+test('a second click that arrives before hashchange does not read settings twice', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  let reads = 0;
+  page.on('request', request => { if (request.url().endsWith('/api/v1/settings')) reads++; });
+  await page.evaluate(() => {
+    location.hash = '#mail-settings';
+    document.querySelector<HTMLAnchorElement>('a[href="#mail-settings"]')!.click();
+  });
+  await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+  expect(reads).toBe(1);
+});

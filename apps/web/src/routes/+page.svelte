@@ -492,7 +492,7 @@
       if (!(event.target instanceof Element)) return;
       // A link to the current hash fires no hashchange, so a failed settings
       // read would leave the link dead.
-      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings && openingSettings !== access) {
+      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings) {
         clearErrors();
         syncHash();
         return;
@@ -532,7 +532,7 @@
   }
   function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings && openingSettings !== access) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
       dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
