@@ -1,6 +1,6 @@
 # Sender allow-list job
 
-The manual **Sender allow-list** workflow is the only deployer of `mail-send`, code-only deploys included. It runs on the tip of `main` in the `production` environment, only while the repository variable `MAIL_DEPLOY` is `on`. `dry-run` is the default and only reads the directory. The first production deploy and enabling outbound mail each need separate operator approval.
+The manual **Sender allow-list** workflow is the only deployer of `mail-send`, code-only deploys included. It runs on a `production-*` tag at the tip of `main` in the `production` environment, only while the repository variable `MAIL_DEPLOY` is `on`. `dry-run` is the default and only reads the directory. The first production deploy and enabling outbound mail each need separate operator approval.
 
 `deploy` mode needs a succeeded CI run for the exact `main` SHA and does not wait for pending CI: dispatch again after CI succeeds. It deploys only `mail-send`, with `EMAIL` limited to the listed addresses, and stops unless `mail-backend` already serves the same commit: run **Deploy production** first. If `main` moves on, the job stops; promoting senders then needs a fresh, approved dispatch. [Release the sender](../../docs/operations/02_production_deploy.md#release-the-sender) has the order while sending is on. To roll back sender code, revert on `main` and dispatch again. Never re-run a stale job or roll back a deployment directly.
 

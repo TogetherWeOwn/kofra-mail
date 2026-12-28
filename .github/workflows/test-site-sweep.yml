@@ -18,7 +18,7 @@ jobs:
       group: test-site-sweep
       cancel-in-progress: false
     environment:
-      name: production
+      name: test-sites
       deployment: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,7 +35,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           TEST_SITE_SWEEP_APPLY: ${{ vars.TEST_SITE_SWEEP_APPLY }}
         run: |
-          : "${CLOUDFLARE_API_TOKEN:?Add TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN to the production environment}"
+          : "${CLOUDFLARE_API_TOKEN:?Add TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN to the test-sites environment}"
           args=(--project kofra-mail)
           if [[ "$TEST_SITE_SWEEP_APPLY" == on ]]; then args+=(--apply); fi
           python3 .github/scripts/test_site_sweep.py "${args[@]}"

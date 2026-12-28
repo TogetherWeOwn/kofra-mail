@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   gate:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/production-')
     permissions:
       contents: read
     runs-on: ubuntu-24.04
@@ -39,7 +39,7 @@ jobs:
 
   verify-ci:
     needs: gate
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.outputs.deploy == 'true' && inputs.mode == 'deploy'
+    if: github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/production-') && needs.gate.outputs.deploy == 'true' && inputs.mode == 'deploy'
     permissions:
       checks: read
       actions: read
@@ -67,7 +67,7 @@ jobs:
 
   sender-allowlist:
     needs: [gate, verify-ci]
-    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && (inputs.mode == 'dry-run' || needs.verify-ci.result == 'success') }}
+    if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && startsWith(github.ref, 'refs/tags/production-') && needs.gate.result == 'success' && needs.gate.outputs.deploy == 'true' && (inputs.mode == 'dry-run' || needs.verify-ci.result == 'success') }}
     concurrency:
       group: ${{ inputs.mode == 'deploy' && 'mail-production' || format('mail-send-dry-run-{0}-{1}', github.run_id, github.run_attempt) }}
       cancel-in-progress: false

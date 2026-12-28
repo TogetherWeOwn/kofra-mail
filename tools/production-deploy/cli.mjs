@@ -229,8 +229,8 @@ if (import.meta.main) {
     const mode = process.argv[2];
     if (mode === 'validate') deploymentInputs();
     else {
-      if (!['apply', 'rollback'].includes(mode) || process.argv.length !== 3 || process.env.GITHUB_REF !== 'refs/heads/main' ||
-          !process.env.RUNNER_TEMP) throw new DeployError('Deployment is only allowed from main');
+      if (!['apply', 'rollback'].includes(mode) || process.argv.length !== 3 || !process.env.GITHUB_REF?.startsWith('refs/tags/production-') ||
+          !process.env.RUNNER_TEMP) throw new DeployError('Deployment is only allowed from a production- tag');
       const work = join(process.env.RUNNER_TEMP, 'mail-production-deploy');
       if (mode === 'rollback' && !existsSync(join(work, 'state.json'))) console.log('No Worker changes recorded');
       else {
