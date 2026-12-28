@@ -582,6 +582,35 @@ test.describe('real outbound compose', () => {
     expect(sends.items).toHaveLength(1);
   });
 
+  for (const edited of [false, true]) test(`Reload saved draft works when a recovered ${edited ? 'edited ' : ''}retry finds a newer draft`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Undone elsewhere');
+    await page.route('**/api/v1/drafts/*/send', route => route.abort(), { times: 1 });
+    await expireAfterSend(page);
+
+    const other = await context.newPage();
+    await other.goto('/');
+    await expect(other.getByRole('searchbox')).toBeEnabled();
+    await drafts(other);
+    await other.getByRole('button', { name: 'Open draft Undone elsewhere' }).click();
+    await submit(other);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(compose.getByRole('button', { name: 'Retry send' })).toBeEnabled();
+    await other.getByRole('button', { name: 'Undo send' }).click();
+    await other.getByLabel('Message body').fill('Other tab');
+    await other.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(other.getByRole('dialog')).toHaveCount(0);
+
+    if (edited) await compose.getByLabel('Message body').fill('Local text');
+    await compose.getByRole('button', { name: 'Retry send' }).click();
+    await expect(compose.getByRole('alert')).toContainText('This draft changed elsewhere');
+    await compose.getByRole('button', { name: 'Reload saved draft' }).click();
+    await expect(compose.getByLabel('Message body')).toHaveValue('Other tab');
+    await submit(page);
+  });
+
   async function recoverUnsentDraft(page: Page, change: 'delete' | 'edit') {
     await page.goto('/');
     const compose = await editor(page);
