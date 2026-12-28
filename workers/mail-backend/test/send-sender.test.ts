@@ -2,27 +2,28 @@ import assert from 'node:assert/strict';
 import { after, before, beforeEach, test } from 'node:test';
 import { Miniflare } from 'miniflare';
 import { SENDER_CHECK, senderActive, senderState, type SenderCheck } from '../src/mailbox-send-sender.ts';
-import { migrateDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 
-const mf = new Miniflare({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] });
+const mf = new Miniflare(withDirectorySetup({ modules: true, script: 'export default {};', d1Databases: ['DIRECTORY'] }));
+const directory = directorySetup(mf);
 let db: D1Database;
 before(async () => {
   db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-  await migrateDirectory(db);
+  await migrateDirectory(directory);
 });
 after(() => mf.dispose());
 
 const send: SenderCheck = { workspaceId: 'w1', mailboxId: 'm1', ownerUserId: 'u1', from: 'sales@example.test' };
 beforeEach(async () => {
-  await db.batch([
-    db.prepare('DELETE FROM addresses'), db.prepare('DELETE FROM mailboxes'), db.prepare('DELETE FROM domains'),
-    db.prepare("INSERT INTO domains VALUES ('d1','w1','example.test','primary',NULL,'ready','ready')"),
-    db.prepare("INSERT INTO domains VALUES ('d2','w2','other.test','primary',NULL,'ready','ready')"),
-    db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('m1','w1','u1','owner@example.test')"),
-    db.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('m2','w1','u2','colleague@example.test')"),
-    db.prepare("INSERT INTO addresses VALUES ('owner@example.test','w1','mailbox','m1','primary','active')"),
-    db.prepare("INSERT INTO addresses VALUES ('colleague@example.test','w1','mailbox','m2','primary','active')"),
-    db.prepare("INSERT INTO addresses VALUES ('sales@example.test','w1','mailbox','m1','alias','active')"),
+  await directory.batch([
+    directory.prepare('DELETE FROM addresses'), directory.prepare('DELETE FROM mailboxes'), directory.prepare('DELETE FROM domains'),
+    directory.prepare("INSERT INTO domains VALUES ('d1','w1','example.test','primary',NULL,'ready','ready')"),
+    directory.prepare("INSERT INTO domains VALUES ('d2','w2','other.test','primary',NULL,'ready','ready')"),
+    directory.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('m1','w1','u1','owner@example.test')"),
+    directory.prepare("INSERT INTO mailboxes (id, workspace_id, user_id, primary_address) VALUES ('m2','w1','u2','colleague@example.test')"),
+    directory.prepare("INSERT INTO addresses VALUES ('owner@example.test','w1','mailbox','m1','primary','active')"),
+    directory.prepare("INSERT INTO addresses VALUES ('colleague@example.test','w1','mailbox','m2','primary','active')"),
+    directory.prepare("INSERT INTO addresses VALUES ('sales@example.test','w1','mailbox','m1','alias','active')"),
   ]);
 });
 

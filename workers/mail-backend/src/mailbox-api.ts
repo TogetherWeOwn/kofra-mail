@@ -7,7 +7,7 @@ import { apiKey, clearApiKey, fingerprintOf, ownsApiKey, replayApiKey, reserveAp
 import type { HttpMailboxWrite } from './mailbox-http-write.ts';
 import { unusableSource, uploadReferenced, uploadRow, UPLOAD_EXPIRY } from './mailbox-upload.ts';
 import type { TimerTable } from './mailbox-timers.ts';
-import { attachmentRow, displayOf, getThread, labels, listViews, messageRow, missingThreadDisplay, partNumber, threadChanges, threadPage } from './mailbox-api-messages.ts';
+import { attachmentRow, displayOf, getThread, labels, listViews, messageRow, missingThreadDisplay, partNumber, threadChanges, threadPage, unreadBackgrounds } from './mailbox-api-messages.ts';
 import { canonical, cursorPosition, fail, invalid, isId, makeCursor, need, object, pageLimit, text, utf8, type MailboxApiError } from './mailbox-api-input.ts';
 import { changeCase, scheduleCase } from './mailbox-cases.ts';
 import type { MailboxIndex } from './mailbox-index.ts';
@@ -134,12 +134,15 @@ export class MailboxApi {
           const results = await Promise.allSettled(missing.slice(i, i + 2).map(row => this.index.hydrateApiDisplay(row.id, row.raw_key)));
           for (const result of results) if (result.status === 'rejected') throw result.reason;
         }
+        const unread = unreadBackgrounds(this.sql, params.threadId, this.now);
+        if (unread.length) await this.index.readBackgrounds(unread);
         return { body: getThread(this.sql, params.threadId, this.now, this.state()) };
       }
       case 'updateThreads': {
-        const { ids, set } = object(input, ['ids', 'set']);
+        const { ids, set, ifFolders } = object(input, ['ids', 'set', 'ifFolders']);
         if (set && typeof set === 'object' && 'caseClosed' in set) {
           if (!this.caseRetention || !this.timers) return fail('not_implemented');
+          if (ifFolders !== undefined) return invalid('/ifFolders');
           const change = object(set, ['caseClosed'], '/set');
           const events = changeCase(this.sql, ids, change.caseClosed, this.now);
           this.index.changeMany(events, () => events.forEach(event => scheduleCase(this.timers!, event)));

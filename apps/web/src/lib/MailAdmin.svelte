@@ -8,7 +8,7 @@
   import type { AdminMailbox, Domain, DomainInput, MailService, Member } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { api, onBack }: { api: MailService; onBack: () => void } = $props();
+  let { api, onBack, onMailbox }: { api: MailService; onBack: () => void; onMailbox: (mailbox: AdminMailbox) => void } = $props();
   type Panel = 'Domains' | 'Mailboxes and aliases';
   type Action = 'domain' | 'mailbox' | 'alias';
   const panels: Panel[] = ['Domains', 'Mailboxes and aliases'];
@@ -56,6 +56,10 @@
       });
   });
   async function select(value: Panel) { panel = value; await tick(); heading.focus(); }
+  // A repeated Escape or Back closes a dialog even when its cancel event was prevented, and its close event can arrive
+  // after the save was refused or after Mail admin was left.
+  function stayOpen() { if (dialog?.isConnected && !dialog.open) dialog.showModal(); }
+  function refused(cause: unknown) { error = failure(cause); stayOpen(); }
   async function open(value: Action) {
     if (loading || busy) return;
     action = value; name = ''; email = ''; owner = ''; mailbox = mailboxes[0]?.id ?? '';
@@ -65,7 +69,7 @@
     if (value === 'mailbox') {
       busy = true;
       try { await loadMembers(); }
-      catch (cause) { error = failure(cause); }
+      catch (cause) { refused(cause); }
       finally { busy = false; }
     }
   }
@@ -80,7 +84,7 @@
     if (!memberCursor || busy) return;
     busy = true; error = '';
     try { await loadMembers(true); }
-    catch (cause) { error = failure(cause); }
+    catch (cause) { refused(cause); }
     finally { busy = false; }
   }
   async function save(event: SubmitEvent) {
@@ -96,13 +100,14 @@
         const input = { displayName: name.trim(), primaryAddress: email.trim().toLowerCase(), ownerUserId: owner };
         const added = await api.createMailbox(input, create.options(input));
         mailboxes = [...mailboxes, added];
+        onMailbox(added);
       } else if (action === 'alias') {
         const input = { mailboxId: mailbox, address: email.trim().toLowerCase(), sendAs };
         const alias = await api.createAlias(input, create.options(input));
         mailboxes = mailboxes.map((item) => item.id === alias.mailboxId ? { ...item, aliases: [...item.aliases, alias] } : item);
       }
       create.clear(); dialog.close();
-    } catch (cause) { error = failure(cause); }
+    } catch (cause) { refused(cause); }
     finally { busy = false; }
   }
 </script>
@@ -133,7 +138,7 @@
   </section>
 </div>
 
-<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" oncancel={(event) => { if (busy) event.preventDefault(); }}>
+<dialog class="modal" bind:this={dialog} aria-labelledby="admin-dialog-heading" onclose={() => { if (busy) stayOpen(); }} oncancel={(event) => { if (busy) event.preventDefault(); }}>
   <form onsubmit={save}>
     <h2 id="admin-dialog-heading">Add {action ?? 'item'}</h2>
     {#if action === 'domain'}

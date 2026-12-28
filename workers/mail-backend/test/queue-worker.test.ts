@@ -7,9 +7,10 @@ import { Miniflare, Response, type Request } from 'miniflare';
 import { Outbox } from '../src/outbox.ts';
 import { sha256 } from '../src/bytes.ts';
 import { deltaRange, journalPrefix } from '../src/journal-backup.ts';
+import { mailboxName } from '../src/mailbox-name.ts';
 import type { MailboxManifest } from '../src/mailbox-recovery.ts';
 import { mailNamespace, staffInboxThreadChange } from '../src/staff-inbox.ts';
-import { migrateDirectory, seedDirectory } from './fixtures/directory-db.ts';
+import { directorySetup, migrateDirectory, seedDirectory, withDirectorySetup } from './fixtures/directory-db.ts';
 import type { QueueFixtureMailbox, QueueFixtureSweeper } from './fixtures/queue-worker.ts';
 
 const raw = 'Message-ID: <integrated@example.test>\r\nFrom: sender@example.test\r\nSubject: Integration\r\n\r\nMail body\r\n';
@@ -26,7 +27,7 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
     bundle: true, loader: { '.wasm': 'empty' }, external: ['cloudflare:workers'], format: 'esm', platform: 'browser', write: false });
   let delivery = Promise.withResolvers<string>();
   let swept = Promise.withResolvers<void>();
-  const mf = new Miniflare({
+  const mf = new Miniflare(withDirectorySetup({
     modules: [{ type: 'ESModule', path: 'queue-fixture.mjs', contents: compiled.outputFiles[0].text }], compatibilityDate: '2025-06-01',
     bindings: { MAIL_BACKEND_ENABLED: 'on', MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'workspace',
       MAIL_STAFF_MAILBOX_ID: 'intake', MAIL_SWEEP_ENABLED: 'on', MAIL_RECOVERY_ENABLED: 'on',
@@ -40,12 +41,13 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       if (new URL(request.url).pathname === '/sweep') swept.resolve();
       return new Response(null, { status: 204 });
     } },
-  });
+  }));
   try {
     const db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-    await migrateDirectory(db);
-    await seedDirectory(db, 'workspace', ['intake', 'other']);
-    await db.batch(['privacy', 'support'].map(local => db.prepare("INSERT INTO addresses VALUES (?, 'workspace', 'mailbox', 'intake', 'alias', 'denied')")
+    const directory = directorySetup(mf);
+    await migrateDirectory(directory);
+    await seedDirectory(directory, 'workspace', ['intake', 'other']);
+    await directory.batch(['privacy', 'support'].map(local => directory.prepare("INSERT INTO addresses VALUES (?, 'workspace', 'mailbox', 'intake', 'alias', 'denied')")
       .bind(`${local}@example.test`)));
     const state = await mf.getR2Bucket('MAIL_STATE');
     const attachment = 'synthetic attachment'.repeat(16_384);
@@ -113,6 +115,13 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
         'Message-ID: <reply@example.test>\r\nIn-Reply-To: <privacy@example.test>'))).status, 202);
       const replyId = await completed(delivery.promise, 'Late reply');
       assert.ok((await list()).some(item => item.id === replyId && item.caseDeleteAt === undefined));
+      const mailboxes = await mf.getDurableObjectNamespace('MAILBOX');
+      const sweepers = await mf.getDurableObjectNamespace('SWEEPER') as unknown as { getByName(name: string): QueueFixtureSweeper };
+      const unlisted = new Uint8Array(new TextEncoder().encode('file from an interrupted reindex'));
+      const unlistedKey = await sweepers.getByName('workspace').register('att', await sha256(unlisted),
+        `message:${mailboxes.idFromName(mailboxName('workspace', 'intake'))}:${privacy.id}`);
+      const unlistedObject = `mail-objects/mail-workspace/${unlistedKey}`;
+      await state.put(unlistedObject, unlisted);
       await control({ now: expiredAt });
       assert.deepEqual((await list()).map(item => item.id).sort(), [support.id, replyId].sort());
       assert.equal((await mf.dispatchFetch(`http://fixture.local/read?attachment=${privacy.id}`)).status, 404);
@@ -125,6 +134,7 @@ test('staff inbox accepts both aliases and stores mail and attachments in R2', {
       await control({ backup: true });
       await completed(swept.promise, 'Case object sweep');
       assert.equal(await state.get(privacy.key), null);
+      assert.equal(await state.get(unlistedObject), null, 'a file that the mailbox does not list goes with its case');
       assert.ok(await state.get(support.key));
       const retained = await state.list({ prefix: 'mail-objects/mail-workspace/att/' });
       assert.equal(retained.objects.length, 1);
@@ -152,7 +162,7 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
   let redirect = false;
   const objects = new Map<string, ArrayBuffer>();
   const requests: string[] = [];
-  const mf = new Miniflare({
+  const mf = new Miniflare(withDirectorySetup({
     modules: [{ type: 'ESModule', path: 'queue-fixture.mjs', contents: compiled.outputFiles[0].text }], compatibilityDate: '2025-06-01',
     bindings: { MAIL_BACKEND_ENABLED: 'on', MAIL_SWEEP_ENABLED: 'on', DELIVERY_QUEUE_NAME: 'queue-fixture', DEAD_LETTER_QUEUE_NAME: 'dlq-fixture',
       KOFRA_S3_ENDPOINT: 'https://storage.example.test', KOFRA_S3_ACCESS_KEY_ID: 'fixture-access',
@@ -202,11 +212,12 @@ test('workerd queues the ID and indexes accepted mail through the real mailbox a
       if (!body) return new Response(null, { status: 404 });
       return new Response(body, { headers: { 'content-length': body.byteLength.toString() } });
     },
-  });
+  }));
   try {
     const db = await mf.getD1Database('DIRECTORY') as unknown as D1Database;
-    await migrateDirectory(db);
-    await seedDirectory(db, 'workspace', ['reader']);
+    const directory = directorySetup(mf);
+    await migrateDirectory(directory);
+    await seedDirectory(directory, 'workspace', ['reader']);
     const send = (body = raw) => mf.dispatchFetch('http://fixture.local/email', { method: 'POST', body,
       headers: { 'content-length': Buffer.byteLength(body).toString() } });
     const result = await send();
