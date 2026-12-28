@@ -18,7 +18,10 @@ function scenario(t, reads, restored = []) {
   const active = new Map();
   const writes = [];
   let state;
-  t.mock.method(globalThis, 'fetch', async () => new Response(environment.CLOUDFLARE_API_TOKEN, { status: reads.shift() }));
+  t.mock.method(globalThis, 'fetch', async () => {
+    const status = (active.get('web').version === uploaded ? reads : restored).shift();
+    return Response.json({ success: false, errors: [{ code: 10090, message: environment.CLOUDFLARE_API_TOKEN }] }, { status });
+  });
   const ports = {
     assertCurrent() {}, log() {}, provisionStaffDirectory() {}, ensureTriggers() {}, verifyClasses() {},
     directory: () => ({ status: 0, stdout: '[{"success":true,"results":[]}]' }),
@@ -51,6 +54,18 @@ test('delayed reads after upload and rollback never repeat a write', async t => 
   await run.deploy();
   assert.equal(await run.undo(), true);
   assert.deepEqual(run.writes, [...plan.roles, 'undo-web', 'undo-backend', 'undo-observability']);
+});
+
+test('rollback tolerates a missing service and the pre-rollback version', async t => {
+  const run = scenario(t, [], [404, uploaded]);
+  await run.deploy();
+  assert.equal(await run.undo(), true);
+  assert.deepEqual(run.writes.slice(3), ['undo-web', 'undo-backend', 'undo-observability']);
+});
+
+test('lasting server errors fail after four reads', async t => {
+  const run = scenario(t, Array(4).fill(503));
+  await assert.rejects(run.deploy(), /kofra-mail-web failed \(HTTP 503\)/);
 });
 
 test('refused reads report only the relative endpoint and status and stop immediately', async t => {
