@@ -42,30 +42,32 @@ test.beforeAll(async () => {
         `<iframe src="${content.origin}/body/${encodeURIComponent(id)}" sandbox="allow-popups allow-popups-to-escape-sandbox" referrerpolicy="no-referrer"></iframe>`).join('')}</div>
       </main></html>`);
   });
-  content = await startHost(async (request, response) => {
-    const path = new URL(request.url ?? '/', content.origin).pathname;
-    const vector = cases.get(path.slice('/body/'.length));
-    const headers = {
-      'content-security-policy': `default-src 'none'; img-src ${content.origin} data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors ${app.origin}; sandbox allow-popups allow-popups-to-escape-sandbox`,
-      'referrer-policy': 'no-referrer',
-      'x-content-type-options': 'nosniff',
-      'cache-control': 'private, no-store',
-      'strict-transport-security': 'max-age=31536000; includeSubDomains',
-    };
-    try {
-      if (path.startsWith('/body/') && vector) {
-        const { filled } = await render(runtime, vector, content.origin);
-        response.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
-        response.end(filled);
-      } else if (path.startsWith('/asset/')) {
-        response.writeHead(200, { ...headers, 'content-type': 'image/gif' });
-        response.end(pixel);
-      } else {
-        response.writeHead(404, headers).end();
+  content = await startHost((request, response) => {
+    void (async () => {
+      const path = new URL(request.url ?? '/', content.origin).pathname;
+      const vector = cases.get(path.slice('/body/'.length));
+      const headers = {
+        'content-security-policy': `default-src 'none'; img-src ${content.origin} data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors ${app.origin}; sandbox allow-popups allow-popups-to-escape-sandbox`,
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        'cache-control': 'private, no-store',
+        'strict-transport-security': 'max-age=31536000; includeSubDomains',
+      };
+      try {
+        if (path.startsWith('/body/') && vector) {
+          const { filled } = await render(runtime, vector, content.origin);
+          response.writeHead(200, { ...headers, 'content-type': 'text/html; charset=utf-8' });
+          response.end(filled);
+        } else if (path.startsWith('/asset/')) {
+          response.writeHead(200, { ...headers, 'content-type': 'image/gif' });
+          response.end(pixel);
+        } else {
+          response.writeHead(404, headers).end();
+        }
+      } catch (error) {
+        response.writeHead(500, headers).end(String(error));
       }
-    } catch (error) {
-      response.writeHead(500, headers).end(String(error));
-    }
+    })();
   });
 });
 

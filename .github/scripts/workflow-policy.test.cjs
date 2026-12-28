@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { readdirSync, readFileSync } = require("node:fs");
+const { existsSync, readdirSync, readFileSync } = require("node:fs");
 const { join } = require("node:path");
 const { test } = require("node:test");
 const { parse } = require("yaml");
@@ -37,9 +37,12 @@ const runsProjectCode = (block) =>
 
 function cutOffJobs(workflow) {
   return Object.entries(workflow.jobs).flatMap(([name, job]) => {
-    // GitHub stops a job after 360 minutes by default. An expression has no value until the run.
-    const limit = Number(job["timeout-minutes"] ?? 360);
-    const needed = (job.steps ?? []).reduce((total, step) => total + (Number(step["timeout-minutes"]) || 0), 0);
+    // GitHub stops a job after 360 minutes by default. An expression has no value until the run, so only whole minutes are allowed.
+    const limit = job["timeout-minutes"] ?? 360;
+    const parts = (job.steps ?? []).flatMap((step) => step["timeout-minutes"] ?? []);
+    const odd = [limit, ...parts].filter((minutes) => !Number.isInteger(minutes) || minutes < 1);
+    if (odd.length > 0) return [`${name} has the time limit ${odd.join(", ")}. Write whole minutes.`];
+    const needed = parts.reduce((total, minutes) => total + minutes, 0);
     return needed > limit ? [`${name} stops after ${limit} minutes but its steps may use ${needed}`] : [];
   });
 }
@@ -119,13 +122,16 @@ test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
 });
 
-test("the timeout check adds up step limits and knows GitHub's default job limit", () => {
+test("the timeout check adds up step limits, knows GitHub's default job limit and takes only whole minutes", () => {
   for (const [cutOff, job] of [
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 16 }, { timeout-minutes: '${{ vars.LIMIT }}' }] }"],
     [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
     [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
-    [false, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ vars.LIMIT }}' }] }"],
+    [true, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 7.5 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 0 }] }"],
     [false, "{ steps: [{ timeout-minutes: 160 }, { timeout-minutes: 200 }] }"],
     [false, "{ uses: ./.github/workflows/build.yml }"],
   ]) assert.equal(cutOffJobs(parse(`jobs: { deploy: ${job} }`)).length > 0, cutOff, job);
@@ -174,8 +180,48 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
 });
 
+test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
+  const { name, strategy, steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.mail_browser;
+  const { shard, ...others } = strategy.matrix;
+  assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
+  assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
+  assert.equal(name, "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})");
+  const { run, env } = steps.find((step) => step.run?.includes("test:e2e"));
+  assert.match(run, / --shard="\$SHARD\/\$SHARDS"$/);
+  assert.deepEqual(env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+});
+
 test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
   assert.deepEqual(decide([".github/workflows/deploy-production.yml"], false).affected, ["everything"]);
   assert.deepEqual(decide(null, false).affected, ["everything"]);
   assert.deepEqual(decide(["docs/guide.md"], false).affected, []);
+});
+
+const ROOT = join(__dirname, "../..");
+
+// An exported copy of the workflow tests may leave the Makefile out.
+test("ci.yml: the Test jobs run every command of make test once, with no backend shard missing or repeated", { skip: !existsSync(join(ROOT, "Makefile")) && "no Makefile in this copy" }, () => {
+  const commands = (target) => {
+    const { PATH, HOME } = process.env;
+    const { status, stdout, stderr } = spawnSync("make", ["-n", target], { cwd: ROOT, encoding: "utf8", env: { PATH, HOME } });
+    assert.equal(status, 0, stderr);
+    return stdout.split("\n").filter(Boolean);
+  };
+  const { strategy, steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.test;
+  const step = steps.find(({ name }) => name === "Test");
+  assert.equal(step.run, 'make "$TARGET"');
+  assert.equal(step.env.TARGET, "${{ matrix.target }}");
+  assert.equal(step.env.TEST_SHARD, "${{ matrix.shard }}");
+
+  const legs = strategy.matrix.include;
+  const targets = [...new Set(legs.map(({ target }) => target))];
+  assert.deepEqual(targets.flatMap(commands).sort(), commands("test").sort());
+  for (const target of targets) {
+    const shards = legs.filter((leg) => leg.target === target).map(({ shard }) => shard);
+    const expected = target === "test-backend" ? shards.map((_, i) => `${i + 1}/${shards.length}`) : [undefined];
+    assert.deepEqual(shards.sort(), expected, `${target} must run each of its parts once`);
+  }
+  const { scripts } = JSON.parse(readFileSync(join(ROOT, "workers/mail-backend/package.json"), "utf8"));
+  // Node ignores --test-shard after the file names, and every shard would run every file.
+  assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts$/);
 });
