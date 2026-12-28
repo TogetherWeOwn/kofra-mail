@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' with { type: 'json' };
@@ -7,8 +7,9 @@ import { verifyProductionNamespaces } from '../production-config/production-name
 import { reconcileTriggers } from './triggers.mjs';
 import { verifyMailWebDns } from './web-dns.mjs';
 import { staffDirectoryBatch } from './staff-inbox.mjs';
+import { senderFiles, verifySender } from './sender.mjs';
 import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
-  verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
+  verifyDomainMappings, productionTarget, DeployError, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { observability: 'workers/mail-observability', backend: 'workers/mail-backend',
@@ -111,11 +112,12 @@ export function runtime(work, domains = {}, directoryId, {
   const ports = {
     statePath,
     assertCurrent() {
-      const check = spawnSync('bash', [mainCheck, '--classify'], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
+      const check = spawnSync('bash', [mainCheck], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
         env: { PATH: environment.PATH, GITHUB_SHA: environment.GITHUB_SHA } });
-      if (check.status === 1) throw new StaleTipError('Current main advanced; this run will not deploy another commit');
+      if (check.status === 1) throw new DeployError('Current main advanced; this run will not deploy another commit');
       if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
+    verifySender: () => verifySender(get, senderFiles(work, wrangler)),
     async verifyRoutePreflight() {
       await verifyMappings();
       const webHost = Object.keys(domains).find(host => domains[host] === WORKERS.web);
@@ -237,10 +239,11 @@ if (import.meta.main) {
         if (mode === 'apply') {
           const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
           const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
+          const sending = configs.backend.vars?.MAIL_SEND_ENABLED === 'on';
           const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, process.env.MAIL_STAFF_DIRECTORY);
           const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
           const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
-          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff },
+          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff, sending },
             runtime(work, domains, directoryId, { staffBatch, staffScope: staff ? configs.backend.vars : undefined,
               accessIssuer: staff ? configs.web.vars.MAIL_ACCESS_ISSUER : undefined }));
         } else {
@@ -252,7 +255,6 @@ if (import.meta.main) {
       }
     }
   } catch (error) {
-    if (error instanceof StaleTipError && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'handoff=true\n');
     console.error(error instanceof DeployError ? error.message : 'Production deployment step failed');
     process.exitCode = 1;
   }

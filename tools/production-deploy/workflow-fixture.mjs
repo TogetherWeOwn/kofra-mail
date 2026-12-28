@@ -7,7 +7,6 @@ import { fileURLToPath } from 'node:url';
 import { data, Evaluator, Lexer, Parser } from '@actions/expressions';
 import { truthy } from '@actions/expressions/result';
 import { parse } from 'yaml';
-import { dispatchProductionDeploy } from './handoff.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const readWorkflow = file => parse(readFileSync(new URL(`../../.github/workflows/${file}`, import.meta.url), 'utf8'));
@@ -34,7 +33,6 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
   const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'deploy-production.yml');
   const dir = mkdtempSync(join(tmpdir(), 'mail-workflow-fixture-'));
   const completed = {};
-  const events = [];
   const context = { github: { event_name: 'workflow_dispatch', ref: 'refs/heads/main', repository: 'TogetherWeOwn/kofra-mail',
     sha, token: 'fixture-workflow-token', run_id: '1', run_attempt: '1' }, vars: { MAIL_DEPLOY: 'on', MAIL_S3_PHASE: 'verified' },
     secrets: {}, inputs: { mode: inputMode } };
@@ -80,13 +78,6 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
           } else if (command.includes('node tools/production-config/cli.mjs send')) await prepareSender();
           else if (command === 'node tools/production-deploy/cli.mjs apply') await deploy();
           else if (command === 'node tools/sender-allowlist/cli.ts "$MODE"') await sender(env.MODE);
-          else if (command === 'node tools/production-deploy/handoff.mjs') {
-            await dispatchProductionDeploy({ ...env, GITHUB_REF: context.github.ref, GITHUB_REPOSITORY: 'fixture/mail' }, async (_url, init) => {
-              assert.deepEqual(JSON.parse(init.body), { ref: 'main' });
-              events.push('dispatch:main');
-              return new Response(null, { status: 204 });
-            });
-          }
         } catch { outcome = 'failure'; successful = false; }
       }
       if (step.id) steps[step.id] = { outputs, outcome };
@@ -94,7 +85,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
     completed[name] = { result: successful ? 'success' : 'failure', outputs: values(job.outputs, stepContext, successful) };
   }
   return {
-    events, completed, deployment,
+    completed, deployment,
     async prepare() {
       if (isSender) {
         await execute('gate');
@@ -108,10 +99,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
       }
       return admission.admit;
     },
-    async finish() {
-      await execute(deployment);
-      await execute('stale-handoff');
-    },
+    async finish() { await execute(deployment); },
     close() { rmSync(dir, { recursive: true }); },
   };
 }

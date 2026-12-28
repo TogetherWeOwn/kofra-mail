@@ -1,17 +1,19 @@
 import assert from 'node:assert/strict';
 import { readFile, writeFile } from 'node:fs/promises';
-import { quotedAddress, version } from './directory.ts';
+import { commit, quotedAddress, version } from './directory.ts';
 
-const [mode, command, strictFlag, configFlag, configPath] = process.argv.slice(2);
+const [mode, command, strictFlag, tagFlag, tag, configFlag, configPath] = process.argv.slice(2);
 console.log(`Wrangler listed ${quotedAddress}`);
 console.error(`Wrangler debug ${quotedAddress}`);
 assert.equal(command, 'deploy');
 assert.equal(strictFlag, '--strict');
+assert.deepEqual([tagFlag, tag], ['--tag', commit]);
 assert.equal(configFlag, '--config');
 assert.equal(process.env.CLOUDFLARE_D1_DATABASE_ID, undefined);
 const config = JSON.parse(await readFile(configPath, 'utf8'));
 const observed = mode === 'generated-observability';
 const generated = mode === 'generated' || observed;
+assert.equal(config.vars.RELEASE_SHA, commit);
 assert.equal(config.main, generated ? 'src/entry.ts' : 'src/index.ts');
 if (generated) {
   assert.equal(config.vars.MAIL_SEND_ENABLED, 'off');
