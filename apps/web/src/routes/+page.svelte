@@ -102,6 +102,11 @@
   let restoredEdits = $state.raw<DraftEdits>();
   type RetainedDraft = { userId: string; workspaceId: string; mailboxId: string; edits: DraftEdits };
   let retainedDraft: RetainedDraft | undefined;
+  type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
+  let heldSearch: HeldSearch | undefined;
+  type PendingChange = { scope: number };
+  const pendingChanges = new Set<PendingChange>();
+  let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
   let labelDialog: HTMLDialogElement;
@@ -114,9 +119,10 @@
   const conversationMoved = 'A conversation moved before your action finished, so nothing was changed. Check it and try again.';
   const conversationPartlyInTrash = 'Nothing was moved because a conversation has messages in Trash. Restore it from Trash first, then try again.';
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
-  let latestOpen: { id: string; button: HTMLButtonElement; ticket: number } | undefined;
+  let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
   let pendingUpdate: Promise<void> | undefined;
+  let listMayMissChange = false;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
   let threadRefresh = 0;
@@ -146,10 +152,18 @@
   function showError(cause: unknown) { error = errorMessage(cause); }
   function clearErrors() { error = ''; updateErrors = []; }
   function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
-  function matchingDraft(current: Session | undefined): RetainedDraft | undefined {
-    const saved = retainedDraft;
+  function matchingMailbox<T extends { userId: string; workspaceId: string; mailboxId: string }>(saved: T | undefined, current: Session | undefined): T | undefined {
     return saved && current && current.user.id === saved.userId && current.workspace.id === saved.workspaceId &&
       current.mailbox?.id === saved.mailboxId ? saved : undefined;
+  }
+  function matchingDraft(current: Session | undefined) { return matchingMailbox(retainedDraft, current); }
+  function changesInScope() { return [...pendingChanges].filter(({ scope }) => scope === access); }
+  function clickToHold(): HeldSearch | undefined {
+    if (view !== 'search' || settings || admin || !session?.mailbox || !latestOpen || thread?.thread.id === latestOpen.id) return;
+    const changes = changesInScope();
+    if (!latestOpen.waiting && !listMayMissChange && !updateErrors.length && !changes.length) return;
+    return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id,
+      query, pages: loadedPages, id: latestOpen.id, button: latestOpen.button, errors: [...updateErrors], changes };
   }
   function forgetRetainedDraft() { retainedDraft = undefined; }
   async function restoreRetainedDraft() {
@@ -162,16 +176,23 @@
       session?.mailbox?.id !== next?.mailbox?.id;
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
     if (changed) {
-      access++; request++; threadRequest++;
+      access++; request++; threadRequest++; latestOpen = undefined;
       searchFailure = undefined;
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
-      cursor = null; loadedPages = 1; listState = undefined; lastOpen = undefined;
+      cursor = null; loadedPages = 1; listState = undefined; listMayMissChange = false; lastOpen = undefined;
       view = 'inbox'; labelId = undefined; searchText = ''; query = '';
       if (session) navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
+    }
+    const held = matchingMailbox(heldSearch, next);
+    heldSearch = undefined;
+    if (held) {
+      view = 'search'; query = searchText = held.query; loadedPages = held.pages; updateErrors = held.errors;
+      latestOpen = { id: held.id, button: held.button, ticket: threadRequest, waiting: true };
+      for (const change of held.changes) change.scope = access;
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -221,7 +242,9 @@
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
+        const held = clickToHold();
         applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
+        heldSearch = held;
         void recoverSession();
       }
       return;
@@ -232,10 +255,11 @@
     if (!thread) threadRequest++;
     rows = []; selected = []; cursor = null; listState = undefined;
   }
-  function invalidateSearchPages() {
+  function invalidateSearchPages(keepPages = false) {
     request++;
     clearSearchResults();
-    loadedPages = 1; busy = false; moreBusy = false;
+    if (!keepPages) loadedPages = 1;
+    busy = false; moreBusy = false;
     if (pausedSearch) searchFailure = 'refresh';
   }
   // These reads run concurrently. Their opaque revisions must agree regardless
@@ -280,7 +304,7 @@
     if (view === 'search') {
       // A failed refresh can still have outstanding reads. Retire the entire
       // attempt before exposing any actions or starting one fresh read.
-      if (page === 'refresh' || cause === searchChanged) invalidateSearchPages();
+      if (page === 'refresh' || cause === searchChanged) invalidateSearchPages(latestOpen?.waiting);
       if (cause === searchChanged) {
         searchFailure = 'refresh';
         if (!rebuilding) return refresh(false, 'rebuild');
@@ -297,12 +321,12 @@
   async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto'): Promise<void> {
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
-    if (mode === 'manual') clearErrors();
+    if (mode === 'manual' && !latestOpen?.waiting) clearErrors();
     if (view === 'search') error = '';
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
-    const pageCount = preservePages ? loadedPages : 1;
+    const pageCount = preservePages || latestOpen?.waiting ? loadedPages : 1;
     const filter = currentFilter();
     const check = searchRead(ticket);
     async function readPages<T extends { id: string }>(read: (cursor?: string) => Promise<MailboxPage<T>>) {
@@ -328,6 +352,7 @@
       const result = threadResult ?? draftResult;
       loadedPages = result?.pages ?? 1;
       listState = result?.firstState;
+      listMayMissChange = false;
       rows = threadResult?.next.items ?? [];
       drafts = draftResult?.next.items ?? [];
       const visible = new Set(rows.map((row) => row.id));
@@ -335,6 +360,11 @@
       labels = nextLabels.items;
       views = nextViews;
       cursor = result?.next.nextCursor ?? null;
+      const target = latestOpen;
+      if (target?.waiting) {
+        latestOpen = undefined;
+        if (rows.some(row => row.id === target.id)) void open(target.id, target.button);
+      }
     } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh', mode === 'rebuild'); }
     finally { if (ticket === request) busy = false; }
   }
@@ -483,10 +513,12 @@
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
   }
+  function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
-      settings = undefined; admin = true; navOpen = false; clearErrors(); void focusHeading();
+      dropWaitingOpen();
+      settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
     }
@@ -663,7 +695,7 @@
   }
   async function navigate(next: UiView, id?: string) {
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
-    threadRequest++; latestOpen = undefined;
+    threadRequest++; latestOpen = undefined; heldSearch = undefined;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
@@ -683,8 +715,11 @@
   }
   async function updateThreads(ids: string[], set: ThreadChange, conversation?: Conversation, recheck = true): Promise<{ state: string; checkedState?: string } | undefined> {
     let checkedState: string | undefined;
+    // Opening a result can replace the rows before the mailbox check ends.
+    const seen = conversation ? [conversation.thread] : rows;
     if (view === 'search') {
       const scope = access;
+      const search = query;
       const listTicket = request;
       const ticket = threadRequest;
       const next = await checkMailbox();
@@ -699,16 +734,16 @@
           return updateThreads(ids, set, thread, false);
         }
       } else {
-        const listChanged = listTicket !== request;
-        const starOutlivesList = listChanged && set.starred !== undefined;
-        if (!starOutlivesList && (listChanged || ticket !== threadRequest)) return;
-        if (!listChanged && next.state !== listState) {
+        const superseded = listTicket !== request || ticket !== threadRequest;
+        // ifFolders makes the server refuse an Archive if a conversation moved.
+        const archivesSameSearch = set.folder === 'archive' && view === 'search' && query === search;
+        if (superseded && set.starred === undefined && !archivesSameSearch) return;
+        if (!superseded && next.state !== listState) {
           reconcileSearch(next.state);
           return;
         }
       }
     }
-    const seen = conversation ? [conversation.thread] : rows;
     const ifFolders = checksMoves && set.folder && set.folder !== 'trash'
       // The server refuses to move messages out of Trash when Trash is not listed. Report spam restores nothing, so it lists Trash.
       ? Object.fromEntries(seen.filter(({ id }) => ids.includes(id)).map(({ id, folders }) => [id, folders.filter(folder => folder !== 'trash' || set.folder === 'spam')])) : undefined;
@@ -716,14 +751,18 @@
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    lastOpen = button; clearErrors();
-    latestOpen = { id, button, ticket };
+    lastOpen = button; error = '';
+    const target: NonNullable<typeof latestOpen> = latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
       if (view === 'search' && latest.state !== (revision ?? listState)) {
         await pendingUpdate;
         if (ticket !== threadRequest) return;
+        if (listMayMissChange) {
+          invalidateSearchPages(true);
+          return finishNewerOpen(target);
+        }
         invalidateSearchPages();
         return refresh();
       }
@@ -742,7 +781,13 @@
       if (ticket === threadRequest) await markRead();
     } catch (cause) {
       if (ticket !== threadRequest) return;
-      if (thread?.thread.id !== id) latestOpen = undefined;
+      if (thread?.thread.id !== id) {
+        if (view === 'search' && (listMayMissChange || updateErrors.length || changesInScope().length)) {
+          invalidateSearchPages(true);
+          searchFailure ??= 'error';
+          target.ticket = threadRequest; target.waiting = true;
+        } else latestOpen = undefined;
+      }
       showError(cause);
     }
   }
@@ -769,13 +814,13 @@
     if (view === 'search') void refresh(true);
     else void refreshViewCounts(listTicket);
   }
-  async function finishNewerOpen(target: NonNullable<typeof latestOpen>, revision: string, sameResults: boolean) {
+  async function finishNewerOpen(target: NonNullable<typeof latestOpen>, revision?: string, sameResults = false) {
     const scope = access;
+    target.waiting = thread?.thread.id !== target.id;
     await refresh(true);
     if (scope !== access || latestOpen !== target) return;
     if (thread?.thread.id !== target.id) {
-      const listed = searchFailure ? sameResults : rows.some(row => row.id === target.id);
-      if (listed) void open(target.id, target.button, searchFailure && revision);
+      if (searchFailure && sameResults) void open(target.id, target.button, revision);
       return;
     }
     await refreshOpenThread();
@@ -839,6 +884,9 @@
     pendingUpdate = new Promise(resolve => { settle = resolve; });
     const listTicket = request;
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
+    const pending = { scope };
+    pendingChanges.add(pending);
+    if (change.folder) latestMove = pending;
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -851,37 +899,51 @@
         }
       }
       const changed = await updateThreads(ids, change, conversation ?? shown);
-      if (scope !== access) return;
+      if (pending.scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
         return;
       }
-      const newerOpen = view === 'search' && listTicket !== request && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
+      const superseded = listTicket !== request || ticket !== threadRequest;
+      const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
+      const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
       const sameResults = listState !== undefined && (listState === changed.checkedState || listState === changed.state);
       if (view === 'search') {
-        if (pausedSearch || change.folder || (moreBusy && !newerOpen)) invalidateSearchPages();
+        if (pausedSearch || (!newerOpen && (change.folder || moreBusy))) invalidateSearchPages();
         else if (changed.state !== listState) clearSearchResults();
       }
       if (change.folder) {
-        selected = [];
-        status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+        // A mailbox check lets the user act again before this reply arrives.
+        if (scope === access) selected = [];
+        if (latestMove === pending) status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+      }
+      if (newerOpen) {
+        await finishNewerOpen(newerOpen, changed.state, sameResults);
+      } else if (change.folder) {
         // The moved result may have opened while the write was in flight.
         const closeTicket = view === 'search' ? threadRequest : ticket;
         await refresh();
         if (closeTicket === threadRequest && thread && ids.includes(thread.thread.id)) await closeThread();
-      } else if (newerOpen) {
-        await finishNewerOpen(newerOpen, changed.state, sameResults);
       } else {
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
     } catch (cause) {
-      if (scope !== access) return;
-      if (!isMailApiError(cause, 'revision_mismatch')) return showUpdateError(change.starred === undefined ? errorMessage(cause) : starUnconfirmed);
-      showUpdateError(partlyInTrash ? conversationPartlyInTrash : conversationMoved);
-      if (view === 'search') invalidateSearchPages();
+      const moved = isMailApiError(cause, 'revision_mismatch');
+      const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
+      if (pending.scope !== access) {
+        if (heldSearch?.changes.includes(pending) && !heldSearch.errors.includes(message)) heldSearch.errors.push(message);
+        return;
+      }
+      listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
+      showUpdateError(message);
+      if (!moved) return;
+      const newerOpen = view === 'search' && ticket !== threadRequest && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
+      if (view === 'search') invalidateSearchPages(!!newerOpen);
+      if (newerOpen) return await finishNewerOpen(newerOpen);
       await refresh(true);
       await refreshOpenThread();
     } finally {
+      pendingChanges.delete(pending);
       if (scope === access) mutating = false;
       settle();
     }
@@ -1059,7 +1121,7 @@
             <li class="mail-row" class:unread={row.unread} class:chosen={selected.includes(row.id)}>
               <input type="checkbox" class="row-check" disabled={refreshingSearch} aria-label={`Select ${row.subject}`} checked={selected.includes(row.id)} onchange={() => toggleSelect(row.id)} />
               <button class="icon star" aria-label={`${row.starred ? 'Unstar' : 'Star'} ${row.subject}`} aria-pressed={row.starred} disabled={mutating || refreshingSearch} onclick={() => update([row.id], { starred: !row.starred })}><Star size={17} fill={row.starred ? 'currentColor' : 'none'} /></button>
-              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => open(row.id, event.currentTarget)}>
+              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => { updateErrors = []; void open(row.id, event.currentTarget); }}>
                 <span class={`avatar row-avatar color-${index % 4}`} aria-hidden="true">{initials(row.from.name)}</span>
                 <span class="sender">{row.from.name || row.from.email}{#if row.count > 1} <small>{row.count}</small>{/if}</span>
                 <span class="snippet">{#each labels.filter((label) => row.labelIds.includes(label.id)) as label (label.id)}<span class="label-chip"><Tag size={11} />{label.name}</span>{/each}<span class="subject">{row.subject}</span><span class="preview"><span class="desktop"> – </span>{row.snippet}</span></span>

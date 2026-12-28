@@ -242,6 +242,11 @@ jobs:
   migrations:
     name: Rollback-safe migrations
     if: ${{ github.event_name == 'pull_request' }}
+    permissions:
+      contents: read
+      # Find the releases that can be live.
+      actions: read
+      statuses: read
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
@@ -253,8 +258,18 @@ jobs:
 
       - name: Check the migrations are rollback-safe
         env:
+          GH_TOKEN: ${{ github.token }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/mail-backend/migrations/
+        run: |
+          if ! node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/mail-backend/migrations/; then
+            # A pull request that only takes migrations out may do so when no release can have applied them.
+            [[ -z $(git diff --no-renames --diff-filter=d --name-only "$BASE_SHA" -- workers/mail-backend/migrations/) ]] || exit 1
+            echo "Main can be ahead of production. Checking against every release that can be live."
+            releases=$(bash .github/scripts/live-release.sh)
+            for live in $releases; do
+              node .github/scripts/check-migration-safety.cjs "$live" workers/mail-backend/migrations/
+            done
+          fi
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
