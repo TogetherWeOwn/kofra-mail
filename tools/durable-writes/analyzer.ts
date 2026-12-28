@@ -55,10 +55,10 @@ const TARGET_DIRS = [
 
 const MUTATING_SQL = /\b(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
 const STARTS_WITH_WRITE = /^\s*(INSERT|UPDATE|DELETE|REPLACE|CREATE|ALTER|DROP)\b/i;
+const HTTP_WRITE = /^(PUT|POST|DELETE)$/i;
 const DO_KV_METHODS = new Set(['put', 'delete', 'deleteAll']);
 const DO_ALARM_METHODS = new Set(['setAlarm', 'deleteAlarm']);
 const DO_SYNC_KV_METHODS = new Set(['put', 'delete']);
-// `resumeMultipartUpload` only returns a handle. The calls on that handle are the writes.
 const R2_WRITE_METHODS = new Set(['put', 'delete', 'createMultipartUpload']);
 const R2_MULTIPART_METHODS = new Set(['uploadPart', 'complete', 'abort']);
 const QUEUE_WRITE_METHODS = new Set(['send', 'sendBatch']);
@@ -191,36 +191,6 @@ function loadProgram(root: string, extraFiles: Record<string, string> = {}): ts.
   return ts.createProgram([...files], { ...parsed.options, noEmit: true }, host);
 }
 
-function collectModuleConsts(sf: ts.SourceFile): Map<string, ts.Expression> {
-  const map = new Map<string, ts.Expression>();
-  for (const stmt of sf.statements) {
-    if (ts.isVariableStatement(stmt)) {
-      for (const decl of stmt.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer) {
-          map.set(decl.name.text, decl.initializer);
-        }
-      }
-    }
-  }
-  return map;
-}
-
-function collectScopeConsts(fnNode: ts.Node, moduleConsts: Map<string, ts.Expression>): Map<string, ts.Expression> {
-  const map = new Map<string, ts.Expression>(moduleConsts);
-  function visit(node: ts.Node) {
-    if (ts.isVariableStatement(node)) {
-      for (const decl of node.declarationList.declarations) {
-        if (ts.isIdentifier(decl.name) && decl.initializer) {
-          map.set(decl.name.text, decl.initializer);
-        }
-      }
-    }
-    ts.forEachChild(node, visit);
-  }
-  visit(fnNode);
-  return map;
-}
-
 function unwrapExpression(expr: ts.Expression): ts.Expression {
   let cur = expr;
   while (
@@ -234,75 +204,75 @@ function unwrapExpression(expr: ts.Expression): ts.Expression {
   return cur;
 }
 
-function findObjectPropertyInit(
-  objExpr: ts.Expression,
-  propName: string,
-  consts: Map<string, ts.Expression>,
-  seen: Set<string>,
-): ts.Expression | null {
-  const unwrapped = unwrapExpression(objExpr);
-  if (ts.isObjectLiteralExpression(unwrapped)) {
-    for (const prop of unwrapped.properties) {
-      if (ts.isPropertyAssignment(prop)) {
-        const key = prop.name.getText().replace(/^['"]|['"]$/g, '');
-        if (key === propName) return prop.initializer;
-      } else if (ts.isShorthandPropertyAssignment(prop) && prop.name.text === propName) {
-        return prop.name;
-      }
-    }
-    return null;
-  }
-  if (ts.isIdentifier(unwrapped)) {
-    const guard = `obj:${unwrapped.text}`;
-    if (seen.has(guard)) return null;
-    const init = consts.get(unwrapped.text);
-    if (!init) return null;
-    const next = new Set(seen);
-    next.add(guard);
-    return findObjectPropertyInit(init, propName, consts, next);
-  }
-  if (ts.isPropertyAccessExpression(unwrapped)) {
-    const parentInit = findObjectPropertyInit(unwrapped.expression, unwrapped.name.text, consts, seen);
-    if (parentInit) return findObjectPropertyInit(parentInit, propName, consts, seen);
-  }
-  return null;
-}
-
-/** SQL text the callers pass to each parameter. `open` means at least one caller passes text we cannot read. */
-type ParamStringMap = Map<ts.ParameterDeclaration, { values: string[]; open: boolean }>;
-
 /** Stands for a part of the text that we cannot read. */
 const UNREADABLE = ' ? ';
+const MAX_TEXTS = 100;
+
+/** `null` is a text that we cannot read. */
+type Texts = ReadonlyArray<string | null>;
+/** Every text that the callers pass to a parameter. */
+type PassedTexts = Map<ts.ParameterDeclaration, Texts>;
+type Seen = ReadonlySet<ts.Node | string>;
+
+/** Keeps every different text. Above the limit the rest counts as unreadable. */
+function mergeTexts(texts: Texts): Texts {
+  const all = [...new Set(texts)];
+  return all.length > MAX_TEXTS ? [...all.filter((t) => t !== null).slice(0, MAX_TEXTS), null] : all;
+}
+
+/** Every text that one of `before` followed by one of `after` can make. */
+function joinTexts(before: Texts, after: Texts): Texts {
+  return mergeTexts(before.flatMap((b) => after.map((a) => (b === null && a === null ? null : (b ?? UNREADABLE) + (a ?? UNREADABLE)))));
+}
+
+/** The one text that stands for all possible ones: a write if any is one, unreadable if any is, else a read. */
+function pickSqlText(texts: Texts): string | null {
+  return texts.find(isMutatingSqlText) ?? (texts.some(isUnreadableSqlText) ? null : (texts[0] ?? null));
+}
+
+function declarationOf(name: ts.Node, checker: ts.TypeChecker): ts.Declaration | undefined {
+  let symbol = checker.getSymbolAtLocation(name);
+  if (symbol?.valueDeclaration && ts.isShorthandPropertyAssignment(symbol.valueDeclaration)) {
+    symbol = checker.getShorthandAssignmentValueSymbol(symbol.valueDeclaration);
+  }
+  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
+  return symbol?.valueDeclaration;
+}
+
+const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
 
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
 type Reassignment = { value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
 
-/** What a `let`, `var` or parameter is set to after its declaration. */
-function reassignedValues(decl: ts.ParameterDeclaration | ts.VariableDeclaration, id: ts.Identifier, checker: ts.TypeChecker): Reassignment[] {
+/** What a variable, parameter or property is set to after its declaration. */
+function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassignment[] {
   const cached = reassignments.get(decl);
   if (cached) return cached;
   const found: Reassignment[] = [];
-  const isTarget = (n: ts.Node): boolean =>
-    ts.isIdentifier(n) && n.text === id.text && checker.getSymbolAtLocation(n)?.valueDeclaration === decl;
+  const name = ts.getNameOfDeclaration(decl)?.getText();
   // The `[query]` or `{ sql: query }` side of a destructuring assignment. A property key alone is not a target.
-  const destructures = (n: ts.Node): boolean => {
+  const isTarget = (n: ts.Node): boolean => {
     const target = ts.isExpression(n) ? unwrapExpression(n) : n;
-    if (ts.isArrayLiteralExpression(target)) return target.elements.some(destructures);
-    if (ts.isObjectLiteralExpression(target)) return target.properties.some(destructures);
-    if (ts.isPropertyAssignment(target)) return destructures(target.initializer);
+    if (ts.isArrayLiteralExpression(target)) return target.elements.some(isTarget);
+    if (ts.isObjectLiteralExpression(target)) return target.properties.some(isTarget);
+    if (ts.isPropertyAssignment(target)) return isTarget(target.initializer);
     if (ts.isShorthandPropertyAssignment(target)) {
-      return target.name.text === id.text && checker.getShorthandAssignmentValueSymbol(target)?.valueDeclaration === decl;
+      return target.name.text === name && checker.getShorthandAssignmentValueSymbol(target)?.valueDeclaration === decl;
     }
-    if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return destructures(target.expression);
-    if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) return destructures(target.left);
-    return isTarget(target);
+    if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return isTarget(target.expression);
+    if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) return isTarget(target.left);
+    const id = ts.isPropertyAccessExpression(target) ? target.name : target;
+    return ts.isIdentifier(id) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
   };
   const visit = (n: ts.Node): void => {
-    if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) {
-      if (isTarget(unwrapExpression(n.left))) found.push({ value: n.right, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
-      else if (destructures(n.left)) found.push({ value: null, appends: false });
-    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && destructures(n.initializer)) {
+    if (ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) {
+      const target = unwrapExpression(n.left);
+      if (isTarget(target)) {
+        const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
+        found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
+      }
+    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && isTarget(n.initializer)) {
       found.push({ value: null, appends: false });
     }
     ts.forEachChild(n, visit);
@@ -312,144 +282,87 @@ function reassignedValues(decl: ts.ParameterDeclaration | ts.VariableDeclaration
   return found;
 }
 
-function passedText(passed: { values: string[]; open: boolean } | undefined): string | null {
-  return passed ? pickSqlText(passed.open ? [...passed.values, null] : passed.values) : null;
+/** Every expression that a variable or property can stand for. `null` is one that we cannot read. */
+function possibleValues(decl: ts.Declaration | undefined, checker: ts.TypeChecker): Array<ts.Expression | null> {
+  if (!decl || !(ts.isVariableDeclaration(decl) || ts.isPropertyAssignment(decl) || ts.isPropertyDeclaration(decl))) return [null];
+  const later = reassignedValues(decl, checker).map((r) => (r.appends ? null : r.value));
+  // `let statement; if (f) statement = one; else statement = two;` has no first value.
+  return decl.initializer || later.length === 0 ? [decl.initializer ?? null, ...later] : later;
 }
 
-/** The one text that stands for several possible ones: a write if any is one, unreadable if any is, else a read. */
-function pickSqlText(texts: Array<string | null>): string | null {
-  return texts.find(isMutatingSqlText) ?? (texts.some(isUnreadableSqlText) ? null : (texts[0] ?? null));
+/** Every expression that `object[key]` can stand for. */
+function possibleProperties(object: ts.Expression, key: string, checker: ts.TypeChecker, seen: Seen): Array<ts.Expression | null> {
+  const expr = unwrapExpression(object);
+  if (seen.has(expr)) return [];
+  const next = new Set(seen).add(expr);
+  if (ts.isObjectLiteralExpression(expr)) {
+    const last = expr.properties.findLast((p) => !p.name || ts.isComputedPropertyName(p.name) || p.name.getText().replace(/^['"]|['"]$/g, '') === key);
+    if (last && ts.isPropertyAssignment(last) && !ts.isComputedPropertyName(last.name)) return possibleValues(last, checker);
+    return [last && ts.isShorthandPropertyAssignment(last) ? last.name : null];
+  }
+  if (ts.isIdentifier(expr)) return possibleValues(declarationOf(expr, checker), checker).flatMap((v) => (v ? possibleProperties(v, key, checker, next) : [null]));
+  if (ts.isPropertyAccessExpression(expr)) {
+    return possibleProperties(expr.expression, expr.name.text, checker, next).flatMap((v) => (v ? possibleProperties(v, key, checker, next) : [null]));
+  }
+  return [null];
 }
 
-function resolveStaticString(
-  expr: ts.Expression,
-  consts: Map<string, ts.Expression>,
-  checker?: ts.TypeChecker,
-  seen = new Set<string>(),
-  paramStrings?: ParamStringMap,
-): string | null {
-  const unwrapped = unwrapExpression(expr);
-  if (ts.isStringLiteral(unwrapped) || ts.isNoSubstitutionTemplateLiteral(unwrapped)) return unwrapped.text;
-  if (ts.isTemplateExpression(unwrapped)) {
-    let out = unwrapped.head.text;
-    for (const span of unwrapped.templateSpans) {
-      const resolved = resolveStaticString(span.expression, consts, checker, seen, paramStrings);
-      out += resolved ?? UNREADABLE;
-      out += span.literal.text;
-    }
-    return out;
+/** Every text an expression can have. A caller, branch or assignment that we cannot read adds `null`. It is never dropped. */
+function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passed?: PassedTexts, seen: Seen = new Set()): Texts {
+  const expr = unwrapExpression(expression);
+  const read = (e: ts.Expression | null | undefined, scope = seen): Texts => (e ? possibleTexts(e, checker, passed, scope) : [null]);
+  if (ts.isStringLiteralLike(expr)) return [expr.text];
+  if (ts.isTemplateExpression(expr)) {
+    return expr.templateSpans.reduce<Texts>((text, span) => joinTexts(joinTexts(text, read(span.expression)), [span.literal.text]), [expr.head.text]);
   }
-  if (ts.isBinaryExpression(unwrapped) && unwrapped.operatorToken.kind === ts.SyntaxKind.PlusToken) {
-    const left = resolveStaticString(unwrapped.left, consts, checker, seen, paramStrings);
-    const right = resolveStaticString(unwrapped.right, consts, checker, seen, paramStrings);
-    if (left !== null || right !== null) return `${left ?? UNREADABLE}${right ?? UNREADABLE}`;
-    return null;
-  }
-  if (ts.isConditionalExpression(unwrapped)) {
-    return pickSqlText([unwrapped.whenTrue, unwrapped.whenFalse].map((e) => resolveStaticString(e, consts, checker, seen, paramStrings)));
-  }
-  if (ts.isIdentifier(unwrapped)) {
-    const variable = checker?.getSymbolAtLocation(unwrapped)?.valueDeclaration;
-    // Stands for the earlier text of a variable inside its own new value: `query = query + ' LIMIT 1'`.
-    const earlier = `\0${variable?.getStart()}\0`;
-    if (seen.has(earlier)) return earlier;
-    if (seen.has(unwrapped.text)) return null;
-    const init = consts.get(unwrapped.text);
-    if (checker && variable && (ts.isParameter(variable) || (ts.isVariableDeclaration(variable) && !(variable.parent.flags & ts.NodeFlags.Const)))) {
-      const assigned = reassignedValues(variable, unwrapped, checker);
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) return joinTexts(read(expr.left), read(expr.right));
+  if (ts.isConditionalExpression(expr)) return mergeTexts([...read(expr.whenTrue), ...read(expr.whenFalse)]);
+  if (ts.isIdentifier(expr)) {
+    const decl = declarationOf(expr, checker);
+    if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) {
+      // Stands for the earlier text of a variable inside its own new value: `query = query + ' LIMIT 1'`.
+      const earlier = `\0${decl.getStart()}\0`;
+      if (seen.has(earlier)) return [earlier];
+      if (seen.has(decl)) return [null];
+      const next = new Set(seen).add(decl);
+      const assigned = reassignedValues(decl, checker);
+      const hasNoFirst = ts.isVariableDeclaration(decl) && !decl.initializer && ts.isVariableStatement(decl.parent.parent) && assigned.length > 0;
+      const first = ts.isParameter(decl) ? (passed?.get(decl) ?? [null]) : hasNoFirst ? [] : read(decl.initializer, next);
       if (assigned.length > 0) {
-        const next = new Set(seen);
-        next.add(unwrapped.text);
-        const read = (e: ts.Expression | null | undefined, scope: Set<string>) => (e ? resolveStaticString(e, consts, checker, scope, paramStrings) : null);
-        const starts = [ts.isParameter(variable) ? passedText(paramStrings?.get(variable)) : read(variable.initializer, next)];
+        const starts = [...first];
         const wraps: string[] = [];
         const appended: string[] = [];
-        const self = new Set(next).add(earlier);
         for (const { value, appends } of assigned) {
-          const text = read(value, self);
-          if (appends) appended.push((text ?? UNREADABLE).replaceAll(earlier, ''));
-          else if (text?.startsWith(earlier)) appended.push(text.slice(earlier.length).replaceAll(earlier, ''));
-          else if (text?.includes(earlier)) wraps.push(text);
-          else starts.push(text);
+          for (const text of read(value, new Set(next).add(earlier))) {
+            if (appends) appended.push((text ?? UNREADABLE).replaceAll(earlier, ''));
+            else if (text?.startsWith(earlier)) appended.push(text.slice(earlier.length).replaceAll(earlier, ''));
+            else if (text?.includes(earlier)) wraps.push(text);
+            else starts.push(text);
+          }
         }
-        const start = pickSqlText(starts) ?? UNREADABLE;
-        const texts = [...starts, ...wraps.map((text) => text.replaceAll(earlier, () => start))].map((text) => (text ?? UNREADABLE) + appended.join(''));
+        const wrapped = wraps.flatMap((text) => starts.map((start) => text.replaceAll(earlier, () => start ?? UNREADABLE)));
         // An empty text gets its verb from any one of the parts that are added to it.
         const verbs = starts.some((text) => text?.trim() === '') ? appended.filter((text) => STARTS_WITH_WRITE.test(text)) : [];
-        return pickSqlText([...texts, ...verbs]);
+        return mergeTexts([...joinTexts([...starts, ...wrapped], [appended.join('')]), ...verbs]);
       }
+      const type = checker.getTypeAtLocation(expr);
+      return first.includes(null) && type.isStringLiteral() ? [type.value] : first;
     }
-    if (init) {
-      const next = new Set(seen);
-      next.add(unwrapped.text);
-      const resolved = resolveStaticString(init, consts, checker, next, paramStrings);
-      if (resolved !== null) return resolved;
-    }
-    if (checker) {
-      const t = checker.getTypeAtLocation(unwrapped);
-      if (t.isStringLiteral()) return t.value;
-      if (paramStrings) {
-        const sym = checker.getSymbolAtLocation(unwrapped);
-        const decl = sym?.valueDeclaration;
-        if (decl && ts.isParameter(decl)) {
-          const passed = paramStrings.get(decl);
-          if (passed) return passedText(passed);
-        }
-      }
-    }
-    return null;
   }
-  if (ts.isPropertyAccessExpression(unwrapped)) {
-    if (checker) {
-      const t = checker.getTypeAtLocation(unwrapped);
-      if (t.isStringLiteral()) return t.value;
-      const sym = checker.getSymbolAtLocation(unwrapped);
-      const decl = sym?.valueDeclaration;
-      if (decl && (ts.isPropertyAssignment(decl) || ts.isPropertyDeclaration(decl)) && decl.initializer) {
-        const guard = `decl:${decl.getStart()}`;
-        if (!seen.has(guard)) {
-          const next = new Set(seen);
-          next.add(guard);
-          const resolved = resolveStaticString(decl.initializer, consts, checker, next, paramStrings);
-          if (resolved !== null) return resolved;
-        }
-      }
-    }
-    const propInit = findObjectPropertyInit(unwrapped.expression, unwrapped.name.text, consts, seen);
-    if (propInit) {
-      const guard = `prop:${unwrapped.getText()}`;
-      if (!seen.has(guard)) {
-        const next = new Set(seen);
-        next.add(guard);
-        return resolveStaticString(propInit, consts, checker, next, paramStrings);
-      }
-    }
-    return null;
+  const type = checker.getTypeAtLocation(expr);
+  if (type.isStringLiteral()) return [type.value];
+  if (seen.has(expr)) return [null];
+  const next = new Set(seen).add(expr);
+  const readAll = (values: Array<ts.Expression | null>) => mergeTexts(values.flatMap((v) => read(v, next)));
+  if (ts.isPropertyAccessExpression(expr)) {
+    const decl = declarationOf(expr.name, checker);
+    const isTyped = !decl || ts.isPropertySignature(decl); // `const queries: Queries = { purge: '...' }`
+    return readAll(isTyped ? possibleProperties(expr.expression, expr.name.text, checker, new Set()) : possibleValues(decl, checker));
   }
-  if (ts.isElementAccessExpression(unwrapped) && unwrapped.argumentExpression) {
-    if (checker) {
-      const t = checker.getTypeAtLocation(unwrapped);
-      if (t.isStringLiteral()) return t.value;
-    }
-    const propName = resolveStaticString(unwrapped.argumentExpression, consts, checker, seen, paramStrings);
-    if (propName !== null) {
-      const propInit = findObjectPropertyInit(unwrapped.expression, propName, consts, seen);
-      if (propInit) {
-        const guard = `elem:${unwrapped.getText()}`;
-        if (!seen.has(guard)) {
-          const next = new Set(seen);
-          next.add(guard);
-          return resolveStaticString(propInit, consts, checker, next, paramStrings);
-        }
-      }
-    }
-    return null;
+  if (ts.isElementAccessExpression(expr)) {
+    return mergeTexts(read(expr.argumentExpression).flatMap((key) => (key === null ? [null] : readAll(possibleProperties(expr.expression, key, checker, new Set())))));
   }
-  if (checker) {
-    const t = checker.getTypeAtLocation(unwrapped);
-    if (t.isStringLiteral()) return t.value;
-  }
-  return null;
+  return [null];
 }
 
 function isMutatingSqlText(sql: string | null): boolean {
@@ -480,118 +393,63 @@ function hasPropertyNames(type: ts.Type, required: readonly string[]): boolean {
   return required.every((name) => props.has(name));
 }
 
-function findPrepareSqlArgInCallback(
-  fn: ts.FunctionLikeDeclaration,
-  consts: Map<string, ts.Expression>,
-  checker: ts.TypeChecker | undefined,
-  seen: Set<string>,
-): ts.Expression | null {
-  if (!fn.body) return null;
-  if (!ts.isBlock(fn.body)) {
-    return findPrepareSqlArg(fn.body, consts, checker, seen);
-  }
-  let found: ts.Expression | null = null;
-  const walk = (n: ts.Node) => {
-    if (found) return;
-    if (ts.isReturnStatement(n) && n.expression) {
-      found = findPrepareSqlArg(n.expression, consts, checker, seen);
-      return;
-    }
-    if (ts.isFunctionLike(n) && n !== fn) return;
+/** Every SQL argument of the statements that a function returns. */
+function returnedPrepareArgs(fn: ts.Expression, checker: ts.TypeChecker, seen: Seen): Array<ts.Expression | null> {
+  const callback = unwrapExpression(fn);
+  if (!ts.isArrowFunction(callback) && !ts.isFunctionExpression(callback)) return [null];
+  if (!ts.isBlock(callback.body)) return prepareSqlArgs(callback.body, checker, seen);
+  const found: Array<ts.Expression | null> = [];
+  const walk = (n: ts.Node): void => {
+    if (ts.isFunctionLike(n)) return;
+    if (ts.isReturnStatement(n)) found.push(...(n.expression ? prepareSqlArgs(n.expression, checker, seen) : [null]));
     ts.forEachChild(n, walk);
   };
-  walk(fn.body);
+  walk(callback.body);
   return found;
 }
 
-function findPrepareSqlArgInIterable(
-  iterExpr: ts.Expression,
-  consts: Map<string, ts.Expression>,
-  checker: ts.TypeChecker | undefined,
-  seen: Set<string>,
-): ts.Expression | null {
-  const unwrapped = unwrapExpression(iterExpr);
-  if (ts.isIdentifier(unwrapped)) {
-    const guard = `iter:${unwrapped.text}`;
-    if (seen.has(guard)) return null;
-    const init = consts.get(unwrapped.text);
-    if (!init) return null;
-    const next = new Set(seen);
-    next.add(guard);
-    return findPrepareSqlArgInIterable(init, consts, checker, next);
+/** Every SQL argument of the statements in an array. */
+function listedPrepareArgs(list: ts.Expression, checker: ts.TypeChecker, seen: Seen): Array<ts.Expression | null> {
+  const expr = unwrapExpression(list);
+  if (seen.has(expr)) return [];
+  const next = new Set(seen).add(expr);
+  if (ts.isIdentifier(expr)) {
+    return possibleValues(declarationOf(expr, checker), checker).flatMap((v) => (v ? listedPrepareArgs(v, checker, next) : [null]));
   }
-  if (ts.isArrayLiteralExpression(unwrapped)) {
-    for (const elem of unwrapped.elements) {
-      if (ts.isSpreadElement(elem)) {
-        const found = findPrepareSqlArgInIterable(elem.expression, consts, checker, seen);
-        if (found) return found;
-      } else {
-        const found = findPrepareSqlArg(elem, consts, checker, seen);
-        if (found) return found;
-      }
-    }
-    return null;
+  if (ts.isArrayLiteralExpression(expr)) {
+    return expr.elements.flatMap((e) => (ts.isSpreadElement(e) ? listedPrepareArgs(e.expression, checker, next) : prepareSqlArgs(e, checker, next)));
   }
-  if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
-    const m = unwrapped.expression.name.text;
-    if ((m === 'map' || m === 'flatMap') && unwrapped.arguments.length >= 1) {
-      const cb = unwrapExpression(unwrapped.arguments[0]);
-      if (ts.isArrowFunction(cb) || ts.isFunctionExpression(cb)) {
-        const found = findPrepareSqlArgInCallback(cb, consts, checker, seen);
-        if (found) return found;
-      }
-    }
-    if (m === 'filter' || m === 'slice' || m === 'concat') {
-      return findPrepareSqlArgInIterable(unwrapped.expression.expression, consts, checker, seen);
-    }
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+    const method = expr.expression.name.text;
+    const rest = () => listedPrepareArgs((expr.expression as ts.PropertyAccessExpression).expression, checker, next);
+    if ((method === 'map' || method === 'flatMap') && expr.arguments.length >= 1) return returnedPrepareArgs(expr.arguments[0], checker, next);
+    if (method === 'filter' || method === 'slice') return rest();
+    if (method === 'concat') return [...rest(), ...expr.arguments.flatMap((e) => listedPrepareArgs(e, checker, next))];
   }
-  return null;
+  return [null];
 }
 
-function findPrepareSqlArg(
-  expr: ts.Expression,
-  consts: Map<string, ts.Expression>,
-  checker?: ts.TypeChecker,
-  seen = new Set<string>(),
-): ts.Expression | null {
-  const unwrapped = unwrapExpression(expr);
-  if (ts.isIdentifier(unwrapped)) {
-    if (seen.has(unwrapped.text)) return null;
-    const init = consts.get(unwrapped.text);
-    if (init) {
-      const next = new Set(seen);
-      next.add(unwrapped.text);
-      return findPrepareSqlArg(init, consts, checker, next);
+/** The SQL argument of every `prepare(...)` that a statement can come from. `null` is one that we cannot find. */
+function prepareSqlArgs(statement: ts.Expression, checker: ts.TypeChecker, seen: Seen = new Set()): Array<ts.Expression | null> {
+  const expr = unwrapExpression(statement);
+  if (seen.has(expr)) return [];
+  const next = new Set(seen).add(expr);
+  if (ts.isConditionalExpression(expr)) return [expr.whenTrue, expr.whenFalse].flatMap((e) => prepareSqlArgs(e, checker, next));
+  if (ts.isIdentifier(expr)) {
+    const decl = declarationOf(expr, checker);
+    if (decl && ts.isVariableDeclaration(decl) && ts.isForOfStatement(decl.parent.parent)) return listedPrepareArgs(decl.parent.parent.expression, checker, next);
+    if (decl && ts.isParameter(decl)) {
+      const call = decl.parent.parent;
+      const eachItem = ts.isCallExpression(call) && ts.isPropertyAccessExpression(call.expression) && ['map', 'forEach', 'flatMap'].includes(calledName(call));
+      return eachItem ? listedPrepareArgs((call.expression as ts.PropertyAccessExpression).expression, checker, next) : [null];
     }
-    if (checker) {
-      const sym = checker.getSymbolAtLocation(unwrapped);
-      const decl = sym?.valueDeclaration;
-      if (decl && ts.isVariableDeclaration(decl) && decl.parent && ts.isVariableDeclarationList(decl.parent) && ts.isForOfStatement(decl.parent.parent)) {
-        const next = new Set(seen);
-        next.add(unwrapped.text);
-        return findPrepareSqlArgInIterable(decl.parent.parent.expression, consts, checker, next);
-      }
-      if (decl && ts.isParameter(decl) && (ts.isArrowFunction(decl.parent) || ts.isFunctionExpression(decl.parent))) {
-        const cbCall = decl.parent.parent;
-        if (ts.isCallExpression(cbCall) && ts.isPropertyAccessExpression(cbCall.expression)) {
-          const m = cbCall.expression.name.text;
-          if (m === 'map' || m === 'forEach' || m === 'flatMap') {
-            const next = new Set(seen);
-            next.add(unwrapped.text);
-            return findPrepareSqlArgInIterable(cbCall.expression.expression, consts, checker, next);
-          }
-        }
-      }
-    }
-    return null;
+    return possibleValues(decl, checker).flatMap((v) => (v ? prepareSqlArgs(v, checker, next) : [null]));
   }
-  if (ts.isCallExpression(unwrapped) && ts.isPropertyAccessExpression(unwrapped.expression)) {
-    if (unwrapped.expression.name.text === 'prepare' && unwrapped.arguments.length >= 1) {
-      return unwrapped.arguments[0];
-    }
-    return findPrepareSqlArg(unwrapped.expression.expression, consts, checker, seen);
+  if (ts.isCallExpression(expr) && ts.isPropertyAccessExpression(expr.expression)) {
+    if (expr.expression.name.text === 'prepare' && expr.arguments.length >= 1) return [expr.arguments[0]];
+    return prepareSqlArgs(expr.expression.expression, checker, next);
   }
-  return null;
+  return [null];
 }
 
 function enclosingObjectOwnerName(node: ts.Node): string | null {
@@ -731,33 +589,24 @@ function runningFunction(node: ts.Node, boundary: ts.Node): ts.Node {
   return boundary;
 }
 
-/** The second node is in a callback that the first call receives, so the called helper decides when it runs. */
+/** The second node is in a callback that the first call receives, so the called helper decides when it runs. A transaction runs it once. */
 function isInCallbackOf(call: ts.Node, node: ts.Node): boolean {
-  if (!ts.isCallExpression(call)) return false;
+  if (!ts.isCallExpression(call) || ATOMIC_WRAPPER_NAMES.has(calledName(call))) return false;
   for (let cur = node; cur.parent; cur = cur.parent) {
     if (cur.parent === call) return (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) && call.expression !== cur;
   }
   return false;
 }
 
-function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): string | null {
-  let cur: ts.Node | undefined = node.parent;
-  while (cur && cur !== boundary) {
-    if (ts.isCallExpression(cur)) {
-      const expr = cur.expression;
-      const name = ts.isPropertyAccessExpression(expr)
-        ? expr.name.text
-        : ts.isIdentifier(expr)
-          ? expr.text
-          : '';
-      if (ATOMIC_WRAPPER_NAMES.has(name) || name === 'batch') {
-        return `${name}@${cur.getStart()}`;
-      }
-    }
-    cur = cur.parent;
+/** The transaction or batch call around a node. */
+function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): ts.CallExpression | null {
+  for (let cur: ts.Node | undefined = node.parent; cur && cur !== boundary; cur = cur.parent) {
+    if (ts.isCallExpression(cur) && (ATOMIC_WRAPPER_NAMES.has(calledName(cur)) || calledName(cur) === 'batch')) return cur;
   }
   return null;
 }
+
+const regionKey = (region: ts.CallExpression | null) => region && `${calledName(region)}@${region.getStart()}`;
 
 /** A Durable Object transaction cannot roll back R2, D1, S3, a queue or an RPC, so a write to one of them is its own step. */
 function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): string | null {
@@ -774,13 +623,12 @@ function transactionObjectRegion(call: ts.CallExpression, checker: ts.TypeChecke
   return `transaction:${receiver.getText()}@${decl?.getStart() ?? ''}`;
 }
 
-function usedClassAccessor(node: ts.PropertyAccessExpression, checker: ts.TypeChecker): ts.AccessorDeclaration | null {
-  const accessors = checker.getSymbolAtLocation(node.name)?.declarations?.filter(ts.isAccessor);
-  if (!accessors?.length) return null;
-  const { parent } = node;
-  const assigned = ts.isBinaryExpression(parent) && parent.left === node && parent.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-  const used = accessors.find(assigned ? ts.isSetAccessor : ts.isGetAccessor);
-  return used && ts.isClassLike(used.parent) ? used : null;
+/** `x.size` runs the getter, `x.size = 1` the setter and `x.size += 1` both. */
+function usedClassAccessors(node: ts.PropertyAccessExpression, checker: ts.TypeChecker): ts.AccessorDeclaration[] {
+  const accessors = checker.getSymbolAtLocation(node.name)?.declarations?.filter(ts.isAccessor) ?? [];
+  const operator = ts.isBinaryExpression(node.parent) && node.parent.left === node ? node.parent.operatorToken.kind : ts.SyntaxKind.Unknown;
+  const sets = isAssignment(operator);
+  return accessors.filter((a) => ts.isClassLike(a.parent) && (ts.isSetAccessor(a) ? sets : operator !== ts.SyntaxKind.EqualsToken));
 }
 
 /** The function that a name refers to, also through `const save = saveOne` or `{ save: saveOne }`. */
@@ -788,15 +636,14 @@ function namedFunction(arg: ts.Expression, checker: ts.TypeChecker, seen = new S
   const name = unwrapExpression(arg);
   if (ts.isConditionalExpression(name)) return namedFunction(name.whenTrue, checker, seen) ?? namedFunction(name.whenFalse, checker, seen);
   if (!ts.isIdentifier(name) && !ts.isPropertyAccessExpression(name)) return null;
-  let symbol = checker.getSymbolAtLocation(name);
-  if (symbol?.valueDeclaration && ts.isShorthandPropertyAssignment(symbol.valueDeclaration)) {
-    symbol = checker.getShorthandAssignmentValueSymbol(symbol.valueDeclaration);
-  }
-  if (symbol && symbol.flags & ts.SymbolFlags.Alias) symbol = checker.getAliasedSymbol(symbol);
-  const decl = symbol?.valueDeclaration;
+  const decl = declarationOf(ts.isIdentifier(name) ? name : name.name, checker);
   if (!decl || seen.has(decl)) return null;
   seen.add(decl);
-  if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) return decl;
+  if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) {
+    // An overload has no body. An abstract method has none anywhere.
+    const all = decl.name ? (checker.getSymbolAtLocation(decl.name)?.declarations ?? []) : [decl];
+    return all.find((d): d is typeof decl => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body) ?? null;
+  }
   if (!(ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) || !decl.initializer) return null;
   const init = unwrapExpression(decl.initializer);
   return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : namedFunction(init, checker, seen);
@@ -816,22 +663,57 @@ function returnsPromise(node: ts.Node, decl: ts.Node, checker: ts.TypeChecker): 
   return !!signature && isPromise(checker.getReturnTypeOfSignature(signature));
 }
 
-/** Synchronous Durable Object writes commit together only until the next await. */
-function awaitBetween(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
-  const [from, to] = a.getEnd() <= b.getStart() ? [a.getEnd(), b.getStart()] : [b.getEnd(), a.getStart()];
-  const visit = (n: ts.Node): boolean =>
-    (ts.isAwaitExpression(n) && n.getEnd() > from && n.getEnd() <= to) || (ts.forEachChild(n, visit) ?? false);
-  return visit(boundary);
+/** A point where a function stops for other work: an `await`, a `yield` or a pass of `for await`. Synchronous writes commit together only until then. */
+type Pause = { at: number; fn: ts.Node };
+
+function pausesIn(boundary: ts.Node): Pause[] {
+  const found: Pause[] = [];
+  const visit = (n: ts.Node, fn: ts.Node): void => {
+    if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) found.push({ at: n.end, fn });
+    if (ts.isForOfStatement(n) && n.awaitModifier) found.push({ at: n.expression.end, fn }, { at: n.end, fn });
+    ts.forEachChild(n, (child) => visit(child, ts.isFunctionLike(n) ? n : fn));
+  };
+  visit(boundary, boundary);
+  return found;
 }
 
-/** An await that suspends one function around both nodes. An await in some other closure between them does not count. */
-function suspendsBetween(a: ts.Node, b: ts.Node, boundary: ts.Node): boolean {
-  const [from, to] = a.getEnd() <= b.getStart() ? [a.getEnd(), b.getStart()] : [b.getEnd(), a.getStart()];
-  const visit = (n: ts.Node, fn: ts.Node): boolean => {
-    if (ts.isAwaitExpression(n) && n.getEnd() > from && n.getEnd() <= to && fn.pos <= Math.min(a.pos, b.pos) && fn.end >= Math.max(a.end, b.end)) return true;
-    return ts.forEachChild(n, (child) => visit(child, ts.isFunctionLike(n) ? n : fn)) ?? false;
-  };
-  return visit(boundary, boundary);
+const contains = (outer: ts.Node, inner: ts.Node): boolean => outer.pos <= inner.pos && inner.end <= outer.end;
+
+/** A call runs after its arguments, so at its end. A setter runs after the value that it receives. */
+function runsAt(node: ts.Node): number {
+  return ts.isBinaryExpression(node.parent) && node.parent.left === node ? node.parent.end + 0.5 : node.end;
+}
+
+/** Where a node runs in `scope`. The body of a local function runs where the function is used, not where it is written. */
+function runSites(node: ts.Node, scope: ts.Node, checker: ts.TypeChecker, seen = new Set<ts.Node>()): ts.Node[] {
+  for (let fn = node.parent; fn && fn !== scope && contains(scope, fn); fn = fn.parent) {
+    const holder = ts.isFunctionDeclaration(fn) ? fn : ts.isFunctionLike(fn) && ts.isVariableDeclaration(fn.parent) ? fn.parent : null;
+    if (!holder || seen.has(holder)) continue;
+    seen.add(holder);
+    const uses: ts.Node[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isIdentifier(n) && n !== holder.name && !contains(holder, n) && declarationOf(n, checker) === holder) {
+        uses.push(ts.isCallExpression(n.parent) && n.parent.expression === n ? n.parent : n);
+      }
+      ts.forEachChild(n, visit);
+    };
+    visit(scope);
+    return uses.flatMap((use) => runSites(use, scope, checker, seen));
+  }
+  return [node];
+}
+
+/** A pause can fall between two writes, in the order in which they run. A pause in a function that holds neither does not count. */
+function pauseBetween(a: ts.Node, b: ts.Node, pauses: Pause[], checker: ts.TypeChecker): boolean {
+  return pauses.some(({ at, fn }) => {
+    const [holdsA, holdsB] = [contains(fn, a), contains(fn, b)];
+    // One write runs after a pause in its own function. The other one is outside, so it does not wait.
+    if (holdsA !== holdsB) return at < runsAt(holdsA ? a : b);
+    if (!holdsA) return false;
+    return runSites(a, fn, checker).some((x) =>
+      runSites(b, fn, checker).some((y) => at >= Math.min(runsAt(x), runsAt(y)) && at < Math.max(runsAt(x), runsAt(y))),
+    );
+  });
 }
 
 /** The node is in an async callback, although the named function around it is not async: `return work.run(async () => ...)`. */
@@ -890,7 +772,7 @@ function isInsideLoop(node: ts.Node, boundary: ts.Node): boolean {
   return false;
 }
 
-/** Runs once per pass of a loop that also awaits, so each pass commits on its own. A transaction around the loop makes it one commit. */
+/** Runs once per pass of a loop that also awaits, so each pass commits on its own. */
 function isInLoopWithAwait(node: ts.Node, boundary: ts.Node): boolean {
   const awaits = (n: ts.Node | undefined): boolean =>
     !!n && !ts.isFunctionLike(n) && (ts.isAwaitExpression(n) || (ts.isForOfStatement(n) && !!n.awaitModifier) || (ts.forEachChild(n, awaits) ?? false));
@@ -905,8 +787,7 @@ function isInLoopWithAwait(node: ts.Node, boundary: ts.Node): boolean {
     else if (ts.isWhileStatement(cur) || ts.isDoStatement(cur)) found ||= awaits(cur.expression) || awaits(cur.statement);
     else if (ts.isCallExpression(cur) && (ts.isArrowFunction(prev) || ts.isFunctionExpression(prev))) {
       const name = calledName(cur);
-      if (ATOMIC_WRAPPER_NAMES.has(name)) found = suspends = false;
-      else if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= suspends;
+      if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= suspends;
     }
   }
   return found;
@@ -983,13 +864,22 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
   return false;
 }
 
+/** `resumeMultipartUpload` only returns a handle, so the calls on it are the writes. A handle that other code receives counts as one. */
+function usesUploadHere(call: ts.CallExpression, boundary: ts.Node, checker: ts.TypeChecker): boolean {
+  const { parent } = call;
+  if (ts.isPropertyAccessExpression(parent)) return true;
+  if (!ts.isVariableDeclaration(parent)) return false;
+  const uses = (n: ts.Node): boolean =>
+    (ts.isPropertyAccessExpression(n) && R2_MULTIPART_METHODS.has(n.name.text) && declarationOf(n.expression, checker) === parent) || (ts.forEachChild(n, uses) ?? false);
+  return uses(boundary);
+}
+
 function classifyWriteCall(
   call: ts.CallExpression,
   checker: ts.TypeChecker,
-  consts: Map<string, ts.Expression>,
   relFile: string,
   boundary: ts.Node,
-  paramStrings?: ParamStringMap,
+  passed: PassedTexts,
 ): { store: StoreKind; operation: string } | null {
   const expr = call.expression;
 
@@ -997,25 +887,21 @@ function classifyWriteCall(
     const name = expr.text;
     if (name === 'deleteS3Object') return { store: 's3', operation: 'deleteS3Object' };
     if (name === 's3Request' && call.arguments.length >= 2) {
-      const method = resolveStaticString(call.arguments[1], consts, checker);
-      if (method && ['PUT', 'POST', 'DELETE'].includes(method.toUpperCase())) {
-        return { store: 's3', operation: `s3Request(${method.toUpperCase()})` };
-      }
-      if (method === null) return { store: 's3', operation: 's3Request(dynamic)' };
+      const methods = possibleTexts(call.arguments[1], checker);
+      const write = methods.find((m) => m && HTTP_WRITE.test(m));
+      if (write) return { store: 's3', operation: `s3Request(${write.toUpperCase()})` };
+      if (methods.includes(null)) return { store: 's3', operation: 's3Request(dynamic)' };
     }
     if (relFile === 'packages/link-storage/src/s3.ts') {
       if (name === 'fetcher') return { store: 's3', operation: 's3Request.fetcher' };
       if (name === 'send' && call.arguments.length >= 1) {
-        const method = resolveStaticString(call.arguments[0], consts, checker);
-        if (method === 'DELETE') return { store: 's3', operation: 'deleteS3Object(DELETE)' };
+        if (possibleTexts(call.arguments[0], checker).includes('DELETE')) return { store: 's3', operation: 'deleteS3Object(DELETE)' };
       }
     }
     if (relFile === 'packages/link-storage/src/check.ts') {
       if (name === 'call' && call.arguments.length >= 2) {
-        const method = resolveStaticString(call.arguments[1], consts, checker);
-        if (method && ['PUT', 'POST', 'DELETE'].includes(method.toUpperCase())) {
-          return { store: 's3', operation: `s3.check(${method.toUpperCase()})` };
-        }
+        const write = possibleTexts(call.arguments[1], checker).find((m) => m && HTTP_WRITE.test(m));
+        if (write) return { store: 's3', operation: `s3.check(${write.toUpperCase()})` };
       }
       if (name === 'deleteProbe') return { store: 's3', operation: 's3.check(DELETE)' };
     }
@@ -1036,10 +922,11 @@ function classifyWriteCall(
   const receiver = expr.expression;
   const method = expr.name.text;
   const recvType = checker.getTypeAtLocation(receiver);
+  const sqlOf = (args: ReadonlyArray<ts.Expression | null>) => pickSqlText(args.flatMap((arg) => (arg ? possibleTexts(arg, checker, passed) : [null])));
 
   // 1. DO SQLite: SqlStorage.exec(...)
   if (method === 'exec' && typeNameIncludes(checker, recvType, ['SqlStorage'])) {
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
+    const sqlText = sqlOf(call.arguments.slice(0, 1));
     if (isUnreadableSqlText(sqlText) && !isMutatingSqlText(sqlText) && call.arguments.length > 0) {
       const raw = call.arguments[0].getText();
       if (/SCHEMA|LEDGER|INDEX/i.test(raw)) return { store: 'do_sql', operation: `sql.exec(${raw})` };
@@ -1066,7 +953,7 @@ function classifyWriteCall(
   if (R2_MULTIPART_METHODS.has(method) && typeNameIncludes(checker, recvType, ['R2MultipartUpload'])) {
     return { store: 'r2', operation: `r2.multipart.${method}` };
   }
-  if (R2_WRITE_METHODS.has(method) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
+  if ((R2_WRITE_METHODS.has(method) || (method === 'resumeMultipartUpload' && !usesUploadHere(call, boundary, checker))) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
     const recvText = receiver.getText();
     if (
       typeNameIncludes(checker, recvType, ['R2Bucket']) ||
@@ -1084,7 +971,7 @@ function classifyWriteCall(
     return { store: 'd1', operation: 'd1.batch' };
   }
   if (method === 'exec' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase']) || hasPropertyNames(recvType, ['prepare', 'exec']))) {
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
+    const sqlText = sqlOf(call.arguments.slice(0, 1));
     if (isUnreadableSqlText(sqlText) || isMutatingSqlText(sqlText)) {
       const verb = isMutatingSqlText(sqlText) ? sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48) : 'dynamic';
       return { store: 'd1', operation: `d1.exec(${verb})` };
@@ -1092,34 +979,33 @@ function classifyWriteCall(
     return null;
   }
   if (method === 'run' || method === 'all' || method === 'first' || method === 'raw') {
-    const sqlArg = findPrepareSqlArg(receiver, consts, checker);
+    const sqlArgs = prepareSqlArgs(receiver, checker);
     const isPreparedStmt =
       typeNameIncludes(checker, recvType, ['D1PreparedStatement', 'LinkStatement']) ||
       hasPropertyNames(recvType, ['run', 'bind']) ||
-      sqlArg !== null;
+      sqlArgs.some((arg) => arg !== null);
     if (isPreparedStmt) {
-      const sqlText = sqlArg ? resolveStaticString(sqlArg, consts, checker, new Set(), paramStrings) : null;
+      const sqlText = sqlOf(sqlArgs);
       if (isMutatingSqlText(sqlText)) {
         const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
         return { store: 'd1', operation: `d1.${method}(${verb})` };
       }
-      if (method === 'run' && isUnreadableSqlText(sqlText)) {
-        return { store: 'd1', operation: 'd1.run(dynamic)' };
+      // SQL we cannot read counts as a write.
+      if (isUnreadableSqlText(sqlText)) {
+        return { store: 'd1', operation: `d1.${method}(dynamic)` };
       }
       return null;
     }
   }
   if (method === 'prepare' && (typeNameIncludes(checker, recvType, ['D1Database', 'LinkDatabase', 'D1DatabaseSession']) || hasPropertyNames(recvType, ['prepare']))) {
-    let cur: ts.Node = call.parent;
-    while (ts.isPropertyAccessExpression(cur) || ts.isCallExpression(cur)) {
-      if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
-        const m = cur.expression.name.text;
-        if (m === 'run' || m === 'all' || m === 'first' || m === 'raw') return null;
-      }
+    // `prepare(...).bind(...).run()` is counted at `run`. As an argument, as in `save(db.prepare(...))`, it is not run here.
+    let cur: ts.Node = call;
+    while ((ts.isPropertyAccessExpression(cur.parent) || ts.isCallExpression(cur.parent)) && cur.parent.expression === cur) {
       cur = cur.parent;
+      if (ts.isPropertyAccessExpression(cur) && ['run', 'all', 'first', 'raw'].includes(cur.name.text)) return null;
     }
     if (isInsideBatchCall(call, boundary)) return null;
-    const sqlText = call.arguments.length > 0 ? resolveStaticString(call.arguments[0], consts, checker, new Set(), paramStrings) : null;
+    const sqlText = sqlOf(call.arguments.slice(0, 1));
     if (isMutatingSqlText(sqlText)) {
       const verb = sqlText!.trim().split(/\s+/, 2).join(' ').slice(0, 48);
       return { store: 'd1', operation: `d1.prepare(${verb})` };
@@ -1213,6 +1099,83 @@ function classifyWriteCall(
   return null;
 }
 
+const isAlias = (node: ts.Node) =>
+  ts.isVariableDeclaration(node) || ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node) || ts.isShorthandPropertyAssignment(node);
+
+/** The function behind a member of a class or object, also for `{ save }` and `{ save: saveOne }`. */
+function memberFunction(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
+  if (ts.isMethodDeclaration(node)) return node.body ? node : null;
+  if (ts.isShorthandPropertyAssignment(node)) return namedFunction(node.name, checker);
+  if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return null;
+  const value = unwrapExpression(node.initializer);
+  return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : namedFunction(value, checker);
+}
+
+/** Collects every text that the target files pass to each parameter, so that helpers like internal-handoff.ts#takePages resolve their SQL. */
+function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): PassedTexts {
+  const members = new Map<string, Array<{ fn: ts.SignatureDeclaration; owner: ts.Type }>>();
+  const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null }> = [];
+  const pass = (fn: ts.SignatureDeclaration, args: ReadonlyArray<ts.Expression> | null) => {
+    const spread = args?.findIndex(ts.isSpreadElement) ?? -1;
+    const params = fn.parameters.filter((p): p is ts.ParameterDeclaration => ts.isParameter(p) && p.name.getText() !== 'this');
+    params.forEach((param, i) => {
+      const arg = args?.[i];
+      if (!args || param.dotDotDotToken || (spread >= 0 && i >= spread)) passedArgs.push({ param, arg: null });
+      else if (arg && arg.getText() !== 'undefined') passedArgs.push({ param, arg });
+      else if (param.initializer) passedArgs.push({ param, arg: param.initializer });
+    });
+  };
+  const visit = (node: ts.Node, step: (n: ts.Node) => void): void => {
+    step(node);
+    ts.forEachChild(node, (child) => visit(child, step));
+  };
+  for (const file of files) {
+    visit(file, (node) => {
+      const fn = memberFunction(node, checker);
+      const name = (node as ts.NamedDeclaration).name?.getText();
+      if (fn && name) members.set(name, [...(members.get(name) ?? []), { fn, owner: checker.getTypeAtLocation(node.parent) }]);
+    });
+  }
+  for (const file of files) {
+    visit(file, (node) => {
+      if (ts.isCallExpression(node)) {
+        const decl = checker.getResolvedSignature(node)?.declaration;
+        if (!decl || !ts.isFunctionLike(decl) || !files.includes(decl.getSourceFile())) return;
+        const fn = 'body' in decl && decl.body ? decl : namedFunction(node.expression, checker);
+        if (fn) pass(fn, node.arguments);
+        if ((fn && !ts.isClassLike(fn.parent)) || !ts.isPropertyAccessExpression(node.expression)) return;
+        // Through an interface or a base class, the member of any class or object that fits it can run.
+        const type = checker.getTypeAtLocation(node.expression.expression);
+        const receiver = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
+        for (const member of members.get(calledName(node)) ?? []) {
+          if (member.fn !== fn && checker.isTypeAssignableTo(member.owner, receiver)) pass(member.fn, node.arguments);
+        }
+      } else if (ts.isIdentifier(node)) {
+        // A function that is handed on, as in `list.forEach(run)`, gets arguments that we do not see.
+        const ref = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
+        const { parent } = ref;
+        if (('name' in parent && parent.name === ref) || isAlias(parent) || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isTypeQueryNode(parent)) return;
+        if (ts.isCallExpression(parent) && parent.expression === ref) return;
+        const fn = namedFunction(ref, checker);
+        if (fn) pass(fn, null);
+      }
+    });
+  }
+  // Texts only get added, and `mergeTexts` limits how many, so this ends. A parameter that only passes itself on stays empty.
+  const passed = new Map<ts.ParameterDeclaration, Texts>(passedArgs.map(({ param }) => [param, []]));
+  for (let changed = true; changed; ) {
+    changed = false;
+    for (const { param, arg } of passedArgs) {
+      const before = passed.get(param)!;
+      const after = mergeTexts([...before, ...(arg ? possibleTexts(arg, checker, passed) : [null])]);
+      if (after.length === before.length) continue;
+      passed.set(param, after);
+      changed = true;
+    }
+  }
+  return passed;
+}
+
 export function analyzeDurableWrites(root: string, extraFiles: Record<string, string> = {}): AnalysisResult {
   const program = loadProgram(root, extraFiles);
   const checker = program.getTypeChecker();
@@ -1226,9 +1189,9 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       line: number;
       symbol: string;
       isAsync: boolean;
-      writes: Array<{ site: WriteSite; callNode: ts.CallExpression }>;
+      writes: Array<{ site: WriteSite; callNode: ts.CallExpression; region: ts.CallExpression | null }>;
       callees: Set<string>;
-      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; atomicRegion: string | null }>;
+      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null }>;
       hasBannedPostCommitRelease: boolean;
     }
   >();
@@ -1261,70 +1224,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry;
   };
 
-  // Pre-pass: collect the static strings that callers in the target files pass to function parameters, so that helpers
-  // like internal-handoff.ts#takePages(ports, statement, now) resolve their SQL parameter. Each round reads through one
-  // more helper. A parameter that still has an unreadable caller stays `open`, and its SQL counts as a write.
-  const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression; consts: Map<string, ts.Expression> }> = [];
-  for (const sf of program.getSourceFiles()) {
-    const rel = relPosix(root, sf.fileName);
-    if (!isTargetFile(rel)) continue;
-    const moduleConsts = collectModuleConsts(sf);
-    const scopeConstCache = new Map<ts.Node, Map<string, ts.Expression>>();
-    const getScopeConsts = (fnNode: ts.Node) => {
-      let cached = scopeConstCache.get(fnNode);
-      if (!cached) {
-        cached = collectScopeConsts(fnNode, moduleConsts);
-        scopeConstCache.set(fnNode, cached);
-      }
-      return cached;
-    };
-    const visitCalls = (node: ts.Node) => {
-      if (ts.isCallExpression(node) && node.arguments.length > 0) {
-        const decl = checker.getResolvedSignature(node)?.declaration;
-        if (decl && ts.isFunctionLike(decl) && isTargetFile(relPosix(root, decl.getSourceFile().fileName))) {
-          const owner = enclosingNamedFunction(node);
-          const consts = owner ? getScopeConsts(owner.node) : moduleConsts;
-          for (let i = 0; i < Math.min(node.arguments.length, decl.parameters.length); i++) {
-            const param = decl.parameters[i];
-            if (ts.isParameter(param)) passedArgs.push({ param, arg: node.arguments[i], consts });
-          }
-        }
-      }
-      ts.forEachChild(node, visitCalls);
-    };
-    visitCalls(sf);
-  }
-  let paramStrings: ParamStringMap = new Map();
-  for (let round = 0; round < 8; round++) {
-    const next: ParamStringMap = new Map();
-    for (const { param, arg, consts } of passedArgs) {
-      const resolved = resolveStaticString(arg, consts, checker, new Set(), paramStrings);
-      let entry = next.get(param);
-      if (!entry) next.set(param, (entry = { values: [], open: false }));
-      if (isUnreadableSqlText(resolved)) entry.open = true;
-      if (resolved !== null && !entry.values.includes(resolved)) entry.values.push(resolved);
-    }
-    const settled = [...next].every(([param, entry]) => {
-      const before = paramStrings.get(param);
-      return before && before.open === entry.open && before.values.length === entry.values.length;
-    });
-    paramStrings = next;
-    if (settled) break;
-  }
+  const passed = collectPassedTexts(program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName))), checker);
 
   for (const sf of program.getSourceFiles()) {
     const rel = relPosix(root, sf.fileName);
     if (!isTargetFile(rel)) continue;
-    const moduleConsts = collectModuleConsts(sf);
-    const scopeConstCache = new Map<ts.Node, Map<string, ts.Expression>>();
-    const getScopeConsts = (fnNode: ts.Node) => {
-      let cached = scopeConstCache.get(fnNode);
-      if (!cached) {
-        cached = collectScopeConsts(fnNode, moduleConsts);
-        scopeConstCache.set(fnNode, cached);
-      }
-      return cached;
-    };
 
     if (rel === 'workers/mail-backend/src/mailbox-recovery.ts') {
       ts.forEachChild(sf, (stmt) => {
@@ -1352,15 +1256,14 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
         returnsPromise: returnsPromise(node, decl, checker),
         asCallback,
-        atomicRegion: enclosingAtomicRegion(node, owner.node),
+        region: enclosingAtomicRegion(node, owner.node),
       });
     };
 
     const visit = (node: ts.Node) => {
       if (ts.isPropertyAccessExpression(node)) {
         // Reading a getter or assigning to a setter runs its body, like a call.
-        const accessor = usedClassAccessor(node, checker);
-        if (accessor) {
+        for (const accessor of usedClassAccessors(node, checker)) {
           const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
           addCallSite(ensureFn(owner.node, rel, owner.symbol, owner.isAsync), accessor, node, owner);
         }
@@ -1368,7 +1271,6 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       if (ts.isCallExpression(node)) {
         const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
         const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
-        const consts = getScopeConsts(owner.node);
 
         const decl = checker.getResolvedSignature(node)?.declaration;
         if (decl && ts.isFunctionLike(decl)) addCallSite(entry, decl, node, owner);
@@ -1380,13 +1282,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           }
         }
 
-        const classified = classifyWriteCall(node, checker, consts, rel, owner.node, paramStrings);
+        const classified = classifyWriteCall(node, checker, rel, owner.node, passed);
         if (classified) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-          const atomicRegion = atomicRegionFor(
-            enclosingAtomicRegion(node, owner.node) ?? transactionObjectRegion(node, checker),
-            [classified.store],
-          );
+          const region = enclosingAtomicRegion(node, owner.node);
+          const atomicRegion = atomicRegionFor(regionKey(region) ?? transactionObjectRegion(node, checker), [classified.store]);
           const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
           const site: WriteSite = {
             file: rel,
@@ -1397,7 +1297,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
             atomicRegion,
             awaited,
           };
-          entry.writes.push({ site, callNode: node });
+          entry.writes.push({ site, callNode: node, region });
           allWrites.push(site);
 
           if (
@@ -1449,7 +1349,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   const invokedInsideTx = new Set<string>();
   for (const [, entry] of fnMap) {
     for (const cs of entry.callSites) {
-      if (cs.atomicRegion) invokedInsideTx.add(cs.targetId);
+      if (cs.region) invokedInsideTx.add(cs.targetId);
       else invokedOutsideTx.add(cs.targetId);
     }
   }
@@ -1487,97 +1387,82 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       a.asCallback && b.asCallback && a.node !== b.node && a.node.parent === b.node.parent && ts.isCallExpression(a.node.parent) && calledName(a.node.parent) === 'then';
     // Include functions with direct durable writes, OR async/promise-chained functions combining >= 2 writing steps or looping a write.
     type Step = {
-      key: string;
       node: ts.Node;
       awaited: boolean;
       promiseChained: boolean;
       asyncStore: boolean;
       inLoop: boolean;
-      storeOnlyPrepare: boolean;
-      buildsStatement?: boolean;
+      /** Writes through a transaction object that the caller passed in. They commit together, also from a loop. */
+      inOneTransaction?: boolean;
+      onlyPrepares: boolean;
       direct: boolean;
       asCallback: boolean;
     };
     const steps: Step[] = [];
-    const seenRegions = new Set<string>();
-    for (const w of entry.writes) {
-      if (w.site.atomicRegion) {
-        if (seenRegions.has(w.site.atomicRegion)) continue;
-        seenRegions.add(w.site.atomicRegion);
-        steps.push({
-          direct: true,
-          asCallback: false,
-          key: w.site.atomicRegion,
-          node: w.callNode,
-          awaited: w.site.awaited,
-          promiseChained: isPromiseChained(w.callNode, entry.node),
-          asyncStore: ASYNC_STORES.has(w.site.store),
-          inLoop: isInsideLoop(w.callNode, entry.node),
-          storeOnlyPrepare: false,
-        });
-      } else {
-        steps.push({
-          direct: true,
-          asCallback: false,
-          key: `direct@${w.site.line}:${w.callNode.getStart()}:${w.site.operation}`,
-          node: w.callNode,
-          awaited: w.site.awaited,
-          promiseChained: isPromiseChained(w.callNode, entry.node),
-          asyncStore: ASYNC_STORES.has(w.site.store),
-          inLoop: isInsideLoop(w.callNode, entry.node),
-          storeOnlyPrepare: w.site.operation.startsWith('d1.prepare('),
-        });
+    const byRegion = new Map<string, Step>();
+    const addStep = (step: Step, regionId: string | null, region: ts.CallExpression | null): void => {
+      const known = regionId ? byRegion.get(regionId) : undefined;
+      if (known) {
+        // Another write of the same commit.
+        known.awaited ||= step.awaited;
+        known.asyncStore ||= step.asyncStore;
+        return;
       }
+      // A transaction runs once, where it is called. A loop inside it does not repeat it.
+      if (regionId?.startsWith('transaction')) {
+        if (region) [step.node, step.inLoop] = [region, isInsideLoop(region, entry.node)];
+        else step.inOneTransaction = true;
+      }
+      if (regionId) byRegion.set(regionId, step);
+      steps.push(step);
+    };
+    for (const { site, callNode, region } of entry.writes) {
+      addStep(
+        {
+          node: callNode,
+          awaited: site.awaited,
+          promiseChained: isPromiseChained(callNode, entry.node),
+          asyncStore: ASYNC_STORES.has(site.store),
+          inLoop: isInsideLoop(callNode, entry.node),
+          onlyPrepares: site.operation.startsWith('d1.prepare('),
+          direct: true,
+          asCallback: false,
+        },
+        site.atomicRegion,
+        region,
+      );
     }
-    if (asyncControlFlow) {
-      for (const cs of writingCallSites) {
-        const targetAsyncStore = [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s));
-        const atomicRegion = atomicRegionFor(cs.atomicRegion, getStores(cs.targetId));
-        if (atomicRegion) {
-          if (seenRegions.has(atomicRegion)) continue;
-          seenRegions.add(atomicRegion);
-          steps.push({
-            direct: false,
-            asCallback: cs.asCallback,
-            key: atomicRegion,
-            node: cs.callNode,
-            awaited: cs.awaited || cs.returnsPromise,
-            promiseChained: isPromiseChained(cs.callNode, entry.node),
-            asyncStore: targetAsyncStore,
-            inLoop: isInsideLoop(cs.callNode, entry.node),
-            storeOnlyPrepare: false,
-          });
-        } else {
-          steps.push({
-            direct: false,
-            asCallback: cs.asCallback,
-            key: `call@${cs.callNode.getStart()}:${cs.targetId}`,
-            node: cs.callNode,
-            awaited: cs.awaited || cs.returnsPromise,
-            promiseChained: isPromiseChained(cs.callNode, entry.node),
-            asyncStore: targetAsyncStore,
-            inLoop: isInsideLoop(cs.callNode, entry.node),
-            storeOnlyPrepare: false,
-            buildsStatement: !executesWrite(cs.targetId),
-          });
-        }
-      }
+    for (const cs of asyncControlFlow ? writingCallSites : []) {
+      const targetStores = [...getStores(cs.targetId)];
+      addStep(
+        {
+          node: cs.callNode,
+          awaited: cs.awaited || cs.returnsPromise,
+          promiseChained: isPromiseChained(cs.callNode, entry.node),
+          asyncStore: targetStores.some((s) => ASYNC_STORES.has(s)),
+          inLoop: isInsideLoop(cs.callNode, entry.node),
+          onlyPrepares: !directFlow && !cs.region && !executesWrite(cs.targetId),
+          direct: false,
+          asCallback: cs.asCallback,
+        },
+        atomicRegionFor(regionKey(cs.region), targetStores),
+        cs.region,
+      );
     }
 
-    const effectiveSteps = steps.filter((s) => !s.storeOnlyPrepare && !(s.buildsStatement && !directFlow));
+    const effectiveSteps = steps.filter((s) => !s.onlyPrepares);
+    const pauses = pausesIn(entry.node);
     const isStatementBuilderOnly =
       entry.writes.length > 0 &&
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
       writingCallSites.length === 0;
 
-    const hasAsyncExternalStep = effectiveSteps.some((s) => s.awaited || s.promiseChained || s.asyncStore);
-    const hasAwaitedLoopWrite =
-      (asyncControlFlow || hasAsyncExternalStep) &&
-      effectiveSteps.some(
-        (s) =>
-          ((s.awaited || s.promiseChained || s.asyncStore) && (directFlow || s.direct ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
-          isInLoopWithAwait(s.node, s.direct ? entry.node : runningFunction(s.node, entry.node)),
-      );
+    const hasAwaitedLoopWrite = effectiveSteps.some(
+      (s) =>
+        !s.inOneTransaction &&
+        (((s.awaited || s.promiseChained || s.asyncStore) && (directFlow || s.direct ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
+          isInLoopWithAwait(s.node, s.direct ? entry.node : runningFunction(s.node, entry.node))),
+    );
 
     if (
       entry.writes.length === 0 &&
@@ -1599,7 +1484,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
             effectiveSteps[j].promiseChained ||
             effectiveSteps[i].asyncStore ||
             effectiveSteps[j].asyncStore ||
-            (asyncBody ? awaitBetween : suspendsBetween)(effectiveSteps[i].node, effectiveSteps[j].node, entry.node))
+            pauseBetween(effectiveSteps[i].node, effectiveSteps[j].node, pauses, checker))
         ) {
           hasSequentialPair = true;
           break;
@@ -1614,7 +1499,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       !invokedOutsideTx.has(id);
 
     const reasons: string[] = [];
-    if ((asyncControlFlow || hasAsyncExternalStep) && hasSequentialPair) {
+    if (hasSequentialPair) {
       reasons.push(
         hasPromiseChain && !entry.isAsync
           ? `${effectiveSteps.length} sequential durable write steps across promise chain`
@@ -1626,7 +1511,6 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     }
 
     const multiStep =
-      (asyncControlFlow || hasAsyncExternalStep) &&
       (hasSequentialPair || hasAwaitedLoopWrite) &&
       !isPureTxSubHelper &&
       !isStatementBuilderOnly;

@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { analyzeDurableWrites } from './analyzer.ts';
 import { checkDurableWrites } from './check.ts';
 import { ALLOWLISTED_GAP_IDS, DURABLE_WRITE_INVENTORY } from './inventory.ts';
 import type { DurableWriteEntry } from './types.ts';
@@ -798,6 +799,68 @@ test('#155 writes that commit together, or are only one write, still pass as sin
   };
   assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, { [rel]: source }).errors, []);
 });
+
+// #163: `single` and `multi` are what the analyzer must say about the named function. `none` is a function without a write.
+type Verdict = 'none' | 'single' | 'multi';
+const run = 'function run(q: string) { return db.prepare(q).run(); }';
+const prune = `${run} function prune(q = 'DELETE FROM deliveries') { return run(q); }`;
+const clean = `const statements = { preview: 'SELECT COUNT(*) FROM deliveries', purge: 'DELETE FROM deliveries' };
+  ${run} function clean(action: keyof typeof statements) { return run(statements[action]); }`;
+const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string]> = {
+  'case 1: a default that is a write, read caller first': ['run', 'single', `${prune} export function preview() { return prune('SELECT 1'); } export function purge() { return prune(); }`],
+  'case 1: a default that is a write, write caller first': ['run', 'single', `${prune} export function purge() { return prune(); } export function preview() { return prune('SELECT 1'); }`],
+  'case 2: a key into a table of SQL, read caller first': ['run', 'single', `${clean} export function preview() { return clean('preview'); } export function purge() { return clean('purge'); }`],
+  'case 2: a key into a table of SQL, write caller first': ['run', 'single', `${clean} export function purge() { return clean('purge'); } export function preview() { return clean('preview'); }`],
+  'case 3: an await in the arguments of the second write': ['save', 'multi', `export async function save(s: DurableObjectStorage) { s.kv.put('pending', 1); s.kv.put('present', !!(await bucket.head('k'))); }`],
+  'case 4: a returned transaction whose helper writes to R2': ['save', 'multi', `async function store() { await bucket.put('k', '1'); }
+    export function save(s: DurableObjectStorage) { return s.transaction(async (t) => { await t.put('a', 1); await store(); }); }`],
+  'case 5: an await in a nested function between two writes': ['save', 'single', `export async function save(sql: SqlStorage) {
+      sql.exec('DELETE FROM a'); const later = async () => await bucket.head('k'); sql.exec('DELETE FROM b'); return later(); }`],
+  'case 6: a loop inside one transaction': ['save', 'single', `export async function save(s: DurableObjectStorage, keys: string[]) {
+      await s.transaction(async (tx) => { for (const key of keys) await tx.put(key, 1); }); }`],
+
+  // Every caller counts, also one whose text we cannot read.
+  'a helper that is handed on as a callback': ['run', 'single', `${run} export function a() { return run('SELECT 1'); } export function b(all: string[]) { all.forEach(run); }`],
+  'a spread argument': ['run', 'single', `${run} export function a() { return run('SELECT 1'); } export function b(all: [string]) { return run(...all); }`],
+  'a call through an interface': ['Store.go', 'single', `interface Runner { go(q: string): unknown }
+    class Store implements Runner { go(q: string) { return db.prepare(q).run(); } }
+    export function a() { return new Store().go('SELECT 1'); } export function b(r: Runner) { return r.go('DELETE FROM a'); }`],
+  'a call through a base class': ['Child.go', 'single', `abstract class Base { abstract go(q: string): unknown; purge() { return this.go('DELETE FROM a'); } }
+    class Child extends Base { go(q: string) { return db.prepare(q).run(); } } export function a() { return new Child().go('SELECT 1'); }`],
+  'a call through an overload': ['go', 'single', `function go(q: string): unknown; function go(q: string, n: number): unknown; function go(q: string, n?: number) { return db.prepare(q).run(); }
+    export function a() { return go('SELECT 1'); } export function b() { return go('DELETE FROM a', 1); }`],
+  'an object property that is set later': ['go', 'single', `const queries = { next: 'SELECT 1' }; export function set() { queries.next = build(); } export function go() { return db.prepare(queries.next).run(); }`],
+  'one of several statements': ['go', 'multi', `export async function go() { for (const s of [db.prepare('SELECT 1'), db.prepare('DELETE FROM a')]) await s.run(); }`],
+  'unreadable SQL through all()': ['go', 'single', `export async function go() { await db.prepare(build()).all(); }`],
+  'more texts than the analyzer keeps': ['run', 'single', `${run} ${Array.from({ length: 120 }, (_, i) => `export function r${i}() { return run('SELECT ${i}'); }`).join(' ')} export function w() { return run('DELETE FROM a'); }`],
+  'only reads, by key': ['run', 'none', `const reads = { one: 'SELECT 1', two: 'SELECT 2' }; ${run} function pick(k: keyof typeof reads) { return run(reads[k]); }
+    export function a() { return pick('one'); } export function b() { return pick('two'); }`],
+  'only reads, through an alias and a recursive helper': ['page', 'none', `function page(q: string, n: number): unknown { void db.prepare(q).run(); return n ? page(q, n - 1) : 0; }
+    const alias = page; export function a() { return page('SELECT 1', 2); } export function b() { return alias('SELECT 2', 2); }`],
+
+  // A pause counts where it runs.
+  'for await between two writes': ['save', 'multi', `export async function save(sql: SqlStorage, all: AsyncIterable<string>) { sql.exec('DELETE FROM a'); for await (const x of all) build(); sql.exec('DELETE FROM b'); }`],
+  'yield between two writes': ['save', 'multi', `export async function* save(sql: SqlStorage) { sql.exec('DELETE FROM a'); yield 1; sql.exec('DELETE FROM b'); }`],
+  'a local function that is called after the await': ['save', 'multi', `export async function save(sql: SqlStorage) { sql.exec('DELETE FROM a'); const later = () => { sql.exec('DELETE FROM b'); }; await bucket.head('k'); later(); }`],
+  'a local function that is called before the await': ['save', 'single', `export async function save(sql: SqlStorage) { later(); sql.exec('DELETE FROM a'); await bucket.head('k'); function later() { sql.exec('DELETE FROM b'); } }`],
+  'the second write in work that pauses first': ['save', 'multi', `export async function save(sql: SqlStorage, ctx: ExecutionContext) { ctx.waitUntil((async () => { await bucket.head('k'); sql.exec('DELETE FROM a'); })()); sql.exec('DELETE FROM b'); }`],
+  'other work that pauses between two writes': ['save', 'single', `export async function save(sql: SqlStorage, ctx: ExecutionContext) { sql.exec('DELETE FROM a'); ctx.waitUntil((async () => { await bucket.head('k'); })()); sql.exec('DELETE FROM b'); }`],
+  'a setter that receives an awaited value': ['Shape.save', 'multi', `declare function next(): Promise<number>;
+    export class Shape { constructor(private readonly s: DurableObjectStorage) {} set size(n: number) { this.s.kv.put('size', n); }
+      async save() { this.s.kv.put('a', 1); this.size = await next(); } }`],
+  'a transaction in a loop': ['save', 'multi', `export async function save(s: DurableObjectStorage, keys: string[]) { for (const key of keys) await s.transaction(async (tx) => { await tx.put(key, 1); }); }`],
+  'an upload handle that other code receives': ['save', 'multi', `declare function finish(u: { complete(parts: unknown[]): Promise<unknown> }): Promise<void>;
+    export async function save() { await bucket.put('a', '1'); await finish(bucket.resumeMultipartUpload('k', 'u')); }`],
+};
+const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
+const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
+const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, Object.fromEntries(Object.values(VERDICTS).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])));
+for (const [i, [name, [symbol, verdict]]] of Object.entries(VERDICTS).entries()) {
+  test(`#163 ${name}`, () => {
+    const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
+    assert.equal(found ? (found.multiStep ? 'multi' : 'single') : 'none', verdict);
+  });
+}
 
 test('fails on real past mistake #98 when generation_holders.review_at is removed', () => {
   const rel = 'workers/mail-backend/src/sweep-ledger.ts';
