@@ -104,7 +104,7 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number };
+  type PendingChange = { scope: number; moving: string[] };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -150,6 +150,9 @@
   }
   const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
   function showError(cause: unknown) { error = errorMessage(cause); }
+  function holdUpdateError(change: PendingChange, message: string) {
+    if (heldSearch?.changes.includes(change) && !heldSearch.errors.includes(message)) heldSearch.errors.push(message);
+  }
   function clearErrors() { error = ''; updateErrors = []; }
   function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
   function matchingMailbox<T extends { userId: string; workspaceId: string; mailboxId: string }>(saved: T | undefined, current: Session | undefined): T | undefined {
@@ -885,7 +888,9 @@
     const listTicket = request;
     const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending = { scope };
+    const pending: PendingChange = { scope, moving: change.folder ? ids : [] };
+    // Restored access allows a retry before the first move ends. The newest move of a conversation reports its outcome.
+    for (const earlier of pendingChanges) earlier.moving = earlier.moving.filter(id => !pending.moving.includes(id));
     pendingChanges.add(pending);
     if (change.folder) latestMove = pending;
     try {
@@ -900,12 +905,16 @@
         }
       }
       const changed = await updateThreads(ids, change, conversation ?? shown);
-      if (pending.scope !== access) return;
       if (!changed) {
+        const cancelled = `The move to ${destination} was cancelled. Check your search results and try again.`;
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
-        else if (change.folder) showUpdateError(`The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (pending.moving.length) {
+          if (pending.scope === access) showUpdateError(cancelled);
+          else holdUpdateError(pending, cancelled);
+        }
         return;
       }
+      if (pending.scope !== access) return;
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
       const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
@@ -933,7 +942,7 @@
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
       if (pending.scope !== access) {
-        if (heldSearch?.changes.includes(pending) && !heldSearch.errors.includes(message)) heldSearch.errors.push(message);
+        holdUpdateError(pending, message);
         return;
       }
       listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
