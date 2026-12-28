@@ -223,5 +223,17 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
   }
   const { scripts } = JSON.parse(readFileSync(join(ROOT, "workers/mail-backend/package.json"), "utf8"));
   // Node ignores --test-shard after the file names, and every shard would run every file.
-  assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts$/);
+  assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts test\/\*\.test\.mjs$/);
+});
+
+test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
+  const { steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.mail_browser;
+  const upload = steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
+  assert.ok(upload, "Add an actions/upload-artifact step to mail_browser so failed runs keep Playwright traces.");
+  assert.equal(upload.if, "${{ failure() }}");
+  assert.equal(upload.with?.path, "apps/web/test-results");
+  assert.equal(upload.with?.["if-no-files-found"], "ignore");
+  assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
+  const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
+  assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
 });
