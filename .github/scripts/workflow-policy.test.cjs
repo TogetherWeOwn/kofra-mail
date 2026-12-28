@@ -338,7 +338,7 @@ test("a deploy checks its migrations against every release that can be live, not
   );
   // The newest success serves, and `back` serves next to it after a rollback by hand. A version was uploaded inside the
   // run that deployed it, or by hand, when no run was going on.
-  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, earlier, lost } = {}) => {
+  const serving = (states, { back, by = "version_upload", hand = false, ended = "success", rerun = false, busy = false, twin, other, during, stuck, gap, spans, earlier, lost } = {}) => {
     const live = git("rev-list", "HEAD").split("\n").filter((sha) => states[sha]?.includes("success"));
     const github = {};
     // Each attempt is when it started and when it ended.
@@ -377,6 +377,7 @@ test("a deploy checks its migrations against every release that can be live, not
     if (back && rerun) again(back, "2025-12-10", "2026-01-02");
     if (back && earlier) again(back, "2026-01-02", "2026-01-05");
     if (gap) again(gap, "2026-01-02", "2026-01-04");
+    if (spans) again(spans, "2026-01-01", "2026-01-03");
     if (live.length) version("now", 30, live[0], 3, "upload", true);
     if (secret) version("back", 40, back, 4, by, false);
     const list = (names) => ({ result: { deployments: [{ versions: names.map((name) => ({ version_id: name, percentage: 50 })) }] } });
@@ -492,6 +493,7 @@ test("a deploy checks its migrations against every release that can be live, not
   for (const broken of ["/deployments", "/versions/", "created=", "created=2025-12-02"]) {
     assert.notEqual(after({}, broken).status, 0, `a deploy goes on when ${broken} does not answer`);
   }
+  assert.notEqual(deploy({ [stopped]: ["success"] }, "", [], script, "", { back: reads, hand: true, spans: stopped }).status, 0, "an upload by hand counts as that of a run whose attempts lie around it");
   assert.equal(after({ gap: reads }).status, 0, "a run counts as serving although the upload came between its attempts");
   assert.notEqual(after({ gap: reads }, "/attempts/").status, 0, "a deploy goes on when the attempts of a run are unreadable");
   assert.equal(after({ stuck: reads }).status, 0, "a deploy that never started counts as serving");
