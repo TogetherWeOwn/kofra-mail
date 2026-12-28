@@ -226,20 +226,23 @@
     if (document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values(rest).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, lostSend: undefined }).some((value) => value?.length);
+  }
+  // A second refusal can arrive after the first has closed Compose. The edits
+  // kept by the first must outlive it.
+  function unsavedDraft(): RetainedDraft | undefined {
+    const edits = draft && composer?.snapshotEdits();
+    if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
+    return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
   }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
-      const prior = session;
-      const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && hasContent(edits)) {
-        retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
-      }
+      retainedDraft = unsavedDraft();
       applySession(undefined);
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      forgetRetainedDraft();
+      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         const held = clickToHold();
@@ -247,6 +250,9 @@
         heldSearch = held;
         void recoverSession();
       }
+      // applySession forgot them because the unconfirmed session has no
+      // mailbox. The next session read decides whether they come back.
+      retainedDraft = unsaved;
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
@@ -553,6 +559,12 @@
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
       const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
+      if (saved && reference?.lostSend) {
+        // A missing draft may mean that the send went through. Compose repeats that send instead of starting a new one.
+        restoredEdits = draft = reference;
+        forgetRetainedDraft();
+        return;
+      }
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;
