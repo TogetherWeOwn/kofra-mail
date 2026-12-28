@@ -1517,18 +1517,20 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   }
 
   const transitiveStores = new Map<string, Set<StoreKind>>();
-  const getStores = (id: string): Set<StoreKind> => {
+  const getStores = (id: string, stack = new Set<string>()): Set<StoreKind> => {
     const cached = transitiveStores.get(id);
     if (cached) return cached;
+    if (stack.has(id)) return new Set();
+    stack.add(id);
+    const entry = fnMap.get(id);
     const out = new Set<StoreKind>();
-    const seen = new Set<string>();
-    const collect = (from: string): void => {
-      if (seen.has(from)) return;
-      seen.add(from);
-      fnMap.get(from)?.writes.forEach((w) => out.add(w.site.store));
-      fnMap.get(from)?.callees.forEach(collect);
-    };
-    collect(id);
+    if (entry) {
+      for (const w of entry.writes) out.add(w.site.store);
+      for (const callee of entry.callees) {
+        for (const s of getStores(callee, stack)) out.add(s);
+      }
+    }
+    stack.delete(id);
     transitiveStores.set(id, out);
     return out;
   };

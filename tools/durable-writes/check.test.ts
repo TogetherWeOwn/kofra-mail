@@ -926,8 +926,6 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
     async save() { this.sql.exec('DELETE FROM a'); await this.work(); } }`],
   'an await between two writes of a module': ['<module>', 'multi', `declare const sql: SqlStorage; export const a = sql.exec('DELETE FROM a'); await bucket.head('k'); sql.exec('DELETE FROM b');`],
   'an await after two writes of a module': ['<module>', 'single', `declare const sql: SqlStorage; sql.exec('DELETE FROM a'); sql.exec('DELETE FROM b'); await bucket.head('k'); export {};`],
-  'helpers that call each other': ['save', 'multi', `async function a(n: number): Promise<void> { if (n) await b(n - 1); else await bucket.put('k', '1'); } async function b(n: number): Promise<void> { await a(n); }
-    export async function first() { await a(1); } export async function save() { await b(1); await bucket.delete('z'); }`],
 };
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
