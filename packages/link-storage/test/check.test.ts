@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { checkLinkLocation, linkEndpoint, locationFields, refusedZones, S3Credentials, type LinkLocationFields } from '../src/index.ts';
 import { ALL_OPS, fakeS3, MULTIPART_OPS, READ_OPS, type FakeS3Options, type S3Op } from './fake-s3.ts';
-import { LinkMultipart } from '../src/multipart.ts';
+import { LinkMultipart, matchesLinkIdentity } from '../src/multipart.ts';
 import { objectUrl, s3Request } from '../src/s3.ts';
 
 class NodeDigestStream extends WritableStream<ArrayBufferView> {
@@ -256,6 +256,31 @@ test('part and complete reject missing ETags, and verifyParts checks multi-part 
   } finally {
     if (existing) Object.defineProperty(globalThis, 'FixedLengthStream', existing);
     else Reflect.deleteProperty(globalThis, 'FixedLengthStream');
+  }
+});
+
+test('an upload saved without a version matches the null version of the same ETag and nothing else', () => {
+  const cases: [saved: [string | null, string | null], actual: [string | null, string | null], expected: boolean][] = [
+    [['a', null], ['a', null], true],
+    [['a', null], ['a', 'null'], true],
+    [['a', null], ['b', 'null'], false],
+    [['a', null], [null, 'null'], false],
+    [['a', null], ['a', 'v1'], false],
+    [['a', null], ['a', ''], false],
+    [['a', 'null'], ['a', 'null'], true],
+    [['a', 'null'], ['a', 'v1'], false],
+    [['a', 'v1'], ['a', 'v1'], true],
+    [['a', 'v1'], ['a', null], true],
+    [['a', 'v1'], ['a', 'null'], false],
+    [['a', 'v1'], ['a', 'v2'], false],
+    [[null, null], ['a', 'null'], false],
+    [[null, null], [null, null], false],
+    [[null, 'v1'], ['a', 'v1'], true],
+    [[null, 'v1'], ['a', 'null'], false],
+  ];
+  for (const [saved, actual, expected] of cases) {
+    assert.equal(matchesLinkIdentity({ etag: saved[0], version: saved[1] }, { etag: actual[0], version: actual[1] }), expected,
+      JSON.stringify({ saved, actual }));
   }
 });
 

@@ -369,6 +369,57 @@ test('a saved upload only serves its original bytes on full and resumed download
   assert.equal(await emailCalls(h), 0);
 }, { fileLinks: { uploads: true, hourlyFactor: 2, totalFactor: 2 } }));
 
+test('links to files uploaded before bucket versioning keep serving only the original object', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90);
+  const changed = bytesOf(90, 2);
+  const store = links.stores.workspace;
+  const submit = async (name: string) => {
+    const upload = await realUpload(mail, name, new Blob([approved]));
+    assert.deepEqual(await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id), [{ version_id: null }]);
+    const draft = await realDraft(mail, from, upload.id);
+    const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-${name}`, ifMatch: draft.revision });
+    return { send, link: (await frozen(h, send.id))[0] };
+  };
+  const { send, link } = await submit('mailed-before-versioning');
+  await h.advance(UNDO);
+  await h.consumer('drain', WS, MB);
+  assert.equal((await mail.getSend(send.id)).state, 'sent');
+  const download = (headers?: Record<string, string>) => links.fetch(path(link, '/download'), { headers });
+  const before = await download();
+  assert.equal(before.status, 200);
+  assert.equal(sha(await before.arrayBuffer()), sha(approved));
+  const resume = { range: 'bytes=40-', 'if-range': before.headers.get('etag')! };
+  const queued = await submit('queued-before-versioning');
+
+  store.enableVersioning();
+  const full = await download();
+  assert.equal(full.status, 200);
+  assert.equal(sha(await full.arrayBuffer()), sha(approved));
+  const partial = await download(resume);
+  assert.equal(partial.status, 206);
+  assert.equal(sha(await partial.arrayBuffer()), sha(approved.slice(40)));
+  await h.advance(UNDO);
+  await h.consumer('drain', WS, MB);
+  assert.equal((await mail.getSend(queued.send.id)).state, 'sent');
+
+  store.objects.set(link.key, changed);
+  assert.equal((await download()).status, 502);
+  assert.equal((await download(resume)).status, 502);
+  assert.deepEqual(store.calls.slice(-2).map(call => call.status), [412, 412]);
+
+  const forward = store.fetch;
+  store.fetch = async () => new Response(changed, { headers: {
+    etag: `"${sha(changed)}"`, 'content-length': String(changed.byteLength), 'x-amz-version-id': 'null' } });
+  assert.equal((await download()).status, 502);
+  store.fetch = forward;
+
+  store.objects.set(link.key, approved);
+  store.versions.push({ key: link.key, versionId: 'v-replacement' });
+  assert.equal((await download()).status, 502);
+  assert.equal((await download(resume)).status, 502);
+  assert.deepEqual(store.calls.slice(-2).map(call => call.status), [200, 206]);
+}, uploadOptions));
+
 test('link release rejects a missing or changed ETag, changed size or conflicting version before EMAIL', () => {
   const headers: Record<string, string> = {};
   return withLinks(async (h, mail, from, links) => {

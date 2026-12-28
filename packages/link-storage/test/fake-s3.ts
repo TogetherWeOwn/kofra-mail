@@ -138,7 +138,8 @@ export function fakeS3(options: FakeS3Options) {
           }
           return record(missing);
         }
-        const version = versions.findLast(v => v.key === where.key)?.versionId;
+        // S3 reports the version ID "null" for an object stored before versioning was enabled.
+        const version = versions.findLast(v => v.key === where.key)?.versionId ?? (options.versioning && 'null');
         const headers = { etag: `"${objectTag(value)}"`, ...options.objectHeaders, ...(version && { 'x-amz-version-id': version }) };
         const match = request.headers.get('if-match');
         if (match !== null && match !== headers.etag) return record(error('PreconditionFailed', 412));
@@ -233,5 +234,5 @@ export function fakeS3(options: FakeS3Options) {
   }
 
   return { fetch: handle, objects, uploads, versions, markers, calls,
-    fail(op: S3Op, count = 1) { failures.set(op, count); }, loseNextUploadId() { loseUploadId = true; }, loseNextComplete() { loseCompleted = true; } };
+    fail(op: S3Op, count = 1) { failures.set(op, count); }, enableVersioning() { options.versioning = true; }, loseNextUploadId() { loseUploadId = true; }, loseNextComplete() { loseCompleted = true; } };
 }
