@@ -32,6 +32,7 @@ const reads: string[] = [];
 const logs: { level: string; message: string }[] = [];
 const tokenValues: string[] = [];
 let upstreamReads = 0;
+let releaseAttachmentProbe: (() => void) | undefined;
 let mf: Miniflare;
 const control = crypto.randomUUID();
 const bundle = (name: string) => build({
@@ -58,6 +59,10 @@ before(async () => {
         MINT: { name: 'content', entrypoint: 'ContentMint' },
       },
       outboundService(request: Request) {
+        if (request.url === 'https://probe.example/release') {
+          releaseAttachmentProbe?.();
+          return new Response(null, { status: 204 });
+        }
         if (request.url === remote || request.url === closeImage || request.url === deadlineImage) {
           upstreamReads++;
           const bytes = request.url === deadlineImage ? new Uint8Array(deadlineImageBytes) : png;
@@ -79,7 +84,7 @@ before(async () => {
       serviceBindings: { MINT: { name: 'same-origin', entrypoint: 'ContentMint' } },
     }, {
       name: 'account', compatibilityDate: '2026-07-30', modules: true, script: account,
-      bindings: { USERS: ['user-a', 'user-b', 'user-epoch'], CONTROL: control },
+      bindings: { USERS: ['user-a', 'user-b', 'user-epoch', 'user-outage'], CONTROL: control },
     }],
   });
 });
@@ -88,6 +93,13 @@ after(() => mf?.dispose());
 async function set(name: string, value: unknown) {
   const res = await mf.dispatchFetch(`${origin}/__${name}`, { method: 'POST', body: JSON.stringify(value) });
   assert.equal(res.status, 200);
+}
+async function setEpoch(sub: string, ep: number | 'throw') {
+  const account = await mf.getWorker('account');
+  const changed = await account.fetch('https://account.example/__epoch', {
+    method: 'POST', headers: { 'x-fixture-control': control }, body: JSON.stringify([sub, ep]),
+  });
+  assert.equal(changed.status, 204);
 }
 async function sign<P extends Purpose>(purpose: P, claims: MintClaims<P>) {
   const token = await mint(fixtureKeys, purpose, claims, Date.now() / 1000);
@@ -165,14 +177,39 @@ test('raised credential epoch invalidates an HTTP body URL at the isolate cache 
   const path = await sign('body', { ...alpha, sub, ri: false });
   try {
     await status(path, 200);
-    const account = await mf.getWorker('account');
-    const changed = await account.fetch('https://account.example/__epoch', {
-      method: 'POST', headers: { 'x-fixture-control': control }, body: JSON.stringify([sub, 2]),
-    });
-    assert.equal(changed.status, 204);
+    await setEpoch(sub, 2);
     await set('clock', 60_000);
     await status(path);
   } finally { await set('owner', 'user-a'); await set('clock', 0); }
+});
+
+test('a failed credential epoch lookup invalidates the older HTTP body URL before the cache TTL', async () => {
+  await record(alpha, alternative(html));
+  const betaKey = await record(beta, alternative('<p>other user</p>'));
+  const sub = 'user-outage';
+  await set('owner', sub);
+  const old = await sign('body', { ...alpha, sub, ri: false });
+  const renewed = await sign('body', { ...alpha, sub, ep: 2, ri: false });
+  const other = await sign('body', { ...beta, ri: false });
+  try {
+    await status(old, 200);
+    await status(other, 200);
+    await setEpoch(sub, 'throw');
+    await setEpoch(beta.sub, 'throw');
+    await status(renewed);
+    await status(old);
+    // This user's lookup throws too, so only the cached epoch can open the link.
+    await status(other, 200);
+    await setEpoch(sub, 2);
+    await status(old);
+    await status(renewed, 200);
+  } finally {
+    await setEpoch(sub, 1);
+    await setEpoch(beta.sub, 1);
+    await set('owner', 'user-a');
+    await set('record', ['beta/b/m', null]);
+    store.delete(objectPath('beta', betaKey));
+  }
 });
 
 test('mailbox reassignment refuses an otherwise valid HTTP body token', async () => {
@@ -748,6 +785,65 @@ test('same-length corruption in external attachment storage is not downloaded', 
   assert.equal(delivered, false);
 });
 
+test('corrupted attachment pipe settles through waitUntil and logs a structured code without leaking secrets', async () => {
+  const clean = encode.encode('B'.repeat(256 * 1024));
+  const key = `att/${await sha(clean)}/${gen}`;
+  const corrupt = clean.slice();
+  corrupt[corrupt.length - 1]++;
+  await record(alpha, withParts(html, 'file', 'B'.repeat(clean.byteLength)), [parts[1], { part: 2, objectKey: key }]);
+  const path = await attUrl(2);
+  const attPath = objectPath('alpha', key);
+  store.set(attPath, corrupt);
+  const releaseBody = Promise.withResolvers<void>();
+  releaseAttachmentProbe = releaseBody.resolve;
+  objectResponses.set(attPath, () => {
+    let cancelled = false;
+    return new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(corrupt.slice(0, 64 * 1024));
+        void releaseBody.promise.then(() => {
+          if (cancelled) return;
+          try {
+            controller.enqueue(corrupt.slice(64 * 1024));
+            controller.close();
+          } catch {}
+        }).catch(() => {});
+      },
+      cancel() { cancelled = true; },
+    }), { headers: { 'content-length': String(corrupt.length) } });
+  });
+  const beforeLogs = logs.length;
+  try {
+    const probe = await mf.dispatchFetch(`${origin}/__attachment-waituntil`, { method: 'POST', body: path });
+    assert.equal(probe.status, 200);
+    const result = await probe.json() as {
+      status: number;
+      bodyFailed: boolean;
+      waited: number;
+      pendingBeforeBody: number;
+      pendingAfterBody: number;
+    };
+    assert.equal(result.status, 200);
+    assert.equal(result.bodyFailed, true);
+    assert.equal(result.pendingBeforeBody, 1, 'attachment pump itself must remain pending in ctx.waitUntil while body stream is open');
+    assert.equal(result.pendingAfterBody, 0);
+    assert.ok(result.waited >= 1);
+    const added = logs.slice(beforeLogs).filter(({ level }) => level === 'error').map(({ message }) => message);
+    assert.ok(added.some(msg => {
+      try {
+        const parsed = JSON.parse(msg);
+        return parsed.code === 'mail_attachment_pipe_failed' && typeof parsed.error === 'string'
+          && !msg.includes(key) && !msg.includes(path);
+      } catch { return false; }
+    }));
+  } finally {
+    releaseAttachmentProbe = undefined;
+    releaseBody.resolve();
+    objectResponses.delete(attPath);
+    store.delete(attPath);
+  }
+});
+
 test('every verified image request fetches upstream; expired or MAC-flipped tokens return 404 first', async () => {
   await record(alpha, withParts(html), parts);
   const body = await get(await bodyUrl(true));
@@ -808,10 +904,17 @@ test('content logs contain only purpose, status, byte count and an eight-charact
     for (const value of [...tokenValues, keysJson, remote, 'picture@example', 'safe body']) assert.ok(!message.includes(value), 'sensitive data reached logs');
     // A transport abort is reported by workerd, not by our application logger.
     if (level === 'error' && message.startsWith('Uncaught exception:')) continue;
+    // The account fixture throws on purpose, and workerd may report that.
+    if (level === 'error' && message.includes('fixture epoch lookup failed')) continue;
     const parsed = JSON.parse(message);
     if (parsed.code === 'mail_view_refused') {
       assert.deepEqual(Object.keys(parsed).sort(), ['code', 'reason']);
       assert.ok(['html_to_text', 'qp_unsplittable', 'rfc822_encoded'].includes(parsed.reason));
+      continue;
+    }
+    if (parsed.code === 'mail_attachment_pipe_failed') {
+      assert.deepEqual(Object.keys(parsed).sort(), ['code', 'error']);
+      assert.equal(typeof parsed.error, 'string');
       continue;
     }
     assert.deepEqual(Object.keys(parsed).sort(), ['bytes', 'purpose', 'status', 'token']);

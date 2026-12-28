@@ -39,11 +39,11 @@ export class MailAdmin extends WorkerEntrypoint<Env> {
   }
 }
 
-export async function revokeFileLink(env: Pick<Env, 'DIRECTORY' | 'MAILBOX'>, by: { linkId: string } | { tokenHash: string }):
+export async function revokeFileLink(env: Pick<Env, 'DIRECTORY' | 'MAILBOX' | 'MAIL_STAFF_WORKSPACE_ID'>, by: { linkId: string } | { tokenHash: string }):
   Promise<'revoked' | 'not_found' | 'retry'> {
   const route = by && 'linkId' in by ? await linkRouteById(env.DIRECTORY, by.linkId) : await linkRoute(env.DIRECTORY, by?.tokenHash);
   if (!route) return 'not_found';
-  const mailbox = env.MAILBOX.getByName(mailboxName(route.workspaceId, route.mailboxId)) as unknown as {
+  const mailbox = mailNamespace(env, route.workspaceId, env.MAILBOX).getByName(mailboxName(route.workspaceId, route.mailboxId)) as unknown as {
     operatorRevokeLink(ws: string, mb: string, linkId: string): Promise<'revoked' | 'not_found' | 'retry'>;
   };
   return mailbox.operatorRevokeLink(route.workspaceId, route.mailboxId, route.linkId);

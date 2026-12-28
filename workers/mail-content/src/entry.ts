@@ -1,5 +1,5 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
-import { attachmentDisposition } from '../../../contracts/mail-api/src/headers.ts';
+import { attachmentDisposition, shortenedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
 import { sha256 } from '../../mail-backend/src/bytes.ts';
 import rustContentModule from './rust/riaklo_mail_content.wasm';
 import { serveImage } from './image-handler.ts';
@@ -106,7 +106,13 @@ async function serveMailbox(verified: VerifiedMailbox, env: ContentEnv, keys: Co
   if (prepared instanceof Uint8Array) return { response: new Response(prepared, { headers }), bytes: prepared.byteLength };
   const stream = await objects.attachment(prepared);
   const output = new FixedLengthStream(prepared.size);
-  void stream.pipeTo(output.writable).catch(() => {});
+  const pump = stream.pipeTo(output.writable).catch((error: unknown) => {
+    console.error(JSON.stringify({
+      code: 'mail_attachment_pipe_failed',
+      error: error instanceof Error ? error.name : 'unknown',
+    }));
+  });
+  if (ctx) ctx.waitUntil(pump); else void pump;
   return { response: new Response(output.readable, { headers }), bytes: prepared.size };
 }
 
@@ -148,7 +154,7 @@ async function prepareMailbox(verified: VerifiedMailbox, entry: MessageAttachmen
     headers.set('content-disposition', 'inline');
   } else {
     headers.set('content-type', 'application/octet-stream');
-    headers.set('content-disposition', attachmentDisposition(attachment.filename ?? ''));
+    headers.set('content-disposition', attachmentDisposition(shortenedAttachmentName(attachment.filename ?? '')));
   }
   if (part.size < EXTERNAL_PART_BYTES) return part.head(part.size);
   return entry.objectKey ? proveAttachment(entry.objectKey, part) : null;
