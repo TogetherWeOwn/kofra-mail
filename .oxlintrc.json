@@ -1,0 +1,37 @@
+{
+  "$schema": "./node_modules/oxlint/configuration_schema.json",
+  "plugins": ["typescript"],
+  "categories": {
+    "correctness": "off",
+    "suspicious": "off",
+    "pedantic": "off",
+    "perf": "off",
+    "restriction": "off",
+    "style": "off",
+    "nursery": "off"
+  },
+  "ignorePatterns": ["**/dist/**", "**/.wrangler/**", "**/.svelte-kit/**", "**/build/**", "target/**"],
+  "rules": {
+    "typescript/no-floating-promises": [
+      "error",
+      {
+        "allowForKnownSafeCalls": [
+          { "from": "package", "name": ["describe", "it", "suite", "test"], "package": "node:test" }
+        ]
+      }
+    ],
+    "typescript/no-misused-promises": "error",
+    "typescript/switch-exhaustiveness-check": [
+      "error",
+      { "considerDefaultExhaustiveForUnions": true }
+    ]
+  },
+  "overrides": [
+    {
+      "files": ["apps/web/tests/benign-rendering.spec.ts"],
+      "rules": {
+        "typescript/no-misused-promises": "off"
+      }
+    }
+  ]
+}
