@@ -9,10 +9,19 @@ import { handleEmail, handleQueue, handleScheduled, type Env } from '../../src/w
 export { MailAdmin } from '../../src/entry.ts';
 export class RecoverySweeper extends Sweeper {
   private messageReleasesFail = false;
+  private interruption?: { release: number; when: 'before' | 'after' };
   async failMessageReleases(fail: boolean) { this.messageReleasesFail = fail; }
+  async interruptMessageRelease(release: number, when: 'before' | 'after') { this.interruption = { release, when }; }
+  async interrupted() { return this.interruption === undefined; }
   override async release(key: string, holder: string, caseRetention?: boolean) {
-    if (this.messageReleasesFail && holder.startsWith('message:')) throw new Error('Fixture refused the release');
-    return super.release(key, holder, caseRetention);
+    const message = holder.startsWith('message:');
+    if (this.messageReleasesFail && message) throw new Error('Fixture refused the release');
+    const { interruption } = this;
+    const now = message && interruption && --interruption.release === 0;
+    if (now) this.interruption = undefined;
+    if (now && interruption.when === 'before') throw new Error('Fixture refused the release');
+    await super.release(key, holder, caseRetention);
+    if (now) throw new Error('Fixture lost the release reply');
   }
   async holders(key: string) {
     return this.ctx.storage.sql.exec<{ holder: string; state: string }>(
@@ -97,6 +106,22 @@ export class RecoveryMailbox extends Mailbox {
   }
 
   async runAlarm() { await super.alarm(); }
+
+  async emptyTrash(ws: string, mb: string) {
+    try { return await this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.emptyTrash()); }
+    catch (error) { return error instanceof Error ? error.message : String(error); }
+  }
+
+  async purge(ws: string, mb: string, id: string) {
+    await this.mutate(ws, mb, SETTINGS_FLUSH_MS, index => index.changeMany([{ type: 'purge', id }]));
+  }
+
+  async restart() {
+    await this.ctx.storage.sync();
+    this.ctx.abort();
+  }
+
+  async retryReleases() { this.ctx.storage.sql.exec('UPDATE mailbox_pending_releases SET retry_at = 0'); }
 
   async runAlarmWithPausedFence() {
     const life = storedLifecycle<Lifecycle>(this.ctx.storage);

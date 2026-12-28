@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type Message, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, type AdminMailbox, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';
@@ -32,6 +32,7 @@
   import { mailAction } from '#lib/mail-action.ts';
   import { driveSaveKey, driveSaveSettled } from '#lib/drive-saves.ts';
   import { sendStatusLabel } from '#lib/send-status.ts';
+  import { composeDraft, createTruncatedQuoteTracker, type ComposeMode, type QuotableMessage } from '#lib/compose-quote.ts';
   import type { PageProps } from './$types';
 
   let { data }: PageProps = $props();
@@ -45,7 +46,13 @@
   let labelId = $state<string>();
   let navOpen = $state(false);
   let navCollapsed = $state(false);
-  let session = $state<Session>();
+  let mounted = $state(false);
+  // A refused request takes the mailbox away until a session read confirms the change. The type keeps that state apart from a known mailbox.
+  type PageSession = Session & (
+    | { mailbox: NonNullable<Session['mailbox']>; mailboxUnconfirmed?: undefined }
+    | { mailbox?: undefined; mailboxUnconfirmed?: true }
+  );
+  let session = $state<PageSession>();
   const api = createHttpMailService({
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
@@ -58,6 +65,7 @@
   let thread = $state<Conversation>();
   let cursor = $state<string | null>(null);
   let initializing = $state(true);
+  let opened = false;
   let busy = $state(false);
   let moreBusy = $state(false);
   let searchFailure = $state<'refresh' | 'more' | 'error'>();
@@ -76,6 +84,7 @@
   const savingToDrive = new Set<string>();
   // The key each attachment's next save sends, once this page saw an earlier save of it answered.
   const driveKeys = new Map<string, string>();
+  const truncatedQuotes = createTruncatedQuoteTracker();
   let identities = $state<Identity[]>([]);
   let drafts = $state<Draft[]>([]);
   let recentSends = $state.raw<MailSend[]>([]);
@@ -97,6 +106,7 @@
   let heldSearch: HeldSearch | undefined;
   type PendingChange = { scope: number };
   const pendingChanges = new Set<PendingChange>();
+  let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
   let labelDialog: HTMLDialogElement;
@@ -120,7 +130,6 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = $state(false);
-  let mailboxUnconfirmed = $state(false);
   const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
@@ -160,8 +169,9 @@
   async function restoreRetainedDraft() {
     if (matchingDraft(session)) await compose();
   }
-  function applySession(next: Session | undefined): boolean {
+  function applySession(next: PageSession | undefined): boolean {
     if (next && !matchingDraft(next)) forgetRetainedDraft();
+    truncatedQuotes.sync(next);
     const changed = session?.user.id !== next?.user.id || session?.workspace.id !== next?.workspace.id ||
       session?.mailbox?.id !== next?.mailbox?.id;
     if (changed || (session?.features.m3 && !next?.features.m3)) clearSendActivity();
@@ -171,7 +181,8 @@
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; listMayMissChange = false; lastOpen = undefined;
-      view = 'inbox'; labelId = undefined; searchText = ''; query = ''; navOpen = false;
+      view = 'inbox'; labelId = undefined; searchText = ''; query = '';
+      if (session) navOpen = false;
       busy = false; moreBusy = false; mutating = false; openingCompose = false; labelSaving = false;
       clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
@@ -184,7 +195,6 @@
       for (const change of held.changes) change.scope = access;
     }
     session = next;
-    mailboxUnconfirmed = false;
     if (next?.workspace.role !== 'admin') admin = false;
     return changed;
   }
@@ -233,9 +243,8 @@
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         const held = clickToHold();
-        applySession({ ...session, mailbox: undefined });
+        applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
         heldSearch = held;
-        mailboxUnconfirmed = true;
         void recoverSession();
       }
       return;
@@ -326,7 +335,7 @@
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
-    const pageCount = preservePages || (latestOpen?.waiting && mode !== 'rebuild') ? loadedPages : 1;
+    const pageCount = preservePages || latestOpen?.waiting ? loadedPages : 1;
     const filter = currentFilter();
     const check = searchRead(ticket);
     async function readPages<T extends { id: string }>(read: (cursor?: string) => Promise<MailboxPage<T>>) {
@@ -432,8 +441,11 @@
       applySession(next);
       await refresh();
       syncHash();
-    } catch (cause) { showError(cause); }
-    finally { initializing = false; }
+    } catch (cause) {
+      // Only loading the page can lead to the sign-in page. The first load never reloads itself, so this cannot loop.
+      if (opened && !retainedDraft && isMailApiError(cause, 'unauthenticated')) location.reload();
+      showError(cause);
+    } finally { initializing = false; opened = true; }
     await restoreRetainedDraft();
   }
   function reconcileSearch(state: string) {
@@ -475,6 +487,7 @@
     finally { checkingForChanges = false; }
   }
   onMount(() => {
+    mounted = true;
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
@@ -484,7 +497,7 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { clearSendActivity(); forgetRetainedDraft(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => { clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
   });
   $effect(() => {
     if (!session?.features.m3) return;
@@ -509,9 +522,11 @@
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
   }
+  function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
+      dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
@@ -526,7 +541,17 @@
     replaceState('#mail', page.state);
     void focusHeading();
   }
-  async function compose(event?: { mode: 'reply' | 'forward'; message: Message }, draftId?: string) {
+  // An administrator can create their own mailbox here. The session was read before it existed.
+  async function mailboxCreated({ id, primaryAddress, ownerUserId }: AdminMailbox) {
+    if (!session || session.mailbox || session.user.id !== ownerUserId) return;
+    // A changed mailbox closes Mail admin, so set the known one before the session is read again.
+    session = { ...session, mailbox: { id, primaryAddress }, mailboxUnconfirmed: undefined };
+    const scope = access;
+    // A failed check must not leave an inbox that never loaded. The refresh shows its own error.
+    await checkMailbox().catch(() => undefined);
+    if (scope === access) await refresh();
+  }
+  async function compose(event?: { mode: ComposeMode; message: QuotableMessage }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
     clearErrors(); undoFeedback = ''; navOpen = false;
     openingCompose = true;
@@ -563,24 +588,15 @@
         if (!current || retainedDraft !== saved) return;
         reconcileSearch(current.state);
       }
-      const active = identities.filter((identity) => identity.sendAs === 'active');
-      const isOwn = (email: string) => active.some((identity) => identity.email.toLowerCase() === email.toLowerCase());
-      const message = event?.message;
-      const reply = event?.mode === 'reply';
-      const prefix = reply ? 'Re:' : 'Fwd:';
-      const subject = message ? (message.subject.toLowerCase().startsWith(prefix.toLowerCase()) ? message.subject : `${prefix} ${message.subject}`) : '';
-      const signature = preferences.signature ? `\n\n${preferences.signature}` : '';
-      const quote = message ? `\n\n${reply ? `On ${shortDate.format(new Date(message.date))}, ${message.from.name} wrote:` : `Forwarded message from ${message.from.name} <${message.from.email}>`}\n${message.text.split('\n').map((line) => `> ${line}`).join('\n')}` : '';
-      const to = message && reply ? (message.sent ? message.to.slice(0, 1) : message.replyTo?.length ? message.replyTo : [message.from]) : [];
-      const preferred = message?.sent && reply ? message.from : message && reply && preferences.replyFromReceivedAddress ? [...message.to, ...message.cc].find((address) => isOwn(address.email)) : undefined;
-      const from = active.find((identity) => identity.email.toLowerCase() === preferred?.email.toLowerCase())?.email ?? preferences.defaultFrom;
+      const composed = composeDraft(event, identities, preferences, (date) => shortDate.format(date));
       restoredEdits = saved?.edits;
       if (saved) forgetRetainedDraft();
-      draft = {
-        from, to, cc: [], bcc: [], subject, body: signature + quote,
-        inReplyTo: reply ? message?.id : undefined, forwardOf: reply ? undefined : message?.id,
-        attachments: message && !reply ? message.attachments.map((file) => ({ kind: 'message', messageId: message.id, ...file })) : [],
-      };
+      if (composed.quotedTextTruncated) {
+        truncatedQuotes.remember(session, composed.sourceMessageId);
+        draft = composed.preview;
+      } else {
+        draft = composed.full;
+      }
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (scope === access) openingCompose = false; }
   }
@@ -654,6 +670,7 @@
     const latest = await api.getThread(id);
     if (ticket !== threadRequest) return;
     if (view === 'search' && !await checkMailbox()) return;
+    truncatedQuotes.observe(session, latest.messages);
     return latest;
   }
   function refreshOpenThread() {
@@ -846,6 +863,9 @@
     else if (id && document.getElementById(`open-${id}`)) document.getElementById(`open-${id}`)?.focus();
     else await focusHeading();
   }
+  function clearMoved(change: ThreadChange) {
+    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+  }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
     const shown = thread;
@@ -856,9 +876,9 @@
       waited = true;
       await pendingUpdate;
     }
-    if (waited && scope === access && discardedTicket === ticket) { showUpdateError(conversationChanged); return; }
+    if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
     if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
-    if (waited && shown && thread && !sameContents(thread, shown)) { showUpdateError(conversationChanged); return; }
+    if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
       if (listState === undefined || views?.state !== listState) return;
@@ -867,7 +887,7 @@
     if (!waited) clearErrors();
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
-    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+    clearMoved(change);
     mutating = true;
     let settle = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
@@ -875,6 +895,7 @@
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
     pendingChanges.add(pending);
+    if (change.folder) latestMove = pending;
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -901,8 +922,9 @@
         else if (changed.state !== listState) clearSearchResults();
       }
       if (change.folder) {
-        selected = [];
-        status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+        // A mailbox check lets the user act again before this reply arrives.
+        if (scope === access) selected = [];
+        if (latestMove === pending) status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
       }
       if (newerOpen) {
         await finishNewerOpen(newerOpen, changed.state, sameResults);
@@ -956,8 +978,16 @@
       if (scope !== access) return;
       const url = contentFrameUrl(link.url, data.contentOrigin);
       if (!url || !(Date.parse(link.expiresAt) > Date.now())) throw new Error('The attachment download link is unavailable.');
-      const a = document.createElement('a');
-      a.href = url; a.download = file.name; a.rel = 'noreferrer noopener'; a.referrerPolicy = 'no-referrer'; a.click();
+      // A refused download answers with a page instead of a file. A frame keeps that page from replacing Mail, and
+      // loads only then: a file starts a download and never loads.
+      const frame = document.createElement('iframe');
+      frame.hidden = true; frame.referrerPolicy = 'no-referrer'; frame.src = url;
+      frame.onload = () => {
+        frame.remove();
+        if (scope === access) showError(new Error(`${file.name} could not be downloaded. Try again.`));
+      };
+      document.body.append(frame);
+      setTimeout(() => frame.remove(), Date.parse(link.expiresAt) - Date.now());
     } catch (cause) { if (scope === access) showError(cause); }
   }
   async function saveToDrive(messageId: string, file: MessageAttachment) {
@@ -995,10 +1025,10 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={forgetRetainedDraft} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
-<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={toggleNav} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
+<TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={mounted ? toggleNav : undefined} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
   {#snippet search()}
     <form class="search" role="search" onsubmit={submitSearch}>
       <Search size={20} /><input id="mail-search" type="search" aria-label="Search mail" placeholder="Search mail" disabled={!canUseMail} bind:value={searchText} />
@@ -1027,13 +1057,13 @@
     {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
-      <MailAdmin {api} onBack={returnToMail} />
+      <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />
     {:else if initializing}
       <p class="empty" role="status">Loading mail…</p>
     {:else if !session}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Mail unavailable</h1>
       <button class="pill" onclick={initialize}>Try again</button>
-    {:else if mailboxUnconfirmed}
+    {:else if session.mailboxUnconfirmed}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Mailbox not confirmed</h1>
       <p class="empty" role="status">{recoveringAccess ? 'Checking your mailbox…' : 'Your mail stays hidden until Mail can check your mailbox.'}</p>
       <p class="empty"><button class="pill" aria-disabled={recoveringAccess} onclick={retryMailbox}>Try again</button></p>
@@ -1141,7 +1171,9 @@
 </div>
 {#if draft}
   {@const activeDraft = draft}
-  <Compose bind:this={composer} initial={activeDraft} {restoredEdits} {identities} {api} m3={session?.features.m3 === true}
+  <Compose bind:this={composer} initial={activeDraft} {restoredEdits}
+    quotedTextTruncated={truncatedQuotes.isQuotedTruncated(session, restoredEdits ?? activeDraft)}
+    {identities} {api} m3={session?.features.m3 === true}
     draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
     fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}
     onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(); } }}
