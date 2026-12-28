@@ -104,11 +104,12 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<void>; newerMoves: Map<string, PendingChange> };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<unknown>; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
+  let openingSettings: number | undefined;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
@@ -121,7 +122,8 @@
   const conversationChanged = 'This conversation changed before your action finished. Check it and try again.';
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
-  let pendingUpdate: Promise<void> | undefined;
+  type SavedUpdate = { scope: number; ids: string[]; change: string };
+  let pendingUpdate: Promise<SavedUpdate | undefined> | undefined;
   let listMayMissChange = false;
   let pendingRead: Promise<void> | undefined;
   let newestRefresh: Promise<void> | undefined;
@@ -230,20 +232,23 @@
     if (document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values(rest).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, lostSend: undefined }).some((value) => value?.length);
+  }
+  // A second refusal can arrive after the first has closed Compose. The edits
+  // kept by the first must outlive it.
+  function unsavedDraft(): RetainedDraft | undefined {
+    const edits = draft && composer?.snapshotEdits();
+    if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
+    return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
   }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
-      const prior = session;
-      const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && hasContent(edits)) {
-        retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
-      }
+      retainedDraft = unsavedDraft();
       applySession(undefined);
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      forgetRetainedDraft();
+      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
       if (operation === 'getSession') applySession(undefined);
       else if (session?.mailbox) {
         const held = clickToHold();
@@ -251,6 +256,9 @@
         heldSearch = held;
         void recoverSession();
       }
+      // applySession forgot them because the unconfirmed session has no
+      // mailbox. The next session read decides whether they come back.
+      retainedDraft = unsaved;
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
@@ -486,7 +494,15 @@
     void initialize();
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
-      if (!(event.target instanceof Element) || !event.target.closest('a[href="#mail"]')) return;
+      if (!(event.target instanceof Element)) return;
+      // A link to the current hash fires no hashchange, so a failed settings
+      // read would leave the link dead.
+      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings) {
+        clearErrors();
+        syncHash();
+        return;
+      }
+      if (!event.target.closest('a[href="#mail"]')) return;
       event.preventDefault();
       if ((settings || admin) && location.hash !== '#mail') pushState('#mail', page.state);
       void navigate('inbox');
@@ -508,6 +524,7 @@
   async function openSettings() {
     if (staffInbox) return;
     const scope = access;
+    openingSettings = scope;
     try {
       const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
       if (scope !== access || location.hash !== '#mail-settings') return;
@@ -516,10 +533,11 @@
       admin = false;
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
+    finally { if (openingSettings === scope) openingSettings = undefined; }
   }
   function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings && openingSettings !== access) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
       dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
@@ -557,6 +575,12 @@
       identities = available.items;
       let saved = !event && !draftId ? matchingDraft(session) : undefined;
       const reference = saved && 'id' in saved.edits ? saved.edits : undefined;
+      if (saved && reference?.lostSend) {
+        // A missing draft may mean that the send went through. Compose repeats that send instead of starting a new one.
+        restoredEdits = draft = reference;
+        forgetRetainedDraft();
+        return;
+      }
       const existingId = draftId ?? reference?.id;
       if (existingId) {
         let existing: Draft | undefined;
@@ -866,13 +890,25 @@
     const shown = thread;
     const ticket = threadRequest;
     const scope = access;
+    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
+    const requested = JSON.stringify(change);
+    let satisfied = false;
+    function reportClosed() {
+      // A second click on the same action waits behind the first. Once that one is saved, nothing was cancelled.
+      if (scope !== access || satisfied) return;
+      showUpdateError(`${change.folder ? `The move to ${destination}` : 'Your change'} was cancelled because that conversation was closed. Open it and try again.`);
+    }
     let waited = false;
     while (shown && mutating) {
       waited = true;
-      await pendingUpdate;
+      const prior = await pendingUpdate;
+      if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
+        satisfied = prior.change === requested;
+      }
     }
     if (waited && scope === access && discardedTicket === ticket) { clearMoved(change); showUpdateError(conversationChanged); return; }
-    if (mutating || ticket !== threadRequest || (!shown && refreshingSearch)) return;
+    if (waited && ticket !== threadRequest) { reportClosed(); return; }
+    if (mutating || (!shown && refreshingSearch)) return;
     if (waited && shown && thread && !sameContents(thread, shown)) { clearMoved(change); showUpdateError(conversationChanged); return; }
     const conversation = view === 'search' ? thread : undefined;
     if (view === 'search' && !conversation) {
@@ -884,10 +920,10 @@
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
     clearMoved(change);
     mutating = true;
-    let settle = () => {};
+    let settle: (saved?: SavedUpdate) => void = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
+    let saved: SavedUpdate | undefined;
     const listTicket = request;
-    const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending: PendingChange = { scope, folder: change.folder, saved: false, ended: pendingUpdate, newerMoves: new Map() };
     if (change.folder) {
@@ -906,7 +942,7 @@
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
-        if (!latest || scope !== access || ticket !== threadRequest) return;
+        if (!latest || scope !== access || ticket !== threadRequest) { reportClosed(); return; }
         if (!sameContents(latest, shown)) {
           thread = latest;
           showUpdateError(conversationChanged);
@@ -917,11 +953,14 @@
       const changed = await updateThreads(ids, change, conversation ?? shown);
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
-        else if (change.folder && !replaced(true)) reportUpdate(pending, `The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (change.folder) {
+          if (!replaced(true)) reportUpdate(pending, `The move to ${destination} was cancelled. Check your search results and try again.`);
+        } else if (conversation) reportClosed();
         return;
       }
       pending.saved = true;
       if (pending.scope !== access) return;
+      saved = { scope, ids, change: requested };
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
       const newerOpen = view === 'search' && superseded && !movedOpen && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
@@ -961,7 +1000,7 @@
     } finally {
       pendingChanges.delete(pending);
       if (scope === access) mutating = false;
-      settle();
+      settle(saved);
     }
   }
   async function createLabel(event: SubmitEvent) {
