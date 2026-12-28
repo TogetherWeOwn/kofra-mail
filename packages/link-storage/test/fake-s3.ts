@@ -138,7 +138,10 @@ export function fakeS3(options: FakeS3Options) {
           }
           return record(missing);
         }
-        const extra = options.objectHeaders ?? {};
+        const version = versions.findLast(v => v.key === where.key)?.versionId;
+        const headers = { etag: `"${objectTag(value)}"`, ...options.objectHeaders, ...(version && { 'x-amz-version-id': version }) };
+        const match = request.headers.get('if-match');
+        if (match !== null && match !== headers.etag) return record(error('PreconditionFailed', 412));
         // One byte range, as S3 serves it: 206 with Content-Range, or 416 past the end.
         const range = /^bytes=(\d*)-(\d*)$/.exec(request.headers.get('range') ?? '');
         if (range && (range[1] || range[2])) {
@@ -147,12 +150,11 @@ export function fakeS3(options: FakeS3Options) {
           const end = range[1] && range[2] ? Math.min(Number(range[2]), size - 1) : size - 1;
           if (start >= size || end < start) return record(new Response(null, { status: 416, headers: { 'content-range': `bytes */${size}` } }));
           const part = value.slice(start, end + 1);
-          return record(new Response(request.method === 'HEAD' ? null : part, { status: 206, headers: { ...extra,
+          return record(new Response(request.method === 'HEAD' ? null : part, { status: 206, headers: { ...headers,
             'content-range': `bytes ${start}-${end}/${size}`, 'content-length': String(part.byteLength) } }));
         }
-        const version = versions.findLast(v => v.key === where.key)?.versionId;
         return record(new Response(request.method === 'HEAD' ? null : value, { status: 200,
-          headers: { etag: `"${objectTag(value)}"`, ...extra, 'content-length': String(value.byteLength), ...(version && { 'x-amz-version-id': version }) } }));
+          headers: { ...headers, 'content-length': String(value.byteLength) } }));
       }
       case 'DeleteObject': {
         objects.delete(where.key);
@@ -197,17 +199,26 @@ export function fakeS3(options: FakeS3Options) {
         if (!parts) return record(error('NoSuchUpload', 404));
         const number = Number(url.searchParams.get('partNumber'));
         parts.set(number, body);
-        return record(new Response(null, { status: 200, headers: { etag: `"part-${number}"` } }));
+        return record(new Response(null, { status: 200, headers: { etag: `"${objectTag(body)}"` } }));
       }
       case 'ListParts': {
         const parts = uploads.get(uploadId);
         if (!parts) return record(error('NoSuchUpload', 404));
-        return record(xml(`<ListPartsResult><IsTruncated>false</IsTruncated>${[...parts].map(([n, data]) => `<Part><PartNumber>${n}</PartNumber><ETag>"part-${n}"</ETag><Size>${data.byteLength}</Size></Part>`).join('')}</ListPartsResult>`));
+        return record(xml(`<ListPartsResult><IsTruncated>false</IsTruncated>${[...parts].map(([n, data]) => `<Part><PartNumber>${n}</PartNumber><ETag>"${objectTag(data)}"</ETag><Size>${data.byteLength}</Size></Part>`).join('')}</ListPartsResult>`));
       }
       case 'CompleteMultipart': {
         const parts = uploads.get(uploadId);
         if (!parts) return record(error('NoSuchUpload', 404));
         if (options.completeError) return record(xml('<Error><Code>InternalError</Code></Error>'));
+        const requestXml = new TextDecoder().decode(body);
+        const requested = [...requestXml.matchAll(/<Part>\s*<PartNumber>(\d+)<\/PartNumber>\s*<ETag>([^<]+)<\/ETag>\s*<\/Part>/g)]
+          .map(([, n, tag]) => ({ number: Number(n), etag: tag.replaceAll('&quot;', '"').replaceAll('&#34;', '"').replaceAll('&#x22;', '"') }));
+        if (requested.length !== parts.size || requested.some(({ number, etag }) => {
+          const data = parts.get(number);
+          return !data || (etag !== `"${objectTag(data)}"` && etag !== objectTag(data));
+        })) {
+          return record(error('InvalidPart', 400));
+        }
         const bytes = new Uint8Array(Buffer.concat([...parts].sort(([a], [b]) => a - b).map(([, data]) => data)));
         const headers = write(where.key, bytes);
         uploads.delete(uploadId);

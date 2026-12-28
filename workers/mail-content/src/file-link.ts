@@ -2,13 +2,14 @@ import { AwsClient } from 'aws4fetch';
 import { credentialSecret } from '../../../packages/link-storage/src/credentials.ts';
 import { deploymentLocations, linkEndpoint, locationFingerprint, refusedZones, type LinkLocationFields } from '../../../packages/link-storage/src/location.ts';
 import { objectUrl } from '../../../packages/link-storage/src/s3.ts';
+import { matchesLinkIdentity, objectEtag, type LinkIdentity } from '../../../packages/link-storage/src/multipart.ts';
 import { busyPage, LINK_DOWNLOAD_CSP, limitPage, linkDisposition, linkPage, linkPageHeaders, reportedPage, unavailablePage } from './link-page.ts';
 
 export type LinkLocationRef = { kind: 'deployment' | 'workspace'; id: string };
 export type FileLinkHandle = { ws: string; mb: string; linkId: string };
 export type FileLinkView = {
   status: 'live'; handle: FileLinkHandle; name: string; size: number; sender: { name: string; email: string }; expiresAt: number | null;
-  location: LinkLocationRef; key: string; fingerprint: string; fields: LinkLocationFields | null;
+  location: LinkLocationRef; key: string; fingerprint: string; fields: LinkLocationFields | null; identity: LinkIdentity;
 };
 export interface FileLinkLookup {
   fileLink(tokenHash: string): Promise<FileLinkView | { status: 'gone' | 'unavailable' | 'limit' }>;
@@ -150,7 +151,8 @@ async function source(view: FileLinkView, env: FileLinkEnv): Promise<{ fields: L
 
 async function download(request: Request, view: FileLinkView, env: FileLinkEnv, token: string): Promise<Answer> {
   const lookup = env.MAIL_LOOKUP;
-  if (!lookup.chargeFileLink) return busy();
+  if (!lookup.chargeFileLink || !view.identity) return busy();
+  if (view.identity.etag === null && view.identity.version === null) return busy(502);
   const headers = downloadHeaders(view);
   const ifRange = request.headers.get('if-range');
   const range = ifRange === null || ifRange === headers.get('etag') ? parseRange(request.headers.get('range'), view.size) : 'none';
@@ -167,7 +169,10 @@ async function download(request: Request, view: FileLinkView, env: FileLinkEnv, 
   try {
     upstream = await client.fetch(objectUrl(from.fields, view.key).href, {
       method: 'GET', redirect: 'manual', signal: AbortSignal.any([request.signal, deadline.signal]),
-      headers: range === 'none' ? {} : { range: `bytes=${range.start}-${range.end}` },
+      headers: {
+        ...(view.identity.etag && { 'if-match': `"${view.identity.etag}"` }),
+        ...(range !== 'none' && { range: `bytes=${range.start}-${range.end}` }),
+      },
       aws: { allHeaders: true },
       cf: { cacheTtlByStatus: { '100-599': -1 } },
     } as RequestInit);
@@ -179,7 +184,10 @@ async function download(request: Request, view: FileLinkView, env: FileLinkEnv, 
   const length = range === 'none' ? view.size : range.end - range.start + 1;
   const expected = range === 'none' ? upstream.status === 200
     : upstream.status === 206 && upstream.headers.get('content-range') === `bytes ${range.start}-${range.end}/${view.size}`;
-  if (!expected || upstream.headers.get('content-length') !== String(length)) {
+  const matches = matchesLinkIdentity(view.identity, {
+    etag: objectEtag(upstream.headers.get('etag')), version: upstream.headers.get('x-amz-version-id'),
+  });
+  if (!expected || !matches || upstream.headers.get('content-length') !== String(length)) {
     void upstream.body?.cancel().catch(() => {});
     console.error(JSON.stringify({ code: 'link_object_unexpected', status: upstream.status }));
     return busy(502);

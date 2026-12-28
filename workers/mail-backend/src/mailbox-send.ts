@@ -205,6 +205,7 @@ export class SendApi {
       ? [{ wire: attachment.wire, link: attachment.link }] : []);
     if (fileLinks.length > LIMITS.fileLinksPerMessage) return invalid('/attachments', 'too_many');
     if (fileLinks.length && (!isLinkHost(this.linkHost) || this.testLinkSeconds === null)) return fail('feature_unavailable');
+    if (fileLinks.some(({ link }) => !link.uploadId)) return fail('not_found');
     const builder = this.mime.get(fileLinks.some(({ link }) => link.uploadId) ? LINK_SEND_MIME_VERSION : this.mime.current);
     if (!builder) return fail('unavailable');
     const minted = fileLinks.map(() => ({ id: newLinkId(), token: newLinkToken() }));

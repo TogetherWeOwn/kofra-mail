@@ -130,7 +130,7 @@ export type LinkRoute = { linkId: string; workspaceId: string; mailboxId: string
 
 const ROUTE_INSERT = `INSERT OR IGNORE INTO file_links (token_hash, link_id, workspace_id, mailbox_id, location_kind, location_id, created_at, upload_id)
   SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-  WHERE ?8 IS NOT NULL OR ?5 = 'deployment' OR EXISTS (SELECT 1 FROM link_storage_locations
+  WHERE ?5 = 'deployment' OR EXISTS (SELECT 1 FROM link_storage_locations
     WHERE workspace_id = ?3 AND location_id = ?6 AND state = 'active')`;
 
 export type RouteOutcome = 'routed' | 'retry' | 'breach';

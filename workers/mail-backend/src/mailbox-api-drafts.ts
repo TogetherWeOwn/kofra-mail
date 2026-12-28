@@ -245,11 +245,6 @@ export async function draftInput(sql: SqlStorage, index: MailboxIndex, input: un
         if (expiry === undefined) return invalid(`${path}/expiry`);
         if (!enableAttachments) break;
         if (stored.some(({ wire }) => wire.kind === 'file_link' && wire.linkUploadId === linkUploadId)) return invalid(`${path}/linkUploadId`);
-        const carried = previous?.attachments?.find(({ wire }) => wire.kind === 'file_link' && wire.linkUploadId === linkUploadId);
-        if (carried && 'link' in carried && carried.wire.kind === 'file_link' && !carried.link.uploadId) {
-          stored.push({ wire: { ...carried.wire, expiry }, link: carried.link });
-          break;
-        }
         if (!resolveLink) return fail('not_found');
         const { name, size, link } = await resolveLink(linkUploadId);
         stored.push({ wire: { kind: 'file_link', linkUploadId, expiry, name, size }, link });
