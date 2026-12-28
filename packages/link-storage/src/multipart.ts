@@ -18,7 +18,8 @@ export type LinkIdentity = { etag: string | null; version: string | null };
 export function matchesLinkIdentity(saved: LinkIdentity, actual: LinkIdentity): boolean {
   if (saved.etag === null) return saved.version !== null && actual.version === saved.version;
   // R2 can return a version on Complete that it omits on reads.
-  return actual.etag === saved.etag && (actual.version === null || actual.version === saved.version);
+  // S3 reports "null" for an object stored before versioning was enabled.
+  return actual.etag === saved.etag && (actual.version === null || actual.version === (saved.version ?? 'null'));
 }
 
 type Sha256Stream = WritableStream<Uint8Array> & { readonly digest: Promise<ArrayBuffer> };
