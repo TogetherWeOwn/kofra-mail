@@ -57,6 +57,20 @@ function skippedRunTakesSlot(workflow) {
   return group !== "" && !group.includes("github.run_id") && first.every((job) => job.if !== undefined);
 }
 
+// Outside the steps of a job the word may not appear at all, because YAML can spread one expression over several lines.
+// An escape such as "\\x73" could spell it, so that counts too.
+function sharedSecrets(text) {
+  const named = /secrets|\\[xu]/i;
+  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "");
+  return [
+    ...(named.test(text.split(/^jobs:\n/m)[0]) ? ["the workflow"] : []),
+    ...Object.entries(jobs(text))
+      // A call of a reusable workflow passes secrets: explicitly.
+      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(outsideSteps(block)))
+      .map(([name]) => name),
+  ];
+}
+
 for (const { file, text, workflow } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
@@ -75,14 +89,7 @@ for (const { file, text, workflow } of workflows) {
   });
 
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
-    const top = text.split(/^jobs:\n/m)[0];
-    assert.doesNotMatch(top, /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i, "workflow-level env holds a secret");
-    for (const [name, block] of Object.entries(jobs(text))) {
-      // A job that calls a reusable workflow takes no env:; it passes secrets: explicitly.
-      if (/^ {4}uses: /m.test(block)) continue;
-      const env = /^ {4}env:\n((?: {6}.*\n)*)/m.exec(header(block))?.[1] ?? "";
-      assert.doesNotMatch(env, /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i, `${name} puts a secret in job-level env`);
-    }
+    assert.deepEqual(sharedSecrets(text), []);
   });
 
   test(`${file}: no job both holds a write token and installs or runs project code`, () => {
@@ -151,6 +158,45 @@ test("the queue check fails only when every job can skip and runs share a workfl
     [false, `{ concurrency: { group: ${runId} }, jobs: { sweep: { if: vars.ON } } }`],
     [false, "{ concurrency: sweep, jobs: { sweep: { if: vars.ON }, always: { steps: [] } } }"],
   ]) assert.equal(skippedRunTakesSlot(parse(workflow)), taken, workflow);
+});
+
+test("a secret for a whole workflow or job is seen in every form, in any workflow", () => {
+  for (const file of ["ci.yml", "deploy-production.yml"]) {
+    const text = workflow(file);
+    const [first] = Object.entries(jobs(text)).find(([, block]) => /^ {4}steps:/m.test(block));
+    for (const env of [
+      "env:\n  TOKEN: ${{ secrets.EXAMPLE }}\n",
+      "env:\n  TOKEN: >-\n    ${{\n    secrets.EXAMPLE\n    }}\n",
+      "env:\n  TOKEN: |\n    ${{\n\n    secrets['EXAMPLE'] }}\n",
+      "env:\n  A: b\n\n  ALL: ${{ toJSON(secrets) }}\n",
+      "env: { TOKEN: '${{ secrets.EXAMPLE }}' }\n",
+      'env: { TOKEN: "${{ \\x73ecrets.EXAMPLE }}" }\n',
+    ]) {
+      const inJob = env.replace(/^(?=.)/gm, "    ");
+      const inStep = env.replace(/^(?=.)/gm, "        ");
+      const step = `      - run: echo\n${inStep}`;
+      assert.deepEqual(
+        sharedSecrets(text.replace(/^jobs:\n/m, (jobsKey) => env + jobsKey)),
+        ["the workflow"],
+        `${file}: ${env}`,
+      );
+      assert.deepEqual(
+        sharedSecrets(text.replace(/^ {4}steps:\n/m, (stepsKey) => inJob + stepsKey)),
+        [first],
+        `${file}, before the steps: ${env}`,
+      );
+      assert.deepEqual(
+        sharedSecrets(`on: push\njobs:\n  a:\n    steps:\n${step}${inJob}`),
+        ["a"],
+        `after the steps: ${env}`,
+      );
+      assert.deepEqual(
+        sharedSecrets(text.replace(/^ {4}steps:\n/m, (stepsKey) => stepsKey + step)),
+        [],
+        `${file}, in one step: ${env}`,
+      );
+    }
+  }
 });
 
 // The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
@@ -274,7 +320,7 @@ function ungatedJobs(text) {
   return Object.entries(jobs(text))
     .filter(([, block]) => {
       const all = steps(block);
-      const secret = all.findIndex((step) => /\$\{\{(?:(?!\}\}).)*\bsecrets\b/i.test(step));
+      const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(step));
       const gate = all.findIndex(gateStep);
       return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
     })
