@@ -1,0 +1,184 @@
+import { createHttpMailService, type Folder } from '@riaklo/mail-contract';
+import type { Page } from '@playwright/test';
+import { expect, test } from './fixtures/mail';
+
+// The order of requests does not depend on the colour scheme.
+const oncePerLayout = { tag: '@once-per-layout' };
+const target = 'Floor plan revisions';
+const other = 'Project schedule';
+const destinations = { Archive: 'Archive', Delete: 'Trash' } as const;
+type Action = keyof typeof destinations;
+
+const row = (page: Page, subject: string) => page.locator('button.open-mail').filter({ hasText: subject });
+const notice = (page: Page, action: Action) => page.getByRole('alert').filter({ hasText: `The move to ${destinations[action]} was cancelled.` });
+const moved = (page: Page, action: Action) => page.getByText(`Moved to ${destinations[action]}.`);
+
+function serviceAt(origin: string) {
+  return createHttpMailService({ baseUrl: `${origin}/api/v1`, fetch: (input, init) => {
+    const request = new Request(input, init);
+    if (request.method !== 'GET') request.headers.set('Origin', origin);
+    return fetch(request);
+  } });
+}
+
+async function requestsToStop(page: Page) {
+  let last = performance.now();
+  const requested = () => { last = performance.now(); };
+  page.on('request', requested);
+  await expect.poll(() => performance.now() - last, { timeout: 8_000 }).toBeGreaterThan(1_000);
+  page.off('request', requested);
+}
+
+async function holdNext(page: Page, url: string) {
+  const reached = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route(url, async route => {
+    reached.resolve();
+    await release.promise;
+    await route.continue();
+  }, { times: 1 });
+  return { reached: reached.promise, release: release.resolve };
+}
+
+/** Starts a move whose conversation is read again, and has another result refused while that read is held. */
+async function refuseNextResult(page: Page, origin: string, action: Action) {
+  const service = serviceAt(origin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const nextOwner = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const second = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+  const { items } = await service.listThreads({ view: 'inbox' });
+  const idOf = (subject: string) => items.find(item => item.subject === subject)!.id;
+  const [id, otherId] = [idOf(target), idOf(other)];
+  await service.updateThreads({ ids: [id, otherId], set: { unread: false } });
+  const moves: { ids: string[]; folder: Folder }[] = [];
+  page.on('request', request => {
+    if (!request.url().includes('/api/v1/threads/update')) return;
+    const { ids, set } = request.postDataJSON();
+    if (set.folder) moves.push({ ids, folder: set.folder });
+  });
+
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await search.fill('from:mira@example.net');
+  await search.press('Enter');
+  await expect(page.locator('button.open-mail')).toHaveCount(3);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await row(page, target).click();
+  await expect(page.getByRole('heading', { name: target })).toBeVisible();
+  await requestsToStop(page);
+
+  // A change elsewhere makes the move read its conversation again.
+  await service.updateThreads({ ids: [otherId], set: { starred: true } });
+  const reread = await holdNext(page, `**/api/v1/threads/${id}?bound=1`);
+  await page.getByRole('button', { name: action, exact: true }).click();
+  await reread.reached;
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await expect(row(page, other)).toBeEnabled();
+  await requestsToStop(page);
+  const opening = await holdNext(page, `**/api/v1/threads/${otherId}?bound=1`);
+  await row(page, other).click();
+  await opening.reached;
+  const confirmation = await holdNext(page, '**/api/v1/session');
+  await service.updateMailbox(mailbox.id, { ownerUserId: nextOwner.id });
+  opening.release();
+  await confirmation.reached;
+  await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+
+  return {
+    id, otherId, moves, confirm: confirmation.release,
+    folders: async () => (await service.getThread(id)).thread.folders,
+    giveBack: () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id }),
+    assignSecond: () => service.updateMailbox(second.id, { ownerUserId: session.user.id }),
+    returnSecond: () => service.updateMailbox(second.id, { ownerUserId: second.ownerUserId }),
+    async finishReread() {
+      const answered = page.waitForResponse(response => response.url().endsWith(`/api/v1/threads/${id}?bound=1`));
+      reread.release();
+      await (await answered).finished();
+      await requestsToStop(page);
+    },
+  };
+}
+
+for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled before Mail confirms the same mailbox again is reported once`, oncePerLayout, async ({ page, origins }) => {
+  const { moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, action);
+  await giveBack();
+  await finishReread();
+  await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  confirm();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await expect(notice(page, action)).toBeVisible();
+  await requestsToStop(page);
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  await expect(notice(page, action)).toBeVisible();
+  await expect(moved(page, action)).toHaveCount(0);
+  expect(moves).toEqual([]);
+  await page.reload();
+  await expect(row(page, target)).toBeVisible();
+  expect(await folders()).toEqual(['inbox']);
+});
+
+for (const order of ['after the retry finishes', 'while the retry is sent'] as const) test(`a retried Delete is the only outcome when the first one is cancelled ${order}`, oncePerLayout, async ({ page, origins }) => {
+  const { id, moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  await giveBack();
+  confirm();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await requestsToStop(page);
+  await page.getByRole('button', { name: 'Back to list' }).click();
+  await page.getByRole('checkbox', { name: `Select ${target}` }).check();
+  const write = await holdNext(page, '**/api/v1/threads/update?bound=1');
+  await page.getByRole('button', { name: 'Delete selected' }).click();
+  await write.reached;
+  if (order === 'while the retry is sent') await finishReread();
+  write.release();
+  await expect(moved(page, 'Delete')).toBeVisible();
+  if (order === 'after the retry finishes') await finishReread();
+  await requestsToStop(page);
+  await expect(moved(page, 'Delete')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  expect(moves).toEqual([{ ids: [id], folder: 'trash' }]);
+  await page.reload();
+  await expect(row(page, other)).toBeVisible();
+  await expect(row(page, target)).toHaveCount(0);
+  expect(await folders()).toEqual(['trash']);
+});
+
+test('a cancelled Delete is still reported after another conversation moves', oncePerLayout, async ({ page, origins }) => {
+  const { otherId, moves, folders, giveBack, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  await giveBack();
+  confirm();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await requestsToStop(page);
+  await page.getByRole('button', { name: 'Archive', exact: true }).click();
+  await expect(moved(page, 'Archive')).toBeVisible();
+  await finishReread();
+  await expect(notice(page, 'Delete')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  expect(moves).toEqual([{ ids: [otherId], folder: 'archive' }]);
+  expect(await folders()).toEqual(['inbox']);
+});
+
+for (const order of ['before', 'after'] as const) test(`a move cancelled ${order} Mail finds another mailbox is never reported there`, oncePerLayout, async ({ page, origins }) => {
+  const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishReread } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  await page.evaluate(() => {
+    const seen: string[] = [];
+    Object.assign(window, { seenAlerts: seen });
+    new MutationObserver(() => {
+      for (const alert of document.querySelectorAll('[role="alert"]')) seen.push(alert.textContent);
+    }).observe(document.body, { childList: true, subtree: true, characterData: true });
+  });
+  await assignSecond();
+  if (order === 'before') await finishReread();
+  confirm();
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  if (order === 'after') await finishReread();
+  await requestsToStop(page);
+  await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+  await expect(page.getByRole('searchbox')).toHaveValue('');
+  expect(await page.evaluate(() => (window as unknown as { seenAlerts: string[] }).seenAlerts)).toEqual([]);
+  expect(moves).toEqual([]);
+  await returnSecond();
+  await giveBack();
+  expect(await folders()).toEqual(['inbox']);
+});
