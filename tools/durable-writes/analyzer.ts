@@ -208,8 +208,8 @@ function unwrapExpression(expr: ts.Expression): ts.Expression {
 const UNREADABLE = ' ? ';
 const MAX_TEXTS = 100;
 
-/** `null` is a text that we cannot read. */
-type Texts = ReadonlyArray<string | null>;
+/** `null` is a text that we cannot read. `undefined` is a value that is left out, so that a default can take its place. */
+type Texts = ReadonlyArray<string | null | undefined>;
 /** Every text that the callers pass to a parameter. */
 type PassedTexts = Map<ts.ParameterDeclaration, Texts>;
 type Seen = ReadonlySet<ts.Node | string>;
@@ -222,12 +222,14 @@ function mergeTexts(texts: Texts): Texts {
 
 /** Every text that one of `before` followed by one of `after` can make. */
 function joinTexts(before: Texts, after: Texts): Texts {
-  return mergeTexts(before.flatMap((b) => after.map((a) => (b === null && a === null ? null : (b ?? UNREADABLE) + (a ?? UNREADABLE)))));
+  const text = (part: string | null | undefined) => (part === null ? UNREADABLE : String(part));
+  return mergeTexts(before.flatMap((b) => after.map((a) => (b === null && a === null ? null : text(b) + text(a)))));
 }
 
 /** The one text that stands for all possible ones: a write if any is one, unreadable if any is, else a read. */
 function pickSqlText(texts: Texts): string | null {
-  return texts.find(isMutatingSqlText) ?? (texts.some(isUnreadableSqlText) ? null : (texts[0] ?? null));
+  const known = texts.filter((text) => text !== undefined);
+  return known.find(isMutatingSqlText) ?? (known.some(isUnreadableSqlText) ? null : (known[0] ?? null));
 }
 
 function declarationOf(name: ts.Node, checker: ts.TypeChecker): ts.Declaration | undefined {
@@ -307,6 +309,19 @@ function possibleProperties(object: ts.Expression, key: string, checker: ts.Type
   return [null];
 }
 
+const isUndefined = (expr: ts.Expression) => ts.isVoidExpression(expr) || (ts.isIdentifier(expr) && expr.text === 'undefined');
+
+/** A default takes the place of a value that is left out, and only of that one. */
+function withDefault(texts: Texts, fallback: () => Texts): Texts {
+  return texts.includes(undefined) ? mergeTexts([...texts.filter((text) => text !== undefined), ...fallback()]) : texts;
+}
+
+/** Every text that a parameter has inside its function. */
+function passedTo(param: ts.ParameterDeclaration, passed: PassedTexts | undefined, read: (e: ts.Expression) => Texts): Texts {
+  const texts = passed?.get(param) ?? [null];
+  return param.initializer ? withDefault(texts, () => read(param.initializer!)) : texts;
+}
+
 /** Every text an expression can have. A caller, branch or assignment that we cannot read adds `null`. It is never dropped. */
 function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passed?: PassedTexts, seen: Seen = new Set()): Texts {
   const expr = unwrapExpression(expression);
@@ -317,6 +332,8 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
   }
   if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.PlusToken) return joinTexts(read(expr.left), read(expr.right));
   if (ts.isConditionalExpression(expr)) return mergeTexts([...read(expr.whenTrue), ...read(expr.whenFalse)]);
+  if (ts.isBinaryExpression(expr) && expr.operatorToken.kind === ts.SyntaxKind.QuestionQuestionToken) return withDefault(read(expr.left), () => read(expr.right));
+  if (isUndefined(expr)) return [undefined];
   if (ts.isIdentifier(expr)) {
     const decl = declarationOf(expr, checker);
     if (decl && (ts.isParameter(decl) || ts.isVariableDeclaration(decl))) {
@@ -326,8 +343,8 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
       if (seen.has(decl)) return [null];
       const next = new Set(seen).add(decl);
       const assigned = reassignedValues(decl, checker);
-      const hasNoFirst = ts.isVariableDeclaration(decl) && !decl.initializer && ts.isVariableStatement(decl.parent.parent) && assigned.length > 0;
-      const first = ts.isParameter(decl) ? (passed?.get(decl) ?? [null]) : hasNoFirst ? [] : read(decl.initializer, next);
+      const startsUndefined = ts.isVariableDeclaration(decl) && !decl.initializer && ts.isVariableStatement(decl.parent.parent) && assigned.length > 0;
+      const first = ts.isParameter(decl) ? passedTo(decl, passed, (e) => read(e, next)) : startsUndefined ? [undefined] : read(decl.initializer, next);
       if (assigned.length > 0) {
         const starts = [...first];
         const wraps: string[] = [];
@@ -343,7 +360,9 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
         const wrapped = wraps.flatMap((text) => starts.map((start) => text.replaceAll(earlier, () => start ?? UNREADABLE)));
         // An empty text gets its verb from any one of the parts that are added to it.
         const verbs = starts.some((text) => text?.trim() === '') ? appended.filter((text) => STARTS_WITH_WRITE.test(text)) : [];
-        return mergeTexts([...joinTexts([...starts, ...wrapped], [appended.join('')]), ...verbs]);
+        if (appended.length === 0) return mergeTexts([...starts, ...wrapped]);
+        // Text is only added to a variable that has one by then.
+        return mergeTexts([...joinTexts([...starts, ...wrapped].filter((text) => text !== undefined), [appended.join('')]), ...verbs]);
       }
       const type = checker.getTypeAtLocation(expr);
       return first.includes(null) && type.isStringLiteral() ? [type.value] : first;
@@ -360,13 +379,13 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
     return readAll(isTyped ? possibleProperties(expr.expression, expr.name.text, checker, new Set()) : possibleValues(decl, checker));
   }
   if (ts.isElementAccessExpression(expr)) {
-    return mergeTexts(read(expr.argumentExpression).flatMap((key) => (key === null ? [null] : readAll(possibleProperties(expr.expression, key, checker, new Set())))));
+    return mergeTexts(read(expr.argumentExpression).flatMap((key) => (key === null || key === undefined ? [null] : readAll(possibleProperties(expr.expression, key, checker, new Set())))));
   }
   return [null];
 }
 
-function isMutatingSqlText(sql: string | null): boolean {
-  if (sql === null) return false;
+function isMutatingSqlText(sql: string | null | undefined): boolean {
+  if (sql === null || sql === undefined) return false;
   const stripped = sql.replace(/--[^\n]*/g, ' ').trim();
   if (/^(SELECT|EXPLAIN|PRAGMA)\b/i.test(stripped)) return false;
   return MUTATING_SQL.test(stripped);
@@ -386,6 +405,14 @@ function typeNameIncludes(checker: ts.TypeChecker, type: ts.Type, names: readonl
     return type.types.some((member) => typeNameIncludes(checker, member, names));
   }
   return false;
+}
+
+const isDeclaredIn = (symbol: ts.Symbol | undefined, names: readonly string[]): boolean =>
+  !!symbol?.declarations?.some(({ parent }) => (ts.isInterfaceDeclaration(parent) || ts.isClassLike(parent)) && names.includes(parent.name?.text ?? ''));
+
+/** The method belongs to one of these types, also behind `type Upload = Pick<R2MultipartUpload, 'complete'>`. */
+function isMemberOf(access: ts.PropertyAccessExpression, checker: ts.TypeChecker, names: readonly string[]): boolean {
+  return typeNameIncludes(checker, checker.getTypeAtLocation(access.expression), names) || isDeclaredIn(checker.getSymbolAtLocation(access.name), names);
 }
 
 function hasPropertyNames(type: ts.Type, required: readonly string[]): boolean {
@@ -614,13 +641,32 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
   return region;
 }
 
+/** The same for every name of one object: `const same = tx`, `const { tx } = context` and `context.tx`. */
+function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
+  const expr = unwrapExpression(object);
+  if (ts.isPropertyAccessExpression(expr)) {
+    const property = checker.getSymbolAtLocation(expr.name)?.valueDeclaration;
+    if (property && ts.isShorthandPropertyAssignment(property)) return identityOf(property.name, checker);
+    if (property && ts.isPropertyAssignment(property) && reassignedValues(property, checker).length === 0) return identityOf(property.initializer, checker);
+    return `${identityOf(expr.expression, checker)}.${expr.name.text}`;
+  }
+  if (!ts.isIdentifier(expr)) return expr.kind === ts.SyntaxKind.ThisKeyword ? 'this' : `@${expr.getStart()}`;
+  const decl = declarationOf(expr, checker);
+  if (!decl) return expr.text;
+  if (ts.isVariableDeclaration(decl) && decl.initializer && reassignedValues(decl, checker).length === 0) return identityOf(decl.initializer, checker);
+  const source = ts.isBindingElement(decl) && !decl.dotDotDotToken && !decl.initializer ? decl.parent.parent : null;
+  if (source && ts.isVariableDeclaration(source) && source.initializer) {
+    return `${identityOf(source.initializer, checker)}.${((decl as ts.BindingElement).propertyName ?? expr).getText()}`;
+  }
+  return `@${decl.getStart()}`;
+}
+
 /** Writes through one transaction object commit together, also in a helper that receives it. */
-function transactionObjectRegion(call: ts.CallExpression, checker: ts.TypeChecker): string | null {
-  if (!ts.isPropertyAccessExpression(call.expression)) return null;
-  const receiver = call.expression.expression;
-  if (!typeNameIncludes(checker, checker.getTypeAtLocation(receiver), ['DurableObjectTransaction'])) return null;
-  const decl = checker.getSymbolAtLocation(receiver)?.valueDeclaration;
-  return `transaction:${receiver.getText()}@${decl?.getStart() ?? ''}`;
+function transactionObjectRegion(object: ts.Expression | undefined, checker: ts.TypeChecker): string | null {
+  if (!object) return null;
+  const type = checker.getTypeAtLocation(object);
+  const names = ['DurableObjectTransaction'];
+  return typeNameIncludes(checker, type, names) || type.getProperties().some((p) => isDeclaredIn(p, names)) ? `transaction:${identityOf(object, checker)}` : null;
 }
 
 /** `x.size` runs the getter, `x.size = 1` the setter and `x.size += 1` both. */
@@ -684,35 +730,129 @@ function runsAt(node: ts.Node): number {
   return ts.isBinaryExpression(node.parent) && node.parent.left === node ? node.parent.end + 0.5 : node.end;
 }
 
-/** Where a node runs in `scope`. The body of a local function runs where the function is used, not where it is written. */
-function runSites(node: ts.Node, scope: ts.Node, checker: ts.TypeChecker, seen = new Set<ts.Node>()): ts.Node[] {
-  for (let fn = node.parent; fn && fn !== scope && contains(scope, fn); fn = fn.parent) {
-    const holder = ts.isFunctionDeclaration(fn) ? fn : ts.isFunctionLike(fn) && ts.isVariableDeclaration(fn.parent) ? fn.parent : null;
-    if (!holder || seen.has(holder)) continue;
-    seen.add(holder);
-    const uses: ts.Node[] = [];
-    const visit = (n: ts.Node): void => {
-      if (ts.isIdentifier(n) && n !== holder.name && !contains(holder, n) && declarationOf(n, checker) === holder) {
-        uses.push(ts.isCallExpression(n.parent) && n.parent.expression === n ? n.parent : n);
-      }
-      ts.forEachChild(n, visit);
-    };
-    visit(scope);
-    return uses.flatMap((use) => runSites(use, scope, checker, seen));
+/** Every place in the target files that names a variable, parameter, property or function. */
+type Uses = ReadonlyMap<ts.Node, ts.Expression[]>;
+
+function collectUses(files: ts.SourceFile[], checker: ts.TypeChecker): Uses {
+  const uses = new Map<ts.Node, ts.Expression[]>();
+  const visit = (node: ts.Node): void => {
+    ts.forEachChild(node, visit);
+    if (!ts.isIdentifier(node) || ('name' in node.parent && node.parent.name === node && !ts.isPropertyAccessExpression(node.parent) && !ts.isShorthandPropertyAssignment(node.parent))) return;
+    const decl = declarationOf(node, checker);
+    const use = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node ? node.parent : node;
+    const known = decl && uses.get(decl);
+    if (known) known.push(use);
+    else if (decl) uses.set(decl, [use]);
+  };
+  files.forEach(visit);
+  return uses;
+}
+
+/** The value is only tested, as in `if (save)`, `save && save()` or `typeof save`. */
+function isOnlyTested(use: ts.Expression): boolean {
+  const { parent } = use;
+  if (ts.isBinaryExpression(parent)) {
+    const kind = parent.operatorToken.kind;
+    return (kind === ts.SyntaxKind.AmpersandAmpersandToken && parent.left === use) || (kind >= ts.SyntaxKind.EqualsEqualsToken && kind <= ts.SyntaxKind.ExclamationEqualsEqualsToken);
   }
-  return [node];
+  return ts.isPrefixUnaryExpression(parent) || ts.isTypeOfExpression(parent) || ts.isConditionalExpression(parent) || ts.isExpressionStatement(parent) || (ts.isStatement(parent) && 'expression' in parent && !ts.isReturnStatement(parent) && !ts.isForOfStatement(parent));
+}
+
+/** Follows a value through names, aliases, properties, `??` and `? :` to the expressions that really use it. */
+function endUses(value: ts.Expression, uses: Uses, checker: ts.TypeChecker, seen: Seen = new Set()): ts.Expression[] {
+  let cur = value;
+  for (let up = cur.parent; ts.isExpression(up); up = cur.parent) {
+    const isOperand =
+      ts.isBinaryExpression(up) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken, ts.SyntaxKind.AmpersandAmpersandToken].includes(up.operatorToken.kind) && !isOnlyTested(cur);
+    if (!isOperand && !ts.isAwaitExpression(up) && unwrapExpression(up) !== unwrapExpression(cur) && !(ts.isConditionalExpression(up) && up.condition !== cur)) break;
+    cur = up;
+  }
+  const { parent } = cur;
+  const assigned = ts.isBinaryExpression(parent) && isAssignment(parent.operatorToken.kind) && parent.right === cur ? unwrapExpression(parent.left) : null;
+  const isInitializer = isAlias(parent) && (ts.isShorthandPropertyAssignment(parent) || (parent as ts.VariableDeclaration).initializer === cur);
+  const holder = assigned ? declarationOf(ts.isPropertyAccessExpression(assigned) ? assigned.name : assigned, checker) : isInitializer ? parent : null;
+  if (!holder || (ts.isVariableDeclaration(holder) && !ts.isIdentifier(holder.name))) return [cur];
+  if (seen.has(holder)) return [];
+  const next = new Set(seen).add(holder);
+  const object = ts.isObjectLiteralExpression(parent.parent) ? parent.parent : null;
+  // `const queue: Queue = { save }` names the property of the type.
+  const typed = object && ts.isObjectLiteralElementLike(parent) ? checker.getContextualType(object)?.getProperty(parent.name!.getText())?.valueDeclaration : undefined;
+  const isTarget = (use: ts.Expression) => ts.isBinaryExpression(use.parent) && use.parent.left === use && isAssignment(use.parent.operatorToken.kind);
+  const found = [holder, typed].flatMap((decl) => (decl && uses.get(decl)) ?? []).filter((use) => !isTarget(use)).flatMap((use) => endUses(use, uses, checker, next));
+  // An object can take its property to places that we do not see, unless only its properties are used.
+  const isSeen = ts.isVariableDeclaration(holder) || ts.isParameter(holder) || (object && endUses(object, uses, checker, next).every((use) => ts.isPropertyAccessExpression(use.parent)));
+  return isSeen ? found : [cur, ...found];
+}
+
+/** The parameter that receives an argument, if we can read the function. */
+function parameterFor(call: ts.CallExpression, arg: ts.Expression, checker: ts.TypeChecker): ts.ParameterDeclaration | null {
+  const index = call.arguments.indexOf(arg);
+  const params = calledFunction(call, checker)?.parameters.filter((p): p is ts.ParameterDeclaration => ts.isParameter(p) && p.name.getText() !== 'this');
+  const param = params?.[index];
+  return param && ts.isIdentifier(param.name) && !param.dotDotDotToken && !call.arguments.slice(0, index).some(ts.isSpreadElement) ? param : null;
+}
+
+/** The call runs this callback before it returns, and does not keep it for later. */
+function runsAtOnce(call: ts.CallExpression, callback: ts.Expression, uses: Uses, checker: ts.TypeChecker, seen: Seen = new Set()): boolean {
+  const param = parameterFor(call, callback, checker);
+  if (param && seen.has(param)) return true;
+  const named = param && uses.get(param);
+  if (param && named) {
+    const fn = param.parent;
+    const next = new Set(seen).add(param);
+    return (
+      pausesIn(fn).length === 0 &&
+      named.flatMap((use) => endUses(use, uses, checker, next)).every((use) => {
+        const { parent } = use;
+        if (isOnlyTested(use)) return true;
+        if (!ts.isCallExpression(parent) || runningFunction(use, fn) !== fn) return false;
+        return parent.expression === use || runsAtOnce(parent, use, uses, checker, next);
+      })
+    );
+  }
+  const name = calledName(call);
+  if (['then', 'catch', 'finally'].includes(name)) return false;
+  if (INLINE_CALLBACK_WRAPPERS.has(name)) return true;
+  // `list.reduce(save)` takes a function and runs it. `list.push(save)` takes any value and keeps it.
+  const decl = checker.getResolvedSignature(call)?.declaration;
+  const declared = decl?.parameters[call.arguments.indexOf(callback)];
+  return !!decl && !!declared && ts.isParameter(declared) && !!declared.type && ts.isFunctionTypeNode(declared.type) && /\/typescript\/lib\/lib\.[^/]+\.d\.ts$/.test(decl.getSourceFile().fileName);
+}
+
+/** When a node can run in `scope`: at one point, or at any time from there on. `at` is the code in `scope` that starts it. */
+type Run = { at: ts.Node; from: number; to: number };
+
+/** The body of a local function runs where the function is used, not where it is written. One that is kept, returned or handed on can run at any later time. */
+function runsIn(node: ts.Node, scope: ts.Node, uses: Uses, checker: ts.TypeChecker, seen: Seen = new Set()): Run[] {
+  let fn = node.parent;
+  while (fn !== scope && contains(scope, fn) && !ts.isArrowFunction(fn) && !ts.isFunctionExpression(fn)) fn = fn.parent;
+  if (fn === scope || !contains(scope, fn)) return [{ at: node, from: runsAt(node), to: runsAt(node) }];
+  if (seen.has(fn)) return [];
+  const next = new Set(seen).add(fn);
+  return endUses(fn as ts.Expression, uses, checker)
+    .filter((use) => contains(scope, use))
+    .flatMap((use) => {
+      const { parent } = use;
+      const method = ts.isPropertyAccessExpression(parent) ? parent.name.text : null; // `save.call(...)`, but not `save.length`
+      if (method && ts.isCallExpression(parent.parent) && ['call', 'apply'].includes(method)) return runsIn(parent.parent, scope, uses, checker, next);
+      if (isOnlyTested(use) || (method && method !== 'bind')) return [];
+      const isNow =
+        (ts.isCallExpression(parent) && (parent.expression === use || runsAtOnce(parent, use, uses, checker))) || (ts.isNewExpression(parent) && parent.expression.getText() === 'Promise');
+      return isNow ? runsIn(parent, scope, uses, checker, next) : runsIn(use, scope, uses, checker, next).map((run) => ({ ...run, to: Infinity }));
+    });
 }
 
 /** A pause can fall between two writes, in the order in which they run. A pause in a function that holds neither does not count. */
-function pauseBetween(a: ts.Node, b: ts.Node, pauses: Pause[], checker: ts.TypeChecker): boolean {
+function pauseBetween(a: ts.Node, b: ts.Node, pauses: Pause[], uses: Uses, checker: ts.TypeChecker): boolean {
   return pauses.some(({ at, fn }) => {
     const [holdsA, holdsB] = [contains(fn, a), contains(fn, b)];
     // One write runs after a pause in its own function. The other one is outside, so it does not wait.
-    if (holdsA !== holdsB) return at < runsAt(holdsA ? a : b);
+    if (holdsA !== holdsB) return runsIn(holdsA ? a : b, fn, uses, checker).some((run) => at < run.to);
     if (!holdsA) return false;
-    return runSites(a, fn, checker).some((x) =>
-      runSites(b, fn, checker).some((y) => at >= Math.min(runsAt(x), runsAt(y)) && at < Math.max(runsAt(x), runsAt(y))),
-    );
+    const [runsA, runsB] = [runsIn(a, fn, uses, checker), runsIn(b, fn, uses, checker)];
+    const isBetween = (x: Run, y: Run) => ((x.from <= at && at < y.to) || (y.from <= at && at < x.to)) && !areMutuallyExclusive(x.at, y.at, fn);
+    // A write that a local function repeats is compared with its other runs.
+    return runsA.some((x, i) => runsB.some((y, j) => (a !== b || i !== j) && isBetween(x, y)));
   });
 }
 
@@ -864,14 +1004,55 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
   return false;
 }
 
-/** `resumeMultipartUpload` only returns a handle, so the calls on it are the writes. A handle that other code receives counts as one. */
-function usesUploadHere(call: ts.CallExpression, boundary: ts.Node, checker: ts.TypeChecker): boolean {
-  const { parent } = call;
-  if (ts.isPropertyAccessExpression(parent)) return true;
-  if (!ts.isVariableDeclaration(parent)) return false;
-  const uses = (n: ts.Node): boolean =>
-    (ts.isPropertyAccessExpression(n) && R2_MULTIPART_METHODS.has(n.name.text) && declarationOf(n.expression, checker) === parent) || (ts.forEachChild(n, uses) ?? false);
-  return uses(boundary);
+/** The calls on an upload handle that write, wherever the handle goes, and whether other code receives it. */
+function uploadCalls(handle: ts.Expression, uses: Uses, checker: ts.TypeChecker, seen: Seen = new Set()): { writes: ts.CallExpression[]; handedOn: boolean } {
+  const found = { writes: [] as ts.CallExpression[], handedOn: false };
+  const follow = (values: ts.Expression[], source: ts.Node) => {
+    if (seen.has(source)) return;
+    for (const value of values) {
+      const next = uploadCalls(value, uses, checker, new Set(seen).add(source));
+      found.writes.push(...next.writes);
+      found.handedOn ||= next.handedOn;
+    }
+  };
+  for (const use of endUses(handle, uses, checker)) {
+    const { parent } = use;
+    if (isOnlyTested(use) || (ts.isBinaryExpression(parent) && parent.right === use) || ts.isPropertyDeclaration(parent)) continue;
+    if (ts.isPropertyAccessExpression(parent)) {
+      if (!R2_MULTIPART_METHODS.has(parent.name.text)) continue;
+      if (ts.isCallExpression(parent.parent) && parent.parent.expression === parent) found.writes.push(parent.parent);
+      else found.handedOn = true;
+    } else if (ts.isCallExpression(parent)) {
+      const param = parameterFor(parent, use, checker);
+      if (param && uses.has(param)) follow(uses.get(param)!, param);
+      else found.handedOn = true;
+    } else if (ts.isReturnStatement(parent) || ts.isArrowFunction(parent)) {
+      const fn = ts.findAncestor(use, ts.isFunctionLike)!;
+      const callers = uses.get(ts.isVariableDeclaration(fn.parent) || ts.isPropertyDeclaration(fn.parent) ? fn.parent : fn) ?? [];
+      follow(callers.map((c) => c.parent).filter(ts.isCallExpression), fn);
+    } else {
+      found.handedOn = true;
+    }
+  }
+  return found;
+}
+
+/** Every write through an upload handle that the target files open, also behind a type that hides its name. */
+type Uploads = { writes: ReadonlySet<ts.Node>; unseen: ReadonlySet<ts.Node> };
+
+function collectUploads(files: ts.SourceFile[], uses: Uses, checker: ts.TypeChecker): Uploads {
+  const writes = new Set<ts.Node>();
+  const unseen = new Set<ts.Node>();
+  const visit = (node: ts.Node): void => {
+    if (ts.isCallExpression(node) && ['createMultipartUpload', 'resumeMultipartUpload'].includes(calledName(node))) {
+      const calls = uploadCalls(node, uses, checker);
+      calls.writes.forEach((call) => writes.add(call));
+      if (calls.handedOn || calls.writes.length === 0) unseen.add(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  files.forEach(visit);
+  return { writes, unseen };
 }
 
 function classifyWriteCall(
@@ -880,6 +1061,7 @@ function classifyWriteCall(
   relFile: string,
   boundary: ts.Node,
   passed: PassedTexts,
+  uploads: Uploads,
 ): { store: StoreKind; operation: string } | null {
   const expr = call.expression;
 
@@ -941,19 +1123,20 @@ function classifyWriteCall(
   }
 
   // 2. DO KV & Alarms: DurableObjectStorage, the object passed to storage.transaction(), and synchronous storage.kv
-  if (DO_SYNC_KV_METHODS.has(method) && typeNameIncludes(checker, recvType, ['SyncKvStorage'])) {
+  if (DO_SYNC_KV_METHODS.has(method) && isMemberOf(expr, checker, ['SyncKvStorage'])) {
     return { store: 'do_sync_kv', operation: `storage.kv.${method}` };
   }
-  if (typeNameIncludes(checker, recvType, ['DurableObjectStorage', 'DurableObjectTransaction'])) {
+  if (isMemberOf(expr, checker, ['DurableObjectStorage', 'DurableObjectTransaction'])) {
     if (DO_KV_METHODS.has(method)) return { store: 'do_kv', operation: `storage.${method}` };
     if (DO_ALARM_METHODS.has(method)) return { store: 'do_alarm', operation: `storage.${method}` };
   }
 
-  // 3. R2: R2MultipartUpload and R2Bucket
-  if (R2_MULTIPART_METHODS.has(method) && typeNameIncludes(checker, recvType, ['R2MultipartUpload'])) {
+  // 3. R2: R2MultipartUpload and R2Bucket. `resumeMultipartUpload` only returns a handle, so the calls on it are the writes.
+  // A handle that goes to code that we cannot read counts as one.
+  if (R2_MULTIPART_METHODS.has(method) && (uploads.writes.has(call) || isMemberOf(expr, checker, ['R2MultipartUpload']))) {
     return { store: 'r2', operation: `r2.multipart.${method}` };
   }
-  if ((R2_WRITE_METHODS.has(method) || (method === 'resumeMultipartUpload' && !usesUploadHere(call, boundary, checker))) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
+  if ((R2_WRITE_METHODS.has(method) || (method === 'resumeMultipartUpload' && uploads.unseen.has(call))) && (typeNameIncludes(checker, recvType, ['R2Bucket', 'Bucket']) || hasPropertyNames(recvType, ['put', 'get']))) {
     const recvText = receiver.getText();
     if (
       typeNameIncludes(checker, recvType, ['R2Bucket']) ||
@@ -1111,18 +1294,22 @@ function memberFunction(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDec
   return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : namedFunction(value, checker);
 }
 
+/** The body that a call runs, also when the call resolves to an overload or a member of an object. */
+function calledFunction(call: ts.CallExpression, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
+  const decl = checker.getResolvedSignature(call)?.declaration;
+  if (!decl || !ts.isFunctionLike(decl)) return null;
+  return 'body' in decl && decl.body ? decl : namedFunction(call.expression, checker);
+}
+
 /** Collects every text that the target files pass to each parameter, so that helpers like internal-handoff.ts#takePages resolve their SQL. */
 function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): PassedTexts {
   const members = new Map<string, Array<{ fn: ts.SignatureDeclaration; owner: ts.Type }>>();
-  const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null }> = [];
+  const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null | undefined }> = [];
   const pass = (fn: ts.SignatureDeclaration, args: ReadonlyArray<ts.Expression> | null) => {
     const spread = args?.findIndex(ts.isSpreadElement) ?? -1;
     const params = fn.parameters.filter((p): p is ts.ParameterDeclaration => ts.isParameter(p) && p.name.getText() !== 'this');
     params.forEach((param, i) => {
-      const arg = args?.[i];
-      if (!args || param.dotDotDotToken || (spread >= 0 && i >= spread)) passedArgs.push({ param, arg: null });
-      else if (arg && arg.getText() !== 'undefined') passedArgs.push({ param, arg });
-      else if (param.initializer) passedArgs.push({ param, arg: param.initializer });
+      passedArgs.push({ param, arg: !args || param.dotDotDotToken || (spread >= 0 && i >= spread) ? null : args[i] });
     });
   };
   const visit = (node: ts.Node, step: (n: ts.Node) => void): void => {
@@ -1141,7 +1328,7 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
       if (ts.isCallExpression(node)) {
         const decl = checker.getResolvedSignature(node)?.declaration;
         if (!decl || !ts.isFunctionLike(decl) || !files.includes(decl.getSourceFile())) return;
-        const fn = 'body' in decl && decl.body ? decl : namedFunction(node.expression, checker);
+        const fn = calledFunction(node, checker);
         if (fn) pass(fn, node.arguments);
         if ((fn && !ts.isClassLike(fn.parent)) || !ts.isPropertyAccessExpression(node.expression)) return;
         // Through an interface or a base class, the member of any class or object that fits it can run.
@@ -1167,7 +1354,7 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
     changed = false;
     for (const { param, arg } of passedArgs) {
       const before = passed.get(param)!;
-      const after = mergeTexts([...before, ...(arg ? possibleTexts(arg, checker, passed) : [null])]);
+      const after = mergeTexts([...before, ...(arg ? possibleTexts(arg, checker, passed) : [arg])]);
       if (after.length === before.length) continue;
       passed.set(param, after);
       changed = true;
@@ -1191,7 +1378,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression; region: ts.CallExpression | null }>;
       callees: Set<string>;
-      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null }>;
+      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transaction: string | null }>;
       hasBannedPostCommitRelease: boolean;
     }
   >();
@@ -1224,7 +1411,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry;
   };
 
-  const passed = collectPassedTexts(program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName))), checker);
+  const targetFiles = program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName)));
+  const passed = collectPassedTexts(targetFiles, checker);
+  const uses = collectUses(targetFiles, checker);
+  const uploads = collectUploads(targetFiles, uses, checker);
 
   for (const sf of program.getSourceFiles()) {
     const rel = relPosix(root, sf.fileName);
@@ -1249,6 +1439,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       if (!targetOwner) return;
       const targetId = `${targetFile}#${targetOwner.symbol}`;
       if (targetId === `${rel}#${owner.symbol}`) return;
+      const received = ts.isCallExpression(node) ? node.arguments.map((arg) => transactionObjectRegion(arg, checker)) : [];
+      const transactions = new Set(received.filter((id) => id !== null));
       entry.callees.add(targetId);
       entry.callSites.push({
         targetId,
@@ -1257,6 +1449,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         returnsPromise: returnsPromise(node, decl, checker),
         asCallback,
         region: enclosingAtomicRegion(node, owner.node),
+        transaction: transactions.size === 1 ? [...transactions][0] : null,
       });
     };
 
@@ -1282,11 +1475,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           }
         }
 
-        const classified = classifyWriteCall(node, checker, rel, owner.node, passed);
+        const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
         if (classified) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
           const region = enclosingAtomicRegion(node, owner.node);
-          const atomicRegion = atomicRegionFor(regionKey(region) ?? transactionObjectRegion(node, checker), [classified.store]);
+          const atomicRegion = atomicRegionFor(regionKey(region) ?? transactionObjectRegion(ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined, checker), [classified.store]);
           const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
           const site: WriteSite = {
             file: rel,
@@ -1345,6 +1538,17 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || [...entry.callees].some((c) => executesWrite(c, stack));
   };
 
+  /** Every write of the function goes through a transaction object that it received. */
+  const writesInTransaction = (id: string, stack = new Set<string>()): boolean => {
+    const entry = fnMap.get(id);
+    if (!entry || stack.has(id)) return true;
+    stack.add(id);
+    return (
+      entry.writes.every((w) => w.site.atomicRegion?.startsWith('transaction:')) &&
+      entry.callSites.every((cs) => getStores(cs.targetId).size === 0 || (cs.transaction !== null && writesInTransaction(cs.targetId, stack)))
+    );
+  };
+
   const invokedOutsideTx = new Set<string>();
   const invokedInsideTx = new Set<string>();
   for (const [, entry] of fnMap) {
@@ -1382,6 +1586,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         runningFunction(a.node, entry.node) === runningFunction(b.node, entry.node) &&
         !isInCallbackOf(a.node, b.node) &&
         !isInCallbackOf(b.node, a.node));
+    // The statement of a helper that only prepares it runs in a `batch` or `run` that counts itself, or in code that we do not see.
+    const isHandedToUnseenCode = (node: ts.Node): boolean =>
+      !entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(') && contains(w.callNode, node)) &&
+      !writingCallSites.some((cs) => executesWrite(cs.targetId) && contains(cs.callNode, node)) &&
+      !!ts.findAncestor(node, (n) => (n === entry.node || ts.isStatement(n) ? 'quit' : ts.isCallExpression(n.parent) && n.parent.expression !== n));
     // `p.then(onOk, onError)` runs only one of the two.
     const areThenBranches = (a: Step, b: Step): boolean =>
       a.asCallback && b.asCallback && a.node !== b.node && a.node.parent === b.node.parent && ts.isCallExpression(a.node.parent) && calledName(a.node.parent) === 'then';
@@ -1441,11 +1650,11 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           promiseChained: isPromiseChained(cs.callNode, entry.node),
           asyncStore: targetStores.some((s) => ASYNC_STORES.has(s)),
           inLoop: isInsideLoop(cs.callNode, entry.node),
-          onlyPrepares: !directFlow && !cs.region && !executesWrite(cs.targetId),
+          onlyPrepares: !executesWrite(cs.targetId) && !(directFlow && cs.awaited && isHandedToUnseenCode(cs.callNode)),
           direct: false,
           asCallback: cs.asCallback,
         },
-        atomicRegionFor(regionKey(cs.region), targetStores),
+        atomicRegionFor(regionKey(cs.region) ?? (writesInTransaction(cs.targetId) ? cs.transaction : null), targetStores),
         cs.region,
       );
     }
@@ -1461,7 +1670,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       (s) =>
         !s.inOneTransaction &&
         (((s.awaited || s.promiseChained || s.asyncStore) && (directFlow || s.direct ? s.inLoop : isInsideLoop(s.node, runningFunction(s.node, entry.node)))) ||
-          isInLoopWithAwait(s.node, s.direct ? entry.node : runningFunction(s.node, entry.node))),
+          isInLoopWithAwait(s.node, s.direct ? entry.node : runningFunction(s.node, entry.node)) ||
+          (s.direct && runsIn(s.node, entry.node, uses, checker).some((run) => isInLoopWithAwait(run.at, entry.node)))),
     );
 
     if (
@@ -1473,6 +1683,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
 
     let hasSequentialPair = false;
     for (let i = 0; i < effectiveSteps.length && !hasSequentialPair; i++) {
+      if (effectiveSteps[i].direct && !effectiveSteps[i].inOneTransaction && pauseBetween(effectiveSteps[i].node, effectiveSteps[i].node, pauses, uses, checker)) hasSequentialPair = true;
       for (let j = i + 1; j < effectiveSteps.length; j++) {
         if (
           !areMutuallyExclusive(effectiveSteps[i].node, effectiveSteps[j].node, entry.node) &&
@@ -1484,7 +1695,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
             effectiveSteps[j].promiseChained ||
             effectiveSteps[i].asyncStore ||
             effectiveSteps[j].asyncStore ||
-            pauseBetween(effectiveSteps[i].node, effectiveSteps[j].node, pauses, checker))
+            pauseBetween(effectiveSteps[i].node, effectiveSteps[j].node, pauses, uses, checker))
         ) {
           hasSequentialPair = true;
           break;

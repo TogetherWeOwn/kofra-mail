@@ -806,6 +806,11 @@ const run = 'function run(q: string) { return db.prepare(q).run(); }';
 const prune = `${run} function prune(q = 'DELETE FROM deliveries') { return run(q); }`;
 const clean = `const statements = { preview: 'SELECT COUNT(*) FROM deliveries', purge: 'DELETE FROM deliveries' };
   ${run} function clean(action: keyof typeof statements) { return run(statements[action]); }`;
+const rows = `function run(q = 'DELETE FROM a WHERE id = ?') { return Promise.all(['a', 'b'].map((id) => db.prepare(q).bind(id).run())); }`;
+const upload = 'type Upload = { complete(parts: R2UploadedPart[]): Promise<unknown> };';
+const put = `export async function save(s: DurableObjectStorage) { s.kv.put('a', 1); const put = () => s.kv.put('b', 1);`;
+const prep = `function prep(id: string) { return db.prepare('DELETE FROM a WHERE id = ?').bind(id); }`;
+const atomic = 'export function save(s: DurableObjectStorage) { return s.transaction(update); }';
 const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string]> = {
   'case 1: a default that is a write, read caller first': ['run', 'single', `${prune} export function preview() { return prune('SELECT 1'); } export function purge() { return prune(); }`],
   'case 1: a default that is a write, write caller first': ['run', 'single', `${prune} export function purge() { return prune(); } export function preview() { return prune('SELECT 1'); }`],
@@ -851,6 +856,51 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
   'a transaction in a loop': ['save', 'multi', `export async function save(s: DurableObjectStorage, keys: string[]) { for (const key of keys) await s.transaction(async (tx) => { await tx.put(key, 1); }); }`],
   'an upload handle that other code receives': ['save', 'multi', `declare function finish(u: { complete(parts: unknown[]): Promise<unknown> }): Promise<void>;
     export async function save() { await bucket.put('a', '1'); await finish(bucket.resumeMultipartUpload('k', 'u')); }`],
+
+  // The second review of #163.
+  'finding 1: a parameter that is left out reaches a later default': ['run', 'multi', `${rows} function forward(q?: string) { return run(q); }
+    export function cleanup(preview: boolean) { return preview ? forward('SELECT 1') : forward(); }`],
+  'a variable without a value reaches a default': ['run', 'multi', `${rows} export function cleanup(preview: boolean) { let q: string | undefined; if (preview) q = 'SELECT 1'; return run(q); }`],
+  'a default behind ??': ['run', 'single', `function run(q?: string) { return db.prepare(q ?? 'DELETE FROM a').run(); } export function a() { return run('SELECT 1'); } export function b() { return run(); }`],
+  'a parameter that is left out, with a default that reads': ['run', 'none', `function run(q = 'SELECT 1') { return db.prepare(q).run(); } function forward(q?: string) { return run(q); }
+    export function a() { return forward(); } export function b() { return forward('SELECT 2'); }`],
+
+  'finding 2: an upload behind a narrower type': ['save', 'multi', `type Upload = Pick<R2MultipartUpload, 'complete'>;
+    export async function save(id: string, parts: R2UploadedPart[]) { const u: Upload = bucket.resumeMultipartUpload('k', id); await u.complete(parts); await bucket.delete('old'); }`],
+  'an upload behind an own type, in a helper': ['finish', 'single', `${upload} async function finish(u: Upload, parts: R2UploadedPart[]) { await u.complete(parts); }
+    export async function save(id: string, parts: R2UploadedPart[]) { await finish(bucket.resumeMultipartUpload('k', id), parts); }`],
+  'an upload behind an own type, from a helper': ['save', 'multi', `${upload} function open(id: string): Upload { return bucket.resumeMultipartUpload('k', id); }
+    export async function save(id: string, parts: R2UploadedPart[]) { await open(id).complete(parts); await bucket.delete('old'); }`],
+  'an upload that is used here and then handed on': ['save', 'multi', `declare function finish(o: unknown): Promise<void>;
+    export async function save(id: string) { const u = bucket.resumeMultipartUpload('k', id); await u.uploadPart(1, ''); await finish({ u }); }`],
+
+  'finding 3: a local function under another name': ['save', 'multi', `${put} const apply = put; await bucket.head('k'); apply(); }`],
+  'a local function in an array': ['save', 'multi', `${put} const all: Array<() => void> = []; all.push(put); await bucket.head('k'); all[0](); }`],
+  'a local function that a helper keeps': ['save', 'multi', `const kept: Array<() => void> = []; function keep(fn: () => void) { kept.push(fn); } ${put} keep(put); await bucket.head('k'); }`],
+  'a local function that a helper runs at once': ['save', 'single', `function now(fn?: () => void) { if (fn) fn(); } ${put} now(put); await bucket.head('k'); }`],
+  'a local function that is called on both sides of an await': ['save', 'multi', `export async function save(s: DurableObjectStorage) { const put = (k: string) => s.kv.put(k, 1); put('a'); await bucket.head('k'); put('b'); }`],
+  'a local function that is called in a loop with an await': ['save', 'multi', `export async function save(s: DurableObjectStorage, all: string[]) { const put = (k: string) => s.kv.put(k, 1); for (const k of all) { put(k); await bucket.head(k); } }`],
+  'a local function that is called in one of two branches': ['save', 'single', `export async function save(yes: boolean) { const put = (k: string) => bucket.put(k, '1'); if (yes) await put('a'); else await put('b'); }`],
+  'a local function that is only tested or measured after the await': ['save', 'single', `${put} if (put) put(); await bucket.head('k'); return put.length; }`],
+
+  'finding 4: a named function that prepares the batch': ['save', 'single', `export async function save(ids: string[]) {
+      function prep(id: string) { return db.prepare('DELETE FROM a WHERE id = ?').bind(id); } await db.batch(ids.map(prep)); }`],
+  'a prepared statement that is kept before it runs': ['save', 'single', `${prep} export async function save() { const one = prep('a'); await db.batch([one, prep('b')]); }`],
+  'prepared statements that code we cannot read runs': ['save', 'multi', `declare function run(s: unknown): Promise<void>; ${prep} export async function save() { await run(prep('a')); await run(prep('b')); }`],
+  'a batch builder that also writes to R2': ['save', 'multi', `async function store(id: string) { await bucket.put(id, ''); return db.prepare('DELETE FROM a'); }
+    export async function save() { await db.batch([await store('a')]); }`],
+
+  'finding 5: an upload that is resumed only when there is none': ['finish', 'single', `export async function finish(id: string, parts: R2UploadedPart[], current?: R2MultipartUpload) {
+      const upload = current ?? bucket.resumeMultipartUpload('k', id); await upload.complete(parts); }`],
+  'a resumed upload that is assigned later': ['finish', 'single', `export async function finish(id: string, parts: R2UploadedPart[], current?: R2MultipartUpload) {
+      let upload = current; if (!upload) upload = bucket.resumeMultipartUpload('k', id); await upload.complete(parts); }`],
+  'a resumed upload that nothing uses': ['save', 'single', `export async function save(id: string) { return bucket.resumeMultipartUpload('k', id); }`],
+
+  'finding 6: a transaction under two names': ['update', 'single', `async function update(tx: DurableObjectTransaction) { const same = tx; await tx.put('a', 1); await same.put('b', 2); } ${atomic}`],
+  'a transaction that is taken out of an object': ['update', 'single', `async function update(c: { tx: DurableObjectTransaction }) { const { tx } = c; await tx.put('a', 1); await c.tx.put('b', 2); }
+    export function save(s: DurableObjectStorage) { return s.transaction((tx) => update({ tx })); }`],
+  'a helper that writes through the same transaction': ['update', 'single', `async function one(tx: DurableObjectTransaction) { await tx.put('a', 1); } async function update(tx: DurableObjectTransaction) { await one(tx); await tx.put('b', 2); } ${atomic}`],
+  'two transactions': ['save', 'multi', `export async function save(a: { tx: DurableObjectTransaction }, b: { tx: DurableObjectTransaction }) { const { tx } = a; await tx.put('a', 1); await b.tx.put('b', 2); }`],
 };
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
