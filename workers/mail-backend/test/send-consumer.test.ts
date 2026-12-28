@@ -1443,6 +1443,22 @@ test('a daily-limit refusal recorded only after its quota day ended is retried a
   assert.equal(await chargesOf(h, id), 1);
 }, crashQuota));
 
+test('a daily-limit refusal in the last minutes before the quota reset, applied after it, is retried at once', () => withConsumer(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'daily-edge');
+  const reset = await h.quota<number>('resetAt');
+  await until(h, reset - 2 * minute);
+  await script(h, { result: 'reject', code: 'E_DAILY_LIMIT_EXCEEDED' });
+  await failOnce(h, ['delaySend', 'recordResult'], async () => assert.equal(step(await consume(h, id)), 'stored'));
+  const [{ lease_until: leaseUntil }] = (await h.sendState(id)).fences;
+  assert.ok(leaseUntil > reset, 'the lease ends in the next quota day');
+  await until(h, leaseUntil + SKEW + minute);
+  await drain(h);
+  await h.advance(minute);
+  assert.deepEqual(ledgerOf(await finished(h, id)), ['sent']);
+  assert.equal((await calls(h)).length, 2);
+  assert.equal(await chargesOf(h, id), 1);
+}, crashQuota));
+
 test('close to the provider deadline, own stalls and daily limits leave it alone, and the provider\'s next rate limit still ends the send', () => withConsumer(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'near-deadline');
   const limited = async () => {

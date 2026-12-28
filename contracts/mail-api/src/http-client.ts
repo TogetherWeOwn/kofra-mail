@@ -111,19 +111,23 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     // Under the page's no-referrer policy, Firefox and Safari send `Origin: null` with these requests and the API refuses it.
     const init: RequestInit & { credentials: 'same-origin'; mode: 'same-origin'; referrerPolicy: 'same-origin' } = {
       method: route.method, headers, body,
-      credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'error', cache: 'no-store',
+      credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'manual', cache: 'no-store',
     };
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
-    const value: unknown = await response.json().catch(() => undefined);
+    // The API never redirects. Cloudflare Access does, to its sign-in page, once the sign-in in front of Mail has ended.
+    // The Workers types leave this response type out, and the backend compiles this file too.
+    const signedOut = (response.type as string) === 'opaqueredirect';
+    const status = signedOut ? ERROR_STATUS.unauthenticated : response.status;
+    const value: unknown = signedOut ? problem('unauthenticated', { title: 'Your sign-in has ended' }) : await response.json().catch(() => undefined);
     const current = version === generation;
-    if (current && response.status === 401 && csrfToken === token) csrfToken = undefined;
+    if (current && status === 401 && csrfToken === token) csrfToken = undefined;
     const { onAnswer, idempotencyKey } = call.options ?? {};
     if (onAnswer && idempotencyKey !== undefined) {
       onAnswer({ replayed: response.headers.get('Idempotency-Replayed') === 'true', idempotencyKey: response.headers.get('Idempotency-Key') ?? idempotencyKey });
     }
-    if (response.status !== route.success) {
-      const error = isProblem(value, response.status) ? new MailApiError(value) : unexpected(response);
+    if (status !== route.success) {
+      const error = isProblem(value, status) ? new MailApiError(value) : unexpected(response);
       if (current && isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
       if (current || (!owner && operation !== 'getSession')) onProblem?.(error, operation);
       throw error;
