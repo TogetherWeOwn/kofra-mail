@@ -287,8 +287,18 @@ export class SendDispatcher {
     await this.ports.alert?.(code, occurredAt);
   }
 
+  private stageCondition(code: SendEventCode, now: number): void {
+    stageSendEvent(this.ports.sql, code, now);
+    // The outbox owns the first alert. Start the reminder cooldown on its UTC day, even if the check runs tomorrow.
+    this.ports.sql.exec(`INSERT INTO mailbox_alerts (code, since, sent_at) VALUES (?, ?, ?)
+      ON CONFLICT (code) DO UPDATE SET sent_at = excluded.sent_at`, code, now, now);
+  }
+
   private expirePreMark(id: string, now: number, timers: TimerTable): void {
-    if (this.ports.sending && this.stalls.expire(id, now)) this.ports.journalDue(timers);
+    if (this.ports.sending && this.stalls.expire(id, now)) {
+      this.stageCondition('send_stalled', now);
+      this.ports.journalDue(timers);
+    }
   }
 
   private ctx(ready: Ready): Ctx {
@@ -383,7 +393,7 @@ export class SendDispatcher {
         }
         endLease(m, ctx);
         m.d.heldAt = ctx.now;
-        stageSendEvent(ports.sql, 'send_held', ctx.now);
+        this.stageCondition('send_held', ctx.now);
         console.error({ code: 'send_held' });
         this.commit(m, ready, timers, ctx.now + HOLD_RECHECK_MS);
         return { status: 'not_now', reason: 'held' };
@@ -909,7 +919,7 @@ export class SendDispatcher {
         const now = this.ports.now();
         const inserted = this.ports.sql.exec('INSERT OR IGNORE INTO mailbox_send_result_alerts VALUES (?, ?, ?, ?, ?) RETURNING 1', id, row.epoch,
           row.attempt, code, now).toArray().length > 0;
-        if (inserted) stageSendEvent(this.ports.sql, code === 'unapplied' ? 'send_result_unapplied' : 'send_result_stuck', now);
+        if (inserted) this.stageCondition(code === 'unapplied' ? 'send_result_unapplied' : 'send_result_stuck', now);
         changed = inserted || changed;
       }
       if (changed) this.ports.journalDue(timers);

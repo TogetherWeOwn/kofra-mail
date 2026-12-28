@@ -15,6 +15,7 @@ export interface MessageRecord {
   rawKey: string;
   attachments: readonly MessageAttachment[];
   verdict: string;
+  reportViewRefusal?(reason: string): Promise<boolean>;
 }
 
 export function attachmentFor(message: MessageRecord, part: number): MessageAttachment | undefined {

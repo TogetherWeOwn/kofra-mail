@@ -223,7 +223,7 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
   }
   const { scripts } = JSON.parse(readFileSync(join(ROOT, "workers/mail-backend/package.json"), "utf8"));
   // Node ignores --test-shard after the file names, and every shard would run every file.
-  assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts$/);
+  assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts test\/\*\.test\.mjs$/);
 });
 
 test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
