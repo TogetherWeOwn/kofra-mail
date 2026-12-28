@@ -1,7 +1,8 @@
 import type { Idempotent } from '@riaklo/mail-contract';
 
-export function mailAction() {
-  let attempt: { fingerprint: string; options: Idempotent } | undefined;
+export type MailAttempt = { fingerprint: string; options: Idempotent };
+
+export function mailAction(attempt?: MailAttempt) {
   return {
     options(input: unknown): Idempotent {
       const fingerprint = JSON.stringify(input);
@@ -10,6 +11,7 @@ export function mailAction() {
       }
       return attempt.options;
     },
+    current() { return attempt; },
     clear() { attempt = undefined; },
   };
 }
