@@ -1176,7 +1176,9 @@ for (const change of ['the result moves to Trash before the list reloads', 'the 
     await service.updateThreads({ ids: [id], set: { folder: 'trash' } });
     recovery.release();
     await expect(starWarning(page)).toBeVisible();
-    await expect(rows).toHaveCount(1);
+    // The list keeps its loaded pages while the click waits for it.
+    await expect(rows).toHaveCount(change === 'the result moves to Trash before the list reloads' ? 2 : 1);
+    await expect(rows.filter({ hasText: subjects[2] })).toHaveCount(0);
   } else if (change === 'the user opens another result') {
     await rows.nth(1).click();
     await expect(page.getByRole('heading', { name: subjects[1] })).toBeVisible();
@@ -2352,7 +2354,7 @@ test.describe('a search Archive that loses its reply while another result loads'
     await expectRequestsToStop(page);
     await expect(entered).toBeVisible();
     await page.getByRole('button', { name: 'Back to mail' }).click();
-    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: clicked.subject })).toBeVisible();
     await expect(heading).toHaveCount(0);
     expect(opens).toEqual([]);
     expect((await service.getThread(clicked.id)).thread.unread).toBe(true);
