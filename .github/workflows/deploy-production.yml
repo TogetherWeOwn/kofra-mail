@@ -20,7 +20,6 @@ jobs:
     environment:
       name: production
     permissions:
-      actions: read
       checks: read
       contents: read
       statuses: write
@@ -93,17 +92,20 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
         run: npm run build
       # After the build, which must not see the credentials, and before anything changes production.
-      - name: Check the migrations against the live release
+      - name: Check the pending migrations against production
         timeout-minutes: 3
         env:
-          GH_TOKEN: ${{ github.token }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        # The Workers of this deploy that are bound to the database. The two known versions are the release of run
+        # 52243460667, from before a deploy marked its versions.
         run: |
-          releases=$(bash .github/scripts/live-release.sh mail-backend kofra-mail-web)
-          for live in $releases; do
-            node .github/scripts/check-migration-safety.cjs "$live" workers/mail-backend/migrations/
-          done
+          scripts/shared-check live-base --worker mail-backend --worker kofra-mail-web \
+            --known 3bbc4070-953b-41e6-80f4-fa83b9da3c4b=e90385ca4e961942f702d8ce038565cf6ef67fd8 \
+            --known 15447c13-73ab-401e-a847-5741943b28cb=e90385ca4e961942f702d8ce038565cf6ef67fd8 \
+            --d1 "workers/mail-backend/migrations/=$CLOUDFLARE_D1_DATABASE_ID" -- \
+            node .github/scripts/check-migration-safety.cjs {base} workers/mail-backend/migrations/
       - id: apply
         name: Migrate the directory, deploy and verify production Workers
         timeout-minutes: 4

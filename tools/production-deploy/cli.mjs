@@ -168,7 +168,7 @@ export function runtime(work, domains = {}, directoryId, {
     },
     async upload(role, message) {
       const output = join(work, `${role}-output.jsonl`);
-      const result = run(role, uploadArgs(message), { WRANGLER_OUTPUT_FILE_PATH: output });
+      const result = run(role, uploadArgs(message, environment.GITHUB_SHA), { WRANGLER_OUTPUT_FILE_PATH: output });
       checkUploadResult(role, result);
       const reports = readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
       const deployments = reports.filter(line => line?.type === 'deploy');

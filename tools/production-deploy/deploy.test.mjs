@@ -464,7 +464,7 @@ test('a DO tag advance or a foreign active version is not rolled back', async ()
 
 test('Wrangler strict refusal is clear and rollback uses the non-forcing versions command', async () => {
   const { rollbackWithWrangler, uploadArgs, checkUploadResult } = await import('./deploy.mjs');
-  assert.deepEqual(uploadArgs(message), ['deploy', '--strict', '--message', message]);
+  assert.deepEqual(uploadArgs(message, sha), ['deploy', '--strict', '--message', message, '--tag', sha]);
   assert.throws(() => checkUploadResult('backend', { status: 0,
     stderr: 'Aborting the upload operation because of conflicts. To override and upload anyway, remove the `--strict` flag' }),
   /backend: Wrangler strict mode refused the upload; resolve remote conflicts/);
@@ -659,7 +659,7 @@ test('a production deploy starts by hand only, in one job that no switch or appr
   assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
   assert.equal(job.needs, undefined);
   assert.deepEqual(job.environment, { name: 'production' });
-  assert.deepEqual(job.permissions, { actions: 'read', checks: 'read', contents: 'read', statuses: 'write' });
+  assert.deepEqual(job.permissions, { checks: 'read', contents: 'read', statuses: 'write' });
   assert.doesNotMatch(source, /MAIL_DEPLOY|workflow_run|schedule:|mail-send|secrets\.inherit|check-ci|check-main|handoff/);
   const apply = job.steps.find(step => step.id === 'apply');
   assert.equal(apply['timeout-minutes'], 4);

@@ -20,11 +20,25 @@ The deploy does not wait for CI: it stops when `Check` on the commit has not pas
 
 ### Database changes
 
-A deploy cannot be undone by redeploying the previous commit once a migration has run, so migrations are expand/contract. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`) and stop writing the old one; drop or rename the old one in a later release, once no code at the live release names it. While a release can still be rolled back, keep writing both the old and the new representation (backfill existing rows) until rollback to the old code is no longer needed; only then stop writing the old one.
+A deploy cannot be undone by redeploying the previous commit once a migration has run, so a migration only adds. In one release add the new table or column (with a `DEFAULT` if it is `NOT NULL`). While a release can still be rolled back, keep writing both the old and the new representation (backfill existing rows) until rollback to the old code is no longer needed; only then stop writing the old one. The old table or column then stays unused: the deploy refuses every migration file that contains the word `DROP` or `RENAME`, also in a comment, and a `-- rollback-safe:` comment does not change that. Replace a rename: add the new name and move the code to it.
 
-The `Rollback-safe migrations` job in `Check` fails a pull request that drops or renames a table or column that code outside `migrations/` and docs still names, or that adds a `NOT NULL` column without a default. A reviewed exception takes a `-- rollback-safe: <reason>` comment on the statement. The checker detects only those cases: table or column drops, renames, and `NOT NULL` without `DEFAULT`. It does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
+The `Rollback-safe migrations` job in CI compares a pull request with `main` and only warns, because `main` can be ahead of production. It reports a changed, renamed or removed migration, a dropped or renamed table or column that code outside `migrations/` and docs still names, and a `NOT NULL` column without a default. A reviewed exception for a `NOT NULL` column takes a `-- rollback-safe: <reason>` comment on the statement. The check does not see data changes such as `DELETE` or `UPDATE` of existing rows, so those need review and a written recovery step before merging.
 
-A deploy ships every merge since the live release, so `.github/scripts/live-release.sh` finds that release, every later commit whose deploy may have changed production and the versions that Cloudflare serves after a rollback by hand, and the same check runs against each before anything migrates. When it stops the deploy, revert the migration that drops or renames. Then deploy code that no longer uses the name, and merge a drop again after that. The deploy refuses a gap in the numbers, so renumber the migrations after one that you take out. Replace a rename: add the new name, move the code, then drop the old one. This works only while no deploy can have applied the migration, and CI lets only a plain drop go that no later migration builds on. Anything else, a rename too, goes only together with all code and migrations merged since the live release. One that a deploy can have applied stays, and the code has to work without the name.
+A deploy ships every merge since the live release. So before it changes anything, `scripts/shared-check live-base` asks two questions. Cloudflare says which commit `mail-backend` and `kofra-mail-web` serve, also after a rollback by hand, and D1 says which migrations it has. The same check then runs on the pending migrations, with the serving code and with the new code, and here a finding stops the deploy. It also stops when a pending `CREATE ... IF NOT EXISTS` would be skipped because the name is taken, or when production gives no clear answer. `mail-observability` and `mail-content` have no database, so it does not ask about them.
+
+**Take out or change a merged migration.** This works while production does not have it:
+
+1. In one pull request, change the file, or delete it and renumber every later migration so that the numbers have no gap. With `0002_drop.sql` and `0003_history.sql` waiting, delete the first and rename the second to `0002_history.sql`.
+2. CI warns that these files already ran in production. It only knows `main`, so that can be wrong. Merge when `Check` is green.
+3. Start a deploy. It stops before it changes anything if production already has one of these migrations.
+
+A migration that production has stays as it is, with its name and its text. Put the file back and add a new migration.
+
+**When the check stops the deploy**, production is unchanged. Read the error of the step:
+
+- A pending migration is not safe: change it or take it out as above, then start a new deploy.
+- A Worker serves a version that no deploy marked with its commit: somebody uploaded it by hand. Roll back to a version from a deploy, then start a new one. Each deploy marks its versions with the commit, as the variable `RELEASE_SHA` and as the version tag.
+- An applied migration had more than one text on `main`: D1 records only names, and an earlier deploy stopped between its migrations and the upload. Compare the production schema and data with each version of the file (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 
 ### Rolling back
 
