@@ -847,6 +847,58 @@ test('a location with a routed link cannot be deleted, and release step 4b write
   await assert.rejects(h.as('admin').deleteLinkLocation(WORKSPACE_LOCATION_ID), { code: 'location_in_use' });
 }));
 
+test('queued mail waits on a live or renewed delete claim and dispatches once after an interrupted deletion expires', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90, 1);
+  const upload = await realUpload(mail, 'interrupted-delete', new Blob([approved]));
+  const draft = await realDraft(mail, from, upload.id);
+  const send = await mail.sendDraft(draft.id, { idempotencyKey: 'send-interrupted-delete', ifMatch: draft.revision });
+  const [link] = await frozen(h, send.id);
+  assert.equal(link.location.kind, 'workspace');
+  assert.equal(link.location.id, WORKSPACE_LOCATION_ID);
+  const locationState = () => h.directoryRows(
+    'SELECT state, delete_claim, delete_claimed_at FROM link_storage_locations WHERE workspace_id = ? AND location_id = ?',
+    WS, WORKSPACE_LOCATION_ID);
+
+  const claimedAt = await h.sends.now();
+  await h.directoryChange(
+    "UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'interrupted-1', delete_claimed_at = ? WHERE workspace_id = ? AND location_id = ?",
+    claimedAt, WS, WORKSPACE_LOCATION_ID);
+  await h.advance(UNDO);
+  assert.equal((await h.sendState(send.id)).row?.state, 'queued');
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  assert.deepEqual(await h.sends.queue(), []);
+  assert.equal((await links.fetch(path(link))).status, 404);
+  assert.deepEqual(await locationState(), [{ state: 'deleting', delete_claim: 'interrupted-1', delete_claimed_at: claimedAt }]);
+
+  const [due1] = (await h.sendState(send.id)).drive;
+  const renewedAt = due1 - 59_999;
+  await h.directoryChange(
+    "UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'renewed-2', delete_claimed_at = ? WHERE workspace_id = ? AND location_id = ?",
+    renewedAt, WS, WORKSPACE_LOCATION_ID);
+  await h.advance(due1 - await h.sends.now());
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  assert.deepEqual(await h.sends.queue(), []);
+  assert.deepEqual(await locationState(), [{ state: 'deleting', delete_claim: 'renewed-2', delete_claimed_at: renewedAt }]);
+
+  const [due2] = (await h.sendState(send.id)).drive;
+  assert.ok(due2 >= renewedAt + 60_000);
+  await h.advance(due2 - await h.sends.now());
+  assert.deepEqual(await locationState(), [{ state: 'active', delete_claim: null, delete_claimed_at: null }]);
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), [{ link_id: link.id }]);
+  assert.deepEqual(await h.sends.queue(), [{ kind: 'dispatch', ws: WS, mb: MB, sendId: send.id }]);
+
+  const download = await links.fetch(path(link, '/download'));
+  assert.equal(download.status, 200);
+  assert.equal(sha(await download.arrayBuffer()), sha(approved));
+  links.put('workspace', link.key, bytesOf(approved.byteLength, 2));
+  assert.equal((await links.fetch(path(link, '/download'))).status, 502);
+  assert.equal(links.stores.workspace.calls.at(-1)?.status, 412);
+  links.put('workspace', link.key, approved);
+  await h.consumer('drain', WS, MB);
+  assert.equal(await emailCalls(h), 1);
+  assert.equal((await mail.getSend(send.id)).state, 'sent');
+}, uploadOptions));
+
 test('a routing row that already names another link holds the send as a breach and enqueues nothing', () => withLinks(async (h, mail, from, links) => {
   const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(64))]);
   const [link] = await frozen(h, id);

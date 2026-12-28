@@ -605,7 +605,8 @@ export class SendDriver {
     if (!ports.linkRoutes) return false;
     const { workspaceId, mailboxId } = start.scope;
     let outcome: Awaited<ReturnType<typeof routeLinks>>;
-    try { outcome = await routeLinks(ports.linkRoutes, workspaceId, mailboxId, links, this.timer.now); }
+    const routedAt = Math.max(this.timer.now, ports.clock?.() ?? this.timer.now);
+    try { outcome = await routeLinks(ports.linkRoutes, workspaceId, mailboxId, links, routedAt); }
     catch {
       console.error({ code: 'link_route_retry' });
       return false;
