@@ -811,6 +811,8 @@ const upload = 'type Upload = { complete(parts: R2UploadedPart[]): Promise<unkno
 const put = `export async function save(s: DurableObjectStorage) { s.kv.put('a', 1); const put = () => s.kv.put('b', 1);`;
 const prep = `function prep(id: string) { return db.prepare('DELETE FROM a WHERE id = ?').bind(id); }`;
 const atomic = 'export function save(s: DurableObjectStorage) { return s.transaction(update); }';
+const choices = `async function none() {} async function one() { await bucket.put('a', '1'); }`;
+const shape = 'declare function next(): Promise<number>; export class Shape { constructor(private readonly sql: SqlStorage) {}';
 const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string]> = {
   'case 1: a default that is a write, read caller first': ['run', 'single', `${prune} export function preview() { return prune('SELECT 1'); } export function purge() { return prune(); }`],
   'case 1: a default that is a write, write caller first': ['run', 'single', `${prune} export function purge() { return prune(); } export function preview() { return prune('SELECT 1'); }`],
@@ -901,6 +903,31 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
     export function save(s: DurableObjectStorage) { return s.transaction((tx) => update({ tx })); }`],
   'a helper that writes through the same transaction': ['update', 'single', `async function one(tx: DurableObjectTransaction) { await tx.put('a', 1); } async function update(tx: DurableObjectTransaction) { await one(tx); await tx.put('b', 2); } ${atomic}`],
   'two transactions': ['save', 'multi', `export async function save(a: { tx: DurableObjectTransaction }, b: { tx: DurableObjectTransaction }) { const { tx } = a; await tx.put('a', 1); await b.tx.put('b', 2); }`],
+
+  // The CodeRabbit review of #163.
+  'added SQL text that starts with a comment': ['go', 'single', `export function go(sql: SqlStorage, yes: boolean) { let q = ''; if (yes) q += '-- read\\nSELECT 1'; else q += '-- write\\nDELETE FROM a'; return sql.exec(q); }`],
+  'a comment that names a write': ['go', 'none', `export function go(sql: SqlStorage) { return sql.exec('/* update later */ SELECT 1'); }`],
+  'a function that is one of two': ['save', 'multi', `${choices} export async function save(yes: boolean) { const go = yes ? none : one; await bucket.delete('z'); await go(); }`],
+  'a function that is replaced later': ['save', 'multi', `${choices} export async function save(yes: boolean) { let go = none; if (yes) go = one; await bucket.delete('z'); await Promise.resolve().then(go); }`],
+  'only one of two functions runs': ['save', 'single', `export async function save(yes: boolean) { const go = yes ? () => bucket.put('a', '1') : () => bucket.put('b', '1'); await go(); }`],
+  'a getter that is read before an await': ['Shape.save', 'single', `${shape} get size() { this.sql.exec('DELETE FROM b'); return 1; }
+    async save() { this.sql.exec('DELETE FROM a'); return this.size + (await next()); } }`],
+  'a getter that is read after an await': ['Shape.save', 'multi', `${shape} get size() { this.sql.exec('DELETE FROM b'); return 1; }
+    async save() { this.sql.exec('DELETE FROM a'); return (await next()) + this.size; } }`],
+  'an upload that a handed-on function completes': ['save', 'multi', `async function invoke(fn: () => Promise<void>) { await fn(); }
+    export async function save(id: string) { const u = bucket.resumeMultipartUpload('k', id); async function finish() { await u.complete([]); } await invoke(finish); await bucket.delete('old'); }`],
+  'a helper that ignores the transaction it receives': ['save', 'multi', `declare const other: DurableObjectTransaction; async function helper(unused: DurableObjectTransaction) { await other.put('b', 1); }
+    export async function save(tx: DurableObjectTransaction) { await tx.put('a', 1); await helper(tx); }`],
+  'a helper that uses one of two transactions': ['save', 'single', `async function helper(x: DurableObjectTransaction, y: DurableObjectTransaction) { await y.put('b', 1); }
+    export async function save(x: DurableObjectTransaction, y: DurableObjectTransaction) { await y.put('a', 1); await helper(x, y); }`],
+  'a getter that writes at once and returns a promise': ['Shape.save', 'single', `${shape} get work() { this.sql.exec('DELETE FROM b'); return Promise.resolve(); }
+    async save() { this.sql.exec('DELETE FROM a'); await this.work; } }`],
+  'a helper that pauses before it writes': ['Shape.save', 'multi', `${shape} async inner() { await next(); this.sql.exec('DELETE FROM b'); } work() { return this.inner(); }
+    async save() { this.sql.exec('DELETE FROM a'); await this.work(); } }`],
+  'an await between two writes of a module': ['<module>', 'multi', `declare const sql: SqlStorage; export const a = sql.exec('DELETE FROM a'); await bucket.head('k'); sql.exec('DELETE FROM b');`],
+  'an await after two writes of a module': ['<module>', 'single', `declare const sql: SqlStorage; sql.exec('DELETE FROM a'); sql.exec('DELETE FROM b'); await bucket.head('k'); export {};`],
+  'helpers that call each other': ['save', 'multi', `async function a(n: number): Promise<void> { if (n) await b(n - 1); else await bucket.put('k', '1'); } async function b(n: number): Promise<void> { await a(n); }
+    export async function first() { await a(1); } export async function save() { await b(1); await bucket.delete('z'); }`],
 };
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';

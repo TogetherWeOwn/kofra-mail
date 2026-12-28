@@ -359,7 +359,7 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
         }
         const wrapped = wraps.flatMap((text) => starts.map((start) => text.replaceAll(earlier, () => start ?? UNREADABLE)));
         // An empty text gets its verb from any one of the parts that are added to it.
-        const verbs = starts.some((text) => text?.trim() === '') ? appended.filter((text) => STARTS_WITH_WRITE.test(text)) : [];
+        const verbs = starts.some((text) => text?.trim() === '') ? appended.filter((text) => STARTS_WITH_WRITE.test(withoutComments(text))) : [];
         if (appended.length === 0) return mergeTexts([...starts, ...wrapped]);
         // Text is only added to a variable that has one by then.
         return mergeTexts([...joinTexts([...starts, ...wrapped].filter((text) => text !== undefined), [appended.join('')]), ...verbs]);
@@ -384,16 +384,18 @@ function possibleTexts(expression: ts.Expression, checker: ts.TypeChecker, passe
   return [null];
 }
 
+const withoutComments = (sql: string) => sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' ');
+
 function isMutatingSqlText(sql: string | null | undefined): boolean {
   if (sql === null || sql === undefined) return false;
-  const stripped = sql.replace(/--[^\n]*/g, ' ').trim();
+  const stripped = withoutComments(sql).trim();
   if (/^(SELECT|EXPLAIN|PRAGMA)\b/i.test(stripped)) return false;
   return MUTATING_SQL.test(stripped);
 }
 
 /** The verb is missing, so this can be a write: `build() + ' RETURNING id'`, also after a comment. */
 function isUnreadableSqlText(sql: string | null): boolean {
-  return sql === null || /^[\s;]*\?/.test(sql.replace(/--[^\n]*|\/\*[\s\S]*?\*\//g, ' '));
+  return sql === null || /^[\s;]*\?/.test(withoutComments(sql));
 }
 
 function typeNameIncludes(checker: ts.TypeChecker, type: ts.Type, names: readonly string[]): boolean {
@@ -513,16 +515,18 @@ function classMemberOwner(node: ts.Node): WriteOwner | null {
   return null;
 }
 
-/** Owner for code outside every named function, so that a write there is reported and not dropped. */
+/** Owner for code outside every named function, so that a write there is reported and not dropped. Code that the module runs itself is one workflow. */
 function moduleLevelOwner(node: ts.Node): WriteOwner {
   let cur = node;
+  const runsNow = !ts.findAncestor(node, ts.isFunctionLike);
   while (!ts.isSourceFile(cur.parent)) {
-    if (ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && ts.isSourceFile(cur.parent.parent.parent)) {
+    if (!runsNow && ts.isVariableDeclaration(cur) && ts.isIdentifier(cur.name) && ts.isSourceFile(cur.parent.parent.parent)) {
       return { node: cur, symbol: cur.name.text, isAsync: containsAsyncFunction(cur) };
     }
     cur = cur.parent;
   }
-  return { node: cur, symbol: ts.isExportAssignment(cur) ? 'default' : '<module>', isAsync: containsAsyncFunction(cur) };
+  if (!runsNow && ts.isExportAssignment(cur)) return { node: cur, symbol: 'default', isAsync: containsAsyncFunction(cur) };
+  return { node: cur.parent, symbol: '<module>', isAsync: containsAsyncFunction(cur) || pausesIn(cur.parent).some((p) => p.fn === cur.parent) };
 }
 
 function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
@@ -677,28 +681,21 @@ function usedClassAccessors(node: ts.PropertyAccessExpression, checker: ts.TypeC
   return accessors.filter((a) => ts.isClassLike(a.parent) && (ts.isSetAccessor(a) ? sets : operator !== ts.SyntaxKind.EqualsToken));
 }
 
-/** The function that a name refers to, also through `const save = saveOne` or `{ save: saveOne }`. */
-function namedFunction(arg: ts.Expression, checker: ts.TypeChecker, seen = new Set<ts.Node>()): ts.SignatureDeclaration | null {
-  const name = unwrapExpression(arg);
-  if (ts.isConditionalExpression(name)) return namedFunction(name.whenTrue, checker, seen) ?? namedFunction(name.whenFalse, checker, seen);
-  if (!ts.isIdentifier(name) && !ts.isPropertyAccessExpression(name)) return null;
+/** Every function that a name can refer to, also through `const save = saveOne`, `f ? one : two`, a later assignment or `{ save: saveOne }`. */
+function namedFunctions(value: ts.Expression, checker: ts.TypeChecker, seen: Seen = new Set()): ts.SignatureDeclaration[] {
+  const name = unwrapExpression(value);
+  const all = (values: ReadonlyArray<ts.Expression | null>, scope = seen) => [...new Set(values.flatMap((v) => (v ? namedFunctions(v, checker, scope) : [])))];
+  if (ts.isConditionalExpression(name)) return all([name.whenTrue, name.whenFalse]);
+  if (ts.isBinaryExpression(name) && [ts.SyntaxKind.QuestionQuestionToken, ts.SyntaxKind.BarBarToken].includes(name.operatorToken.kind)) return all([name.left, name.right]);
+  if (!ts.isIdentifier(name) && !ts.isPropertyAccessExpression(name)) return seen.size > 0 && (ts.isArrowFunction(name) || ts.isFunctionExpression(name)) ? [name] : [];
   const decl = declarationOf(ts.isIdentifier(name) ? name : name.name, checker);
-  if (!decl || seen.has(decl)) return null;
-  seen.add(decl);
+  if (!decl || seen.has(decl)) return [];
   if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) {
     // An overload has no body. An abstract method has none anywhere.
-    const all = decl.name ? (checker.getSymbolAtLocation(decl.name)?.declarations ?? []) : [decl];
-    return all.find((d): d is typeof decl => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body) ?? null;
+    const declared = decl.name ? (checker.getSymbolAtLocation(decl.name)?.declarations ?? []) : [decl];
+    return declared.filter((d) => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body).slice(0, 1) as ts.SignatureDeclaration[];
   }
-  if (!(ts.isVariableDeclaration(decl) || ts.isPropertyDeclaration(decl) || ts.isPropertyAssignment(decl)) || !decl.initializer) return null;
-  const init = unwrapExpression(decl.initializer);
-  return ts.isArrowFunction(init) || ts.isFunctionExpression(init) ? init : namedFunction(init, checker, seen);
-}
-
-/** The possible callbacks of one argument. Only one side of `f ? one : two` runs. */
-function callbackChoices(arg: ts.Expression): ts.Expression[] {
-  const choice = unwrapExpression(arg);
-  return ts.isConditionalExpression(choice) ? [choice.whenTrue, choice.whenFalse].flatMap(callbackChoices) : [arg];
+  return all(possibleValues(decl, checker), new Set(seen).add(decl));
 }
 
 /** The call starts work that goes on after it returns, whether or not the caller awaits it there. */
@@ -725,9 +722,11 @@ function pausesIn(boundary: ts.Node): Pause[] {
 
 const contains = (outer: ts.Node, inner: ts.Node): boolean => outer.pos <= inner.pos && inner.end <= outer.end;
 
+const isAssigned = (node: ts.Node) => ts.isBinaryExpression(node.parent) && node.parent.left === node && isAssignment(node.parent.operatorToken.kind);
+
 /** A call runs after its arguments, so at its end. A setter runs after the value that it receives. */
 function runsAt(node: ts.Node): number {
-  return ts.isBinaryExpression(node.parent) && node.parent.left === node ? node.parent.end + 0.5 : node.end;
+  return isAssigned(node) ? node.parent.end + 0.5 : node.end;
 }
 
 /** Every place in the target files that names a variable, parameter, property or function. */
@@ -777,8 +776,7 @@ function endUses(value: ts.Expression, uses: Uses, checker: ts.TypeChecker, seen
   const object = ts.isObjectLiteralExpression(parent.parent) ? parent.parent : null;
   // `const queue: Queue = { save }` names the property of the type.
   const typed = object && ts.isObjectLiteralElementLike(parent) ? checker.getContextualType(object)?.getProperty(parent.name!.getText())?.valueDeclaration : undefined;
-  const isTarget = (use: ts.Expression) => ts.isBinaryExpression(use.parent) && use.parent.left === use && isAssignment(use.parent.operatorToken.kind);
-  const found = [holder, typed].flatMap((decl) => (decl && uses.get(decl)) ?? []).filter((use) => !isTarget(use)).flatMap((use) => endUses(use, uses, checker, next));
+  const found = [holder, typed].flatMap((decl) => (decl && uses.get(decl)) ?? []).filter((use) => !isAssigned(use)).flatMap((use) => endUses(use, uses, checker, next));
   // An object can take its property to places that we do not see, unless only its properties are used.
   const isSeen = ts.isVariableDeclaration(holder) || ts.isParameter(holder) || (object && endUses(object, uses, checker, next).every((use) => ts.isPropertyAccessExpression(use.parent)));
   return isSeen ? found : [cur, ...found];
@@ -1004,6 +1002,13 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
   return false;
 }
 
+/** The function is not the current one, and not every use of it is a call or a callback that counts as one. */
+function isRunElsewhere(fn: ts.Node | undefined, current: ts.Node | undefined, uses: Uses): boolean {
+  if (!fn || fn === current || ts.isClassLike(fn.parent)) return false;
+  const found = uses.get(ts.isVariableDeclaration(fn.parent) ? fn.parent : fn) ?? [];
+  return found.length === 0 || found.some((use) => !ts.isCallExpression(use.parent) || (use.parent.expression !== use && !INLINE_CALLBACK_WRAPPERS.has(calledName(use.parent))));
+}
+
 /** The calls on an upload handle that write, wherever the handle goes, and whether other code receives it. */
 function uploadCalls(handle: ts.Expression, uses: Uses, checker: ts.TypeChecker, seen: Seen = new Set()): { writes: ts.CallExpression[]; handedOn: boolean } {
   const found = { writes: [] as ts.CallExpression[], handedOn: false };
@@ -1017,6 +1022,8 @@ function uploadCalls(handle: ts.Expression, uses: Uses, checker: ts.TypeChecker,
   };
   for (const use of endUses(handle, uses, checker)) {
     const { parent } = use;
+    // `await invoke(finish)`: a function that uses the handle goes to a helper, so its write is not a step here.
+    found.handedOn ||= isRunElsewhere(enclosingNamedFunction(use)?.node, enclosingNamedFunction(handle)?.node, uses);
     if (isOnlyTested(use) || (ts.isBinaryExpression(parent) && parent.right === use) || ts.isPropertyDeclaration(parent)) continue;
     if (ts.isPropertyAccessExpression(parent)) {
       if (!R2_MULTIPART_METHODS.has(parent.name.text)) continue;
@@ -1288,17 +1295,17 @@ const isAlias = (node: ts.Node) =>
 /** The function behind a member of a class or object, also for `{ save }` and `{ save: saveOne }`. */
 function memberFunction(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
   if (ts.isMethodDeclaration(node)) return node.body ? node : null;
-  if (ts.isShorthandPropertyAssignment(node)) return namedFunction(node.name, checker);
+  if (ts.isShorthandPropertyAssignment(node)) return namedFunctions(node.name, checker)[0] ?? null;
   if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return null;
   const value = unwrapExpression(node.initializer);
-  return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : namedFunction(value, checker);
+  return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : (namedFunctions(value, checker)[0] ?? null);
 }
 
 /** The body that a call runs, also when the call resolves to an overload or a member of an object. */
 function calledFunction(call: ts.CallExpression, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
   const decl = checker.getResolvedSignature(call)?.declaration;
   if (!decl || !ts.isFunctionLike(decl)) return null;
-  return 'body' in decl && decl.body ? decl : namedFunction(call.expression, checker);
+  return 'body' in decl && decl.body ? decl : (namedFunctions(call.expression, checker)[0] ?? null);
 }
 
 /** Collects every text that the target files pass to each parameter, so that helpers like internal-handoff.ts#takePages resolve their SQL. */
@@ -1343,8 +1350,7 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
         const { parent } = ref;
         if (('name' in parent && parent.name === ref) || isAlias(parent) || ts.isImportSpecifier(parent) || ts.isExportSpecifier(parent) || ts.isTypeQueryNode(parent)) return;
         if (ts.isCallExpression(parent) && parent.expression === ref) return;
-        const fn = namedFunction(ref, checker);
-        if (fn) pass(fn, null);
+        for (const fn of namedFunctions(ref, checker)) pass(fn, null);
       }
     });
   }
@@ -1368,6 +1374,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   const checker = program.getTypeChecker();
 
   const allWrites: WriteSite[] = [];
+  type CallSite = { targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transactions: Array<string | null> };
   const fnMap = new Map<
     string,
     {
@@ -1378,7 +1385,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression; region: ts.CallExpression | null }>;
       callees: Set<string>;
-      callSites: Array<{ targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transaction: string | null }>;
+      callSites: CallSite[];
       hasBannedPostCommitRelease: boolean;
     }
   >();
@@ -1408,6 +1415,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       };
       fnMap.set(id, entry);
     }
+    entry.isAsync ||= isAsync;
     return entry;
   };
 
@@ -1439,8 +1447,6 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       if (!targetOwner) return;
       const targetId = `${targetFile}#${targetOwner.symbol}`;
       if (targetId === `${rel}#${owner.symbol}`) return;
-      const received = ts.isCallExpression(node) ? node.arguments.map((arg) => transactionObjectRegion(arg, checker)) : [];
-      const transactions = new Set(received.filter((id) => id !== null));
       entry.callees.add(targetId);
       entry.callSites.push({
         targetId,
@@ -1449,7 +1455,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         returnsPromise: returnsPromise(node, decl, checker),
         asCallback,
         region: enclosingAtomicRegion(node, owner.node),
-        transaction: transactions.size === 1 ? [...transactions][0] : null,
+        transactions: ts.isCallExpression(node) ? node.arguments.map((arg) => transactionObjectRegion(arg, checker)) : [],
       });
     };
 
@@ -1466,13 +1472,12 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
 
         const decl = checker.getResolvedSignature(node)?.declaration;
-        if (decl && ts.isFunctionLike(decl)) addCallSite(entry, decl, node, owner);
+        // `const save = f ? one : two; save()` can run both. TypeScript names only one.
+        const called = namedFunctions(node.expression, checker);
+        for (const fn of called.length > 0 ? called : [decl]) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
         // `storage.transaction(save)` and `ids.map(save)` run `save`, like an inline callback.
         if (INLINE_CALLBACK_WRAPPERS.has(calledName(node))) {
-          for (const arg of node.arguments.flatMap(callbackChoices)) {
-            const callback = namedFunction(arg, checker);
-            if (callback) addCallSite(entry, callback, arg, owner, true);
-          }
+          for (const arg of node.arguments) for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
         }
 
         const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
@@ -1512,20 +1517,18 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   }
 
   const transitiveStores = new Map<string, Set<StoreKind>>();
-  const getStores = (id: string, stack = new Set<string>()): Set<StoreKind> => {
+  const getStores = (id: string): Set<StoreKind> => {
     const cached = transitiveStores.get(id);
     if (cached) return cached;
-    if (stack.has(id)) return new Set();
-    stack.add(id);
-    const entry = fnMap.get(id);
     const out = new Set<StoreKind>();
-    if (entry) {
-      for (const w of entry.writes) out.add(w.site.store);
-      for (const callee of entry.callees) {
-        for (const s of getStores(callee, stack)) out.add(s);
-      }
-    }
-    stack.delete(id);
+    const seen = new Set<string>();
+    const collect = (from: string): void => {
+      if (seen.has(from)) return;
+      seen.add(from);
+      fnMap.get(from)?.writes.forEach((w) => out.add(w.site.store));
+      fnMap.get(from)?.callees.forEach(collect);
+    };
+    collect(id);
     transitiveStores.set(id, out);
     return out;
   };
@@ -1538,15 +1541,31 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || [...entry.callees].some((c) => executesWrite(c, stack));
   };
 
-  /** Every write of the function goes through a transaction object that it received. */
-  const writesInTransaction = (id: string, stack = new Set<string>()): boolean => {
+  /** The helper only makes synchronous writes and never pauses, so they are done when the call returns. */
+  const writesAtOnce = (id: string, stack = new Set<string>()): boolean => {
     const entry = fnMap.get(id);
     if (!entry || stack.has(id)) return true;
     stack.add(id);
     return (
-      entry.writes.every((w) => w.site.atomicRegion?.startsWith('transaction:')) &&
-      entry.callSites.every((cs) => getStores(cs.targetId).size === 0 || (cs.transaction !== null && writesInTransaction(cs.targetId, stack)))
+      [...getStores(id)].every((s) => !ASYNC_STORES.has(s)) &&
+      pausesIn(entry.node).length === 0 &&
+      !entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) &&
+      entry.callSites.every((cs) => getStores(cs.targetId).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.targetId, stack)))
     );
+  };
+
+  /** The transaction of the caller that all writes of a helper go through. `null` if one of them can use another store or transaction. */
+  const transactionOf = (cs: CallSite, stack = new Set<string>()): string | null => {
+    const entry = fnMap.get(cs.targetId);
+    if (!entry || stack.has(cs.targetId)) return null;
+    const next = new Set(stack).add(cs.targetId);
+    const used = [
+      ...entry.writes.map((w) => w.site.atomicRegion),
+      ...entry.callSites.filter((inner) => getStores(inner.targetId).size > 0).map((inner) => transactionOf(inner, next)),
+    ];
+    const fn = ts.isPropertyDeclaration(entry.node) ? memberFunction(entry.node, checker) : ts.isFunctionLike(entry.node) ? entry.node : null;
+    const received = used.map((region) => cs.transactions[fn?.parameters.findIndex((p) => region === `transaction:@${p.getStart()}`) ?? -1] ?? null);
+    return received.length > 0 && received.every((region) => region === received[0]) ? received[0] : null;
   };
 
   const invokedOutsideTx = new Set<string>();
@@ -1594,6 +1613,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // `p.then(onOk, onError)` runs only one of the two.
     const areThenBranches = (a: Step, b: Step): boolean =>
       a.asCallback && b.asCallback && a.node !== b.node && a.node.parent === b.node.parent && ts.isCallExpression(a.node.parent) && calledName(a.node.parent) === 'then';
+    // `save()` or `then(save)`, where `save` is one of two functions. A `+=` runs both the getter and the setter.
+    const areChoices = (a: Step, b: Step): boolean => a.node === b.node && !a.direct && !b.direct && (a.asCallback || ts.isCallExpression(a.node));
     // Include functions with direct durable writes, OR async/promise-chained functions combining >= 2 writing steps or looping a write.
     type Step = {
       node: ts.Node;
@@ -1646,7 +1667,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       addStep(
         {
           node: cs.callNode,
-          awaited: cs.awaited || cs.returnsPromise,
+          awaited: (cs.awaited || cs.returnsPromise) && !writesAtOnce(cs.targetId),
           promiseChained: isPromiseChained(cs.callNode, entry.node),
           asyncStore: targetStores.some((s) => ASYNC_STORES.has(s)),
           inLoop: isInsideLoop(cs.callNode, entry.node),
@@ -1654,7 +1675,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           direct: false,
           asCallback: cs.asCallback,
         },
-        atomicRegionFor(regionKey(cs.region) ?? (writesInTransaction(cs.targetId) ? cs.transaction : null), targetStores),
+        atomicRegionFor(regionKey(cs.region) ?? transactionOf(cs), targetStores),
         cs.region,
       );
     }
@@ -1688,6 +1709,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         if (
           !areMutuallyExclusive(effectiveSteps[i].node, effectiveSteps[j].node, entry.node) &&
           !areThenBranches(effectiveSteps[i], effectiveSteps[j]) &&
+          !areChoices(effectiveSteps[i], effectiveSteps[j]) &&
           areSeparate(effectiveSteps[i], effectiveSteps[j]) &&
           (effectiveSteps[i].awaited ||
             effectiveSteps[j].awaited ||
@@ -1738,7 +1760,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     functions.push({
       id,
       file: entry.file,
-      line: entry.line,
+      line: entry.symbol === '<module>' && entry.writes.length > 0 ? entry.writes[0].site.line : entry.line,
       symbol: entry.symbol,
       isAsync: entry.isAsync,
       stores: [...stores].sort(),
