@@ -465,6 +465,23 @@ test("every job that checks out code does not keep the token unless it pushes", 
   }
 });
 
+test("test-site-sweep.yml: the sweep gets its own read-only token, never the deploy token, and names it when it is missing", () => {
+  const { text, workflow } = workflows.find((w) => w.file === "test-site-sweep.yml");
+  assert.deepEqual([...new Set(text.match(/secrets\.\w+/g))].sort(),
+    ["secrets.CLOUDFLARE_ACCOUNT_ID", "secrets.TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN"]);
+  const copy = structuredClone(workflow);
+  const { run, env } = copy.jobs.sweep.steps.find(({ env }) => env?.CLOUDFLARE_API_TOKEN);
+  assert.equal(env.CLOUDFLARE_API_TOKEN, "${{ secrets.TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN }}");
+  assert.equal(env.CLOUDFLARE_ACCOUNT_ID, "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}");
+  delete env.CLOUDFLARE_API_TOKEN;
+  delete env.CLOUDFLARE_ACCOUNT_ID;
+  assert.doesNotMatch(JSON.stringify(copy), /\bsecrets\b/i);
+  // An unset secret reaches the step as an empty string.
+  const { status, stderr } = spawnSync("bash", ["-e", "-c", run], { encoding: "utf8", env: { PATH: process.env.PATH, CLOUDFLARE_API_TOKEN: "" } });
+  assert.notEqual(status, 0);
+  assert.match(stderr, /Add TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN/);
+});
+
 test("ci.yml: Check needs every other job, always runs, and fails a job skipped without a reason", () => {
   const ci = jobs(workflows.find((w) => w.file === "ci.yml").text);
   const check = ci.check;
