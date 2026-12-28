@@ -41,9 +41,12 @@ const runsProjectCode = (block) =>
 
 function cutOffJobs(workflow) {
   return Object.entries(workflow.jobs).flatMap(([name, job]) => {
-    // GitHub stops a job after 360 minutes by default. An expression has no value until the run.
-    const limit = Number(job["timeout-minutes"] ?? 360);
-    const needed = (job.steps ?? []).reduce((total, step) => total + (Number(step["timeout-minutes"]) || 0), 0);
+    // GitHub stops a job after 360 minutes by default. An expression has no value until the run, so only whole minutes are allowed.
+    const limit = job["timeout-minutes"] ?? 360;
+    const parts = (job.steps ?? []).flatMap((step) => step["timeout-minutes"] ?? []);
+    const odd = [limit, ...parts].filter((minutes) => !Number.isInteger(minutes) || minutes < 1);
+    if (odd.length > 0) return [`${name} has the time limit ${odd.join(", ")}. Write whole minutes.`];
+    const needed = parts.reduce((total, minutes) => total + minutes, 0);
     return needed > limit ? [`${name} stops after ${limit} minutes but its steps may use ${needed}`] : [];
   });
 }
@@ -123,13 +126,16 @@ test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
 });
 
-test("the timeout check adds up step limits and knows GitHub's default job limit", () => {
+test("the timeout check adds up step limits, knows GitHub's default job limit and takes only whole minutes", () => {
   for (const [cutOff, job] of [
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
     [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 16 }, { timeout-minutes: '${{ vars.LIMIT }}' }] }"],
     [true, "{ steps: [{ timeout-minutes: 200 }, { timeout-minutes: 200 }] }"],
     [false, "{ timeout-minutes: 22, steps: [{ timeout-minutes: 12 }, { run: build }, { timeout-minutes: 10 }] }"],
-    [false, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: '${{ vars.LIMIT }}' }] }"],
+    [true, "{ timeout-minutes: '${{ vars.LIMIT }}', steps: [{ timeout-minutes: 12 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 7.5 }] }"],
+    [true, "{ timeout-minutes: 15, steps: [{ timeout-minutes: 0 }] }"],
     [false, "{ steps: [{ timeout-minutes: 160 }, { timeout-minutes: 200 }] }"],
     [false, "{ uses: ./.github/workflows/build.yml }"],
   ]) assert.equal(cutOffJobs(parse(`jobs: { deploy: ${job} }`)).length > 0, cutOff, job);
