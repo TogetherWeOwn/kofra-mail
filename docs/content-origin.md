@@ -108,7 +108,8 @@ Cache-Control: private, no-store
 - The raw MIME's SHA-256 must match its content-addressed key before it is parsed.
 - A plain-text-only message renders as escaped text in `<pre>`. An expanded HTML body over 8 MiB falls back to escaped text or a neutral notice.
 - With `ri` false, remote images become an empty placeholder and no URL is emitted, so nothing is fetched. With `ri` true, each remote image becomes an `img` URL, at most 100 per body.
-- **Phishing.** For a message whose verdict is `phishing`, `ri` is ignored and every link loses its `href`, keeping its text.
+- The backend stores whether a body has any (`Message.remoteImages`) by reading it with this Worker's own element and CSS lists. If a change here lets more CSS load a remote image, messages already stored need checking again, as `backgroundsRead` did for backgrounds.
+- **Phishing.** For a message whose verdict is `phishing`, `ri` is ignored and every link loses its `href`, keeping its text. The app says the images stay blocked and offers no "Show images".
 
 ### 3.3 `cid`
 
@@ -121,7 +122,7 @@ Only PNG, JPEG, GIF or WebP whose magic bytes match the type, served `inline`. A
 
 ## 4. Sanitiser
 
-An allowlist sanitiser on the Workers `HTMLRewriter`, with no DOM. Anything not listed is removed. The element, attribute, URL and CSS lists are in `workers/mail-content/src/sanitise.ts` and `css.ts`, and the vector corpus (`workers/mail-content/test/corpus/vectors.json`, run by `sanitise.test.ts`) holds them. Three rules are easy to break:
+An allowlist sanitiser on the Workers `HTMLRewriter`, with no DOM. Anything not listed is removed. The element, attribute, URL and CSS lists are in `elements.ts`, `sanitise.ts`, `urls.ts` and `css.ts` in `workers/mail-content/src`, and the vector corpus (`workers/mail-content/test/corpus/vectors.json`, run by `sanitise.test.ts`) holds them. Three rules are easy to break:
 
 - **Raw-text elements are never unwrapped.** `HTMLRewriter` passes the contents of raw-text and RCDATA elements through as unescaped text, so unwrapping one would turn its text into live markup that the attribute and URL rules never saw. Every such element is removed with its content, except `style`, whose text is sanitised as CSS.
 - **Warnings live outside the iframe.** The app draws the phishing and suspicious-sender warnings above the iframe, never inside the content document. Message CSS cannot paint outside its iframe, so no `position`, `z-index`, `transform` or negative margin can hide them. That holds only while every attribute and style on the lists draws inside its own element. Check a new one in each browser before adding it.
@@ -137,7 +138,7 @@ The proxy loads remote images only after the user chooses "Show images" for that
 4. **The response.** Status 200 only, an allowed raster image type whose first bytes match it, and **never SVG**. The body is read whole, up to `remoteImageBytes`, before the response starts, so an image that turns out larger or slower still answers an empty 404. Outgoing headers are rebuilt from scratch with the section 3.1 headers. No upstream header passes through.
 5. **Failures** answer 404 with an empty body.
 6. **No fetch cache** in version 1. Every image request fetches upstream after verification.
-7. **Logging.** Never the token, never the remote URL. Only the purpose, status, byte count and the first 8 characters of `SHA-256(token)`. A stored message that the viewer refuses to parse in bounded memory logs the fixed code `mail_view_refused` with a fixed reason (`RefusalReason` in `workers/mail-backend/src/bounded-mime.ts`), answers an empty 404, and raises one `mail:view_refused` alert per message and reason through `MAIL_LOOKUP.reportViewRefusal`. Workers invocation logs are off for `mail-content`. Any log export is an operator acceptance step that verifies request URLs are redacted.
+7. **Logging.** Request access summaries never log the token or the remote URL. They record only the purpose, status, byte count, and the first 8 characters of `SHA-256(token)`. Failed attachment stream pipes log a separate error event with `code` set to `mail_attachment_pipe_failed` and `error` set to the error name or `'unknown'`. The failure event omits the token, remote URL, object key, and error message. Client cancellation can produce the same `mail_attachment_pipe_failed` event as an upstream failure, so this event is not suitable for direct paging. `workers/mail-content/wrangler.jsonc` sets `observability.logs.enabled` to `false`, so Worker logs are not retained by default. A stored message that the viewer refuses to parse in bounded memory logs the fixed code `mail_view_refused` with a fixed reason (`RefusalReason` in `workers/mail-backend/src/bounded-mime.ts`), answers an empty 404, and raises one `mail:view_refused` alert per message and reason through `MAIL_LOOKUP.reportViewRefusal`. Workers invocation logs are off for `mail-content`. Any log export is an operator acceptance step that verifies request URLs are redacted.
 
 Proxying still tells a sender that someone opened the message, and when. That is why images stay blocked until the user asks, and the UI says so next to "Show images".
 

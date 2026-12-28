@@ -35,7 +35,7 @@ This package holds the wire contract between the Riaklo Mail web app and its bac
 
 **Rules for every request:**
 - **`GET /session`** returns the user, mailbox, workspace role, `csrfToken`, `authTime`, `limits`, `features` and `state`. The client calls it first. It answers every signed-in workspace member, including one without a mailbox (then `mailbox` is absent).
-- **No session or an expired session:** 401 `unauthenticated`. The client starts sign-in again.
+- **No session or an expired session:** 401 `unauthenticated`. The client starts sign-in again. A redirect means the same: the API never redirects, but Cloudflare Access answers that way once its session has ended.
 - **CSRF:** every non-GET request must send `X-CSRF-Token` with the session's token. The server also checks `Origin` against the app origin. A failed check answers 403 `csrf_failed`. The token is an HMAC of the session id, so it changes whenever the session does.
 - **Mailbox binding:** the user is bound to a mailbox by the directory row created by an admin (`ownerUserId`). The server resolves the mailbox on every request, never from a cached session value, so an owner change takes effect on the next request; it also closes the previous owner's live-update sockets. If the session's user has no mailbox, every user route except `getSession` answers 403 `forbidden`; admin routes still work.
 - **Mailbox ownership** follows the session across navigation. Retained searches also use independent session checks. In every view the browser sends `bound=1` and `X-Mail-Context` (the URI-encoded JSON array of user, workspace and mailbox ids) for thread lists, conversation reads, message content and attachment operations, thread updates, label lists and view counts. The server compares the header with the authenticated assignment and checks ownership again at dispatch. A missing or mismatched context on a bound request returns 403. This condition cannot grant access or replace CSRF. Older clients omit both fields. Older servers reject the unknown query parameter, so a client still open during rollback must reload.
@@ -154,6 +154,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 - Terms are separated by spaces; double quotes group a phrase.
 - All terms must match the same message.
 - A term without an operator matches subject, addresses, the first `searchBodyBytes` of body text and attachment names.
+- Such a term matches whole words. In Chinese, Japanese, Korean, Thai, Lao, Khmer and Burmese it also matches inside longer text, because words there are not separated by spaces.
 
 **Operators:**
 
@@ -184,7 +185,7 @@ The M2 admin screen's group form stays demo-only until groups are designed.
 
 **Attachment references:**
 - `upload`: an unexpired upload of this mailbox.
-- `message`: an attachment part of a message in this mailbox (forwarding). Its name is the one the index stored: names from third-party mail and Drive have control characters, `/` and `\` removed when indexed (`indexedAttachmentName`), and the outbound MIME encodes every name that is not a plain token (RFC 2231). The draft holds a reference on that part, so Trash expiry of the source message cannot remove it before the draft is sent or deleted.
+- `message`: an attachment part of a message in this mailbox (forwarding). Its name is the one the index stored: names from third-party mail and Drive have control characters, `/` and `\` removed and are cut to 255 UTF-8 bytes when indexed (`indexedAttachmentName`), a received name before its extension (`shortenedAttachmentName`), and the outbound MIME encodes every name that is not a plain token (RFC 2231). The draft holds a reference on that part, so Trash expiry of the source message cannot remove it before the draft is sent or deleted.
 - `link`: a credential-free `https:` URL; it is sent as a link in the body and does not count toward `attachmentsPerMessage`.
 - `file_link`: a completed link upload of this mailbox, sent as a revocable download link (section 8.8). It does not count toward `attachmentsPerMessage`; a draft has at most `fileLinksPerMessage` of them. A draft whose encoded size exceeds `outboundMessageBytes` is refused at send with `message_too_large`; the client then offers to send large files as file links (when `features.fileLinks` is on), to remove them or, when `features.drive` is on, to share them as a Drive link (workspace members only).
 - An upload referred to by a draft does not expire.

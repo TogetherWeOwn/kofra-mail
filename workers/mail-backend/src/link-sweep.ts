@@ -8,8 +8,10 @@ export type LinkDisposition = { state: 'retry' | 'unused' | 'closed' } | { state
 
 export async function sweepLinkObjects(db: LinkDatabase, env: LinkUploadEnv, now: number,
   refs: (ws: string, mb: string, id: string) => Promise<LinkDisposition>): Promise<void> {
-  const { results } = await db.prepare(`SELECT * FROM link_objects WHERE sweep_at IS NOT NULL AND sweep_at <= ? ORDER BY sweep_at LIMIT ?`)
-    .bind(now, PAGE).all<LinkObject>();
+  const { results } = await db.prepare(`SELECT * FROM link_objects
+    WHERE sweep_at IS NOT NULL AND sweep_at <= ? AND (lease_until IS NULL OR lease_until <= ?)
+    ORDER BY sweep_at LIMIT ?`)
+    .bind(now, now, PAGE).all<LinkObject>();
   await Promise.all(results.map(row => sweep(db, env, row, now, refs)));
   await db.prepare(`DELETE FROM link_daily_bytes WHERE rowid IN
     (SELECT rowid FROM link_daily_bytes WHERE day < ? ORDER BY day LIMIT 100)`).bind(Math.floor(now / DAY) - 2).run();
@@ -88,8 +90,11 @@ async function sweep(db: LinkDatabase, env: LinkUploadEnv, row: LinkObject, now:
       .bind(Math.max(row.idem_expires, now + DAY), ...args).run();
   } catch {
     if (retiring && row.delete_since !== null && now - row.delete_since >= DAY && row.alert_at === null) {
-      await alert('delete_failed');
-      await db.prepare(`UPDATE link_objects SET alert_at = ? WHERE ${owned}`).bind(now, ...args).run();
+      await db.batch([
+        db.prepare(`INSERT OR IGNORE INTO mail_alerts (key, source, created_at) VALUES (?, ?, ?)`)
+          .bind(`delete_failed:${row.id}`, 'mail:delete_failed', now),
+        db.prepare(`UPDATE link_objects SET alert_at = ? WHERE ${owned}`).bind(now, ...args),
+      ]);
     } else if (!retiring && !row.confirmed && row.confirm_since !== null && now - row.confirm_since >= HOUR) await alert('link_confirm_stale');
     await reschedule(now + (retiring ? 5 * MINUTE : MINUTE), null, null);
   }
