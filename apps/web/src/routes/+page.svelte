@@ -104,7 +104,7 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number; moving?: string[] };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -153,7 +153,6 @@
   function clearErrors() { error = ''; updateErrors = []; }
   function showUpdateError(message: string) { if (!updateErrors.includes(message)) updateErrors.push(message); }
   function reportUpdate(change: PendingChange, message: string) {
-    if (change.moving?.length === 0) return;
     if (change.scope === access) showUpdateError(message);
     else if (heldSearch?.changes.includes(change) && !heldSearch.errors.includes(message)) heldSearch.errors.push(message);
   }
@@ -890,12 +889,18 @@
     const listTicket = request;
     const destination = links.find((item) => item.key === change.folder)?.text ?? 'Archive';
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending: PendingChange = { scope, moving: change.folder && ids };
+    const pending: PendingChange = { scope, folder: change.folder, saved: false, newerMoves: new Map() };
     if (change.folder) {
-      // Restored access allows a retry before the first move ends. The newest move of a conversation reports its outcome.
-      for (const earlier of pendingChanges) earlier.moving = earlier.moving?.filter(id => !ids.includes(id));
+      // Restored access allows a newer move before this one ends.
+      for (const earlier of pendingChanges) for (const id of ids) earlier.newerMoves.set(id, pending);
       latestMove = pending;
     }
+    // A move that changed nothing leaves the outcome to a newer one. Any other failed move may still arrive last,
+    // which only a saved move to the same folder makes harmless.
+    const replaced = (changedNothing: boolean) => ids.every(id => {
+      const newer = pending.newerMoves.get(id);
+      return newer && (changedNothing || (newer.saved && newer.folder === change.folder));
+    });
     pendingChanges.add(pending);
     try {
       if (waited && shown && !conversation) {
@@ -911,9 +916,10 @@
       const changed = await updateThreads(ids, change, conversation ?? shown);
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
-        else if (change.folder) reportUpdate(pending, `The move to ${destination} was cancelled. Check your search results and try again.`);
+        else if (change.folder && !replaced(true)) reportUpdate(pending, `The move to ${destination} was cancelled. Check your search results and try again.`);
         return;
       }
+      pending.saved = true;
       if (pending.scope !== access) return;
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
@@ -941,7 +947,7 @@
     } catch (cause) {
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
-      reportUpdate(pending, message);
+      if (!change.folder || !replaced(moved)) reportUpdate(pending, message);
       if (pending.scope !== access) return;
       listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
       if (!moved) return;
