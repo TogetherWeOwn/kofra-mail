@@ -2960,6 +2960,94 @@ test.describe('a search Archive refused after a newer mailbox check', oncePerLay
     await expect(page.getByRole('searchbox')).toHaveValue('from:mira@example.net');
     await expectNotArchived();
   });
+
+  test('hides mail and offers Try again when a late 401 refusal cannot confirm the session', async ({ page, origins }) => {
+    const { clicked, rows, refuse, heading, expectNotArchived } = await sendArchive(page, origins.appOrigin);
+    await rows.filter({ hasText: clicked.subject }).click();
+    await expect(heading).toBeVisible();
+    await expectRequestsToStop(page);
+
+    let failedReads = 0;
+    const failed = Promise.withResolvers<void>();
+    await page.route('**/api/v1/session', async route => {
+      if (failedReads < 2) {
+        failedReads++;
+        await route.fulfill(sessionFailure);
+        if (failedReads === 2) failed.resolve();
+        return;
+      }
+      await route.continue();
+    });
+    await refuse({ status: 401, json: { type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated' } });
+    await failed.promise;
+    await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+    await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+    await expect(heading).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(page.getByRole('searchbox')).toBeDisabled();
+    await expectRequestsToStop(page);
+
+    await page.getByRole('button', { name: 'Try again', exact: true }).click();
+    await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toHaveCount(0);
+    await expectNotArchived();
+  });
+
+  test('runs a fresh recovery read after an active recovery when a late refusal recheck fails', async ({ page, origins }) => {
+    const { clicked, rows, refuse, heading, expectNotArchived } = await sendArchive(page, origins.appOrigin);
+    let openFailed = false;
+    await page.route('**/api/v1/threads/*', async route => {
+      if (!openFailed && isConversationRead(route.request())) {
+        openFailed = true;
+        await route.fulfill({ status: 401, json: { type: 'urn:kofra-mail:problem:unauthenticated', title: 'Mail session expired', status: 401, code: 'unauthenticated' } });
+        return;
+      }
+      await route.fallback();
+    });
+
+    let sessionReads = 0;
+    const activeRecovery = Promise.withResolvers<void>();
+    const releaseActiveRecovery = Promise.withResolvers<void>();
+    const recheckFailed = Promise.withResolvers<void>();
+    const freshRecovery = Promise.withResolvers<void>();
+    await page.route('**/api/v1/session', async route => {
+      sessionReads++;
+      if (sessionReads === 2) {
+        activeRecovery.resolve();
+        await releaseActiveRecovery.promise;
+        await route.continue();
+        return;
+      }
+      if (sessionReads === 3) {
+        await route.fulfill(sessionFailure);
+        recheckFailed.resolve();
+        return;
+      }
+      if (sessionReads === 4) {
+        freshRecovery.resolve();
+        await route.continue();
+        return;
+      }
+      await route.continue();
+    });
+
+    await rows.filter({ hasText: clicked.subject }).click();
+    await activeRecovery.promise;
+    await refuse({ status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'forbidden', status: 403, code: 'forbidden' } });
+    await recheckFailed.promise;
+    await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+    await expect(page.getByText('Checking your mailbox…')).toBeVisible();
+
+    releaseActiveRecovery.resolve();
+    await freshRecovery.promise;
+    await expect(heading).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toHaveCount(0);
+    await expect(page.getByRole('button', { name: 'Try again', exact: true })).toHaveCount(0);
+    await expectRequestsToStop(page);
+    await expect(heading).toBeVisible();
+    await expectNotArchived();
+  });
 });
 
 test('a late Archive reply keeps the notice and selection of a newer move after the mailbox is confirmed', oncePerLayout, async ({ page, origins }) => {

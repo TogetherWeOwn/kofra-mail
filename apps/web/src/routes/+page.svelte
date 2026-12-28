@@ -130,6 +130,7 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = $state(false);
+  let recoveryQueued = false;
   const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
@@ -170,7 +171,7 @@
     if (matchingDraft(session)) await compose();
   }
   function applySession(next: PageSession | undefined): boolean {
-    if (next && !matchingDraft(next)) forgetRetainedDraft();
+    if (next && !next.mailboxUnconfirmed && !matchingDraft(next)) forgetRetainedDraft();
     truncatedQuotes.sync(next);
     const changed = session?.user.id !== next?.user.id || session?.workspace.id !== next?.workspace.id ||
       session?.mailbox?.id !== next?.mailbox?.id;
@@ -210,14 +211,24 @@
       await restoreRetainedDraft();
     }
   }
-  async function recoverSession() {
-    if (recoveringAccess) return;
+  async function recoverSession(queue = false) {
+    if (recoveringAccess) {
+      if (queue) recoveryQueued = true;
+      return;
+    }
     recoveringAccess = true;
     try {
-      const next = await checkMailbox();
-      if (next) reconcileSearch(next.state);
-    } catch {
-    } finally { recoveringAccess = false; }
+      do {
+        recoveryQueued = false;
+        try {
+          const next = await checkMailbox();
+          if (next) reconcileSearch(next.state);
+        } catch {}
+      } while (recoveryQueued && session?.mailboxUnconfirmed);
+    } finally {
+      recoveryQueued = false;
+      recoveringAccess = false;
+    }
   }
   async function retryMailbox() {
     error = '';
@@ -228,37 +239,51 @@
   function hasContent({ from, ...rest }: DraftEdits) {
     return from !== draft?.from || Object.values(rest).some((value) => value?.length);
   }
+  function retainDraft() {
+    const prior = session;
+    const edits = draft && composer?.snapshotEdits();
+    if (prior?.mailbox && edits && hasContent(edits)) {
+      retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
+    }
+  }
+  function hideUnconfirmedMailbox() {
+    if (!session?.mailbox) return;
+    const held = clickToHold();
+    applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
+    heldSearch = held;
+    void recoverSession(true);
+  }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
-      const prior = session;
-      const edits = draft && composer?.snapshotEdits();
-      if (prior?.mailbox && edits && hasContent(edits)) {
-        retainedDraft = { userId: prior.user.id, workspaceId: prior.workspace.id, mailboxId: prior.mailbox.id, edits };
-      }
+      retainDraft();
       applySession(undefined);
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
       forgetRetainedDraft();
       if (operation === 'getSession') applySession(undefined);
-      else if (session?.mailbox) {
-        const held = clickToHold();
-        applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
-        heldSearch = held;
-        void recoverSession();
-      }
+      else hideUnconfirmedMailbox();
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
   }
   // The newer check may still have found the old mailbox, or already have
   // confirmed this one. Keep the mail and any newer click until a fresh read
-  // decides. If that read fails, treat the refusal as current.
+  // decides. If that read fails, hide the mailbox until a read confirms it.
   async function recheckMailbox(failure: MailApiError, operation: Operation) {
     if (failure.status !== 401 && failure.status !== 403) return;
     const scope = access;
     try { await checkMailbox(); }
-    catch { if (scope === access) handleProblem(failure, operation); }
+    catch {
+      if (scope !== access) return;
+      if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
+        handleProblem(failure, operation);
+        return;
+      }
+      retainDraft();
+      if (session?.mailbox) hideUnconfirmedMailbox();
+      else handleProblem(failure, operation);
+    }
   }
   function clearSearchResults() {
     if (!thread) threadRequest++;
