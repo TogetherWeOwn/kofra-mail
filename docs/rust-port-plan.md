@@ -59,4 +59,4 @@ Each is re-scoped when it starts. Rollback is the slice flag set to `off`.
 2. A test proves that with the flag off the Worker runs only the TypeScript path.
 3. Proof on a `ts-kofra-mail-*` test site with the flag `on`, synthetic mail only.
 4. Risk tier T0 when the PR touches the production parse path, deploy workflows or Worker config, even with the flag off, because the next deploy ships it. Otherwise T1.
-5. After merge, watch the production deploy for at least 30 minutes, including the first run of each scheduled job.
+5. After the deploy that ships it, watch production for at least 30 minutes, including the first run of each scheduled job.
