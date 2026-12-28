@@ -1,5 +1,5 @@
 import { createHttpMailService, type Folder } from '@riaklo/mail-contract';
-import type { Page } from '@playwright/test';
+import type { Page, Request as PageRequest } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 // The order of requests does not depend on the colour scheme.
@@ -97,7 +97,8 @@ async function refuseNextResult(page: Page, origin: string, action: Action, held
     assignSecond: () => service.updateMailbox(second.id, { ownerUserId: session.user.id }),
     returnSecond: () => service.updateMailbox(second.id, { ownerUserId: second.ownerUserId }),
     async finishFirst() {
-      const ended = page.waitForEvent(held === 'read' ? 'requestfinished' : 'requestfailed', request => request.url().endsWith(heldPath));
+      const isFirst = (request: PageRequest) => request.url().endsWith(heldPath);
+      const ended = held === 'read' ? page.waitForEvent('requestfinished', isFirst) : page.waitForEvent('requestfailed', isFirst);
       first.release();
       await ended;
       await requestsToStop(page);
