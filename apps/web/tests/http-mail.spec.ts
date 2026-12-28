@@ -2317,6 +2317,48 @@ test.describe('a search Archive that loses its reply while another result loads'
     await expectSaved();
   });
 
+  test('keeps the click on a later page when the mailbox changes once while the list reloads', async ({ page, browser, origins }) => {
+    const { service, items, finish, expectOpened, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
+    const other = items[2];
+    let changed = false;
+    await page.route('**/api/v1/threads?*', async route => {
+      const query = new URL(route.request().url()).searchParams;
+      if (!changed && query.get('q') && query.get('cursor')) {
+        changed = true;
+        await service.updateThreads({ ids: [other.id], set: { starred: !other.starred } });
+      }
+      return route.fallback();
+    });
+    await finish();
+    await expectOpened();
+    expect(changed).toBe(true);
+    await expectSaved();
+  });
+
+  for (const [place, hash, title] of [
+    ['Mail settings', '#mail-settings', 'Mail settings'],
+    ['Mail admin', '#mail-admin', 'Domains'],
+  ] as const) test(`drops the click when the user enters ${place} while the list reloads`, async ({ page, browser, origins }) => {
+    const { service, clicked, rows, heading, finish, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
+    const opens = recordOpens(page, clicked.id);
+    const list = hold(request => new URL(request.url()).searchParams.get('q') === 'from:mira@example.net');
+    await page.route('**/api/v1/threads?*', list.handle);
+    await finish();
+    await list.reached;
+    await page.evaluate(hash => { location.hash = hash; }, hash);
+    const entered = page.getByRole('heading', { name: title, exact: true });
+    await expect(entered).toBeVisible();
+    list.release();
+    await expectRequestsToStop(page);
+    await expect(entered).toBeVisible();
+    await page.getByRole('button', { name: 'Back to mail' }).click();
+    await expect(rows).toHaveCount(2);
+    await expect(heading).toHaveCount(0);
+    expect(opens).toEqual([]);
+    expect((await service.getThread(clicked.id)).thread.unread).toBe(true);
+    await expectSaved();
+  });
+
   for (const newer of ['opens Inbox', 'searches again', 'switches mailbox']) test(`gives way when the user ${newer} while the list reloads`, async ({ page, browser, origins }) => {
     const { service, heading, finish, expectSaved } = await clickBeforeUnconfirmedArchive(page, browser, origins.appOrigin, { outcome });
     const list = hold(request => new URL(request.url()).searchParams.get('q') === 'from:mira@example.net');
@@ -2819,6 +2861,50 @@ for (const clicks of refusedOrders) test.describe(`a search Archive refused with
     await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
     await expectNotArchived();
   });
+});
+
+test('a late Archive reply keeps the notice and selection of a newer move after the mailbox is confirmed', oncePerLayout, async ({ page, origins }) => {
+  test.slow();
+  const service = serviceAt(origins.appOrigin);
+  const session = await service.getSession();
+  const mailbox = session.mailbox!;
+  const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+  const [archived, clicked] = (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items;
+  await service.updateThreads({ ids: [archived.id], set: { folder: 'inbox', unread: false } });
+  await searchMira(page);
+  const archive = hold(request => changeIn(request)?.folder === 'archive', { saveFirst: true });
+  await page.route('**/api/v1/threads/update?bound=1', archive.handle);
+  await archiveFromSearch(page, 'result', archived.subject);
+  await archive.reached;
+  let refused = false;
+  await page.route(/\/api\/v1\/threads\/[^/]+\?bound=1$/, async route => {
+    if (refused || route.request().method() !== 'GET') return route.fallback();
+    refused = true;
+    await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+    const response = await route.fetch();
+    await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    expect(response.status()).toBe(403);
+    await route.fulfill({ response });
+  });
+  const rows = page.locator('button.open-mail');
+  await rows.filter({ hasText: clicked.subject }).click();
+  await expect(page.getByRole('heading', { name: clicked.subject })).toBeVisible();
+
+  await openView(page, 'All mail');
+  await page.getByRole('checkbox', { name: `Select ${archived.subject}` }).check();
+  await page.getByRole('button', { name: 'Delete selected' }).click();
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  await expect(rows.filter({ hasText: archived.subject })).toHaveCount(0);
+  const selected = page.getByRole('checkbox', { name: `Select ${clicked.subject}` });
+  await selected.check();
+  const answered = page.waitForEvent('requestfinished', request => changeIn(request)?.folder === 'archive');
+  archive.release();
+  await answered;
+  await expectRequestsToStop(page);
+  await expect(page.getByText('Moved to Trash.')).toBeVisible();
+  await expect(page.getByText('Moved to Archive.')).toHaveCount(0);
+  await expect(selected).toBeChecked();
+  expect((await service.getThread(archived.id)).thread.folders).toEqual(['trash']);
 });
 
 test('a click on the search result being archived does not reopen it', oncePerLayout, async ({ page, origins }) => {
