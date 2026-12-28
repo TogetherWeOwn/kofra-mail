@@ -82,6 +82,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     }
     const binding = route.query.includes('bound') ? expectedMailbox : undefined;
     const context = contextOf(binding?.());
+    const intended = route.access === 'member' ? contextOf(expectedMailbox?.()) : undefined;
     const headers = new Headers({ Accept: 'application/json, application/problem+json' });
     if (binding) {
       if (!context) throw new MailApiError(problem('forbidden'));
@@ -92,7 +93,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     let token = csrfToken;
     if (route.method !== 'GET' && (pending || !token)) {
       const next = await (pending ? latestSession : getSession());
-      if (context && context !== contextOf(next)) {
+      if (expectedMailbox && route.access === 'member' && (!intended || intended !== contextOf(next) || intended !== contextOf(expectedMailbox()))) {
         throw new MailApiError(problem('forbidden'));
       }
       token = next.csrfToken;

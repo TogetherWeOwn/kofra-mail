@@ -3203,6 +3203,54 @@ test.describe('a search Archive refused after a newer mailbox check', oncePerLay
     await expect(heading).toBeVisible();
     await expectNotArchived();
   });
+
+  test('cancels a pending Create label submitted while the late refusal recheck sees another mailbox', async ({ page, origins }) => {
+    const { service, clicked, rows, refuse, heading, expectNotArchived } = await sendArchive(page, origins.appOrigin);
+    await rows.filter({ hasText: clicked.subject }).click();
+    await expect(heading).toBeVisible();
+    await expectRequestsToStop(page);
+
+    const openCreate = page.getByRole('button', { name: 'Create label' });
+    if (!(await openCreate.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
+    await openCreate.click();
+    await page.getByLabel('Label name').fill('Planning');
+
+    const session = await service.getSession();
+    const mailbox = session.mailbox!;
+    const next = (await service.listMembers({})).items.find(member => !member.hasMailbox)!;
+    const other = (await service.listMailboxes({})).items.find(box => box.id !== mailbox.id)!;
+    let unassigned = false;
+    let reassigned = false;
+    try {
+      await service.updateMailbox(mailbox.id, { ownerUserId: next.id });
+      unassigned = true;
+      const check = hold(request => request.url().endsWith('/api/v1/session'));
+      await page.route('**/api/v1/session', check.handle);
+      const labelPosts: string[] = [];
+      page.on('request', request => {
+        if (request.method() === 'POST' && new URL(request.url()).pathname.endsWith('/labels')) labelPosts.push(request.url());
+      });
+      await refuse();
+      await check.reached;
+      await page.getByRole('button', { name: 'Create', exact: true }).click();
+      await expectRequestsToStop(page);
+      await service.updateMailbox(other.id, { ownerUserId: session.user.id });
+      reassigned = true;
+      expect((await service.listLabels()).items).toHaveLength(0);
+      check.release();
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+      await expect(page.getByRole('dialog', { name: 'New label' })).toHaveCount(0);
+      await expect(heading).toHaveCount(0);
+      await expectRequestsToStop(page);
+      expect(labelPosts).toEqual([]);
+      expect((await service.listLabels()).items).toEqual([]);
+    } finally {
+      if (reassigned) await service.updateMailbox(other.id, { ownerUserId: other.ownerUserId });
+      if (unassigned) await service.updateMailbox(mailbox.id, { ownerUserId: session.user.id });
+    }
+    expect((await service.listLabels()).items.map(item => item.name)).not.toContain('Planning');
+    await expectNotArchived();
+  });
 });
 
 test('a late Archive reply keeps the notice and selection of a newer move after the mailbox is confirmed', oncePerLayout, async ({ page, origins }) => {
