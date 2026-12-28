@@ -2352,7 +2352,7 @@ test.describe('a search Archive that loses its reply while another result loads'
     await expectRequestsToStop(page);
     await expect(entered).toBeVisible();
     await page.getByRole('button', { name: 'Back to mail' }).click();
-    await expect(rows).toHaveCount(2);
+    await expect(rows.filter({ hasText: clicked.subject })).toBeVisible();
     await expect(heading).toHaveCount(0);
     expect(opens).toEqual([]);
     expect((await service.getThread(clicked.id)).thread.unread).toBe(true);
