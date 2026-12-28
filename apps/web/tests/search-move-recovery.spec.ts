@@ -235,6 +235,30 @@ test('a cancelled Delete is still reported after another conversation moves', on
   expect(await folders()).toEqual(['inbox']);
 });
 
+for (const { first, held, end, results } of [
+  { first: 'is cancelled', held: 'read', end: 'answered', results: 'stay' },
+  { first: 'loses its reply', held: 'write', end: 'reply lost', results: 'are cleared' },
+] as const) test(`the search results ${results} when a result fails to load after access returns and a Delete ${first}`, oncePerLayout, async ({ page, origins }) => {
+  const { otherId, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', held, end);
+  await giveBack();
+  await finishFirst();
+  let failed = false;
+  await page.route(`**/api/v1/threads/${otherId}?bound=1`, async route => {
+    if (failed) return route.fallback();
+    failed = true;
+    await route.fulfill({ status: 503, json: {
+      type: 'urn:kofra-mail:problem:unavailable', title: 'Conversation unavailable', status: 503, code: 'unavailable',
+    } });
+  });
+  confirm();
+  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await requestsToStop(page);
+  await expect(page.getByRole('alert')).toHaveCount(2);
+  await expect(notice(page, 'Delete')).toHaveCount(results === 'stay' ? 1 : 0);
+  await expect(page.locator('button.open-mail')).toHaveCount(results === 'stay' ? 3 : 0);
+  await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(results === 'stay' ? 0 : 1);
+});
+
 for (const order of ['before', 'after'] as const) test(`a move cancelled ${order} Mail finds another mailbox is never reported there`, oncePerLayout, async ({ page, origins }) => {
   const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await page.evaluate(() => {

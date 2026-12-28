@@ -166,6 +166,15 @@ jobs:
           SHARD: ${{ matrix.shard }}
           SHARDS: ${{ strategy.job-total }}
 
+      - name: Upload Playwright failure traces
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-traces-shard-${{ matrix.shard }}
+          path: apps/web/test-results
+          if-no-files-found: ignore
+          retention-days: 7
+
   mail_backend_memory:
     name: Backend memory
     needs: changes
@@ -251,10 +260,16 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Check the migrations are rollback-safe
+      # Main can be ahead of production, so this only warns. The deploy asks production itself and stops.
+      - name: Warn about changed or rollback-unsafe migrations
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        run: node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/mail-backend/migrations/
+        run: |
+          found=0
+          node .github/scripts/check-migration-safety.cjs "$BASE_SHA" workers/mail-backend/migrations/ > found.txt || found=$?
+          sed 's/^::error/::warning/' found.txt
+          # 1 is a finding. Anything else is a check that did not run.
+          ((found <= 1))
 
   # `always()` rather than `!cancelled()`: a skipped job reports success to
   # branch protection, so a cancelled run must still produce a failing check.
