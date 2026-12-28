@@ -106,6 +106,7 @@
   let heldSearch: HeldSearch | undefined;
   type PendingChange = { scope: number };
   const pendingChanges = new Set<PendingChange>();
+  let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
   let labelDialog: HTMLDialogElement;
@@ -325,7 +326,7 @@
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
-    const pageCount = preservePages || (latestOpen?.waiting && mode !== 'rebuild') ? loadedPages : 1;
+    const pageCount = preservePages || latestOpen?.waiting ? loadedPages : 1;
     const filter = currentFilter();
     const check = searchRead(ticket);
     async function readPages<T extends { id: string }>(read: (cursor?: string) => Promise<MailboxPage<T>>) {
@@ -512,9 +513,11 @@
       await focusHeading();
     } catch (cause) { if (scope === access) showError(cause); }
   }
+  function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { if (!settings) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
+      dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
@@ -883,6 +886,7 @@
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
     const pending = { scope };
     pendingChanges.add(pending);
+    if (change.folder) latestMove = pending;
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -909,8 +913,9 @@
         else if (changed.state !== listState) clearSearchResults();
       }
       if (change.folder) {
-        selected = [];
-        status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
+        // A mailbox check lets the user act again before this reply arrives.
+        if (scope === access) selected = [];
+        if (latestMove === pending) status = `Moved to ${links.find((item) => item.key === change.folder)?.text ?? 'Archive'}.`;
       }
       if (newerOpen) {
         await finishNewerOpen(newerOpen, changed.state, sameResults);
