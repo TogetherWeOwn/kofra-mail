@@ -35,54 +35,56 @@ export async function directoryFixture(t: TestContext) {
   };
   const d1Path = `/client/v4/accounts/${account}/d1/database/${database}/query`;
   const deploymentPath = `/client/v4/accounts/${account}/workers/scripts/mail-send/deployments`;
-  const server = createServer(async (req, res) => {
-    try {
-      if (req.headers.authorization !== `Bearer ${token}`) throw new Error('missing fixture authorization');
-      res.setHeader('content-type', 'application/json');
-      const path = new URL(req.url ?? '', 'http://fixture.test').pathname;
-      if (path === `/client/v4/accounts/${account}/workers/durable_objects/namespaces` && req.method === 'GET') {
-        control.preflights++;
-        res.end(JSON.stringify({ success: true, result: [
-          ...control.backendClasses.map(entry => ({ script: 'mail-backend', ...(typeof entry === 'string' ? { class: entry } : entry) })),
-          { script: 'another-worker', class: 'SendQuota' },
-        ] }));
-        return;
-      }
-      if (req.url === deploymentPath && req.method === 'GET') {
-        events.push('verify');
-        res.end(JSON.stringify({ success: true, result: { deployments: control.deployments } }));
-        return;
-      }
-      if (req.url !== d1Path || req.method !== 'POST') throw new Error('unexpected fixture route');
-      const body: Buffer[] = [];
-      for await (const chunk of req) body.push(chunk);
-      const { sql, params } = JSON.parse(Buffer.concat(body).toString('utf8'));
-      if (typeof sql !== 'string' || !Array.isArray(params) || params.length > 100) {
-        throw new Error('fixture rejects invalid D1 statement');
-      }
-      calls.push({ sql, params });
-      if (control.failQuery) {
-        res.statusCode = 400;
-        res.end(JSON.stringify({ success: false, errors: [{ message: quotedAddress }] }));
-        return;
-      }
-      const stmt = db.prepare(sql);
-      if (/^SELECT/.test(sql)) {
-        res.end(JSON.stringify({ success: true, result: [{ success: true, results: stmt.all(...params) }] }));
-      } else {
-        const action = sql.includes("SET send_as_policy = 'pending'") ? 'lower' : 'promote';
-        events.push(action);
-        const { changes } = stmt.run(...params);
-        if (action === 'promote' && control.losePromotionResponse) {
-          res.destroy();
+  const server = createServer((req, res) => {
+    void (async () => {
+      try {
+        if (req.headers.authorization !== `Bearer ${token}`) throw new Error('missing fixture authorization');
+        res.setHeader('content-type', 'application/json');
+        const path = new URL(req.url ?? '', 'http://fixture.test').pathname;
+        if (path === `/client/v4/accounts/${account}/workers/durable_objects/namespaces` && req.method === 'GET') {
+          control.preflights++;
+          res.end(JSON.stringify({ success: true, result: [
+            ...control.backendClasses.map(entry => ({ script: 'mail-backend', ...(typeof entry === 'string' ? { class: entry } : entry) })),
+            { script: 'another-worker', class: 'SendQuota' },
+          ] }));
           return;
         }
-        res.end(JSON.stringify({ success: true, result: [{ success: true, results: [], meta: { changes } }] }));
+        if (req.url === deploymentPath && req.method === 'GET') {
+          events.push('verify');
+          res.end(JSON.stringify({ success: true, result: { deployments: control.deployments } }));
+          return;
+        }
+        if (req.url !== d1Path || req.method !== 'POST') throw new Error('unexpected fixture route');
+        const body: Buffer[] = [];
+        for await (const chunk of req) body.push(chunk);
+        const { sql, params } = JSON.parse(Buffer.concat(body).toString('utf8'));
+        if (typeof sql !== 'string' || !Array.isArray(params) || params.length > 100) {
+          throw new Error('fixture rejects invalid D1 statement');
+        }
+        calls.push({ sql, params });
+        if (control.failQuery) {
+          res.statusCode = 400;
+          res.end(JSON.stringify({ success: false, errors: [{ message: quotedAddress }] }));
+          return;
+        }
+        const stmt = db.prepare(sql);
+        if (/^SELECT/.test(sql)) {
+          res.end(JSON.stringify({ success: true, result: [{ success: true, results: stmt.all(...params) }] }));
+        } else {
+          const action = sql.includes("SET send_as_policy = 'pending'") ? 'lower' : 'promote';
+          events.push(action);
+          const { changes } = stmt.run(...params);
+          if (action === 'promote' && control.losePromotionResponse) {
+            res.destroy();
+            return;
+          }
+          res.end(JSON.stringify({ success: true, result: [{ success: true, results: [], meta: { changes } }] }));
+        }
+      } catch {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ success: false, errors: [{ message: 'Invalid fixture query' }] }));
       }
-    } catch {
-      res.statusCode = 400;
-      res.end(JSON.stringify({ success: false, errors: [{ message: 'Invalid fixture query' }] }));
-    }
+    })();
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
