@@ -11,7 +11,9 @@ export const version = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 export const otherVersion = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
 export const exampleDomain = 'directory-fixture.test';
 export const quotedAddress = `o'neil@${exampleDomain}`;
+export const commit = 'c'.repeat(40);
 export const credentials = {
+  GITHUB_SHA: commit,
   CLOUDFLARE_ACCOUNT_ID: account,
   CLOUDFLARE_D1_DATABASE_ID: database,
   CLOUDFLARE_API_TOKEN: token,
@@ -31,10 +33,13 @@ export async function directoryFixture(t: TestContext) {
     failQuery: false,
     losePromotionResponse: false,
     backendClasses: ['Mailbox', 'SendQuota'] as (string | { class: string; preview?: boolean; dispatch_namespace?: string })[],
+    backendCommit: commit,
+    backendTag: commit as string | undefined,
     preflights: 0,
   };
   const d1Path = `/client/v4/accounts/${account}/d1/database/${database}/query`;
   const deploymentPath = `/client/v4/accounts/${account}/workers/scripts/mail-send/deployments`;
+  const backendPath = `/client/v4/accounts/${account}/workers/scripts/mail-backend`;
   const server = createServer((req, res) => {
     void (async () => {
       try {
@@ -47,6 +52,15 @@ export async function directoryFixture(t: TestContext) {
             ...control.backendClasses.map(entry => ({ script: 'mail-backend', ...(typeof entry === 'string' ? { class: entry } : entry) })),
             { script: 'another-worker', class: 'SendQuota' },
           ] }));
+          return;
+        }
+        if (req.url === `${backendPath}/deployments`) {
+          res.end(JSON.stringify({ success: true, result: { deployments: [{ versions: [{ version_id: otherVersion, percentage: 100 }] }] } }));
+          return;
+        }
+        if (req.url === `${backendPath}/versions/${otherVersion}`) {
+          res.end(JSON.stringify({ success: true, result: { annotations: { 'workers/tag': control.backendTag },
+            resources: { bindings: [{ name: 'RELEASE_SHA', type: 'plain_text', text: control.backendCommit }] } } }));
           return;
         }
         if (req.url === deploymentPath && req.method === 'GET') {

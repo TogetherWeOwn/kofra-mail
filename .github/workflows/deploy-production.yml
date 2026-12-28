@@ -98,12 +98,9 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
-        # The Workers of this deploy that are bound to the database. The two known versions are the release of run
-        # 52243460667, from before a deploy marked its versions.
+        # The Workers of this deploy that are bound to the database.
         run: |
           scripts/shared-check live-base --worker mail-backend --worker kofra-mail-web \
-            --known 185e2390-928e-4518-b1bf-1fd8654372bf=b1f14ec0ead92a65789bbcd814f483af09ae8245 \
-            --known 8fa1d129-f0f7-49b3-9dd1-9de61d944167=b1f14ec0ead92a65789bbcd814f483af09ae8245 \
             --d1 "workers/mail-backend/migrations/=$CLOUDFLARE_D1_DATABASE_ID" -- \
             node .github/scripts/check-migration-safety.cjs {base} workers/mail-backend/migrations/
       - id: apply

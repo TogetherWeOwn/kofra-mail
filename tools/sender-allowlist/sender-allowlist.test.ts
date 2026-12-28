@@ -9,7 +9,7 @@ import { promisify } from 'node:util';
 import { CloudflareMail } from './cloudflare.ts';
 import { configWithSenders, prepareDeploy } from './deploy.ts';
 import { SELECT_ADDRESSES, SELECT_DOMAINS, runSenderAllowlist, senderList } from './job.ts';
-import { credentials, directoryFixture, exampleDomain, otherVersion, quotedAddress, version } from './fixtures/directory.ts';
+import { commit, credentials, directoryFixture, exampleDomain, otherVersion, quotedAddress, version } from './fixtures/directory.ts';
 
 const runFile = promisify(execFile);
 const cliFixture = fileURLToPath(new URL('./fixtures/run-cli.ts', import.meta.url));
@@ -235,6 +235,27 @@ test('a valid injected config still refuses deployment before D1 when a backend 
   assert.deepEqual(fixture.events, []);
 });
 
+test('a backend that does not serve this commit refuses the sender before D1', async t => {
+  const other = 'd'.repeat(40);
+  for (const control of [{ backendCommit: other, backendTag: other }, { backendTag: other }, { backendCommit: 'main', backendTag: undefined }]) {
+    const fixture = await directoryFixture(t);
+    Object.assign(fixture.control, control);
+    await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true), { code: 6, stdout: '',
+      stderr: 'mail-backend does not serve this commit. Run Deploy production first.\n' });
+    assert.deepEqual(fixture.calls, []);
+    assert.deepEqual(fixture.events, []);
+  }
+  const changedSecret = await directoryFixture(t);
+  changedSecret.control.backendTag = undefined;
+  assert.equal((await invokeCli(t, changedSecret.origin, 'deploy', true)).stderr, '');
+});
+
+test('a sender config that carries another commit is refused before any request', async t => {
+  const fixture = await directoryFixture(t);
+  await assert.rejects(invokeCli(t, fixture.origin, 'deploy', true, 'empty', '', 'd'.repeat(40)), { code: 2, stdout: '', stderr: '' });
+  assert.equal(fixture.control.preflights, 0);
+});
+
 test('preview or dispatch namespaces cannot authorize a D1 query', async (t) => {
   for (const scope of [{ preview: false }, { dispatch_namespace: 'fixture' }]) {
     const fixture = await directoryFixture(t);
@@ -270,7 +291,6 @@ test('sender deploy shares the production slot, and the workflow checks both the
   assert.match(workflow, /inputs\.mode == 'deploy' && 'mail-production'/);
   assert.match(workflow, /environment: production/);
   assert.ok(workflow.indexOf('check-main.sh') < workflow.indexOf('npm ci'));
-  assert.ok(workflow.indexOf('production-deploy/cli.mjs apply') < workflow.indexOf('production-config/cli.mjs send'));
   assert.ok(workflow.indexOf('production-config/cli.mjs send') < workflow.lastIndexOf('secrets.CLOUDFLARE_API_TOKEN'));
 });
 
@@ -319,30 +339,20 @@ test('deployment refuses a stale dispatch even when checked out at its original 
   await git('checkout', '--detach', original);
   const stale = { code: 1, stdout: '', stderr: 'Cannot verify this checkout is current main; start a fresh dispatch.\n' };
   await assert.rejects(check(original), stale);
-  await assert.rejects(check(current), stale);
-  const output = (sha: string, path: string) => runFile('bash', [guard, '--output'], {
-    cwd: dir, env: { ...env, GITHUB_SHA: sha, GITHUB_OUTPUT: path },
-  });
-  const staleOutput = join(dir, 'stale-output');
-  await output(original, staleOutput);
-  assert.equal(await readFile(staleOutput, 'utf8'), 'handoff=true\n');
-  await assert.rejects(output(current, join(dir, 'wrong-checkout')), { code: 2 });
+  await assert.rejects(check(current), { ...stale, code: 2 });
   await git('checkout', 'main');
   await check(current);
-  const currentOutput = join(dir, 'current-output');
-  await output(current, currentOutput);
-  assert.equal(await readFile(currentOutput, 'utf8'), 'current=true\n');
 });
 
-async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty', staleAt = '') {
+async function invokeCli(t: TestContext, origin: string, mode: string, hasConfig: boolean | 'template', wranglerMode = 'empty', staleAt = '', sha = commit) {
   const dir = await mkdtemp(join(tmpdir(), 'velmora-sender-allowlist-test-'));
   t.after(() => rm(dir, { recursive: true }));
   if (hasConfig) await writeFile(join(dir, 'wrangler.jsonc'), hasConfig === 'template'
     ? await readFile(new URL('../../workers/mail-send/wrangler.jsonc', import.meta.url))
-    : JSON.stringify({ name: 'mail-send', main: 'src/index.ts', d1_databases: [{ binding: 'DIRECTORY',
+    : JSON.stringify({ name: 'mail-send', main: 'src/index.ts', vars: { RELEASE_SHA: commit }, d1_databases: [{ binding: 'DIRECTORY',
       database_id: credentials.CLOUDFLARE_D1_DATABASE_ID }] }));
   try {
-    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode, staleAt], { env: credentials });
+    return await runFile(process.execPath, [cliFixture, origin, mode, dir, wranglerMode, staleAt], { env: { ...credentials, GITHUB_SHA: sha } });
   } finally {
     assert.deepEqual(await readdir(dir), hasConfig ? ['wrangler.jsonc'] : []);
   }

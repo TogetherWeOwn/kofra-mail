@@ -51,6 +51,10 @@ export async function prepareDeploy(path: string, env: NodeJS.ProcessEnv, comman
   if (!database || database === '00000000-0000-0000-0000-000000000000' || directories.length !== 1 || directories[0].database_id !== database) {
     throw new Error('Sending worker directory is not configured');
   }
+  const commit = isRecord(rawConfig.vars) ? rawConfig.vars.RELEASE_SHA : undefined;
+  if (typeof commit !== 'string' || !/^[0-9a-f]{40}$/.test(commit) || commit !== env.GITHUB_SHA) {
+    throw new Error('The sending worker config does not carry this commit');
+  }
   const wrangler = command ?? [process.execPath, fileURLToPath(new URL('./bin/wrangler.js', import.meta.resolve('wrangler/package.json')))];
   const cwd = dirname(configPath);
 
@@ -70,7 +74,7 @@ export async function prepareDeploy(path: string, env: NodeJS.ProcessEnv, comman
         const log = await open(join(scratch, 'deploy.log'), 'wx', 0o600);
         try {
           await new Promise<void>((resolve, reject) => {
-            const child = spawn(wrangler[0], [...wrangler.slice(1), 'deploy', '--strict', '--config', generated], {
+            const child = spawn(wrangler[0], [...wrangler.slice(1), 'deploy', '--strict', '--tag', commit, '--config', generated], {
               cwd,
               env: {
                 PATH: env.PATH,

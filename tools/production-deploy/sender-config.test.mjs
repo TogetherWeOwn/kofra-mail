@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { parse } from 'yaml';
-import { credentials, directoryFixture } from '../sender-allowlist/fixtures/directory.ts';
+import { commit, credentials, directoryFixture } from '../sender-allowlist/fixtures/directory.ts';
 import { values } from './workflow-fixture.mjs';
 
 const run = promisify(execFile);
@@ -28,7 +28,7 @@ async function checkSenderWorkflow(t, observability) {
     await symlink(fileURLToPath(new URL(path, root)), join(scratch, path), 'dir');
   }
   const yaml = parse(await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8'));
-  const generate = yaml.jobs['sender-allowlist'].steps.find(step => step.name === 'Generate sender config after backend convergence');
+  const generate = yaml.jobs['sender-allowlist'].steps.find(step => step.name === 'Generate the sender config');
   assert.match(generate?.run, /^node tools\/production-config\/cli\.mjs send$/);
   const synthetic = {
     secrets: { CLOUDFLARE_D1_DATABASE_ID: credentials.CLOUDFLARE_D1_DATABASE_ID },
@@ -37,7 +37,7 @@ async function checkSenderWorkflow(t, observability) {
   };
   assert.ok(Object.keys(generate.env ?? {}).every(key => Object.hasOwn(synthetic.secrets, key) || Object.hasOwn(synthetic.vars, key)));
   const result = await run(process.execPath, generate.run.split(' ').slice(1), {
-    cwd: scratch, env: values(generate.env, synthetic, true),
+    cwd: scratch, env: { ...values(generate.env, synthetic, true), GITHUB_SHA: commit },
   });
   assert.equal(result.stdout, 'send: production config PASS\n');
   const sender = yaml.jobs['sender-allowlist'].steps.find(step => step.id === 'sender');

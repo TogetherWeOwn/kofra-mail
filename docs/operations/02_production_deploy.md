@@ -12,7 +12,7 @@ gh workflow run deploy-production.yml --ref main
 
 No push, schedule or other event starts [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no approval and no staging run. `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. The workflow runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
 
-A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced deploy never runs. Recovery: a stale sender hand-off dispatches **Deploy production** on `main`, and you can run `workflow_dispatch` of **Deploy production** on `main` by hand at any time to redeploy main's tip.
+A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced deploy never runs. Start **Deploy production** on `main` again then.
 
 The deploy does not wait for CI: it stops when `Check` on the commit has not passed yet. No approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
 
@@ -51,6 +51,21 @@ Drive saves roll back in a fixed order. A Mail release from before derived Drive
 Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry). The hourly test-site sweep reads the `CLOUDFLARE_ACCOUNT_ID` account, so it backstops previews only if `PREVIEW_CLOUDFLARE_ACCOUNT_ID` names that same account. Previews never touch a production domain, route, database or queue. The preview job runs the pull request's own code with account credentials, so the `preview` environment's `PREVIEW_CLOUDFLARE_API_TOKEN` must be scoped to test sites only, never the production token.
 
 `mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
+
+### Release the sender
+
+The sender workflow deploys `mail-send` and nothing else. `mail-send` bundles code from `workers/mail-backend`, so the two releases check each other:
+
+- The sender deploy stops unless `mail-backend` serves the same commit.
+- With `MAIL_SEND_ENABLED=on`, **Deploy production** stops before it changes anything when a file that Wrangler puts into `mail-send`, or its `wrangler.jsonc`, differs between the live sender and `main`. It also stops when the live sender does not name its commit.
+
+While sending is off, start **Deploy production** and then the sender workflow, both on the same commit. While sending is on and the sender's code has changed, release in this order. Due sends are held while sending is off.
+
+1. Set `MAIL_SEND_ENABLED=off` and run **Deploy production**.
+2. Set `MAIL_SEND_ENABLED=on` and run the sender workflow in `deploy` mode.
+3. Run **Deploy production** again. It turns sending back on.
+
+Merge nothing between these steps: every deploy needs the head of `main`.
 
 ### Check a test site
 
