@@ -930,6 +930,13 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
 const interrupted = {
+  run: `
+    export async function run(s: DurableObjectStorage, handlers: (() => void)[] = []) {
+      const commit = handlers.reduce((_, handler) => handler, () => s.kv.put("after", 2))
+      s.kv.put("before", 1)
+      await bucket.head("pause")
+      commit()
+    }`,
   throughInterface: `
     interface Saver { save(): Promise<void> }
     class Store implements Saver { async save() { await bucket.put('first', '1'); } }
@@ -961,6 +968,7 @@ test('#253 interrupted saves require a recovery record, including calls through 
   });
   const inventory: Record<string, DurableWriteEntry> = {
     ...DURABLE_WRITE_INVENTORY,
+    [`${rel}#run`]: single(['do_sync_kv']),
     [`${rel}#Store.save`]: single(['r2']),
     [`${rel}#throughInterface`]: single(['r2']),
     [`${rel}#reduceThen`]: single(['r2']),
@@ -985,6 +993,31 @@ test('#253 interrupted saves require a recovery record, including calls through 
 
 const followUps: typeof VERDICTS = {
   ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source] satisfies [string, Verdict, string]])),
+  'a reduce initializer called without a pause': ['run', 'single', interrupted.run.replace('await bucket.head("pause")', '')],
+  'a reduceRight initializer called after a pause': ['run', 'multi', interrupted.run.replace('.reduce(', '.reduceRight(')],
+  'a read through super and one write in the override': ['Child.persistProbe', 'single', `
+    class Base { async persistProbe() { await bucket.head('a'); } }
+    export class Child extends Base { override async persistProbe() { await super.persistProbe(); await bucket.delete('b'); } }`],
+  'writes in both the base and the override': ['Child.persistBoth', 'multi', `
+    class Base { async persistBoth() { await bucket.delete('a'); } }
+    export class Child extends Base { override async persistBoth() { await super.persistBoth(); await bucket.delete('b'); } }`],
+  'a subclass supplies the interface field and inherits the write': ['run', 'multi', `
+    interface Saver { requiredKey: string; save(): Promise<void> }
+    class Base { async save() { await bucket.delete('a'); } }
+    class Child extends Base implements Saver { requiredKey = 'key'; }
+    export async function run(s: Saver) { await s.save(); await bucket.delete('b'); }`],
+  'a subclass overrides the inherited write with a read': ['run', 'single', `
+    interface Reader { readKey: string; save(): Promise<void> }
+    class Base { async save() { await bucket.delete('a'); } }
+    class Child extends Base implements Reader { readKey = 'key'; override async save() { await bucket.head('a'); } }
+    export async function run(s: Reader) { await s.save(); await bucket.delete('b'); }`],
+  'an interface property selects a writing function': ['run', 'multi', `
+    interface Saver { key: number; save(): Promise<void> }
+    declare const flag: boolean;
+    async function noop() {}
+    async function remove() { await bucket.delete('a'); }
+    const saver: Saver = { key: 1, save: flag ? noop : remove };
+    export async function run(s: Saver) { await s.save(); await bucket.delete('b'); }`],
   'an abstract method followed by another write': ['save', 'multi', `abstract class Base { abstract persist(): Promise<void> }
     class Store extends Base { async persist() { await bucket.delete('a'); } }
     export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],

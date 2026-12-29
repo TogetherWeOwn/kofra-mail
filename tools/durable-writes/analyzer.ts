@@ -119,8 +119,6 @@ const INLINE_CALLBACK_WRAPPERS = new Set([
   'map',
   'forEach',
   'flatMap',
-  'reduce',
-  'reduceRight',
   'filter',
   'some',
   'every',
@@ -568,17 +566,9 @@ function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
     }
     if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) {
       const parent: ts.Node = cur.parent;
-      if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)) {
-        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.name.text)) {
-          cur = parent.parent;
-          continue;
-        }
-      }
-      if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)) {
-        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.text)) {
-          cur = parent.parent;
-          continue;
-        }
+      if (ts.isCallExpression(parent) && isInlineCallback(parent, cur)) {
+        cur = parent.parent;
+        continue;
       }
       if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
         let ancestor: ts.Node | undefined = parent.parent;
@@ -627,7 +617,7 @@ function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
 function runningFunction(node: ts.Node, boundary: ts.Node): ts.Node {
   let cur = node.parent;
   while (cur && cur !== boundary) {
-    const inline = ts.isCallExpression(cur.parent) && cur.parent.expression !== cur && INLINE_CALLBACK_WRAPPERS.has(calledName(cur.parent));
+    const inline = ts.isCallExpression(cur.parent) && isInlineCallback(cur.parent, cur);
     if (ts.isFunctionLike(cur) && !inline) return cur;
     cur = cur.parent;
   }
@@ -834,7 +824,7 @@ function runsAtOnce(call: ts.CallExpression, callback: ts.Expression, uses: Uses
   }
   const name = calledName(call);
   if (['then', 'catch', 'finally'].includes(name)) return false;
-  if (INLINE_CALLBACK_WRAPPERS.has(name)) return true;
+  if (isInlineCallback(call, callback)) return true;
   // `list.reduce(save)` takes a function and runs it. `list.push(save)` takes any value and keeps it.
   const decl = checker.getResolvedSignature(call)?.declaration;
   const declared = decl?.parameters[call.arguments.indexOf(callback)];
@@ -919,10 +909,18 @@ function isPromiseChained(node: ts.Node, boundary: ts.Node): boolean {
   return false;
 }
 
+function isReducer(call: ts.CallExpression, child: ts.Node): boolean {
+  const name = calledName(call);
+  return (name === 'reduce' || name === 'reduceRight') && call.arguments[0] === child;
+}
+
+function isInlineCallback(call: ts.CallExpression, child: ts.Node): boolean {
+  return call.expression !== child && (INLINE_CALLBACK_WRAPPERS.has(calledName(call)) || isReducer(call, child));
+}
+
 function repeatsCallback(call: ts.CallExpression, child: ts.Node): boolean {
   const name = calledName(call);
-  return name === 'map' || name === 'forEach' || name === 'flatMap' ||
-    ((name === 'reduce' || name === 'reduceRight') && call.arguments[0] === child);
+  return name === 'map' || name === 'forEach' || name === 'flatMap' || isReducer(call, child);
 }
 
 function isInsideLoop(node: ts.Node, boundary: ts.Node): boolean {
@@ -1040,7 +1038,7 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
 function isRunElsewhere(fn: ts.Node | undefined, current: ts.Node | undefined, uses: Uses): boolean {
   if (!fn || fn === current || ts.isClassLike(fn.parent)) return false;
   const found = uses.get(ts.isVariableDeclaration(fn.parent) ? fn.parent : fn) ?? [];
-  return found.length === 0 || found.some((use) => !ts.isCallExpression(use.parent) || (use.parent.expression !== use && !INLINE_CALLBACK_WRAPPERS.has(calledName(use.parent))));
+  return found.length === 0 || found.some((use) => !ts.isCallExpression(use.parent) || (use.parent.expression !== use && !isInlineCallback(use.parent, use)));
 }
 
 /** The calls on an upload handle that write, wherever the handle goes, and whether other code receives it. */
@@ -1326,13 +1324,11 @@ function classifyWriteCall(
 const isAlias = (node: ts.Node) =>
   ts.isVariableDeclaration(node) || ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node) || ts.isShorthandPropertyAssignment(node);
 
-/** The function behind a member of a class or object, also for `{ save }` and `{ save: saveOne }`. */
-function memberFunction(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
-  if (ts.isMethodDeclaration(node)) return node.body ? node : null;
-  if (ts.isShorthandPropertyAssignment(node)) return namedFunctions(node.name, checker)[0] ?? null;
-  if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return null;
-  const value = unwrapExpression(node.initializer);
-  return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : (namedFunctions(value, checker)[0] ?? null);
+function memberFunctions(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration[] {
+  if (ts.isMethodDeclaration(node)) return node.body ? [node] : [];
+  if (ts.isShorthandPropertyAssignment(node)) return namedFunctions(node.name, checker);
+  if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return [];
+  return namedFunctions(node.initializer, checker, new Set([node]));
 }
 
 /** The body that a call runs, also when the call resolves to an overload or a member of an object. */
@@ -1358,11 +1354,26 @@ function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
     step(node);
     ts.forEachChild(node, (child) => visit(child, step));
   };
+  const addMember = (node: ts.Node, owner: ts.Node) => {
+    const functions = memberFunctions(node, checker);
+    if (!functions.length) return;
+    const name = (node as ts.NamedDeclaration).name?.getText().replace(/^['"]|['"]$/g, '');
+    if (!name) return;
+    const entries = members.get(name) ?? [];
+    const type = checker.getTypeAtLocation(owner);
+    for (const fn of functions) entries.push({ fn, owner: type });
+    members.set(name, entries);
+  };
   for (const file of files) {
     visit(file, (node) => {
-      const fn = memberFunction(node, checker);
-      const name = (node as ts.NamedDeclaration).name?.getText().replace(/^['"]|['"]$/g, '');
-      if (fn && name) members.set(name, [...(members.get(name) ?? []), { fn, owner: checker.getTypeAtLocation(node.parent) }]);
+      addMember(node, node.parent);
+      if (!ts.isClassLike(node) || !node.heritageClauses) return;
+      // A derived class can satisfy the interface even when the class defining the method does not.
+      for (const property of checker.getTypeAtLocation(node).getProperties()) {
+        for (const decl of property.declarations ?? []) {
+          if (decl.parent !== node && ts.isClassLike(decl.parent)) addMember(decl, node);
+        }
+      }
     });
   }
   for (const file of files) {
@@ -1373,6 +1384,7 @@ function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
         const fn = calledFunction(node, checker);
         if (fn) pass(fn, node.arguments);
         if ((fn && !ts.isClassLike(fn.parent)) || !ts.isPropertyAccessExpression(node.expression)) return;
+        if (node.expression.expression.kind === ts.SyntaxKind.SuperKeyword) return;
         // Through an interface or a base class, the member of any class or object that fits it can run.
         const type = checker.getTypeAtLocation(node.expression.expression);
         const receiver = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
@@ -1482,14 +1494,16 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       });
     }
 
-    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.Node, node: ts.Node, owner: WriteOwner, asCallback = false) => {
+    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.SignatureDeclaration, node: ts.Node, owner: WriteOwner, asCallback = false) => {
       const targetFile = relPosix(root, decl.getSourceFile().fileName);
       if (!isTargetFile(targetFile)) return;
       const targetOwner = enclosingNamedFunction(decl);
       if (!targetOwner) return;
       const ownerId = `${targetFile}#${targetOwner.symbol}`;
       if (ownerId === `${rel}#${owner.symbol}`) {
-        if (decl === owner.node || (ts.isPropertyDeclaration(owner.node) && decl === memberFunction(owner.node, checker))) entry.recursiveCalls.push(node);
+        if (decl === owner.node || (ts.isPropertyDeclaration(owner.node) && memberFunctions(owner.node, checker).includes(decl))) {
+          entry.recursiveCalls.push(node);
+        }
         return;
       }
       bodies.set(decl, ownerId);
@@ -1527,9 +1541,9 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         if (!classified) for (const fn of implementations.get(node) ?? []) targets.add(fn);
         for (const fn of targets) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
         // `storage.transaction(save)` and `ids.map(save)` run `save`, like an inline callback.
-        if (INLINE_CALLBACK_WRAPPERS.has(calledName(node))) {
-          const args = ['reduce', 'reduceRight'].includes(calledName(node)) ? node.arguments.slice(0, 1) : node.arguments;
-          for (const arg of args) for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
+        for (const arg of node.arguments) {
+          if (!isInlineCallback(node, arg)) continue;
+          for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
         }
 
         if (classified) {
