@@ -246,6 +246,20 @@ const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignm
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
 type Reassignment = { value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
+const assignmentSites = new WeakMap<ts.SourceFile, Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement>>();
+
+function assignmentsIn(file: ts.SourceFile) {
+  const cached = assignmentSites.get(file);
+  if (cached) return cached;
+  const sites: Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement> = [];
+  const visit = (n: ts.Node): void => {
+    if ((ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) || ts.isForOfStatement(n) || ts.isForInStatement(n)) sites.push(n);
+    ts.forEachChild(n, visit);
+  };
+  visit(file);
+  assignmentSites.set(file, sites);
+  return sites;
+}
 
 /** What a variable, parameter or property is set to after its declaration. */
 function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassignment[] {
@@ -264,22 +278,24 @@ function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassi
     }
     if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return isTarget(target.expression);
     if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) return isTarget(target.left);
+    if (ts.isElementAccessExpression(target)) {
+      const key = checker.getTypeAtLocation(target.argumentExpression);
+      return key.isStringLiteral() && checker.getTypeAtLocation(target.expression).getProperty(key.value)?.valueDeclaration === decl;
+    }
     const id = ts.isPropertyAccessExpression(target) ? target.name : target;
-    return ts.isIdentifier(id) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
+    return (ts.isIdentifier(id) || ts.isPrivateIdentifier(id)) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
   };
-  const visit = (n: ts.Node): void => {
-    if (ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) {
+  for (const n of assignmentsIn(decl.getSourceFile())) {
+    if (ts.isBinaryExpression(n)) {
       const target = unwrapExpression(n.left);
       if (isTarget(target)) {
         const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
         found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
       }
-    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && isTarget(n.initializer)) {
+    } else if (isTarget(n.initializer)) {
       found.push({ value: null, appends: false });
     }
-    ts.forEachChild(n, visit);
-  };
-  visit(decl.getSourceFile());
+  }
   reassignments.set(decl, found);
   return found;
 }
@@ -554,17 +570,9 @@ function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
     }
     if (ts.isArrowFunction(cur) || ts.isFunctionExpression(cur)) {
       const parent: ts.Node = cur.parent;
-      if (ts.isCallExpression(parent) && ts.isPropertyAccessExpression(parent.expression)) {
-        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.name.text)) {
-          cur = parent.parent;
-          continue;
-        }
-      }
-      if (ts.isCallExpression(parent) && ts.isIdentifier(parent.expression)) {
-        if (INLINE_CALLBACK_WRAPPERS.has(parent.expression.text)) {
-          cur = parent.parent;
-          continue;
-        }
+      if (ts.isCallExpression(parent) && isInlineCallback(parent, cur)) {
+        cur = parent.parent;
+        continue;
       }
       if (ts.isVariableDeclaration(parent) && ts.isIdentifier(parent.name)) {
         let ancestor: ts.Node | undefined = parent.parent;
@@ -613,7 +621,7 @@ function enclosingNamedFunction(node: ts.Node): WriteOwner | null {
 function runningFunction(node: ts.Node, boundary: ts.Node): ts.Node {
   let cur = node.parent;
   while (cur && cur !== boundary) {
-    const inline = ts.isCallExpression(cur.parent) && cur.parent.expression !== cur && INLINE_CALLBACK_WRAPPERS.has(calledName(cur.parent));
+    const inline = ts.isCallExpression(cur.parent) && isInlineCallback(cur.parent, cur);
     if (ts.isFunctionLike(cur) && !inline) return cur;
     cur = cur.parent;
   }
@@ -629,12 +637,31 @@ function isInCallbackOf(call: ts.Node, node: ts.Node): boolean {
   return false;
 }
 
+/** Only a transaction the outer callback waits for belongs to its commit. */
+function joinsTransaction(inner: ts.CallExpression, outer: ts.CallExpression): boolean {
+  const callback = outer.arguments[0];
+  if (!callback || ts.findAncestor(inner, ts.isFunctionLike) !== unwrapExpression(callback)) return false;
+  let result: ts.Expression = inner;
+  while (ts.isExpression(result.parent) && unwrapExpression(result.parent) === inner) result = result.parent;
+  return ts.isAwaitExpression(result.parent) || ts.isReturnStatement(result.parent) || ts.isArrowFunction(result.parent);
+}
+
 /** The transaction or batch call around a node. */
-function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): ts.CallExpression | null {
+function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node, checker: ts.TypeChecker): ts.CallExpression | null {
+  let region: ts.CallExpression | null = null;
   for (let cur: ts.Node | undefined = node.parent; cur && cur !== boundary; cur = cur.parent) {
-    if (ts.isCallExpression(cur) && (ATOMIC_WRAPPER_NAMES.has(calledName(cur)) || calledName(cur) === 'batch')) return cur;
+    if (!ts.isCallExpression(cur)) continue;
+    if (calledName(cur) === 'batch') return region ?? cur;
+    if (!ATOMIC_WRAPPER_NAMES.has(calledName(cur))) continue;
+    if (region) {
+      if (calledName(cur) !== 'transaction' || calledName(region) !== 'transaction' || !joinsTransaction(region, cur) ||
+          !ts.isPropertyAccessExpression(cur.expression) || !ts.isPropertyAccessExpression(region.expression) ||
+          !isMemberOf(cur.expression, checker, ['DurableObjectStorage']) ||
+          identityOf(cur.expression.expression, checker) !== identityOf(region.expression.expression, checker)) break;
+    }
+    region = cur;
   }
-  return null;
+  return region;
 }
 
 const regionKey = (region: ts.CallExpression | null) => region && `${calledName(region)}@${region.getStart()}`;
@@ -645,24 +672,993 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
   return region;
 }
 
-/** The same for every name of one object: `const same = tx`, `const { tx } = context` and `context.tx`. */
+/** Resolve every link of the receiver at the point of use. Aliases share an object's fields,
+ * but replacing a field does not change references already taken from it. */
 function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
-  const expr = unwrapExpression(object);
-  if (ts.isPropertyAccessExpression(expr)) {
-    const property = checker.getSymbolAtLocation(expr.name)?.valueDeclaration;
-    if (property && ts.isShorthandPropertyAssignment(property)) return identityOf(property.name, checker);
-    if (property && ts.isPropertyAssignment(property) && reassignedValues(property, checker).length === 0) return identityOf(property.initializer, checker);
-    return `${identityOf(expr.expression, checker)}.${expr.name.text}`;
+  const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
+  let frame = '';
+  let optional = false;
+  const possibly = (action: () => void) => {
+    const outer = optional;
+    optional = true;
+    action();
+    optional = outer;
+  };
+  const id = (node: ts.Node) => `${frame}@${node.getStart()}:${node.end}`;
+  // A closure retains the live local variables of one invocation, including later assignments.
+  type Locals = Map<ts.Declaration, string>;
+  let scopes: Locals[] = [new Map()];
+  const ownerOf = (decl: ts.Declaration) => scopes.find((locals) => locals.has(decl)) ?? scopes[scopes.length - 1];
+  const captures = new Map<string, Locals[]>();
+  let invocation = 0;
+  const objects = new Map<string, Map<string, string>>();
+  const arrays = new Map<string, number>();
+  const uncertainCollections = new Set<string>();
+  const maps = new Map<string, Map<string, [string, string]>>();
+  const sets = new Set<string>();
+  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block };
+  const views = new Map<string, View>();
+  const fields = (owner: string) => {
+    const known = objects.get(owner);
+    if (known) return known;
+    const created = new Map<string, string>();
+    objects.set(owner, created);
+    return created;
+  };
+  const sources = new Map<string, ts.Node>();
+  // Save the value produced at evaluation time. Reading an expression again must
+  // neither repeat a side effect nor substitute a later value for the original.
+  const results = new Map<ts.Expression, string>();
+  const skipped = new Map<ts.Expression, 'always' | 'maybe'>();
+  const active = new Set<ts.Node>();
+  const alternatives = new Map<string, Set<string>>();
+  const choice = (site: ts.Node, options: Set<string>) => {
+    if (options.size === 1) return [...options][0];
+    if (!options.size) return id(site);
+    const values = new Set([...options].flatMap((o) => [...(alternatives.get(o) ?? [o])]));
+    if (values.size === 1) return [...values][0];
+    const key = `${id(site)}?${[...values].join('|')}`;
+    alternatives.set(key, values);
+    return key;
+  };
+  const keyOf = (name: ts.Expression) => {
+    const type = checker.getTypeAtLocation(name);
+    return type.isStringLiteral() || type.isNumberLiteral() ? String(type.value) : '*';
+  };
+  const propertyKey = (name: ts.PropertyName) =>
+    ts.isComputedPropertyName(name) ? keyOf(name.expression) : name.getText().replace(/^['"]|['"]$/g, '');
+  const source = (node: ts.Node) => {
+    const key = id(node);
+    sources.set(key, node);
+    if (ts.isFunctionLike(node)) captures.set(key, scopes);
+    return key;
+  };
+  const member = (owner: string, key: string, access: ts.Node) => {
+    const origin = sources.get(owner);
+    return (origin && checker.getTypeAtLocation(origin).getProperty(key)) ??
+      (ts.isPropertyAccessExpression(access) ? checker.getTypeAtLocation(access.expression).getProperty(key) : undefined);
+  };
+  const readField = (owner: string, key: string, access: ts.Node, self: string): string => {
+    const possible = alternatives.get(owner);
+    if (possible) return choice(access, new Set([...possible].map((o) => readField(o, key, access, self))));
+    const properties = fields(owner);
+    if (key === 'length' && arrays.has(owner)) return uncertain(owner) ? id(access) : `number:${lengthOf(owner)}`;
+    if (uncertainCollections.has(owner) && /^\d+$/.test(key)) return choice(access, new Set([...properties.values(), 'undefined']));
+    if (key === '*') return choice(access, new Set([id(access), ...properties.values()]));
+    if (properties.has('*')) return id(access);
+    const known = properties.get(key);
+    if (known) return known;
+    const symbol = member(owner, key, access);
+    const getter = symbol?.declarations?.find(ts.isGetAccessor);
+    if (getter) return invoke(getter, [], owner, access);
+    const decl = symbol?.valueDeclaration;
+    const origin = sources.get(owner);
+    if ((!symbol || (symbol.flags & ts.SymbolFlags.Optional)) && origin && ts.isObjectLiteralExpression(origin) &&
+        !origin.properties.some((p) => ts.isSpreadAssignment(p) || (p.name && ts.isComputedPropertyName(p.name)))) return 'undefined';
+    if (decl && decl.parent === sources.get(owner)) {
+      if (ts.isShorthandPropertyAssignment(decl)) return read(decl.name, self);
+      if (ts.isPropertyAssignment(decl)) return read(decl.initializer, self);
+    }
+    return `${owner}.${key}`;
+  };
+  const takesRight = (expr: ts.BinaryExpression, self: string) => {
+    const op = expr.operatorToken.kind;
+    const and = op === ts.SyntaxKind.AmpersandAmpersandToken || op === ts.SyntaxKind.AmpersandAmpersandEqualsToken;
+    const or = op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.BarBarEqualsToken;
+    const coalesce = op === ts.SyntaxKind.QuestionQuestionToken || op === ts.SyntaxKind.QuestionQuestionEqualsToken;
+    if (!and && !or && !coalesce) return null;
+    const test = truth(expr.left, self, coalesce);
+    return test === undefined ? undefined : test === and;
+  };
+  const read = (expression: ts.Expression, self: string): string => {
+    const expr = unwrapExpression(expression);
+    const result = results.get(expr);
+    if (result !== undefined) return result;
+    if (isUndefined(expr)) return 'undefined';
+    if (expr.kind === ts.SyntaxKind.ThisKeyword) {
+      if (!sources.has(self)) sources.set(self, expr);
+      return self;
+    }
+    if (ts.isAwaitExpression(expr)) return read(expr.expression, self);
+    if (ts.isConditionalExpression(expr)) {
+      const test = truth(expr.condition, self);
+      if (test !== undefined) return read(test ? expr.whenTrue : expr.whenFalse, self);
+      return choice(expr, new Set([read(expr.whenTrue, self), read(expr.whenFalse, self)]));
+    }
+    if (ts.isBinaryExpression(expr)) {
+      const op = expr.operatorToken.kind;
+      if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
+        const a = read(expr.left, self);
+        const b = read(expr.right, self);
+        const left = primitive(a);
+        const right = primitive(b);
+        const equal = op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+        if (left !== undefined && right !== undefined) return String((left === right) === equal);
+        if (a === b && !alternatives.has(a)) return String(equal);
+      }
+      const right = takesRight(expr, self);
+      if (right === undefined) return choice(expr, new Set([read(expr.left, self), read(expr.right, self)]));
+      if (right !== null) return read(right ? expr.right : expr.left, self);
+    }
+    if (ts.isCallExpression(expr)) return source(expr);
+    if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+      const key = ts.isPropertyAccessExpression(expr) ? expr.name.text : keyOf(expr.argumentExpression);
+      return readField(read(expr.expression, self), key, expr, self);
+    }
+    if (!ts.isIdentifier(expr)) return source(expr);
+    const decl = declarationOf(expr, checker);
+    if (!decl) return id(expr);
+    const bound = ownerOf(decl).get(decl);
+    if (bound) return bound;
+    if (ts.isVariableDeclaration(decl) && decl.initializer && !active.has(decl)) {
+      active.add(decl);
+      const value = read(decl.initializer, self);
+      active.delete(decl);
+      return value;
+    }
+    // A closure still reads its enclosing function's parameters.
+    const key = `@${decl.getStart()}`;
+    sources.set(key, decl);
+    return key;
+  };
+
+  const primitive = (value: string) => {
+    if (value?.startsWith('number:')) return Number(value.slice(7));
+    if (value === 'true' || value === 'false') return value === 'true';
+    const n = sources.get(value);
+    if (!n) return undefined;
+    if (ts.isStringLiteralLike(n)) return n.text;
+    if (ts.isNumericLiteral(n)) return Number(n.text);
+    if (ts.isPrefixUnaryExpression(n) && n.operator === ts.SyntaxKind.MinusToken && ts.isNumericLiteral(n.operand)) return -Number(n.operand.text);
+    if (n.kind === ts.SyntaxKind.TrueKeyword || n.kind === ts.SyntaxKind.FalseKeyword) return n.kind === ts.SyntaxKind.TrueKeyword;
+    if (n.kind === ts.SyntaxKind.NullKeyword) return null;
+    return undefined;
+  };
+  const literal = (expr: ts.Expression, self: string) => primitive(read(expr, self));
+  const calculate = (op: ts.SyntaxKind, left: string, right: string): string | undefined => {
+    const a = primitive(left);
+    const b = primitive(right);
+    if (typeof a !== 'number' || typeof b !== 'number') return;
+    let value: number;
+    switch (ts.tokenToString(op)?.replace(/=$/, '')) {
+      case '+': value = a + b; break;
+      case '-': value = a - b; break;
+      case '*': value = a * b; break;
+      case '/': value = a / b; break;
+      case '%': value = a % b; break;
+      case '**': value = a ** b; break;
+      case '<<': value = a << b; break;
+      case '>>': value = a >> b; break;
+      case '>>>': value = a >>> b; break;
+      case '&': value = a & b; break;
+      case '|': value = a | b; break;
+      case '^': value = a ^ b; break;
+      default: return;
+    }
+    return `number:${value}`;
+  };
+  const truth = (expr: ts.Expression, self: string, nullish = false): boolean | undefined => {
+    if (!nullish && ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+      const operand = truth(expr.operand, self);
+      return operand === undefined ? undefined : !operand;
+    }
+    const key = read(expr, self);
+    if (key === 'undefined') return false;
+    const source = sources.get(key);
+    if (source && (ts.isObjectLiteralExpression(source) || ts.isArrayLiteralExpression(source) || ts.isFunctionLike(source))) return true;
+    const value = primitive(key);
+    if (value !== undefined) return nullish ? value !== null : !!value;
+    const type = checker.getTypeAtLocation(expr);
+    if (type.flags & ts.TypeFlags.Object) return true;
+    return undefined;
+  };
+  const variants = (value: string) => [...(alternatives.get(value) ?? [value])];
+  const keysOf = (value: string) => new Set(variants(value).flatMap((v) => [...fields(v).keys()]));
+  const copyFields = (dest: string, value: string, site: ts.Node, self: string, excluded = new Set<string>()) => {
+    const keys = keysOf(value);
+    for (const owner of variants(value)) {
+      const obj = sources.get(owner);
+      if (obj && ts.isObjectLiteralExpression(obj)) {
+        for (const p of obj.properties) if (ts.isGetAccessor(p)) keys.add(propertyKey(p.name));
+      }
+    }
+    for (const key of keys) {
+      if (!excluded.has(key)) fields(dest).set(key, readField(value, key, site, self));
+    }
+  };
+  const isList = (value: string) => variants(value).every((v) => arrays.has(v));
+  // Iterators read the collection as they advance. Array callbacks fix the index
+  // range at the start, but still fetch each element just before calling back.
+  let incomplete = false;
+  // A callback can keep extending its own collection. A partial traversal cannot prove a reset.
+  let remainingSteps = 10_000;
+  const indexes = (value: string) => [...keysOf(value)].filter((k) => /^\d+$/.test(k)).map(Number);
+  // Deleting an element leaves a hole. Only a length write or an array operation can shrink the array.
+  const lengthOf = (value: string) => variants(value).reduce((size, v) => Math.max(size, arrays.get(v) ?? 0), 0);
+  function* entriesOf(owner: string, site: ts.Node, callback = false, reverse = false): Generator<[string, string]> {
+    const entries = maps.get(owner);
+    if (entries) {
+      for (const pair of entries.values()) {
+        if (--remainingSteps < 0) { incomplete = true; return; }
+        yield pair;
+      }
+      return;
+    }
+    const length = lengthOf(owner);
+    let limit = length;
+    for (let cursor = 0; cursor < limit; cursor++) {
+      if (--remainingSteps < 0) { incomplete = true; return; }
+      const index = reverse ? length - cursor - 1 : cursor;
+      const present = variants(owner).flatMap((v) => fields(v).get(String(index)) ?? []);
+      if (present.length) yield [`number:${index}`, choice(site, new Set(present))];
+      else if (!callback && index < lengthOf(owner)) yield [`number:${index}`, 'undefined'];
+      if (!callback && cursor + 1 === limit) limit = lengthOf(owner);
+    }
   }
-  if (!ts.isIdentifier(expr)) return expr.kind === ts.SyntaxKind.ThisKeyword ? 'this' : `@${expr.getStart()}`;
-  const decl = declarationOf(expr, checker);
-  if (!decl) return expr.text;
-  if (ts.isVariableDeclaration(decl) && decl.initializer && reassignedValues(decl, checker).length === 0) return identityOf(decl.initializer, checker);
-  const source = ts.isBindingElement(decl) && !decl.dotDotDotToken && !decl.initializer ? decl.parent.parent : null;
-  if (source && ts.isVariableDeclaration(source) && source.initializer) {
-    return `${identityOf(source.initializer, checker)}.${((decl as ts.BindingElement).propertyName ?? expr).getText()}`;
+  // Delegating to a recursive generator cannot establish a definite reset.
+  const advance = (view: View): IteratorResult<string> => {
+    if (!view.body) return view.iterator.next();
+    if (active.has(view.body)) {
+      incomplete = true;
+      return { done: true, value: undefined };
+    }
+    active.add(view.body);
+    const step = view.iterator.next();
+    active.delete(view.body);
+    return step;
+  };
+  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
+    const view = views.get(owner);
+    if (view) {
+      // A conditional consumer may leave the iterator untouched.
+      const pending = view.pending.splice(0);
+      if (optional) uncertainCollections.add(owner);
+      for (const value of pending) {
+        if (optional) view.pending.push(value);
+        yield value;
+      }
+      for (let step = advance(view); !step.done; step = advance(view)) {
+        if (optional) view.pending.push(step.value);
+        yield step.value;
+      }
+      return;
+    }
+    for (const [key, value] of entriesOf(owner, site)) {
+      if (kind === 'entries') {
+        const pair = `${id(site)}:entry:${++invocation}`;
+        replaceItems(pair, [key, value]);
+        yield pair;
+      } else yield kind === 'keys' ? key : value;
+    }
   }
-  return `@${decl.getStart()}`;
+  const items = (value: string, site: ts.Node) => [...iterate(value, site)];
+  const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
+  const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
+    uncertainCollections.has(views.get(value)?.owner ?? '');
+  const replaceItems = (key: string, values: string[]) => {
+    arrays.set(key, values.length);
+    const properties = fields(key);
+    for (const k of properties.keys()) if (/^\d+$/.test(k)) properties.delete(k);
+    values.forEach((value, i) => properties.set(String(i), value));
+  };
+  const arrayValue = (site: ts.Node, values: string[], maySkip = false) => {
+    const key = source(site);
+    if (maySkip) uncertainCollections.add(key);
+    replaceItems(key, values);
+    return key;
+  };
+  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): void => {
+    const init = decl.initializer;
+    if (init && !ts.isVariableDeclaration(decl)) {
+      if (value === 'undefined') {
+        visit(init, self, returns);
+        value = read(init, self);
+      } else if (alternatives.get(value)?.has('undefined')) {
+        possibly(() => visit(init, self, returns));
+        const values = new Set(alternatives.get(value));
+        values.delete('undefined');
+        value = choice(decl, values.add(read(init, self)));
+      }
+    }
+    scopes[0].set(decl, value);
+    if (ts.isIdentifier(decl.name)) return;
+    const array = ts.isArrayBindingPattern(decl.name);
+    const used = new Set<string>();
+    decl.name.elements.forEach((element, index) => {
+      if (!ts.isBindingElement(element)) return;
+      const name = element.propertyName ?? element.name;
+      const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
+      if (element.dotDotDotToken) {
+        const rest = array ? arrayValue(element, items(value, element).slice(index), uncertain(value)) : source(element);
+        if (!array) copyFields(rest, value, element, self, used);
+        bind(element, rest, self, returns);
+        return;
+      }
+      used.add(key);
+      const values = variants(value).map((v) => {
+        if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
+        return readField(v, key, element.name, self);
+      });
+      bind(element, choice(element, new Set(values)), self, returns);
+    });
+  };
+
+  // Track throws even inside a declaration or an invoked helper. A catch can skip the rest of the try.
+  let possibleThrows = 0;
+  let tryDepth = 0;
+  const thrown = new Set<ts.Node>();
+  let detached = false;
+  const invoke = (fn: ts.SignatureDeclaration, args: string[], self: string, site: ts.Node, target = ''): string => {
+    if (!('body' in fn) || !fn.body || active.has(fn)) return id(site);
+    active.add(fn);
+    const spread = ts.isCallExpression(site) && site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self)));
+    const caller = frame;
+    const outer = scopes;
+    const callerOptional = optional;
+    const callerDetached = detached;
+    detached = ts.isCallExpression(site) && (!ts.isAwaitExpression(site.parent) || site.arguments.some((arg) => contains(arg, fn)));
+    scopes = [new Map(), ...(captures.get(target) ?? outer)];
+    frame = `${id(site)}#${++invocation}`;
+    const params = fn.parameters.filter((p) => p.name.getText() !== 'this');
+    const returns = new Set<string>();
+    params.forEach((p, i) => {
+      const value = p.dotDotDotToken ? arrayValue(p, args.slice(i), spread) : args[i] ?? 'undefined';
+      bind(p, value, self, returns);
+    });
+    if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
+      const result = id(site);
+      const iterator = resume(fn.body, self, frame, scopes);
+      views.set(result, { owner: result, iterator, pending: [], body: fn.body });
+      returns.add(result);
+    } else {
+      const flow = visit(fn.body, self, returns);
+      if (flow === 'throw') thrown.add(site);
+      if (ts.isExpression(fn.body)) returns.add(read(fn.body, self));
+      else if (flow !== 'stop') returns.add('undefined');
+    }
+    scopes = outer;
+    frame = caller;
+    optional = callerOptional;
+    detached = callerDetached;
+    active.delete(fn);
+    return choice(site, returns);
+  };
+  // A generator call binds its parameters. Its body runs only when consumed.
+  function* resume(body: ts.Block, self: string, localFrame: string, locals: Locals[]): Generator<string> {
+    const returns = new Set<string>();
+    let mayExit = false;
+    const pending: ts.Statement[] = [...body.statements].reverse();
+    while (pending.length) {
+      const statement = pending.pop()!;
+      if (ts.isBlock(statement)) {
+        pending.push(...[...statement.statements].reverse());
+        continue;
+      }
+      const outer = { frame, scopes, optional };
+      frame = localFrame;
+      scopes = locals;
+      optional ||= mayExit;
+      const pause = ts.isExpressionStatement(statement) && ts.isYieldExpression(statement.expression) ? statement.expression : undefined;
+      let flow: Flow;
+      if (ts.isIfStatement(statement)) {
+        visit(statement.expression, self, returns);
+        const test = truth(statement.expression, self);
+        if (test === undefined) {
+          possibly(() => {
+            visit(statement.thenStatement, self, returns);
+            if (statement.elseStatement) visit(statement.elseStatement, self, returns);
+          });
+          mayExit = true;
+        } else {
+          const branch = test ? statement.thenStatement : statement.elseStatement;
+          if (branch) pending.push(branch);
+        }
+      } else if (pause) {
+        if (pause.expression) flow = visit(pause.expression, self, returns);
+      } else flow = visit(statement, self, returns);
+      const value = pause?.expression ? read(pause.expression, self) : 'undefined';
+      ({ frame, scopes, optional } = outer);
+      if (flow === 'stop' || flow === 'throw') return;
+      if (flow === 'maybe') mayExit = true;
+      if (pause?.asteriskToken) yield* iterate(value, pause);
+      else if (pause) yield value;
+    }
+  }
+  const setField = (owner: string, key: string, value: string, site: ts.Expression) => {
+    for (const target of alternatives.get(owner) ?? [owner]) {
+      if (arrays.has(target) && key === 'length') {
+        const length = primitive(value);
+        if (optional || alternatives.has(owner) || typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) {
+          uncertainCollections.add(target);
+        } else {
+          arrays.set(target, length);
+          for (const i of indexes(target)) if (i >= length) fields(target).delete(String(i));
+        }
+        continue;
+      }
+      if (arrays.has(target) && /^\d+$/.test(key) && Number(key) >= lengthOf(target)) {
+        arrays.set(target, Number(key) + 1);
+        if (optional || alternatives.has(owner)) uncertainCollections.add(target);
+      }
+      const setter = member(target, key, site)?.declarations?.find(ts.isSetAccessor);
+      if (setter?.body) invoke(setter, [value], target, site);
+      else {
+        const previous = fields(target).get(key) ?? `${target}.${key}`;
+        fields(target).set(key, optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value);
+      }
+    }
+  };
+  const write = (target: ts.Expression, value: string, self: string): void => {
+    const left = unwrapExpression(target);
+    if (ts.isIdentifier(left)) {
+      const decl = declarationOf(left, checker);
+      if (decl) ownerOf(decl).set(decl, optional ? choice(left, new Set([read(left, self), value])) : value);
+    } else if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+      const owner = read(left.expression, self);
+      const key = ts.isPropertyAccessExpression(left) ? left.name.text : keyOf(left.argumentExpression);
+      setField(owner, key, value, left);
+    } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
+      if (ts.isArrayLiteralExpression(left)) {
+        left.elements.forEach((element, i) => write(element, readField(value, String(i), element, self), self));
+      } else for (const element of left.properties) {
+        if (ts.isPropertyAssignment(element) || ts.isShorthandPropertyAssignment(element)) {
+          const field = readField(value, propertyKey(element.name), element, self);
+          write(ts.isPropertyAssignment(element) ? element.initializer : element.name, field, self);
+        }
+      }
+    }
+  };
+  const callbackReceiver = (fn: ts.SignatureDeclaration, self: string, thisArg?: string) =>
+    ts.isArrowFunction(fn) ? self : thisArg ?? 'undefined';
+  const mapKey = (key: string) => JSON.stringify(primitive(key)) ?? key;
+  const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
+    const view = views.get(list);
+    if (view && method === 'next') {
+      // A prior conditional advance leaves more than one possible next value.
+      const step = advance(view);
+      const value = step.done ? 'undefined' : step.value;
+      const ambiguous = view.pending.length > 0;
+      const candidates = new Set([...view.pending, value]);
+      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
+      if (optional) uncertainCollections.add(list);
+      if (!optional) view.pending.shift();
+      if (!step.done && (optional || ambiguous)) view.pending.push(value);
+      const result = source(node);
+      fields(result).set('value', choice(node, candidates));
+      fields(result).set('done', done);
+      results.set(node, result);
+      return true;
+    }
+    if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
+      const result = source(node);
+      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
+      results.set(node, result);
+      return true;
+    }
+    const entries = maps.get(list);
+    if (entries) {
+      const key = mapKey(args[0]);
+      if (method === 'has' || method === 'delete') {
+        if (!uncertain(list) && !alternatives.has(args[0]) && (entries.has(key) || !entries.size ||
+            (primitive(args[0]) !== undefined && [...entries.values()].every(([k]) => primitive(k) !== undefined)))) {
+          results.set(node, String(entries.has(key)));
+        }
+        if (method === 'has') return true;
+      }
+      if (method === 'delete' || method === 'clear') {
+        if (optional || alternatives.has(args[0])) uncertainCollections.add(list);
+        else if (method === 'delete') entries.delete(key);
+        else entries.clear();
+        return true;
+      }
+      const callback = sources.get(args[0]);
+      if (method === 'forEach' && callback && ts.isFunctionLike(callback)) {
+        for (const [k, value] of entriesOf(list, node, true)) {
+          const pass = () => invoke(callback, [value, k, list], callbackReceiver(callback, self, args[1]), node, args[0]);
+          if (uncertain(list)) possibly(pass);
+          else pass();
+        }
+        return true;
+      }
+      if (method === 'set' || method === 'add') {
+        if (optional && !entries.has(key)) uncertainCollections.add(list);
+        const previous = entries.get(key)?.[1] ?? 'undefined';
+        const value = method === 'add' ? args[0] : args[1];
+        entries.set(key, [args[0], optional ? choice(node, new Set([previous, value])) : value]);
+        results.set(node, list);
+        return true;
+      }
+      if (method === 'get') {
+        const possible = new Set([...entries.values()].map(([, value]) => value));
+        results.set(node, entries.get(key)?.[1] ?? choice(node, possible.add('undefined')));
+        return true;
+      }
+    }
+    if (isList(list)) {
+      const input = items(list, node);
+      if (!alternatives.has(list)) {
+        for (let i = 0; i < input.length; i++) if (!fields(list).has(String(i))) delete input[i];
+      }
+      let maySkip = uncertain(list);
+      const index = primitive(args[0]);
+      if (['has', 'includes', 'indexOf', 'lastIndexOf'].includes(method)) return true;
+      if (method === 'toReversed') {
+        results.set(node, arrayValue(node, input.reverse(), maySkip));
+        return true;
+      }
+      if (method === 'flat' && !args.length) {
+        const values = input.flatMap((v) => isList(v) ? items(v, node) : [v]);
+        results.set(node, arrayValue(node, values, maySkip || input.some(uncertain)));
+        return true;
+      }
+      if (method === 'at') {
+        results.set(node, !maySkip && typeof index === 'number' ? input.at(index) ?? 'undefined' : choice(node, new Set([...input, 'undefined'])));
+        return true;
+      }
+      if (method === 'slice') {
+        const end = primitive(args[1]);
+        const exact = !maySkip && (!args.length || typeof index === 'number') && (args.length < 2 || typeof end === 'number');
+        const result = exact ? input.slice(Number(index || 0), end === undefined ? undefined : Number(end)) : input;
+        results.set(node, arrayValue(node, result, !exact));
+        return true;
+      }
+      if (method === 'concat') {
+        const more = args.flatMap((v) => isList(v) ? items(v, node) : [v]);
+        results.set(node, arrayValue(node, [...input, ...more], maySkip || args.some(uncertain)));
+        return true;
+      }
+      if (['push', 'pop', 'shift', 'unshift', 'reverse', 'splice', 'fill', 'copyWithin'].includes(method)) {
+        const values = input.slice();
+        let result: string | undefined;
+        if (method === 'fill' || method === 'copyWithin') {
+          const start = primitive(args[1]);
+          const end = primitive(args[2]);
+          if (maySkip || (args[1] && typeof start !== 'number') || (args[2] && typeof end !== 'number') ||
+              (method === 'copyWithin' && typeof index !== 'number')) {
+            maySkip = true;
+            if (method === 'fill') values.push(args[0]);
+          } else {
+            const from = typeof start === 'number' ? start : 0;
+            const to = typeof end === 'number' ? end : values.length;
+            if (method === 'fill') values.fill(args[0], from, to);
+            else values.copyWithin(Number(index), from, to);
+          }
+          results.set(node, list);
+        }
+        if (method === 'push') values.push(...args);
+        if (method === 'unshift') values.unshift(...args);
+        if (!maySkip && (method === 'push' || method === 'unshift')) results.set(node, `number:${values.length}`);
+        if (method === 'pop') result = values.pop();
+        if (method === 'shift') result = values.shift();
+        if (method === 'reverse') {
+          values.reverse();
+          results.set(node, list);
+        }
+        if (method === 'splice') {
+          const count = args.length === 1 ? input.length : primitive(args[1]);
+          if (typeof index === 'number' && typeof count === 'number' && !maySkip) {
+            results.set(node, arrayValue(node, values.splice(index, count, ...args.slice(2))));
+          } else {
+            maySkip = true;
+            values.push(...args.slice(2));
+            results.set(node, arrayValue(node, input, true));
+          }
+        }
+        if (method === 'pop' || method === 'shift') {
+          results.set(node, maySkip ? choice(node, new Set([...input, 'undefined'])) : result ?? 'undefined');
+        }
+        for (const owner of variants(list)) {
+          if (optional || maySkip) {
+            uncertainCollections.add(owner);
+            replaceItems(owner, [...new Set([...input, ...values])]);
+          } else replaceItems(owner, values);
+        }
+        return true;
+      }
+      const callback = sources.get(args[0]);
+      if (callback && ts.isFunctionLike(callback) && (method === 'reduce' || method === 'reduceRight')) {
+        const entries = entriesOf(list, node, true, method === 'reduceRight');
+        let value = args[1] ?? entries.next().value?.[1] ?? 'undefined';
+        for (const [key, item] of entries) {
+          const pass = () => {
+            const next = invoke(callback, [value, item, key, list], self, node, args[0]);
+            value = uncertain(list) ? choice(node, new Set([value, next])) : next;
+          };
+          if (uncertain(list)) possibly(pass);
+          else pass();
+        }
+        results.set(node, value);
+        return true;
+      }
+      if (callback && ts.isFunctionLike(callback) && ['forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].includes(method)) {
+        const mapped: string[] = [];
+        if (method === 'map') mapped.length = input.length;
+        for (const [key, item] of entriesOf(list, node, true)) {
+          maySkip ||= uncertain(list);
+          const pass = () => {
+            const result = invoke(callback, [item, key, list], callbackReceiver(callback, self, args[1]), node, args[0]);
+            if (method === 'map') mapped[Number(primitive(key))] = result;
+            if (method === 'flatMap') {
+              maySkip ||= uncertain(result);
+              mapped.push(...(isList(result) ? items(result, node) : [result]));
+            }
+            if (method === 'filter') {
+              const keep = primitive(result);
+              if (keep === undefined) maySkip = true;
+              if (keep === undefined || keep) mapped.push(item);
+            }
+          };
+          if (uncertain(list) || method === 'some' || method === 'every' || method === 'find') possibly(pass);
+          else pass();
+        }
+        if (method === 'find') results.set(node, choice(node, new Set([...input, 'undefined'])));
+        else if (['map', 'flatMap', 'filter'].includes(method)) results.set(node, arrayValue(node, mapped, maySkip));
+        return true;
+      }
+    }
+    return false;
+  };
+  const call = (node: ts.CallExpression, self: string) => {
+    const args = node.arguments.flatMap((arg) => ts.isSpreadElement(arg) ? items(read(arg.expression, self), arg) : [read(arg, self)]);
+    const calleeAccess = unwrapExpression(node.expression);
+    const receiver = ts.isPropertyAccessExpression(calleeAccess) || ts.isElementAccessExpression(calleeAccess) ? calleeAccess.expression : undefined;
+    const method = ts.isElementAccessExpression(calleeAccess) ? keyOf(calleeAccess.argumentExpression) : calledName(node);
+    if (receiver && ts.isIdentifier(receiver) && ['Object', 'Reflect'].includes(receiver.text) && args.length) {
+      if (method === 'assign') {
+        for (const arg of node.arguments.slice(1)) {
+          const owner = read(arg, self);
+          const obj = sources.get(owner);
+          if (!obj || !ts.isObjectLiteralExpression(obj)) {
+            setField(args[0], '*', id(node), node);
+            continue;
+          }
+          const keys = new Set(fields(owner).keys());
+          for (const p of obj.properties) keys.add(p.name ? propertyKey(p.name) : '*');
+          for (const key of keys) setField(args[0], key, readField(owner, key, arg, self), node);
+        }
+        results.set(node, args[0]);
+        return;
+      }
+      if ((method === 'set' || method === 'defineProperty') && node.arguments[1]) {
+        const key = keyOf(node.arguments[1]);
+        if (method === 'set') setField(args[0], key, args[2], node);
+        else if (arrays.has(args[0]) && key === 'length') setField(args[0], key, fields(args[2]).get('value') ?? id(node), node);
+        else fields(args[0]).set(key, id(node));
+        return;
+      }
+    }
+    if (receiver && (method === 'call' || method === 'apply')) {
+      const callback = sources.get(read(receiver, self));
+      if (callback && ts.isFunctionLike(callback)) {
+        const list = node.arguments[1];
+        const params = method === 'call' ? args.slice(1) : list && ts.isArrayLiteralExpression(list) ? list.elements.map((e) => read(e, self)) : [];
+        results.set(node, invoke(callback, params, ts.isArrowFunction(callback) ? self : args[0], node, read(receiver, self)));
+        return;
+      }
+    }
+    const list = receiver && read(receiver, self);
+    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && iterable(args[0])) {
+      const callback = sources.get(args[1]);
+      if (!args[1] || (callback && ts.isFunctionLike(callback))) {
+        const values: string[] = [];
+        for (const item of iterate(args[0], node)) {
+          const pass = () => values.push(callback && ts.isFunctionLike(callback) ?
+            invoke(callback, [item, `number:${values.length}`], callbackReceiver(callback, self, args[2]), node, args[1]) : item);
+          if (uncertain(args[0])) possibly(pass);
+          else pass();
+        }
+        results.set(node, arrayValue(node, values, uncertain(args[0])));
+        return;
+      }
+    }
+    if (list && collectionCall(node, list, method, args, self)) return;
+    const target = read(node.expression, self);
+    const possible = alternatives.get(target);
+    if (possible) {
+      const outputs = new Set<string>();
+      for (const candidate of possible) {
+        const fn = sources.get(candidate);
+        if (fn && ts.isFunctionLike(fn)) possibly(() => outputs.add(invoke(fn, args, self, node, candidate)));
+      }
+      if (outputs.size) {
+        results.set(node, choice(node, outputs));
+        return;
+      }
+    }
+    const callee = sources.get(target);
+    const fn = callee && ts.isFunctionLike(callee) ? callee : calledFunction(node, checker);
+    if (fn && 'body' in fn && fn.body && !fn.getSourceFile().isDeclarationFile) {
+      results.set(node, invoke(fn, args, receiver && !ts.isArrowFunction(fn) ? read(receiver, self) : self, node, target));
+      return;
+    }
+    // Unknown code can also mutate an object reached through a container or run a stored callback.
+    if (tryDepth) possibleThrows++;
+    const seen = new Set<string>();
+    const expose = (value: string) => {
+      for (const alias of variants(value)) {
+        if (seen.has(alias)) continue;
+        seen.add(alias);
+        const callback = sources.get(alias);
+        if (callback && ts.isFunctionLike(callback)) possibly(() => invoke(callback, [], self, node, alias));
+        else {
+          for (const child of fields(alias).values()) expose(child);
+          if (iterable(alias)) uncertainCollections.add(alias);
+          for (const [key, child] of maps.get(alias)?.values() ?? []) {
+            expose(key);
+            expose(child);
+          }
+          fields(alias).set('*', id(node));
+        }
+      }
+    };
+    args.forEach(expose);
+    if (list) expose(list);
+  };
+  // A conditional write adds a possible value. Only a write known to run can discard the old one.
+  type Flow = 'stop' | 'throw' | 'break' | 'maybe' | undefined;
+  const visit = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
+    if (!returns && node.pos >= object.pos) return;
+    if (ts.isFunctionLike(node) && (returns || !contains(node, object))) {
+      if (ts.isFunctionDeclaration(node) && node.body) scopes[0].set(node, source(node));
+      return;
+    }
+    if (ts.isExpression(node)) {
+      results.delete(node);
+      skipped.delete(node);
+    }
+    const run = (child: ts.Node) => visit(child, self, returns);
+    const sequence = (statements: readonly ts.Statement[]): Flow => {
+      let maybe = false;
+      for (const statement of statements) {
+        const before = possibleThrows;
+        let flow: Flow;
+        if (maybe) possibly(() => { flow = run(statement); });
+        else flow = run(statement);
+        if (flow && flow !== 'maybe') return maybe ? 'maybe' : flow;
+        if (flow === 'maybe' || before !== possibleThrows) maybe = true;
+      }
+      return maybe ? 'maybe' : undefined;
+    };
+    if (ts.isBlock(node) || ts.isSourceFile(node)) return sequence(node.statements);
+    if (ts.isExpressionStatement(node)) return run(node.expression);
+    if (ts.isYieldExpression(node)) {
+      if (node.expression) run(node.expression);
+      return 'maybe';
+    }
+    if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
+      const yes = ts.isIfStatement(node) ? node.thenStatement : node.whenTrue;
+      const no = ts.isIfStatement(node) ? node.elseStatement : node.whenFalse;
+      const condition = ts.isIfStatement(node) ? node.expression : node.condition;
+      run(condition);
+      const test = truth(condition, self);
+      if (test === true || (!returns && contains(yes, object))) return run(yes);
+      if (test === false || (!returns && no && contains(no, object))) return no && run(no);
+      let exit = false;
+      possibly(() => { if (run(yes)) exit = true; if (no && run(no)) exit = true; });
+      return exit ? 'maybe' : undefined;
+    }
+    if (ts.isTryStatement(node)) {
+      const before = possibleThrows;
+      tryDepth++;
+      let flow = run(node.tryBlock);
+      tryDepth--;
+      const handler = node.catchClause?.block;
+      if (handler) {
+        possibleThrows = before;
+        if (flow === 'throw') flow = run(handler);
+        else {
+          let exits = false;
+          possibly(() => { exits = !!run(handler); });
+          if (flow || exits) flow = 'maybe';
+        }
+      }
+      return (node.finallyBlock && run(node.finallyBlock)) ?? flow;
+    }
+    if (ts.isSwitchStatement(node)) {
+      run(node.expression);
+      const clauses = node.caseBlock.clauses;
+      const value = literal(node.expression, self);
+      const known = value !== undefined && clauses.every((c) => ts.isDefaultClause(c) || literal(c.expression, self) !== undefined);
+      if (known) {
+        const match = clauses.findIndex((c) => ts.isCaseClause(c) && literal(c.expression, self) === value);
+        const first = match >= 0 ? match : clauses.findIndex(ts.isDefaultClause);
+        if (first < 0) return;
+        const flow = sequence(clauses.slice(first).flatMap((c) => [...c.statements]));
+        return flow === 'break' ? undefined : flow;
+      }
+      let exit = false;
+      possibly(() => {
+        for (const clause of clauses) {
+          const flow = sequence(clause.statements);
+          if (flow && flow !== 'break') exit = true;
+        }
+      });
+      return exit ? 'maybe' : undefined;
+    }
+    if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) &&
+        (node.operator === ts.SyntaxKind.MinusMinusToken || node.operator === ts.SyntaxKind.PlusPlusToken)) {
+      if (run(node.operand) === 'throw') return 'throw';
+      const previous = read(node.operand, self);
+      const op = node.operator === ts.SyntaxKind.PlusPlusToken ? ts.SyntaxKind.PlusToken : ts.SyntaxKind.MinusToken;
+      const next = calculate(op, previous, 'number:1') ?? id(node);
+      write(node.operand, next, self);
+      results.set(node, ts.isPostfixUnaryExpression(node) ? previous : next);
+      return;
+    }
+    if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression)) {
+      const access = node.expression;
+      const owner = read(access.expression, self);
+      if (isList(owner)) {
+        const key = keyOf(access.argumentExpression);
+        if (optional || key === '*' || alternatives.has(owner)) uncertainCollections.add(owner);
+        else fields(owner).delete(key);
+        return;
+      }
+    }
+    if (ts.isBinaryExpression(node)) {
+      const op = node.operatorToken.kind;
+      if (run(node.left) === 'throw') return 'throw';
+      const test = takesRight(node, self);
+      if (test !== null) {
+        const right = () => {
+          run(node.right);
+          if (isAssignment(op) && (returns || node.end <= object.getStart())) write(node.left, read(node.right, self), self);
+        };
+        if (test === undefined) possibly(right);
+        else if (test) right();
+        return;
+      }
+      const left = op === ts.SyntaxKind.EqualsToken ? undefined : read(node.left, self);
+      if (left !== undefined) results.set(unwrapExpression(node.left), left);
+      if (run(node.right) === 'throw') return 'throw';
+      if (!returns && node.end > object.getStart()) return;
+      const right = read(node.right, self);
+      const value = left === undefined || op === ts.SyntaxKind.CommaToken ? right : calculate(op, left, right);
+      if (isAssignment(op)) write(node.left, value ?? id(node), self);
+      if (value !== undefined) results.set(node, value);
+      return;
+    }
+    if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
+      run(node.expression);
+      const list = read(node.expression, self);
+      const pass = (item: string) => {
+        const outer = scopes;
+        const caller = frame;
+        frame = `${id(node)}:iteration:${++invocation}`;
+        if (ts.isVariableDeclarationList(node.initializer)) {
+          if (node.initializer.flags & ts.NodeFlags.BlockScoped) scopes = [new Map(), ...scopes];
+          bind(node.initializer.declarations[0], item, self, returns);
+        } else write(node.initializer, item, self);
+        const flow = run(node.statement);
+        frame = caller;
+        scopes = outer;
+        return flow;
+      };
+      if (ts.isForOfStatement(node) && iterable(list)) {
+        let mayBreak = false;
+        for (const item of iterate(list, node)) {
+          if (uncertain(list) || mayBreak) possibly(() => { if (pass(item)) mayBreak = true; });
+          else {
+            const flow = pass(item);
+            if (flow === 'break') break;
+            if (flow === 'stop' || flow === 'throw') return flow;
+            mayBreak = flow === 'maybe';
+          }
+        }
+        return mayBreak ? 'maybe' : undefined;
+      }
+      let exit = false;
+      possibly(() => { if (pass(id(node))) exit = true; });
+      return exit ? 'maybe' : undefined;
+    }
+    if (ts.isWhileStatement(node) || ts.isForStatement(node)) {
+      if (ts.isForStatement(node) && node.initializer) run(node.initializer);
+      const condition = ts.isWhileStatement(node) ? node.expression : node.condition;
+      if (condition) {
+        run(condition);
+        if (truth(condition, self) === false) return;
+      }
+      let exit = false;
+      possibly(() => {
+        const flow = run(node.statement);
+        if (flow && flow !== 'break') exit = true;
+        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && flow !== 'break') run(node.incrementor);
+      });
+      return exit ? 'maybe' : undefined;
+    }
+    if (ts.isCallExpression(node) || ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      if (run(node.expression) === 'throw') return 'throw';
+      // A short-circuited chain skips both computed keys and call arguments.
+      let skip = ts.isOptionalChain(node) ? skipped.get(node.expression) : undefined;
+      if (node.questionDotToken && skip !== 'always') {
+        const present = truth(node.expression, self, true);
+        if (!present) skip = present === false ? 'always' : 'maybe';
+      }
+      const evaluate = (): Flow => {
+        if (ts.isCallExpression(node)) {
+          for (const arg of node.arguments) if (run(arg) === 'throw') return 'throw';
+        } else if (ts.isElementAccessExpression(node) && run(node.argumentExpression) === 'throw') return 'throw';
+        if (!returns && node.end > object.getStart()) return;
+        thrown.delete(node);
+        if (ts.isCallExpression(node)) call(node, self);
+        else if (!(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
+                 !ts.isDeleteExpression(node.parent)) results.set(node, read(node, self));
+        if (thrown.has(node)) return 'throw';
+      };
+      if (!skip) return evaluate();
+      skipped.set(node, skip);
+      if (skip === 'maybe') possibly(evaluate);
+      results.set(node, skip === 'always' ? 'undefined' : choice(node, new Set(['undefined', read(node, self)])));
+      return;
+    }
+    if (ts.forEachChild(node, (child) => run(child) === 'throw' || undefined)) return 'throw';
+    if (!returns && node.end > object.getStart()) return;
+    // A caller that does not await this promise can reach its next write before the callback resumes.
+    if (detached && ts.isAwaitExpression(node)) optional = true;
+    if (ts.isObjectLiteralExpression(node)) {
+      const owner = fields(source(node));
+      for (const p of node.properties) {
+        if (ts.isSpreadAssignment(p)) {
+          copyFields(id(node), read(p.expression, self), p, self);
+        } else if (ts.isPropertyAssignment(p) || ts.isShorthandPropertyAssignment(p)) {
+          owner.set(propertyKey(p.name), read(ts.isPropertyAssignment(p) ? p.initializer : p.name, self));
+        }
+      }
+    } else if (ts.isArrayLiteralExpression(node)) {
+      const values: string[] = [];
+      for (const element of node.elements) {
+        if (ts.isOmittedExpression(element)) values.length++;
+        else if (ts.isSpreadElement(element)) values.push(...items(read(element.expression, self), element));
+        else values.push(read(element, self));
+      }
+      arrayValue(node, values, node.elements.some((e) => ts.isSpreadElement(e) && uncertain(read(e.expression, self))));
+    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Set', 'Map', 'WeakMap'].includes(node.expression.text)) {
+      const owner = source(node);
+      const entries = new Map<string, [string, string]>();
+      maps.set(owner, entries);
+      if (node.expression.text === 'Set') sets.add(owner);
+      const arg = node.arguments?.[0];
+      if (arg) {
+        const input = read(arg, self);
+        if (uncertain(input)) uncertainCollections.add(owner);
+        for (const item of iterate(input, node)) {
+          const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
+          if (key && value) entries.set(mapKey(key), [key, value]);
+        }
+      }
+    } else if (ts.isVariableDeclaration(node)) {
+      bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
+    } else if (ts.isReturnStatement(node)) {
+      returns?.add(node.expression ? read(node.expression, self) : 'undefined');
+      return 'stop';
+    } else if (ts.isThrowStatement(node)) {
+      possibleThrows++;
+      return 'throw';
+    } else if (ts.isBreakStatement(node)) return 'break';
+    else if (ts.isContinueStatement(node)) return 'maybe';
+  };
+  visit(scope, 'this');
+  return incomplete ? id(object) : read(object, 'this');
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
@@ -681,6 +1677,14 @@ function usedClassAccessors(node: ts.PropertyAccessExpression, checker: ts.TypeC
   return accessors.filter((a) => ts.isClassLike(a.parent) && (ts.isSetAccessor(a) ? sets : operator !== ts.SyntaxKind.EqualsToken));
 }
 
+function implementationOf(decl: ts.FunctionDeclaration | ts.MethodDeclaration, checker: ts.TypeChecker) {
+  if (decl.body) return decl;
+  if (!decl.name) return undefined;
+  return checker.getSymbolAtLocation(decl.name)?.declarations?.find(
+    (d): d is ts.FunctionDeclaration | ts.MethodDeclaration => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body,
+  );
+}
+
 /** Every function that a name can refer to, also through `const save = saveOne`, `f ? one : two`, a later assignment or `{ save: saveOne }`. */
 function namedFunctions(value: ts.Expression, checker: ts.TypeChecker, seen: Seen = new Set()): ts.SignatureDeclaration[] {
   const name = unwrapExpression(value);
@@ -691,9 +1695,8 @@ function namedFunctions(value: ts.Expression, checker: ts.TypeChecker, seen: See
   const decl = declarationOf(ts.isIdentifier(name) ? name : name.name, checker);
   if (!decl || seen.has(decl)) return [];
   if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) {
-    // An overload has no body. An abstract method has none anywhere.
-    const declared = decl.name ? (checker.getSymbolAtLocation(decl.name)?.declarations ?? []) : [decl];
-    return declared.filter((d) => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body).slice(0, 1) as ts.SignatureDeclaration[];
+    const body = implementationOf(decl, checker);
+    return body ? [body] : [];
   }
   return all(possibleValues(decl, checker), new Set(seen).add(decl));
 }
@@ -707,13 +1710,13 @@ function returnsPromise(node: ts.Node, decl: ts.Node, checker: ts.TypeChecker): 
 }
 
 /** A point where a function stops for other work: an `await`, a `yield` or a pass of `for await`. Synchronous writes commit together only until then. */
-type Pause = { at: number; fn: ts.Node };
+type Pause = { at: number; fn: ts.Node; node: ts.Node };
 
 function pausesIn(boundary: ts.Node): Pause[] {
   const found: Pause[] = [];
   const visit = (n: ts.Node, fn: ts.Node): void => {
-    if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) found.push({ at: n.end, fn });
-    if (ts.isForOfStatement(n) && n.awaitModifier) found.push({ at: n.expression.end, fn }, { at: n.end, fn });
+    if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) found.push({ at: n.end, fn, node: n });
+    if (ts.isForOfStatement(n) && n.awaitModifier) found.push({ at: n.expression.end, fn, node: n }, { at: n.end, fn, node: n });
     ts.forEachChild(n, (child) => visit(child, ts.isFunctionLike(n) ? n : fn));
   };
   visit(boundary, boundary);
@@ -810,7 +1813,7 @@ function runsAtOnce(call: ts.CallExpression, callback: ts.Expression, uses: Uses
   }
   const name = calledName(call);
   if (['then', 'catch', 'finally'].includes(name)) return false;
-  if (INLINE_CALLBACK_WRAPPERS.has(name)) return true;
+  if (isInlineCallback(call, callback)) return true;
   // `list.reduce(save)` takes a function and runs it. `list.push(save)` takes any value and keeps it.
   const decl = checker.getResolvedSignature(call)?.declaration;
   const declared = decl?.parameters[call.arguments.indexOf(callback)];
@@ -895,16 +1898,31 @@ function isPromiseChained(node: ts.Node, boundary: ts.Node): boolean {
   return false;
 }
 
+function isReducer(call: ts.CallExpression, child: ts.Node): boolean {
+  const name = calledName(call);
+  return (name === 'reduce' || name === 'reduceRight') && call.arguments[0] === child;
+}
+
+function isInlineCallback(call: ts.CallExpression, child: ts.Node): boolean {
+  return call.expression !== child && (INLINE_CALLBACK_WRAPPERS.has(calledName(call)) || isReducer(call, child));
+}
+
+function repeatsCallback(call: ts.CallExpression, child: ts.Node): boolean {
+  const name = calledName(call);
+  return name === 'map' || name === 'forEach' || name === 'flatMap' || isReducer(call, child);
+}
+
 function isInsideLoop(node: ts.Node, boundary: ts.Node): boolean {
+  let child = node;
   let cur: ts.Node | undefined = node.parent;
   while (cur && cur !== boundary) {
     if (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isWhileStatement(cur) || ts.isDoStatement(cur)) {
       return true;
     }
     if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
-      const m = cur.expression.name.text;
-      if (m === 'map' || m === 'forEach' || m === 'flatMap') return true;
+      if (repeatsCallback(cur, child)) return true;
     }
+    child = cur;
     cur = cur.parent;
   }
   return false;
@@ -924,8 +1942,7 @@ function isInLoopWithAwait(node: ts.Node, boundary: ts.Node): boolean {
     else if (ts.isForOfStatement(cur) || ts.isForInStatement(cur)) found ||= prev === cur.statement && (awaits(cur.statement) || (ts.isForOfStatement(cur) && !!cur.awaitModifier));
     else if (ts.isWhileStatement(cur) || ts.isDoStatement(cur)) found ||= awaits(cur.expression) || awaits(cur.statement);
     else if (ts.isCallExpression(cur) && (ts.isArrowFunction(prev) || ts.isFunctionExpression(prev))) {
-      const name = calledName(cur);
-      if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= suspends;
+      if (repeatsCallback(cur, prev)) found ||= suspends;
     }
   }
   return found;
@@ -936,13 +1953,14 @@ function calledName(call: ts.CallExpression): string {
   return ts.isPropertyAccessExpression(expr) ? expr.name.text : ts.isIdentifier(expr) ? expr.text : '';
 }
 
-function statementAlwaysExits(stmt: ts.Statement): boolean {
+function statementAlwaysExits(stmt: ts.Statement, inSwitch = false): boolean {
+  if (inSwitch && (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt))) return true;
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true;
   if (ts.isBlock(stmt)) {
-    return stmt.statements.some((s) => statementAlwaysExits(s));
+    return stmt.statements.some((s) => statementAlwaysExits(s, inSwitch));
   }
   if (ts.isIfStatement(stmt) && stmt.elseStatement) {
-    return statementAlwaysExits(stmt.thenStatement) && statementAlwaysExits(stmt.elseStatement);
+    return statementAlwaysExits(stmt.thenStatement, inSwitch) && statementAlwaysExits(stmt.elseStatement, inSwitch);
   }
   return false;
 }
@@ -980,7 +1998,10 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
         );
       }
       if (ts.isCaseBlock(cur) && ts.isCaseOrDefaultClause(branchA) && ts.isCaseOrDefaultClause(branchB)) {
-        return true;
+        const first = cur.clauses.indexOf(branchA);
+        const second = cur.clauses.indexOf(branchB);
+        return cur.clauses.slice(Math.min(first, second), Math.max(first, second))
+          .some((clause) => clause.statements.some((stmt) => statementAlwaysExits(stmt, true)));
       }
       if (ts.isBlock(cur)) {
         const stmts = cur.statements;
@@ -1006,7 +2027,7 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
 function isRunElsewhere(fn: ts.Node | undefined, current: ts.Node | undefined, uses: Uses): boolean {
   if (!fn || fn === current || ts.isClassLike(fn.parent)) return false;
   const found = uses.get(ts.isVariableDeclaration(fn.parent) ? fn.parent : fn) ?? [];
-  return found.length === 0 || found.some((use) => !ts.isCallExpression(use.parent) || (use.parent.expression !== use && !INLINE_CALLBACK_WRAPPERS.has(calledName(use.parent))));
+  return found.length === 0 || found.some((use) => !ts.isCallExpression(use.parent) || (use.parent.expression !== use && !isInlineCallback(use.parent, use)));
 }
 
 /** The calls on an upload handle that write, wherever the handle goes, and whether other code receives it. */
@@ -1127,6 +2148,15 @@ function classifyWriteCall(
       return { store: 'do_sql', operation: `sql.exec(${verb})` };
     }
     return null;
+  }
+
+  // A store in a collection's type arguments does not own the collection's delete method.
+  if (method === 'delete' && !recvType.isUnionOrIntersection()) {
+    const declarations = checker.getSymbolAtLocation(expr.name)?.declarations;
+    if (declarations?.length && declarations.every((decl) =>
+      decl.getSourceFile().hasNoDefaultLib && ts.isInterfaceDeclaration(decl.parent) &&
+      ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(decl.parent.name.text)
+    )) return null;
   }
 
   // 2. DO KV & Alarms: DurableObjectStorage, the object passed to storage.transaction(), and synchronous storage.kv
@@ -1292,24 +2322,52 @@ function classifyWriteCall(
 const isAlias = (node: ts.Node) =>
   ts.isVariableDeclaration(node) || ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node) || ts.isShorthandPropertyAssignment(node);
 
-/** The function behind a member of a class or object, also for `{ save }` and `{ save: saveOne }`. */
-function memberFunction(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
-  if (ts.isMethodDeclaration(node)) return node.body ? node : null;
-  if (ts.isShorthandPropertyAssignment(node)) return namedFunctions(node.name, checker)[0] ?? null;
-  if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return null;
-  const value = unwrapExpression(node.initializer);
-  return ts.isArrowFunction(value) || ts.isFunctionExpression(value) ? value : (namedFunctions(value, checker)[0] ?? null);
+function memberFunctions(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDeclaration[] {
+  if (ts.isMethodDeclaration(node)) return node.body ? [node] : [];
+  if (ts.isGetAccessor(node) && node.body) {
+    const functions: ts.SignatureDeclaration[] = [];
+    const visit = (n: ts.Node): void => {
+      if (ts.isFunctionLike(n)) return;
+      if (ts.isReturnStatement(n) && n.expression) functions.push(...namedFunctions(n.expression, checker, new Set([node])));
+      ts.forEachChild(n, visit);
+    };
+    visit(node.body);
+    return functions;
+  }
+  if (ts.isShorthandPropertyAssignment(node)) return namedFunctions(node.name, checker);
+  if (!(ts.isPropertyAssignment(node) || ts.isPropertyDeclaration(node)) || !node.initializer) return [];
+  return namedFunctions(node.initializer, checker, new Set([node]));
 }
 
 /** The body that a call runs, also when the call resolves to an overload or a member of an object. */
 function calledFunction(call: ts.CallExpression, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
   const decl = checker.getResolvedSignature(call)?.declaration;
   if (!decl || !ts.isFunctionLike(decl)) return null;
+  if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) return implementationOf(decl, checker) ?? null;
   return 'body' in decl && decl.body ? decl : (namedFunctions(call.expression, checker)[0] ?? null);
 }
 
-/** Collects every text that the target files pass to each parameter, so that helpers like internal-handoff.ts#takePages resolve their SQL. */
-function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): PassedTexts {
+/** An uninstantiated Writer<T> can implement Saver<string> when T can be string. */
+function fitsReceiver(owner: ts.Type, receiver: ts.Type, checker: ts.TypeChecker): boolean {
+  if (checker.isTypeAssignableTo(owner, receiver)) return true;
+  const decl = owner.getSymbol()?.valueDeclaration;
+  if (!decl || !ts.isClassLike(decl) || !decl.typeParameters || !receiver.getSymbol()) return false;
+  if (!(receiver.flags & ts.TypeFlags.Object) || !((receiver as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference)) return false;
+  const args = checker.getTypeArguments(receiver as ts.TypeReference);
+  return !!decl.heritageClauses?.some((clause) => clause.types.some((base) => {
+    if (checker.getTypeAtLocation(base).getSymbol() !== receiver.getSymbol() || base.typeArguments?.length !== args.length) return false;
+    return base.typeArguments.every((param, i) => {
+      const type = checker.getTypeAtLocation(param);
+      if (!(type.flags & ts.TypeFlags.TypeParameter)) return checker.isTypeAssignableTo(type, args[i]);
+      const constraint = checker.getBaseConstraintOfType(type);
+      return !constraint || checker.isTypeAssignableTo(args[i], constraint);
+    });
+  }));
+}
+
+/** SQL arguments and writing calls must reach the same possible implementations. */
+function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker, uses: Uses) {
+  const implementations = new Map<ts.CallExpression, ts.SignatureDeclaration[]>();
   const members = new Map<string, Array<{ fn: ts.SignatureDeclaration; owner: ts.Type }>>();
   const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null | undefined }> = [];
   const pass = (fn: ts.SignatureDeclaration, args: ReadonlyArray<ts.Expression> | null) => {
@@ -1323,11 +2381,50 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
     step(node);
     ts.forEachChild(node, (child) => visit(child, step));
   };
+  const register = (name: string, owner: ts.Node, functions: ts.SignatureDeclaration[]) => {
+    if (!functions.length) return;
+    const entries = members.get(name) ?? [];
+    const type = checker.getTypeAtLocation(owner);
+    for (const fn of functions) entries.push({ fn, owner: type });
+    members.set(name, entries);
+  };
+  const passedAsValue = (use: ts.Expression, seen: Seen = new Set()): boolean => {
+    const parent = use.parent;
+    if (ts.isNewExpression(parent) && parent.expression === use) return false;
+    if (ts.isPropertyAccessExpression(parent) || ts.isTypeNode(parent) || seen.has(use)) return false;
+    if (ts.isVariableDeclaration(parent) && !parent.type) {
+      return !!uses.get(parent)?.some((ref) => passedAsValue(ref, new Set(seen).add(use)));
+    }
+    return true;
+  };
+  const addMember = (node: ts.Node, owner: ts.Node) => {
+    const functions = memberFunctions(node, checker);
+    if (!functions.length) return;
+    const member = (node as ts.NamedDeclaration).name;
+    if (!member) return;
+    const name = checker.getSymbolAtLocation(member)?.getName() ?? member.getText().replace(/^['"]|['"]$/g, '');
+    if (!name) return;
+    if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) {
+      // Static members belong to the constructor. It can itself be passed as the interface value.
+      const value = uses.get(owner)?.find((use) => passedAsValue(use));
+      if (value) register(name, value, functions);
+    } else register(name, owner, functions);
+  };
   for (const file of files) {
     visit(file, (node) => {
-      const fn = memberFunction(node, checker);
-      const name = (node as ts.NamedDeclaration).name?.getText();
-      if (fn && name) members.set(name, [...(members.get(name) ?? []), { fn, owner: checker.getTypeAtLocation(node.parent) }]);
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
+        register(node.left.name.text, node.left.expression, namedFunctions(node.right, checker, new Set([node])));
+      }
+      addMember(node, node.parent);
+      const derived = ts.isClassLike(node) && node.heritageClauses;
+      const spread = ts.isObjectLiteralExpression(node) && node.properties.some(ts.isSpreadAssignment);
+      if (!derived && !spread) return;
+      // A subclass or a spread can supply the other members needed to satisfy the interface.
+      for (const property of checker.getTypeAtLocation(node).getProperties()) {
+        for (const decl of property.declarations ?? []) {
+          if (decl.parent !== node && files.includes(decl.getSourceFile())) addMember(decl, node);
+        }
+      }
     });
   }
   for (const file of files) {
@@ -1337,12 +2434,18 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
         if (!decl || !ts.isFunctionLike(decl) || !files.includes(decl.getSourceFile())) return;
         const fn = calledFunction(node, checker);
         if (fn) pass(fn, node.arguments);
-        if ((fn && !ts.isClassLike(fn.parent)) || !ts.isPropertyAccessExpression(node.expression)) return;
+        if (!ts.isPropertyAccessExpression(node.expression)) return;
+        if (fn && !ts.isClassLike(fn.parent) && !ts.isPropertyDeclaration(fn.parent)) return;
+        if (node.expression.expression.kind === ts.SyntaxKind.SuperKeyword) return;
         // Through an interface or a base class, the member of any class or object that fits it can run.
         const type = checker.getTypeAtLocation(node.expression.expression);
         const receiver = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
         for (const member of members.get(calledName(node)) ?? []) {
-          if (member.fn !== fn && checker.isTypeAssignableTo(member.owner, receiver)) pass(member.fn, node.arguments);
+          if (member.fn === fn || !fitsReceiver(member.owner, receiver, checker)) continue;
+          pass(member.fn, node.arguments);
+          const targets = implementations.get(node) ?? [];
+          targets.push(member.fn);
+          implementations.set(node, targets);
         }
       } else if (ts.isIdentifier(node)) {
         // A function that is handed on, as in `list.forEach(run)`, gets arguments that we do not see.
@@ -1366,7 +2469,23 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
       changed = true;
     }
   }
-  return passed;
+  return { passed, implementations };
+}
+
+/** A shared S3 helper can send both reads and writes. Only specialize a literal GET passed straight to fetch. */
+function readsObject(call: ts.Node, target: ts.Node, fetch: ts.CallExpression, checker: ts.TypeChecker): boolean {
+  if (!ts.isCallExpression(call) || !ts.isFunctionLike(target) || !ts.isPropertyAccessExpression(fetch.expression)) return false;
+  const client = checker.getTypeAtLocation(fetch.expression.expression).getSymbol();
+  if (client?.name !== 'AwsClient' || !client.valueDeclaration?.getSourceFile().fileName.includes('/node_modules/aws4fetch/')) return false;
+  const init = fetch.arguments[1];
+  if (!init || !ts.isObjectLiteralExpression(init) || init.properties.some((p) => ts.isSpreadAssignment(p) || ts.isComputedPropertyName(p.name))) return false;
+  const methods = init.properties.filter((p) => p.name?.getText().replace(/^['"]|['"]$/g, '') === 'method');
+  if (methods.length !== 1 || !ts.isShorthandPropertyAssignment(methods[0])) return false;
+  const param = declarationOf(methods[0].name, checker);
+  if (!param || !ts.isParameter(param) || param.dotDotDotToken || param.parent !== target || reassignedValues(param, checker).length) return false;
+  const index = target.parameters.filter((p) => p.name.getText() !== 'this').indexOf(param);
+  const arg = call.arguments[index];
+  return !!arg && ts.isStringLiteral(arg) && arg.text === 'GET' && !call.arguments.slice(0, index).some(ts.isSpreadElement);
 }
 
 export function analyzeDurableWrites(root: string, extraFiles: Record<string, string> = {}): AnalysisResult {
@@ -1374,7 +2493,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   const checker = program.getTypeChecker();
 
   const allWrites: WriteSite[] = [];
-  type CallSite = { targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transactions: Array<string | null> };
+  type CallSite = { target: ts.Node; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transactions: Array<string | null> };
   const fnMap = new Map<
     string,
     {
@@ -1384,12 +2503,15 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       symbol: string;
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression; region: ts.CallExpression | null }>;
-      callees: Set<string>;
+      recursiveCalls: ts.Node[];
       callSites: CallSite[];
       hasBannedPostCommitRelease: boolean;
     }
   >();
 
+  const bodies = new Map<ts.Node, string>();
+  const invokedOutsideTx = new Set<string>();
+  const invokedInsideTx = new Set<string>();
   let restorePortsHasRelease = false;
 
   const ensureFn = (
@@ -1409,7 +2531,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         symbol,
         isAsync,
         writes: [],
-        callees: new Set(),
+        recursiveCalls: [],
         callSites: [],
         hasBannedPostCommitRelease: false,
       };
@@ -1420,8 +2542,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   };
 
   const targetFiles = program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName)));
-  const passed = collectPassedTexts(targetFiles, checker);
   const uses = collectUses(targetFiles, checker);
+  const { passed, implementations } = collectCalls(targetFiles, checker, uses);
   const uploads = collectUploads(targetFiles, uses, checker);
 
   for (const sf of program.getSourceFiles()) {
@@ -1440,21 +2562,27 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       });
     }
 
-    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.Node, node: ts.Node, owner: WriteOwner, asCallback = false) => {
+    const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.SignatureDeclaration, node: ts.Node, owner: WriteOwner, asCallback = false) => {
       const targetFile = relPosix(root, decl.getSourceFile().fileName);
       if (!isTargetFile(targetFile)) return;
-      const targetOwner = enclosingNamedFunction(decl);
-      if (!targetOwner) return;
-      const targetId = `${targetFile}#${targetOwner.symbol}`;
-      if (targetId === `${rel}#${owner.symbol}`) return;
-      entry.callees.add(targetId);
+      const targetOwner = enclosingNamedFunction(decl) ?? moduleLevelOwner(decl);
+      const ownerId = `${targetFile}#${targetOwner.symbol}`;
+      if (ownerId === `${rel}#${owner.symbol}`) {
+        if (decl === owner.node || (ts.isPropertyDeclaration(owner.node) && memberFunctions(owner.node, checker).includes(decl))) {
+          entry.recursiveCalls.push(node);
+        }
+        return;
+      }
+      bodies.set(decl, ownerId);
+      const region = enclosingAtomicRegion(node, owner.node, checker);
+      (region ? invokedInsideTx : invokedOutsideTx).add(ownerId);
       entry.callSites.push({
-        targetId,
+        target: decl,
         callNode: node,
         awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
         returnsPromise: returnsPromise(node, decl, checker),
         asCallback,
-        region: enclosingAtomicRegion(node, owner.node),
+        region,
         transactions: ts.isCallExpression(node) ? node.arguments.map((arg) => transactionObjectRegion(arg, checker)) : [],
       });
     };
@@ -1471,19 +2599,22 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
         const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
 
-        const decl = checker.getResolvedSignature(node)?.declaration;
+        const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
         // `const save = f ? one : two; save()` can run both. TypeScript names only one.
         const called = namedFunctions(node.expression, checker);
-        for (const fn of called.length > 0 ? called : [decl]) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
+        const targets = new Set(called.length > 0 ? called : [calledFunction(node, checker)]);
+        // A classified store call (such as a mailbox RPC) already counts at this site.
+        if (!classified) for (const fn of implementations.get(node) ?? []) targets.add(fn);
+        for (const fn of targets) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
         // `storage.transaction(save)` and `ids.map(save)` run `save`, like an inline callback.
-        if (INLINE_CALLBACK_WRAPPERS.has(calledName(node))) {
-          for (const arg of node.arguments) for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
+        for (const arg of node.arguments) {
+          if (!isInlineCallback(node, arg)) continue;
+          for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
         }
 
-        const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
         if (classified) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-          const region = enclosingAtomicRegion(node, owner.node);
+          const region = enclosingAtomicRegion(node, owner.node, checker);
           const atomicRegion = atomicRegionFor(regionKey(region) ?? transactionObjectRegion(ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined, checker), [classified.store]);
           const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
           const site: WriteSite = {
@@ -1516,72 +2647,77 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     visit(sf);
   }
 
-  const transitiveStores = new Map<string, Set<StoreKind>>();
-  const getStores = (id: string, stack = new Set<string>()): Set<StoreKind> => {
-    const cached = transitiveStores.get(id);
+  // Two object literals can share an inventory name. Only follow the body that fits this receiver.
+  const targets = new Map<ts.Node, ReturnType<typeof ensureFn>>();
+  for (const [node, id] of bodies) {
+    const owner = fnMap.get(id);
+    if (!owner) continue;
+    const callSites = owner.callSites.filter((cs) => contains(node, cs.callNode));
+    const writes = owner.writes.filter((w) => contains(node, w.callNode));
+    targets.set(node, { ...owner, node, callSites, writes });
+  }
+
+  const transitiveStores = new Map<ts.Node, Set<StoreKind>>();
+  const getStores = (node: ts.Node, stack = new Set<ts.Node>(), call?: ts.Node): Set<StoreKind> => {
+    const entry = targets.get(node);
+    const reads = call && entry?.writes.filter((w) => w.site.operation === 's3.fetch' && readsObject(call, node, w.callNode, checker));
+    const cached = !reads?.length && transitiveStores.get(node);
     if (cached) return cached;
-    if (stack.has(id)) return new Set();
-    stack.add(id);
-    const entry = fnMap.get(id);
-    const out = new Set<StoreKind>();
+    if (stack.has(node)) return new Set();
+    stack.add(node);
+    const stores = new Set<StoreKind>();
     if (entry) {
-      for (const w of entry.writes) out.add(w.site.store);
-      for (const callee of entry.callees) {
-        for (const s of getStores(callee, stack)) out.add(s);
+      for (const w of entry.writes) if (!reads?.includes(w)) stores.add(w.site.store);
+      for (const cs of entry.callSites) {
+        for (const store of getStores(cs.target, stack, cs.callNode)) stores.add(store);
       }
     }
-    stack.delete(id);
-    transitiveStores.set(id, out);
-    return out;
+    stack.delete(node);
+    if (!reads?.length) transitiveStores.set(node, stores);
+    return stores;
   };
 
+  const storesAt = (cs: CallSite) => getStores(cs.target, new Set(), cs.callNode);
+
   /** False for a helper that only prepares D1 statements for its caller to run. */
-  const executesWrite = (id: string, stack = new Set<string>()): boolean => {
-    const entry = fnMap.get(id);
+  const executesWrite = (id: ts.Node, stack = new Set<ts.Node>()): boolean => {
+    const entry = targets.get(id);
     if (!entry || stack.has(id)) return false;
     stack.add(id);
-    return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || [...entry.callees].some((c) => executesWrite(c, stack));
+    return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || entry.callSites.some((cs) => executesWrite(cs.target, stack));
   };
 
   /** The helper only makes synchronous writes and never pauses, so they are done when the call returns. */
-  const writesAtOnce = (id: string, stack = new Set<string>()): boolean => {
-    const entry = fnMap.get(id);
+  const writesAtOnce = (id: ts.Node, stack = new Set<ts.Node>()): boolean => {
+    const entry = targets.get(id);
     if (!entry || stack.has(id)) return true;
     stack.add(id);
     return (
       [...getStores(id)].every((s) => !ASYNC_STORES.has(s)) &&
       pausesIn(entry.node).length === 0 &&
       !entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) &&
-      entry.callSites.every((cs) => getStores(cs.targetId).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.targetId, stack)))
+      entry.callSites.every((cs) => storesAt(cs).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.target, stack)))
     );
   };
 
   /** The transaction of the caller that all writes of a helper go through. `null` if one of them can use another store or transaction. */
-  const transactionOf = (cs: CallSite, stack = new Set<string>()): string | null => {
-    const entry = fnMap.get(cs.targetId);
-    if (!entry || stack.has(cs.targetId)) return null;
-    const next = new Set(stack).add(cs.targetId);
+  const transactionOf = (cs: CallSite, stack = new Set<ts.Node>()): string | null => {
+    if (!cs.transactions.some(Boolean) || stack.has(cs.target)) return null;
+    const entry = targets.get(cs.target);
+    if (!entry) return null;
+    const next = new Set(stack).add(cs.target);
     const used = [
       ...entry.writes.map((w) => w.site.atomicRegion),
-      ...entry.callSites.filter((inner) => getStores(inner.targetId).size > 0).map((inner) => transactionOf(inner, next)),
+      ...entry.callSites.filter((inner) => storesAt(inner).size > 0).map((inner) => transactionOf(inner, next)),
     ];
-    const fn = ts.isPropertyDeclaration(entry.node) ? memberFunction(entry.node, checker) : ts.isFunctionLike(entry.node) ? entry.node : null;
+    const fn = ts.isFunctionLike(entry.node) ? entry.node : null;
     const received = used.map((region) => cs.transactions[fn?.parameters.findIndex((p) => region === `transaction:@${p.getStart()}`) ?? -1] ?? null);
     return received.length > 0 && received.every((region) => region === received[0]) ? received[0] : null;
   };
 
-  const invokedOutsideTx = new Set<string>();
-  const invokedInsideTx = new Set<string>();
-  for (const [, entry] of fnMap) {
-    for (const cs of entry.callSites) {
-      if (cs.region) invokedInsideTx.add(cs.targetId);
-      else invokedOutsideTx.add(cs.targetId);
-    }
-  }
-
   const functions: FunctionWriteSummary[] = [];
   for (const [id, entry] of fnMap) {
-    const writingCallSites = entry.callSites.filter((cs) => getStores(cs.targetId).size > 0);
+    const writingCallSites = entry.callSites.filter((cs) => storesAt(cs).size > 0);
     const hasAwaitedWritingCall = writingCallSites.some((cs) => cs.awaited);
     const hasPromiseChain =
       entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) ||
@@ -1590,8 +2726,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // returned, kept in a variable or dropped, and not awaited where it is called.
     const startsWork = writingCallSites.some(
       (cs) =>
-        executesWrite(cs.targetId) &&
-        (cs.returnsPromise || [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
+        executesWrite(cs.target) &&
+        (cs.returnsPromise || [...storesAt(cs)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
     );
     const asyncBody = entry.isAsync || hasPromiseChain;
     const asyncControlFlow =
@@ -1610,7 +2746,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // The statement of a helper that only prepares it runs in a `batch` or `run` that counts itself, or in code that we do not see.
     const isHandedToUnseenCode = (node: ts.Node): boolean =>
       !entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(') && contains(w.callNode, node)) &&
-      !writingCallSites.some((cs) => executesWrite(cs.targetId) && contains(cs.callNode, node)) &&
+      !writingCallSites.some((cs) => executesWrite(cs.target) && contains(cs.callNode, node)) &&
       !!ts.findAncestor(node, (n) => (n === entry.node || ts.isStatement(n) ? 'quit' : ts.isCallExpression(n.parent) && n.parent.expression !== n));
     // `p.then(onOk, onError)` runs only one of the two.
     const areThenBranches = (a: Step, b: Step): boolean =>
@@ -1628,6 +2764,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       inOneTransaction?: boolean;
       onlyPrepares: boolean;
       direct: boolean;
+      alarmStorage?: string;
+      kvStorage?: string;
       asCallback: boolean;
     };
     const steps: Step[] = [];
@@ -1649,15 +2787,19 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       steps.push(step);
     };
     for (const { site, callNode, region } of entry.writes) {
+      const receiver = !site.atomicRegion && ts.isPropertyAccessExpression(callNode.expression) ? callNode.expression.expression : undefined;
       addStep(
         {
           node: callNode,
-          awaited: site.awaited,
+          awaited: site.awaited && ASYNC_STORES.has(site.store),
           promiseChained: isPromiseChained(callNode, entry.node),
           asyncStore: ASYNC_STORES.has(site.store),
           inLoop: isInsideLoop(callNode, entry.node),
           onlyPrepares: site.operation.startsWith('d1.prepare('),
           direct: true,
+          alarmStorage: receiver && site.store === 'do_alarm' ? identityOf(receiver, checker) : undefined,
+          kvStorage: receiver && site.store === 'do_sync_kv' && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
+            ? identityOf(receiver.expression, checker) : undefined,
           asCallback: false,
         },
         site.atomicRegion,
@@ -1665,15 +2807,15 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       );
     }
     for (const cs of asyncControlFlow ? writingCallSites : []) {
-      const targetStores = [...getStores(cs.targetId)];
+      const targetStores = [...storesAt(cs)];
       addStep(
         {
           node: cs.callNode,
-          awaited: (cs.awaited || cs.returnsPromise) && !writesAtOnce(cs.targetId),
+          awaited: (cs.awaited || cs.returnsPromise) && !writesAtOnce(cs.target),
           promiseChained: isPromiseChained(cs.callNode, entry.node),
           asyncStore: targetStores.some((s) => ASYNC_STORES.has(s)),
           inLoop: isInsideLoop(cs.callNode, entry.node),
-          onlyPrepares: !executesWrite(cs.targetId) && !(directFlow && cs.awaited && isHandedToUnseenCode(cs.callNode)),
+          onlyPrepares: !executesWrite(cs.target) && !(directFlow && cs.awaited && isHandedToUnseenCode(cs.callNode)),
           direct: false,
           asCallback: cs.asCallback,
         },
@@ -1689,6 +2831,14 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
       writingCallSites.length === 0;
 
+    const recursiveWrite = entry.recursiveCalls.some((call) => effectiveSteps.some((step) => {
+      if (step.inOneTransaction || areMutuallyExclusive(call, step.node, entry.node)) return false;
+      if (step.asyncStore || step.promiseChained || isPromiseChained(call, entry.node)) return true;
+      const reachable = pauses.filter(({ node }) =>
+        !areMutuallyExclusive(node, call, entry.node) && !areMutuallyExclusive(node, step.node, entry.node));
+      return pauseBetween(call, step.node, reachable, uses, checker) ||
+        reachable.some((pause) => pause.fn === entry.node && pause.at < call.end);
+    }));
     const hasAwaitedLoopWrite = effectiveSteps.some(
       (s) =>
         !s.inOneTransaction &&
@@ -1699,11 +2849,18 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
 
     if (
       entry.writes.length === 0 &&
-      !(asyncControlFlow && (hasAwaitedWritingCall || startsWork) && (effectiveSteps.length >= 2 || hasAwaitedLoopWrite))
+      !(asyncControlFlow && (hasAwaitedWritingCall || startsWork) && (effectiveSteps.length >= 2 || hasAwaitedLoopWrite || recursiveWrite))
     ) {
       continue;
     }
 
+    const independent = (a: Step, b: Step): boolean => {
+      if (a.promiseChained || b.promiseChained) return true;
+      if ((a.alarmStorage && a.alarmStorage === b.kvStorage) || (b.alarmStorage && b.alarmStorage === a.kvStorage)) {
+        return runningFunction(a.node, entry.node) !== runningFunction(b.node, entry.node);
+      }
+      return a.awaited || b.awaited || a.asyncStore || b.asyncStore;
+    };
     let hasSequentialPair = false;
     for (let i = 0; i < effectiveSteps.length && !hasSequentialPair; i++) {
       if (effectiveSteps[i].direct && !effectiveSteps[i].inOneTransaction && pauseBetween(effectiveSteps[i].node, effectiveSteps[i].node, pauses, uses, checker)) hasSequentialPair = true;
@@ -1713,12 +2870,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           !areThenBranches(effectiveSteps[i], effectiveSteps[j]) &&
           !areChoices(effectiveSteps[i], effectiveSteps[j]) &&
           areSeparate(effectiveSteps[i], effectiveSteps[j]) &&
-          (effectiveSteps[i].awaited ||
-            effectiveSteps[j].awaited ||
-            effectiveSteps[i].promiseChained ||
-            effectiveSteps[j].promiseChained ||
-            effectiveSteps[i].asyncStore ||
-            effectiveSteps[j].asyncStore ||
+          (independent(effectiveSteps[i], effectiveSteps[j]) ||
             pauseBetween(effectiveSteps[i].node, effectiveSteps[j].node, pauses, uses, checker))
         ) {
           hasSequentialPair = true;
@@ -1745,8 +2897,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       reasons.push('awaited durable write inside loop');
     }
 
+    if (recursiveWrite) reasons.push('recursive durable write across a pause');
+
     const multiStep =
-      (hasSequentialPair || hasAwaitedLoopWrite) &&
+      (hasSequentialPair || hasAwaitedLoopWrite || recursiveWrite) &&
       !isPureTxSubHelper &&
       !isStatementBuilderOnly;
 
@@ -1755,7 +2909,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
     if (asyncBody || multiStep) {
       for (const cs of writingCallSites) {
-        for (const s of getStores(cs.targetId)) stores.add(s);
+        for (const s of storesAt(cs)) stores.add(s);
       }
     }
 
