@@ -22,10 +22,16 @@ function canWrite(job, workflow) {
   return permissions === "write-all" || permissions?.contents === "write" || permissions?.packages === "write" ||
     /create-github-app-token/.test(JSON.stringify(job));
 }
-const runsProjectCode = (job) =>
-  /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/.test(
-    stringify(job, { lineWidth: 0 }),
-  );
+
+function someScalar(value, matches) {
+  if (!value || typeof value !== "object") return matches(String(value));
+  return Object.entries(value).some(([key, item]) => matches(key) || someScalar(item, matches));
+}
+
+function runsProjectCode(job) {
+  const command = /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/;
+  return someScalar(job, (text) => command.test(text));
+}
 
 function cutOffJobs(workflow) {
   return Object.entries(workflow.jobs).flatMap(([name, job]) => {
@@ -236,13 +242,12 @@ const productionJobs = (entries) =>
   );
 
 // A workflow can also start a production deploy. A message about it does not count.
-function namesDeploy(value) {
-  if (value && typeof value === "object") return Object.entries(value).some(([key, item]) => namesDeploy(key) || namesDeploy(item));
-  return /deploy(?:-[\w-]*| )production/i.test(String(value).replace(/^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
+function namesDeploy(text) {
+  return /deploy(?:-[\w-]*| )production/i.test(text.replace(/^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
 }
 
 function reachesProduction({ name, ...workflow }) {
-  return Object.values(workflow.jobs).some(production) || namesDeploy(workflow);
+  return Object.values(workflow.jobs).some(production) || someScalar(workflow, namesDeploy);
 }
 
 test("only a manual run starts a workflow that can reach production", () => {
@@ -263,7 +268,11 @@ before(async () => {
 });
 
 function condition(job) {
-  const source = String(job.if ?? true).trim().replace(/^\$\{\{([\s\S]*)\}\}$/, "$1");
+  let source = String(job.if ?? true);
+  if (source.includes("${{")) {
+    assert.ok(source.startsWith("${{") && source.endsWith("}}"), "An Actions expression must occupy the entire condition");
+    source = source.slice(3, -2);
+  }
   const { tokens } = new actions.Lexer(source).lex();
   const functions = statusFunctions.map((name) => ({ name, minArgs: 0, maxArgs: 0 }));
   const expression = new actions.Parser(tokens, ["github", "inputs", "needs"], functions).parse();
@@ -638,15 +647,19 @@ test("the manual-run rule sees every way to name a production deploy", () => {
   assert.equal(reachesProduction(parse('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n')), false);
 });
 
+function requestsActionsWrite({ with: inputs }) {
+  return Object.entries(inputs ?? {}).some(([key, value]) => {
+    // An app token has its own permissions, independent of GITHUB_TOKEN.
+    if (key.toLowerCase() === "permission-actions") return value !== "read" && value !== "none";
+    return /actions["']?:\s*["']?write|write-all/i.test(`${key}: ${value}`);
+  });
+}
+
 function canDispatch({ permissions, jobs }) {
   const writes = (token) => token === "write-all" || token?.actions === "write";
   if (!permissions || writes(permissions)) return true;
-  return Object.values(jobs).some((job) => writes(job.permissions) ||
-    [job, ...(job.steps ?? [])].some((item) => {
-      // An app token has its own permissions, independent of GITHUB_TOKEN.
-      const actions = item.with?.["permission-actions"];
-      return actions !== undefined && actions !== "read" && actions !== "none";
-    }));
+  return Object.values(jobs).some((job) =>
+    writes(job.permissions) || requestsActionsWrite(job) || (job.steps ?? []).some(requestsActionsWrite));
 }
 
 test("no automatic workflow has a token that can start another workflow", () => {
