@@ -1,0 +1,18 @@
+{
+  "attempt": 1,
+  "environment": "github-hosted-ubuntu-24.04",
+  "job_identity": "job-kmail-208-discard-missing-dr-a1-e38f2bd379e6",
+  "mode": "patch",
+  "model": "gpt-6.3-astra",
+  "private_work": true,
+  "reasoning_effort": "high",
+  "ref_tag": "eng-queue-job-kmail-208-discard-missing-draft-r1",
+  "repo": "TogetherWeOwn/kofra-mail",
+  "require_environment_measurement": true,
+  "require_isolation_checks": false,
+  "revision": "1961201eb034122fe9f4e991575c2824b356e97c",
+  "setup": "full",
+  "start_by": 1798533548,
+  "task": "job-kmail-208-discard-missing-draft-r1",
+  "timeout_seconds": 3600
+}
