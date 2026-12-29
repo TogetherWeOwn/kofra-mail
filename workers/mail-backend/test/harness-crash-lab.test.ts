@@ -207,7 +207,7 @@ function makeSyntheticExternalSendBase(): NormalizedState {
       draftCount: 0,
       uploadCount: 0,
       sends: [{ state: 'sent', reason: null, finishPending: 0, hasMessage: true }],
-      sendRecipients: [{ kind: 'external', state: 'accepted', reason: null }],
+      sendRecipients: [{ kind: 'external', state: 'sent', reason: null }],
       links: [],
       pendingReleases: 0,
       pendingConfirmations: 0,
@@ -237,9 +237,11 @@ function makeExternalSendReport(counterexamples: CrashSweepReport['counterexampl
   const base = makeSyntheticExternalSendBase();
   const baselineWrites = Array.from({ length: 40 }, (_, i) => {
     const n = i + 1;
+    if (n === 35) return { n, store: 'do_sql', op: 'tx', detail: 'quota:confirm' };
     if (n === 36) return { n, store: 'do_sql', op: 'tx', detail: 'mailbox:INSERT INTO mailbox_send_stalls' };
     if (n === 37) return { n, store: 'do_alarm', op: 'setAlarm', detail: 'mailbox' };
-    if (n === 38) return { n, store: 'email', op: 'send', detail: 'provider-1' };
+    if (n === 38) return { n, store: 'do_sql', op: 'tx', detail: 'mailbox:UPDATE mailbox_sends' };
+    if (n === 39) return { n, store: 'email', op: 'send', detail: 'provider-1' };
     return { n, store: 'do_sql', op: 'tx', detail: `step-${n}` };
   });
   return {
@@ -267,81 +269,30 @@ function makeExternalSendReport(counterexamples: CrashSweepReport['counterexampl
 test('validateExternalSendReport allows fixed outcomes and exact #115 outcomes, and rejects lost mail, unexpected points, and mixed diffs', () => {
   const base = makeSyntheticExternalSendBase();
 
-  // 1. Fixed outcome (0 counterexamples) passes.
-  assert.doesNotThrow(() => validateExternalSendReport(makeExternalSendReport([])));
-
-  // 2. Exact #115 outcomes at k=36, k=37, k=38 pass.
+  const writes = makeExternalSendReport([]).baselineWrites;
+  const diff = (n: number, actualState: NormalizedState) => ({
+    point: `k=${n}`, kind: 'state_diff' as const, write: writes[n - 1], detail: 'diff', expectedState: base, actualState,
+  });
   const quotaOnly: NormalizedState = { ...base, quota: { activeCharges: 2 } };
   const dupSend: NormalizedState = {
-    ...base,
-    quota: { activeCharges: 2 },
+    ...quotaOnly,
     email: { sentCount: 2, recipients: [['friend@example.net'], ['friend@example.net']] },
   };
-  assert.doesNotThrow(() =>
-    validateExternalSendReport(
-      makeExternalSendReport([
-        { point: 'k=36', kind: 'state_diff', write: { n: 36, store: 'do_sql', op: 'tx', detail: 'auth' }, detail: 'quota', expectedState: base, actualState: quotaOnly },
-        { point: 'k=37', kind: 'state_diff', write: { n: 37, store: 'do_alarm', op: 'setAlarm', detail: 'mailbox' }, detail: 'quota', expectedState: base, actualState: quotaOnly },
-        { point: 'k=38', kind: 'state_diff', write: { n: 38, store: 'email', op: 'send', detail: 'provider-1' }, detail: 'dup', expectedState: base, actualState: dupSend },
-      ]),
-    ),
-  );
+  assert.doesNotThrow(() => validateExternalSendReport(makeExternalSendReport([])));
+  assert.doesNotThrow(() => validateExternalSendReport(makeExternalSendReport([diff(38, quotaOnly), diff(39, dupSend)])));
 
-  // 3. Accepted-before-send / lost mail (sentCount === 0) MUST FAIL even at k=38!
-  const zeroSent: NormalizedState = { ...base, email: { sentCount: 0, recipients: [] } };
-  assert.throws(
-    () =>
-      validateExternalSendReport(
-        makeExternalSendReport([
-          { point: 'k=38', kind: 'state_diff', write: { n: 38, store: 'email', op: 'send', detail: 'provider-1' }, detail: 'sentCount', expectedState: base, actualState: zeroSent },
-        ]),
-      ),
-    /Lost outgoing mail/,
-  );
+  for (const k of [10, 36, 37, 40]) {
+    assert.throws(() => validateExternalSendReport(makeExternalSendReport([diff(k, quotaOnly)])),
+      /Unexpected counterexample outside exact #115 points/);
+  }
+  assert.throws(() => validateExternalSendReport(makeExternalSendReport([{ ...diff(1, dupSend), point: 'k1=1,k2=1' }])),
+    /Unexpected counterexample outside exact #115 points/);
 
-  // 4. Unexpected crash point (k=10 or double-crash k1=1,k2=1) with exact quota/send diff MUST FAIL!
-  assert.throws(
-    () =>
-      validateExternalSendReport(
-        makeExternalSendReport([
-          { point: 'k=10', kind: 'state_diff', write: { n: 10, store: 'do_sql', op: 'tx', detail: 'step-10' }, detail: 'quota', expectedState: base, actualState: quotaOnly },
-        ]),
-      ),
-    /Unexpected counterexample outside exact #115 points/,
-  );
-  assert.throws(
-    () =>
-      validateExternalSendReport(
-        makeExternalSendReport([
-          { point: 'k1=1,k2=1', kind: 'state_diff', write: { n: 1, store: 'do_sql', op: 'tx', detail: 'step-1' }, detail: 'dup', expectedState: base, actualState: dupSend },
-        ]),
-      ),
-    /Unexpected counterexample outside exact #115 points/,
-  );
-
-  // 5. Mixed/additional state damage at k=38 (dupSend PLUS leaked pendingReleases) MUST FAIL!
-  const mixedDamage: NormalizedState = {
-    ...dupSend,
-    mailbox: { ...dupSend.mailbox, pendingReleases: 1 },
-  };
-  assert.throws(
-    () =>
-      validateExternalSendReport(
-        makeExternalSendReport([
-          { point: 'k=38', kind: 'state_diff', write: { n: 38, store: 'email', op: 'send', detail: 'provider-1' }, detail: 'mixed', expectedState: base, actualState: mixedDamage },
-        ]),
-      ),
-    /Unexpected state difference at #115 email\.send point/,
-  );
-
-  // 6. Mixed damage at k=36 (quotaOnly PLUS extra email send) MUST FAIL!
-  assert.throws(
-    () =>
-      validateExternalSendReport(
-        makeExternalSendReport([
-          { point: 'k=36', kind: 'state_diff', write: { n: 36, store: 'do_sql', op: 'tx', detail: 'auth' }, detail: 'mixed', expectedState: base, actualState: dupSend },
-        ]),
-      ),
-    /Unexpected state difference at #115 authorizeDispatch point/,
-  );
+  const zeroSent = { ...base, email: { sentCount: 0, recipients: [] } };
+  assert.throws(() => validateExternalSendReport(makeExternalSendReport([diff(39, zeroSent)])), /Lost outgoing mail/);
+  const mixedDamage = { ...dupSend, mailbox: { ...dupSend.mailbox, pendingReleases: 1 } };
+  assert.throws(() => validateExternalSendReport(makeExternalSendReport([diff(39, mixedDamage)])),
+    /Unexpected state difference at #115 email\.send point/);
+  assert.throws(() => validateExternalSendReport(makeExternalSendReport([diff(38, dupSend)])),
+    /Unexpected state difference at #115 authorizeDispatch point/);
 });
