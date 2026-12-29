@@ -119,6 +119,8 @@ const INLINE_CALLBACK_WRAPPERS = new Set([
   'map',
   'forEach',
   'flatMap',
+  'reduce',
+  'reduceRight',
   'filter',
   'some',
   'every',
@@ -246,6 +248,20 @@ const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignm
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
 type Reassignment = { value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
+const assignmentSites = new WeakMap<ts.SourceFile, Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement>>();
+
+function assignmentsIn(file: ts.SourceFile) {
+  const cached = assignmentSites.get(file);
+  if (cached) return cached;
+  const sites: Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement> = [];
+  const visit = (n: ts.Node): void => {
+    if ((ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) || ts.isForOfStatement(n) || ts.isForInStatement(n)) sites.push(n);
+    ts.forEachChild(n, visit);
+  };
+  visit(file);
+  assignmentSites.set(file, sites);
+  return sites;
+}
 
 /** What a variable, parameter or property is set to after its declaration. */
 function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassignment[] {
@@ -267,19 +283,17 @@ function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassi
     const id = ts.isPropertyAccessExpression(target) ? target.name : target;
     return ts.isIdentifier(id) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
   };
-  const visit = (n: ts.Node): void => {
-    if (ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) {
+  for (const n of assignmentsIn(decl.getSourceFile())) {
+    if (ts.isBinaryExpression(n)) {
       const target = unwrapExpression(n.left);
       if (isTarget(target)) {
         const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
         found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
       }
-    } else if ((ts.isForOfStatement(n) || ts.isForInStatement(n)) && isTarget(n.initializer)) {
+    } else if (isTarget(n.initializer)) {
       found.push({ value: null, appends: false });
     }
-    ts.forEachChild(n, visit);
-  };
-  visit(decl.getSourceFile());
+  }
   reassignments.set(decl, found);
   return found;
 }
@@ -630,11 +644,21 @@ function isInCallbackOf(call: ts.Node, node: ts.Node): boolean {
 }
 
 /** The transaction or batch call around a node. */
-function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node): ts.CallExpression | null {
+function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node, checker: ts.TypeChecker): ts.CallExpression | null {
+  let region: ts.CallExpression | null = null;
   for (let cur: ts.Node | undefined = node.parent; cur && cur !== boundary; cur = cur.parent) {
-    if (ts.isCallExpression(cur) && (ATOMIC_WRAPPER_NAMES.has(calledName(cur)) || calledName(cur) === 'batch')) return cur;
+    if (!ts.isCallExpression(cur)) continue;
+    if (calledName(cur) === 'batch') return region ?? cur;
+    if (!ATOMIC_WRAPPER_NAMES.has(calledName(cur))) continue;
+    if (region) {
+      if (calledName(cur) !== 'transaction' || calledName(region) !== 'transaction' ||
+          !ts.isPropertyAccessExpression(cur.expression) || !ts.isPropertyAccessExpression(region.expression) ||
+          !isMemberOf(cur.expression, checker, ['DurableObjectStorage']) ||
+          identityOf(cur.expression.expression, checker) !== identityOf(region.expression.expression, checker)) break;
+    }
+    region = cur;
   }
-  return null;
+  return region;
 }
 
 const regionKey = (region: ts.CallExpression | null) => region && `${calledName(region)}@${region.getStart()}`;
@@ -895,16 +919,23 @@ function isPromiseChained(node: ts.Node, boundary: ts.Node): boolean {
   return false;
 }
 
+function repeatsCallback(call: ts.CallExpression, child: ts.Node): boolean {
+  const name = calledName(call);
+  return name === 'map' || name === 'forEach' || name === 'flatMap' ||
+    ((name === 'reduce' || name === 'reduceRight') && call.arguments[0] === child);
+}
+
 function isInsideLoop(node: ts.Node, boundary: ts.Node): boolean {
+  let child = node;
   let cur: ts.Node | undefined = node.parent;
   while (cur && cur !== boundary) {
     if (ts.isForStatement(cur) || ts.isForOfStatement(cur) || ts.isForInStatement(cur) || ts.isWhileStatement(cur) || ts.isDoStatement(cur)) {
       return true;
     }
     if (ts.isCallExpression(cur) && ts.isPropertyAccessExpression(cur.expression)) {
-      const m = cur.expression.name.text;
-      if (m === 'map' || m === 'forEach' || m === 'flatMap') return true;
+      if (repeatsCallback(cur, child)) return true;
     }
+    child = cur;
     cur = cur.parent;
   }
   return false;
@@ -924,8 +955,7 @@ function isInLoopWithAwait(node: ts.Node, boundary: ts.Node): boolean {
     else if (ts.isForOfStatement(cur) || ts.isForInStatement(cur)) found ||= prev === cur.statement && (awaits(cur.statement) || (ts.isForOfStatement(cur) && !!cur.awaitModifier));
     else if (ts.isWhileStatement(cur) || ts.isDoStatement(cur)) found ||= awaits(cur.expression) || awaits(cur.statement);
     else if (ts.isCallExpression(cur) && (ts.isArrowFunction(prev) || ts.isFunctionExpression(prev))) {
-      const name = calledName(cur);
-      if (name === 'map' || name === 'forEach' || name === 'flatMap') found ||= suspends;
+      if (repeatsCallback(cur, prev)) found ||= suspends;
     }
   }
   return found;
@@ -936,13 +966,14 @@ function calledName(call: ts.CallExpression): string {
   return ts.isPropertyAccessExpression(expr) ? expr.name.text : ts.isIdentifier(expr) ? expr.text : '';
 }
 
-function statementAlwaysExits(stmt: ts.Statement): boolean {
+function statementAlwaysExits(stmt: ts.Statement, inSwitch = false): boolean {
+  if (inSwitch && (ts.isBreakStatement(stmt) || ts.isContinueStatement(stmt))) return true;
   if (ts.isReturnStatement(stmt) || ts.isThrowStatement(stmt)) return true;
   if (ts.isBlock(stmt)) {
-    return stmt.statements.some((s) => statementAlwaysExits(s));
+    return stmt.statements.some((s) => statementAlwaysExits(s, inSwitch));
   }
   if (ts.isIfStatement(stmt) && stmt.elseStatement) {
-    return statementAlwaysExits(stmt.thenStatement) && statementAlwaysExits(stmt.elseStatement);
+    return statementAlwaysExits(stmt.thenStatement, inSwitch) && statementAlwaysExits(stmt.elseStatement, inSwitch);
   }
   return false;
 }
@@ -980,7 +1011,10 @@ function areMutuallyExclusive(a: ts.Node, b: ts.Node, boundary: ts.Node): boolea
         );
       }
       if (ts.isCaseBlock(cur) && ts.isCaseOrDefaultClause(branchA) && ts.isCaseOrDefaultClause(branchB)) {
-        return true;
+        const first = cur.clauses.indexOf(branchA);
+        const second = cur.clauses.indexOf(branchB);
+        return cur.clauses.slice(Math.min(first, second), Math.max(first, second))
+          .some((clause) => clause.statements.some((stmt) => statementAlwaysExits(stmt, true)));
       }
       if (ts.isBlock(cur)) {
         const stmts = cur.statements;
@@ -1308,8 +1342,9 @@ function calledFunction(call: ts.CallExpression, checker: ts.TypeChecker): ts.Si
   return 'body' in decl && decl.body ? decl : (namedFunctions(call.expression, checker)[0] ?? null);
 }
 
-/** Collects every text that the target files pass to each parameter, so that helpers like internal-handoff.ts#takePages resolve their SQL. */
-function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): PassedTexts {
+/** SQL arguments and writing calls must reach the same possible implementations. */
+function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
+  const implementations = new Map<ts.CallExpression, ts.SignatureDeclaration[]>();
   const members = new Map<string, Array<{ fn: ts.SignatureDeclaration; owner: ts.Type }>>();
   const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null | undefined }> = [];
   const pass = (fn: ts.SignatureDeclaration, args: ReadonlyArray<ts.Expression> | null) => {
@@ -1326,7 +1361,7 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
   for (const file of files) {
     visit(file, (node) => {
       const fn = memberFunction(node, checker);
-      const name = (node as ts.NamedDeclaration).name?.getText();
+      const name = (node as ts.NamedDeclaration).name?.getText().replace(/^['"]|['"]$/g, '');
       if (fn && name) members.set(name, [...(members.get(name) ?? []), { fn, owner: checker.getTypeAtLocation(node.parent) }]);
     });
   }
@@ -1342,7 +1377,11 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
         const type = checker.getTypeAtLocation(node.expression.expression);
         const receiver = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
         for (const member of members.get(calledName(node)) ?? []) {
-          if (member.fn !== fn && checker.isTypeAssignableTo(member.owner, receiver)) pass(member.fn, node.arguments);
+          if (member.fn === fn || !checker.isTypeAssignableTo(member.owner, receiver)) continue;
+          pass(member.fn, node.arguments);
+          const targets = implementations.get(node) ?? [];
+          targets.push(member.fn);
+          implementations.set(node, targets);
         }
       } else if (ts.isIdentifier(node)) {
         // A function that is handed on, as in `list.forEach(run)`, gets arguments that we do not see.
@@ -1366,7 +1405,7 @@ function collectPassedTexts(files: ts.SourceFile[], checker: ts.TypeChecker): Pa
       changed = true;
     }
   }
-  return passed;
+  return { passed, implementations };
 }
 
 export function analyzeDurableWrites(root: string, extraFiles: Record<string, string> = {}): AnalysisResult {
@@ -1374,7 +1413,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   const checker = program.getTypeChecker();
 
   const allWrites: WriteSite[] = [];
-  type CallSite = { targetId: string; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transactions: Array<string | null> };
+  type CallSite = { target: ts.Node; callNode: ts.Node; awaited: boolean; returnsPromise: boolean; asCallback: boolean; region: ts.CallExpression | null; transactions: Array<string | null> };
   const fnMap = new Map<
     string,
     {
@@ -1384,12 +1423,15 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       symbol: string;
       isAsync: boolean;
       writes: Array<{ site: WriteSite; callNode: ts.CallExpression; region: ts.CallExpression | null }>;
-      callees: Set<string>;
+      recursiveCalls: ts.Node[];
       callSites: CallSite[];
       hasBannedPostCommitRelease: boolean;
     }
   >();
 
+  const bodies = new Map<ts.Node, string>();
+  const invokedOutsideTx = new Set<string>();
+  const invokedInsideTx = new Set<string>();
   let restorePortsHasRelease = false;
 
   const ensureFn = (
@@ -1409,7 +1451,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         symbol,
         isAsync,
         writes: [],
-        callees: new Set(),
+        recursiveCalls: [],
         callSites: [],
         hasBannedPostCommitRelease: false,
       };
@@ -1420,7 +1462,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   };
 
   const targetFiles = program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName)));
-  const passed = collectPassedTexts(targetFiles, checker);
+  const { passed, implementations } = collectCalls(targetFiles, checker);
   const uses = collectUses(targetFiles, checker);
   const uploads = collectUploads(targetFiles, uses, checker);
 
@@ -1445,16 +1487,21 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       if (!isTargetFile(targetFile)) return;
       const targetOwner = enclosingNamedFunction(decl);
       if (!targetOwner) return;
-      const targetId = `${targetFile}#${targetOwner.symbol}`;
-      if (targetId === `${rel}#${owner.symbol}`) return;
-      entry.callees.add(targetId);
+      const ownerId = `${targetFile}#${targetOwner.symbol}`;
+      if (ownerId === `${rel}#${owner.symbol}`) {
+        if (decl === owner.node || (ts.isPropertyDeclaration(owner.node) && decl === memberFunction(owner.node, checker))) entry.recursiveCalls.push(node);
+        return;
+      }
+      bodies.set(decl, ownerId);
+      const region = enclosingAtomicRegion(node, owner.node, checker);
+      (region ? invokedInsideTx : invokedOutsideTx).add(ownerId);
       entry.callSites.push({
-        targetId,
+        target: decl,
         callNode: node,
         awaited: isAwaited(node, owner.node) || isPromiseChained(node, owner.node),
         returnsPromise: returnsPromise(node, decl, checker),
         asCallback,
-        region: enclosingAtomicRegion(node, owner.node),
+        region,
         transactions: ts.isCallExpression(node) ? node.arguments.map((arg) => transactionObjectRegion(arg, checker)) : [],
       });
     };
@@ -1471,19 +1518,23 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         const owner = enclosingNamedFunction(node) ?? moduleLevelOwner(node);
         const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
 
+        const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
         const decl = checker.getResolvedSignature(node)?.declaration;
         // `const save = f ? one : two; save()` can run both. TypeScript names only one.
         const called = namedFunctions(node.expression, checker);
-        for (const fn of called.length > 0 ? called : [decl]) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
+        const targets = new Set(called.length > 0 ? called : [decl]);
+        // A classified store call (such as a mailbox RPC) already counts at this site.
+        if (!classified) for (const fn of implementations.get(node) ?? []) targets.add(fn);
+        for (const fn of targets) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
         // `storage.transaction(save)` and `ids.map(save)` run `save`, like an inline callback.
         if (INLINE_CALLBACK_WRAPPERS.has(calledName(node))) {
-          for (const arg of node.arguments) for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
+          const args = ['reduce', 'reduceRight'].includes(calledName(node)) ? node.arguments.slice(0, 1) : node.arguments;
+          for (const arg of args) for (const callback of namedFunctions(arg, checker)) addCallSite(entry, callback, arg, owner, true);
         }
 
-        const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
         if (classified) {
           const line = sf.getLineAndCharacterOfPosition(node.getStart()).line + 1;
-          const region = enclosingAtomicRegion(node, owner.node);
+          const region = enclosingAtomicRegion(node, owner.node, checker);
           const atomicRegion = atomicRegionFor(regionKey(region) ?? transactionObjectRegion(ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined, checker), [classified.store]);
           const awaited = isAwaited(node, owner.node) || isPromiseChained(node, owner.node);
           const site: WriteSite = {
@@ -1516,72 +1567,74 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     visit(sf);
   }
 
-  const transitiveStores = new Map<string, Set<StoreKind>>();
-  const getStores = (id: string, stack = new Set<string>()): Set<StoreKind> => {
-    const cached = transitiveStores.get(id);
+  // Two object literals can share an inventory name. Only follow the body that fits this receiver.
+  const targets = new Map<ts.Node, ReturnType<typeof ensureFn>>();
+  for (const [node, id] of bodies) {
+    const owner = fnMap.get(id);
+    if (!owner) continue;
+    const callSites = owner.callSites.filter((cs) => contains(node, cs.callNode));
+    const writes = owner.writes.filter((w) => contains(node, w.callNode));
+    targets.set(node, { ...owner, node, callSites, writes });
+  }
+
+  const transitiveStores = new Map<ts.Node, Set<StoreKind>>();
+  const getStores = (node: ts.Node, stack = new Set<ts.Node>()): Set<StoreKind> => {
+    const cached = transitiveStores.get(node);
     if (cached) return cached;
-    if (stack.has(id)) return new Set();
-    stack.add(id);
-    const entry = fnMap.get(id);
-    const out = new Set<StoreKind>();
+    if (stack.has(node)) return new Set();
+    stack.add(node);
+    const entry = targets.get(node);
+    const stores = new Set<StoreKind>();
     if (entry) {
-      for (const w of entry.writes) out.add(w.site.store);
-      for (const callee of entry.callees) {
-        for (const s of getStores(callee, stack)) out.add(s);
+      for (const w of entry.writes) stores.add(w.site.store);
+      for (const cs of entry.callSites) {
+        for (const store of getStores(cs.target, stack)) stores.add(store);
       }
     }
-    stack.delete(id);
-    transitiveStores.set(id, out);
-    return out;
+    stack.delete(node);
+    transitiveStores.set(node, stores);
+    return stores;
   };
 
   /** False for a helper that only prepares D1 statements for its caller to run. */
-  const executesWrite = (id: string, stack = new Set<string>()): boolean => {
-    const entry = fnMap.get(id);
+  const executesWrite = (id: ts.Node, stack = new Set<ts.Node>()): boolean => {
+    const entry = targets.get(id);
     if (!entry || stack.has(id)) return false;
     stack.add(id);
-    return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || [...entry.callees].some((c) => executesWrite(c, stack));
+    return entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(')) || entry.callSites.some((cs) => executesWrite(cs.target, stack));
   };
 
   /** The helper only makes synchronous writes and never pauses, so they are done when the call returns. */
-  const writesAtOnce = (id: string, stack = new Set<string>()): boolean => {
-    const entry = fnMap.get(id);
+  const writesAtOnce = (id: ts.Node, stack = new Set<ts.Node>()): boolean => {
+    const entry = targets.get(id);
     if (!entry || stack.has(id)) return true;
     stack.add(id);
     return (
       [...getStores(id)].every((s) => !ASYNC_STORES.has(s)) &&
       pausesIn(entry.node).length === 0 &&
       !entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) &&
-      entry.callSites.every((cs) => getStores(cs.targetId).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.targetId, stack)))
+      entry.callSites.every((cs) => getStores(cs.target).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.target, stack)))
     );
   };
 
   /** The transaction of the caller that all writes of a helper go through. `null` if one of them can use another store or transaction. */
-  const transactionOf = (cs: CallSite, stack = new Set<string>()): string | null => {
-    const entry = fnMap.get(cs.targetId);
-    if (!entry || stack.has(cs.targetId)) return null;
-    const next = new Set(stack).add(cs.targetId);
+  const transactionOf = (cs: CallSite, stack = new Set<ts.Node>()): string | null => {
+    if (!cs.transactions.some(Boolean) || stack.has(cs.target)) return null;
+    const entry = targets.get(cs.target);
+    if (!entry) return null;
+    const next = new Set(stack).add(cs.target);
     const used = [
       ...entry.writes.map((w) => w.site.atomicRegion),
-      ...entry.callSites.filter((inner) => getStores(inner.targetId).size > 0).map((inner) => transactionOf(inner, next)),
+      ...entry.callSites.filter((inner) => getStores(inner.target).size > 0).map((inner) => transactionOf(inner, next)),
     ];
-    const fn = ts.isPropertyDeclaration(entry.node) ? memberFunction(entry.node, checker) : ts.isFunctionLike(entry.node) ? entry.node : null;
+    const fn = ts.isFunctionLike(entry.node) ? entry.node : null;
     const received = used.map((region) => cs.transactions[fn?.parameters.findIndex((p) => region === `transaction:@${p.getStart()}`) ?? -1] ?? null);
     return received.length > 0 && received.every((region) => region === received[0]) ? received[0] : null;
   };
 
-  const invokedOutsideTx = new Set<string>();
-  const invokedInsideTx = new Set<string>();
-  for (const [, entry] of fnMap) {
-    for (const cs of entry.callSites) {
-      if (cs.region) invokedInsideTx.add(cs.targetId);
-      else invokedOutsideTx.add(cs.targetId);
-    }
-  }
-
   const functions: FunctionWriteSummary[] = [];
   for (const [id, entry] of fnMap) {
-    const writingCallSites = entry.callSites.filter((cs) => getStores(cs.targetId).size > 0);
+    const writingCallSites = entry.callSites.filter((cs) => getStores(cs.target).size > 0);
     const hasAwaitedWritingCall = writingCallSites.some((cs) => cs.awaited);
     const hasPromiseChain =
       entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) ||
@@ -1590,8 +1643,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // returned, kept in a variable or dropped, and not awaited where it is called.
     const startsWork = writingCallSites.some(
       (cs) =>
-        executesWrite(cs.targetId) &&
-        (cs.returnsPromise || [...getStores(cs.targetId)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
+        executesWrite(cs.target) &&
+        (cs.returnsPromise || [...getStores(cs.target)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
     );
     const asyncBody = entry.isAsync || hasPromiseChain;
     const asyncControlFlow =
@@ -1610,7 +1663,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     // The statement of a helper that only prepares it runs in a `batch` or `run` that counts itself, or in code that we do not see.
     const isHandedToUnseenCode = (node: ts.Node): boolean =>
       !entry.writes.some((w) => !w.site.operation.startsWith('d1.prepare(') && contains(w.callNode, node)) &&
-      !writingCallSites.some((cs) => executesWrite(cs.targetId) && contains(cs.callNode, node)) &&
+      !writingCallSites.some((cs) => executesWrite(cs.target) && contains(cs.callNode, node)) &&
       !!ts.findAncestor(node, (n) => (n === entry.node || ts.isStatement(n) ? 'quit' : ts.isCallExpression(n.parent) && n.parent.expression !== n));
     // `p.then(onOk, onError)` runs only one of the two.
     const areThenBranches = (a: Step, b: Step): boolean =>
@@ -1628,6 +1681,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       inOneTransaction?: boolean;
       onlyPrepares: boolean;
       direct: boolean;
+      alarmStorage?: string;
+      kvStorage?: string;
       asCallback: boolean;
     };
     const steps: Step[] = [];
@@ -1649,15 +1704,19 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       steps.push(step);
     };
     for (const { site, callNode, region } of entry.writes) {
+      const receiver = !site.atomicRegion && ts.isPropertyAccessExpression(callNode.expression) ? callNode.expression.expression : undefined;
       addStep(
         {
           node: callNode,
-          awaited: site.awaited,
+          awaited: site.awaited && ASYNC_STORES.has(site.store),
           promiseChained: isPromiseChained(callNode, entry.node),
           asyncStore: ASYNC_STORES.has(site.store),
           inLoop: isInsideLoop(callNode, entry.node),
           onlyPrepares: site.operation.startsWith('d1.prepare('),
           direct: true,
+          alarmStorage: receiver && site.store === 'do_alarm' ? identityOf(receiver, checker) : undefined,
+          kvStorage: receiver && site.store === 'do_sync_kv' && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
+            ? identityOf(receiver.expression, checker) : undefined,
           asCallback: false,
         },
         site.atomicRegion,
@@ -1665,15 +1724,15 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       );
     }
     for (const cs of asyncControlFlow ? writingCallSites : []) {
-      const targetStores = [...getStores(cs.targetId)];
+      const targetStores = [...getStores(cs.target)];
       addStep(
         {
           node: cs.callNode,
-          awaited: (cs.awaited || cs.returnsPromise) && !writesAtOnce(cs.targetId),
+          awaited: (cs.awaited || cs.returnsPromise) && !writesAtOnce(cs.target),
           promiseChained: isPromiseChained(cs.callNode, entry.node),
           asyncStore: targetStores.some((s) => ASYNC_STORES.has(s)),
           inLoop: isInsideLoop(cs.callNode, entry.node),
-          onlyPrepares: !executesWrite(cs.targetId) && !(directFlow && cs.awaited && isHandedToUnseenCode(cs.callNode)),
+          onlyPrepares: !executesWrite(cs.target) && !(directFlow && cs.awaited && isHandedToUnseenCode(cs.callNode)),
           direct: false,
           asCallback: cs.asCallback,
         },
@@ -1689,6 +1748,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
       writingCallSites.length === 0;
 
+    const recursiveWrite = entry.recursiveCalls.some((call) => effectiveSteps.some((step) =>
+      !step.inOneTransaction && !areMutuallyExclusive(call, step.node, entry.node) &&
+      (step.asyncStore || step.promiseChained || pauseBetween(call, step.node, pauses, uses, checker) ||
+       pauses.some((pause) => pause.fn === entry.node && pause.at < call.end))));
     const hasAwaitedLoopWrite = effectiveSteps.some(
       (s) =>
         !s.inOneTransaction &&
@@ -1699,11 +1762,18 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
 
     if (
       entry.writes.length === 0 &&
-      !(asyncControlFlow && (hasAwaitedWritingCall || startsWork) && (effectiveSteps.length >= 2 || hasAwaitedLoopWrite))
+      !(asyncControlFlow && (hasAwaitedWritingCall || startsWork) && (effectiveSteps.length >= 2 || hasAwaitedLoopWrite || recursiveWrite))
     ) {
       continue;
     }
 
+    const independent = (a: Step, b: Step): boolean => {
+      if (a.promiseChained || b.promiseChained) return true;
+      if ((a.alarmStorage && a.alarmStorage === b.kvStorage) || (b.alarmStorage && b.alarmStorage === a.kvStorage)) {
+        return runningFunction(a.node, entry.node) !== runningFunction(b.node, entry.node);
+      }
+      return a.awaited || b.awaited || a.asyncStore || b.asyncStore;
+    };
     let hasSequentialPair = false;
     for (let i = 0; i < effectiveSteps.length && !hasSequentialPair; i++) {
       if (effectiveSteps[i].direct && !effectiveSteps[i].inOneTransaction && pauseBetween(effectiveSteps[i].node, effectiveSteps[i].node, pauses, uses, checker)) hasSequentialPair = true;
@@ -1713,12 +1783,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           !areThenBranches(effectiveSteps[i], effectiveSteps[j]) &&
           !areChoices(effectiveSteps[i], effectiveSteps[j]) &&
           areSeparate(effectiveSteps[i], effectiveSteps[j]) &&
-          (effectiveSteps[i].awaited ||
-            effectiveSteps[j].awaited ||
-            effectiveSteps[i].promiseChained ||
-            effectiveSteps[j].promiseChained ||
-            effectiveSteps[i].asyncStore ||
-            effectiveSteps[j].asyncStore ||
+          (independent(effectiveSteps[i], effectiveSteps[j]) ||
             pauseBetween(effectiveSteps[i].node, effectiveSteps[j].node, pauses, uses, checker))
         ) {
           hasSequentialPair = true;
@@ -1745,8 +1810,10 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       reasons.push('awaited durable write inside loop');
     }
 
+    if (recursiveWrite) reasons.push('recursive durable write across a pause');
+
     const multiStep =
-      (hasSequentialPair || hasAwaitedLoopWrite) &&
+      (hasSequentialPair || hasAwaitedLoopWrite || recursiveWrite) &&
       !isPureTxSubHelper &&
       !isStatementBuilderOnly;
 
@@ -1755,7 +1822,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
     if (asyncBody || multiStep) {
       for (const cs of writingCallSites) {
-        for (const s of getStores(cs.targetId)) stores.add(s);
+        for (const s of getStores(cs.target)) stores.add(s);
       }
     }
 

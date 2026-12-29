@@ -984,13 +984,23 @@ test('#253 interrupted saves require a recovery record, including calls through 
 });
 
 const followUps: typeof VERDICTS = {
-  ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source]])),
+  ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source] satisfies [string, Verdict, string]])),
   'an abstract method followed by another write': ['save', 'multi', `abstract class Base { abstract persist(): Promise<void> }
     class Store extends Base { async persist() { await bucket.delete('a'); } }
     export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
   'a concrete base with a writing override': ['save', 'multi', `class Base { async persist() {} }
     class Store extends Base { async persist() { await bucket.delete('a'); } }
     export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
+  'a quoted object method through an interface': ['save', 'multi', `interface Saver { saveKey(): Promise<void> }
+    const writer: Saver = { async 'saveKey'() { await bucket.delete('a'); } };
+    export async function save(s: Saver) { await s.saveKey(); await bucket.delete('b'); }`],
+  'a read-only implementation with the same inventory name as a writer': ['save', 'single', `
+    interface Reader { kind: 'read'; access(): Promise<void> }
+    class Factory {
+      reader(): Reader { return { kind: 'read', access: async () => { await bucket.head('a'); } }; }
+      writer() { return { kind: 'write', access: async () => { await bucket.delete('a'); } }; }
+    }
+    export async function save(s: Reader) { await s.access(); await bucket.delete('b'); }`],
   'an object implementing a function property': ['save', 'multi', `interface Saver { persist: () => Promise<void> }
     const writer: Saver = { persist: async () => { await bucket.delete('a'); } };
     export async function save(s: Saver) { await s.persist(); await bucket.delete('b'); }`],
@@ -1000,12 +1010,21 @@ const followUps: typeof VERDICTS = {
   'a different receiver with the same method name': ['save', 'single', `interface Reader { readOnly: true; persist(): Promise<void> }
     class Writer { async persist() { await bucket.delete('a'); } }
     export async function save(s: Reader) { await s.persist(); await bucket.delete('b'); }`],
+  'a named reducer with a writing promise chain': ['save', 'multi', `function remove(p: Promise<void>, id: string) {
+    return p.then(() => bucket.delete(id)); }
+    export function save(ids: string[]) { return ids.reduce(remove, Promise.resolve()); }`],
+  'a reduction only runs its initializer once': ['save', 'single', `export async function save(ids: string[]) {
+    await ids.reduce(p => p, bucket.delete('init')); }`],
   'a synchronous reduction': ['save', 'single', `export async function save(s: DurableObjectStorage, ids: string[]) {
     ids.reduce((n, id) => { s.kv.put(id, n); return n + 1; }, 0); }`],
   'a reduction with an awaited accumulator': ['save', 'multi', `export async function save(s: DurableObjectStorage, ids: string[]) {
     await ids.reduce(async (p, id) => { await p; s.kv.put(id, 1); }, Promise.resolve()); }`],
   'a switch with a break before default': ['save', 'single', `export async function save(n: number) {
     switch (n) { case 1: await bucket.delete('a'); case 2: break; default: await bucket.delete('b'); } }`],
+  'an awaited read before each recursive save': ['save', 'multi', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    await bucket.head('a'); s.kv.put('a', n); if (n) await save(s, n - 1); }`],
+  'only the base case writes': ['save', 'single', `export async function save(n: number): Promise<void> {
+    if (n) return save(n - 1); await bucket.delete('a'); }`],
   'synchronous recursion': ['save', 'single', `export function save(s: DurableObjectStorage, n: number): void {
     s.kv.put('a', n); if (n) save(s, n - 1); }`],
   'synchronous KV arguments of Promise.all': ['save', 'single', `export async function save(s: DurableObjectStorage) {
@@ -1016,6 +1035,8 @@ const followUps: typeof VERDICTS = {
     await Promise.all([s.kv.put('a', 1), s.kv.put('b', !!(await bucket.head('b')))]); }`],
   'an alarm beside synchronous KV': ['save', 'single', `export async function save(s: DurableObjectStorage) {
     void s.setAlarm(1); s.kv.put('a', 1); await Promise.resolve(); }`],
+  'an alarm on another store': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    void s.setAlarm(1); other.kv.put('a', 1); }`],
   'an alarm awaited before synchronous KV': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.setAlarm(1); s.kv.put('a', 1); }`],
   'a nested transaction on one store': ['save', 'single', `export async function save(s: DurableObjectStorage) {
