@@ -244,7 +244,7 @@ function declarationOf(name: ts.Node, checker: ts.TypeChecker): ts.Declaration |
 const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
 
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
-type Reassignment = { site: ts.Node; value: ts.Expression | null; appends: boolean };
+type Reassignment = { value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
 const assignmentSites = new WeakMap<ts.SourceFile, Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement>>();
 
@@ -290,10 +290,10 @@ function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassi
       const target = unwrapExpression(n.left);
       if (isTarget(target)) {
         const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
-        found.push({ site: n, value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
+        found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
       }
     } else if (isTarget(n.initializer)) {
-      found.push({ site: n.expression, value: null, appends: false });
+      found.push({ value: null, appends: false });
     }
   }
   reassignments.set(decl, found);
@@ -672,144 +672,224 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
   return region;
 }
 
-/** Follow the value even when an annotation gives an alias a different property declaration. */
-function holderSource(value: ts.Expression, checker: ts.TypeChecker, seen: Seen = new Set()): ts.Expression {
-  const expr = unwrapExpression(value);
-  const decl = ts.isIdentifier(expr) && declarationOf(expr, checker);
-  if (!decl || !ts.isVariableDeclaration(decl) || seen.has(decl)) return expr;
-  const assigned = reassignedValues(decl, checker).findLast(({ site }) => site.end <= expr.getStart());
-  const source = assigned ? assigned.value : decl.initializer;
-  return source ? holderSource(source, checker, new Set(seen).add(decl)) : expr;
-}
-
-/** The last action that can replace this field before it is read, including calls through aliases. */
-function propertyVersion(holder: ts.Expression, key: string, use: ts.Expression, checker: ts.TypeChecker): number | undefined {
-  const scope = enclosingNamedFunction(use)?.node ?? use.getSourceFile();
-  const root = (value: ts.Expression, seen: Seen = new Set()): ts.Node | string => {
-    const expr = holderSource(value, checker);
-    if (seen.has(expr)) return expr;
-    if (expr.kind === ts.SyntaxKind.ThisKeyword) return 'this';
-    if (ts.isIdentifier(expr)) return declarationOf(expr, checker) ?? expr;
-    if (ts.isPropertyAccessExpression(expr)) {
-      const parent = root(expr.expression, new Set(seen).add(expr));
-      return `${typeof parent === 'string' ? parent : parent.getStart()}.${expr.name.text}`;
-    }
-    return expr;
-  };
-  const matchesKey = (name: ts.Expression) => {
-    const type = checker.getTypeAtLocation(name);
-    return !type.isStringLiteral() || type.value === key;
-  };
-  const changes = (node: ts.Node, aliases: Seen, stack: Seen): boolean => {
-    const matches = (value: ts.Expression) => aliases.has(root(value));
-    if (ts.isBinaryExpression(node) && isAssignment(node.operatorToken.kind)) {
-      const left = unwrapExpression(node.left);
-      if (ts.isPropertyAccessExpression(left)) return left.name.text === key && matches(left.expression);
-      if (ts.isElementAccessExpression(left)) return matches(left.expression) && matchesKey(left.argumentExpression);
-    }
-    if (!ts.isCallExpression(node)) return false;
-    const [target, ...args] = node.arguments;
-    const method = calledName(node);
-    const receiver = ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
-    if (target && matches(target) && receiver && ts.isIdentifier(receiver) && ['Object', 'Reflect'].includes(receiver.text)) {
-      if (method === 'assign') return args.some((arg) => !ts.isObjectLiteralExpression(arg) || arg.properties.some((p) => {
-        if (ts.isSpreadAssignment(p)) return true;
-        return ts.isComputedPropertyName(p.name) ? matchesKey(p.name.expression) : p.name.getText().replace(/^['"]|['"]$/g, '') === key;
-      }));
-      if ((method === 'set' || method === 'defineProperty') && args[0]) return matchesKey(args[0]);
-    }
-    const onHolder = !!receiver && matches(receiver);
-    const passed = onHolder || node.arguments.some(matches);
-    const fn = calledFunction(node, checker);
-    if (!fn || !('body' in fn) || !fn.body || stack.has(fn)) return passed;
-    const local = fn.getSourceFile() === scope.getSourceFile() && contains(scope, fn);
-    if (!passed && !local) return false;
-    const params = new Set<ts.Node | string>(local ? aliases : []);
-    if (!ts.isArrowFunction(fn)) params.delete('this');
-    if (onHolder) params.add('this');
-    for (const arg of node.arguments) {
-      if (!matches(arg)) continue;
-      const param = parameterFor(node, arg, checker);
-      if (!param) return true;
-      params.add(param);
-    }
-    const next = new Set(stack).add(fn);
-    const visit = (n: ts.Node): boolean => changes(n, params, next) || !!ts.forEachChild(n, visit);
-    return visit(fn.body);
-  };
-  const aliases = new Set([root(holder)]);
-  let last: number | undefined;
-  const visit = (node: ts.Node): void => {
-    if (node.pos >= use.pos || (ts.isFunctionLike(node) && !contains(node, use))) return;
-    if (node.end <= use.getStart() && changes(node, aliases, new Set())) last = node.end;
-    ts.forEachChild(node, visit);
-  };
-  visit(scope);
-  return last;
-}
-
-/** The same for every name of one object: `const same = tx`, `const { tx } = context` and `context.tx`. */
+/** Resolve every link of the receiver at the point of use. Aliases share an object's fields,
+ * but replacing a field does not change references already taken from it. */
 function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
-  const expr = unwrapExpression(object);
-  const lastAssignment = (decl: ts.Declaration) => {
-    let last: number | undefined;
-    for (const { site } of reassignedValues(decl, checker)) {
-      if (ts.isPropertyAccessExpression(expr) && ts.isBinaryExpression(site) && ts.isPropertyAccessExpression(site.left)) {
-        const from = holderSource(site.left.expression, checker);
-        const to = holderSource(expr.expression, checker);
-        if (ts.isNewExpression(from) && ts.isNewExpression(to) && from !== to) continue;
-      }
-      const fn = ts.findAncestor(site, ts.isFunctionLike);
-      // A closure can run between the two uses regardless of where it is declared.
-      if (fn && !contains(fn, expr)) {
-        if (ts.isConstructorDeclaration(fn) || (ts.isMethodDeclaration(fn) && ts.isPropertyAccessExpression(expr))) continue;
-        return expr.getStart();
-      }
-      if (site.end <= expr.getStart()) last = site.end;
-    }
-    return last;
+  const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
+  let frame = '';
+  const id = (node: ts.Node) => `${frame}@${node.getStart()}`;
+  const bindings = new Map<ts.Declaration, string>();
+  const objects = new Map<string, Map<string, string>>();
+  const fields = (owner: string) => {
+    const known = objects.get(owner);
+    if (known) return known;
+    const created = new Map<string, string>();
+    objects.set(owner, created);
+    return created;
   };
-  if (ts.isPropertyAccessExpression(expr)) {
-    const symbol = checker.getSymbolAtLocation(expr.name);
-    const property = symbol?.valueDeclaration;
-    const source = holderSource(expr.expression, checker);
-    const getter = symbol?.declarations?.find(ts.isGetAccessor) ??
-      checker.getTypeAtLocation(source).getProperty(expr.name.text)?.declarations?.find(ts.isGetAccessor);
-    const key = expr.name.text;
-    const version = propertyVersion(expr.expression, key, expr, checker) ?? (property && lastAssignment(property));
-    if (version) return `${identityOf(expr.expression, checker)}.${key}@${version}`;
+  const sources = new Map<string, ts.Node>();
+  const calls = new Map<ts.CallExpression, string>();
+  const active = new Set<ts.Node>();
+  const alternatives = new Map<string, Set<string>>();
+  const choice = (site: ts.Node, options: Set<string>) => {
+    if (options.size === 1) return [...options][0];
+    const key = id(site);
+    if (options.size) alternatives.set(key, new Set([...options].flatMap((o) => [...(alternatives.get(o) ?? [o])])));
+    return key;
+  };
+  const keyOf = (name: ts.Expression) => {
+    const type = checker.getTypeAtLocation(name);
+    return type.isStringLiteral() ? type.value : '*';
+  };
+  const propertyKey = (name: ts.PropertyName) =>
+    ts.isComputedPropertyName(name) ? keyOf(name.expression) : name.getText().replace(/^['"]|['"]$/g, '');
+  const source = (node: ts.Node) => {
+    const key = id(node);
+    sources.set(key, node);
+    return key;
+  };
+  const member = (owner: string, key: string, access: ts.Expression) => {
+    const origin = sources.get(owner);
+    return (origin && checker.getTypeAtLocation(origin).getProperty(key)) ??
+      (ts.isPropertyAccessExpression(access) ? checker.getTypeAtLocation(access.expression).getProperty(key) : undefined);
+  };
+  const readField = (owner: string, key: string, access: ts.Expression, self: string): string => {
+    const properties = fields(owner);
+    if (properties.has('*') || key === '*') return id(access);
+    const known = properties.get(key);
+    if (known) return known;
+    const symbol = member(owner, key, access);
+    const getter = symbol?.declarations?.find(ts.isGetAccessor);
     if (getter) {
       const statements = getter.body?.statements;
-      const value = statements?.length === 1 && ts.isReturnStatement(statements[0]) && statements[0].expression;
-      if (!value) return `@getter:${expr.getStart()}`;
-      if (ts.isIdentifier(value)) {
-        const decl = declarationOf(value, checker);
-        if (decl && !reassignedValues(decl, checker).length) return identityOf(value, checker);
+      const result = statements?.length === 1 && ts.isReturnStatement(statements[0]) && statements[0].expression;
+      if (!result || active.has(getter)) return id(access);
+      if (ts.isIdentifier(result)) return read(result, self);
+      if (!ts.isPropertyAccessExpression(result) || result.expression.kind !== ts.SyntaxKind.ThisKeyword) return id(access);
+      active.add(getter);
+      const value = readField(owner, result.name.text, access, owner);
+      active.delete(getter);
+      return value;
+    }
+    const decl = symbol?.valueDeclaration;
+    if (decl && decl.parent === sources.get(owner)) {
+      if (ts.isShorthandPropertyAssignment(decl)) return read(decl.name, self);
+      if (ts.isPropertyAssignment(decl)) return read(decl.initializer, self);
+    }
+    return `${owner}.${key}`;
+  };
+  const read = (expression: ts.Expression, self: string): string => {
+    const expr = unwrapExpression(expression);
+    if (expr.kind === ts.SyntaxKind.ThisKeyword) {
+      if (!sources.has(self)) sources.set(self, expr);
+      return self;
+    }
+    if (ts.isAwaitExpression(expr)) return read(expr.expression, self);
+    if (ts.isConditionalExpression(expr)) return choice(expr, new Set([read(expr.whenTrue, self), read(expr.whenFalse, self)]));
+    if (ts.isCallExpression(expr)) return calls.get(expr) ?? source(expr);
+    if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
+      const key = ts.isPropertyAccessExpression(expr) ? expr.name.text : keyOf(expr.argumentExpression);
+      return readField(read(expr.expression, self), key, expr, self);
+    }
+    if (!ts.isIdentifier(expr)) return source(expr);
+    const decl = declarationOf(expr, checker);
+    if (!decl) return id(expr);
+    const bound = bindings.get(decl);
+    if (bound) return bound;
+    if (ts.isVariableDeclaration(decl) && decl.initializer && !active.has(decl)) {
+      active.add(decl);
+      const value = read(decl.initializer, self);
+      active.delete(decl);
+      return value;
+    }
+    // A closure still reads its enclosing function's parameters.
+    const key = `@${decl.getStart()}`;
+    sources.set(key, decl);
+    return key;
+  };
+
+  // Only a call executes a helper, setter or callback. Bind its parameters to the caller's objects.
+  const invoke = (fn: ts.SignatureDeclaration, args: string[], self: string, site: ts.Node): string => {
+    if (!('body' in fn) || !fn.body || active.has(fn)) return id(site);
+    active.add(fn);
+    const caller = frame;
+    frame = id(site);
+    const params = fn.parameters.filter((p) => p.name.getText() !== 'this');
+    params.forEach((p, i) => bindings.set(p, args[i] ?? id(p)));
+    const returns = new Set<string>();
+    visit(fn.body, self, returns);
+    if (ts.isExpression(fn.body)) returns.add(read(fn.body, self));
+    frame = caller;
+    active.delete(fn);
+    return choice(site, returns);
+  };
+  const setField = (owner: string, key: string, value: string, site: ts.Expression) => {
+    for (const target of alternatives.get(owner) ?? [owner]) {
+      const setter = member(target, key, site)?.declarations?.find(ts.isSetAccessor);
+      if (setter?.body) invoke(setter, [value], target, site);
+      else fields(target).set(key, value);
+    }
+  };
+  const write = (target: ts.Expression, value: string, self: string): void => {
+    const left = unwrapExpression(target);
+    if (ts.isIdentifier(left)) {
+      const decl = declarationOf(left, checker);
+      if (decl) bindings.set(decl, value);
+    } else if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
+      const owner = read(left.expression, self);
+      const key = ts.isPropertyAccessExpression(left) ? left.name.text : keyOf(left.argumentExpression);
+      setField(owner, key, value, left);
+    } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
+      const elements = ts.isArrayLiteralExpression(left) ? left.elements : left.properties;
+      for (const element of elements) {
+        if (ts.isPropertyAssignment(element)) write(element.initializer, id(element), self);
+        else if (ts.isShorthandPropertyAssignment(element)) write(element.name, id(element), self);
+        else if (ts.isExpression(element)) write(element, id(element), self);
       }
-      if (!ts.isPropertyAccessExpression(value) || value.expression.kind !== ts.SyntaxKind.ThisKeyword) return `@getter:${expr.getStart()}`;
-      if (checker.getSymbolAtLocation(value.name)?.declarations?.some(ts.isGetAccessor)) return `@getter:${expr.getStart()}`;
-      const field = value.name.text;
-      const change = propertyVersion(expr.expression, field, expr, checker);
-      return `${identityOf(expr.expression, checker)}.${field}${change ? '@' + change : ''}`;
     }
-    const holder = ts.isIdentifier(expr.expression) && declarationOf(expr.expression, checker);
-    if (property && !(holder && lastAssignment(holder))) {
-      if (ts.isShorthandPropertyAssignment(property)) return identityOf(property.name, checker);
-      if (ts.isPropertyAssignment(property)) return identityOf(property.initializer, checker);
+  };
+  const call = (node: ts.CallExpression, self: string) => {
+    const args = node.arguments.map((arg) => read(arg, self));
+    const receiver = ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
+    const method = calledName(node);
+    if (receiver && ts.isIdentifier(receiver) && ['Object', 'Reflect'].includes(receiver.text) && args.length) {
+      if (method === 'assign') {
+        for (const arg of node.arguments.slice(1)) {
+          const owner = read(arg, self);
+          const obj = sources.get(owner);
+          if (!obj || !ts.isObjectLiteralExpression(obj)) {
+            setField(args[0], '*', id(node), node);
+            continue;
+          }
+          const keys = new Set(fields(owner).keys());
+          for (const p of obj.properties) keys.add(p.name ? propertyKey(p.name) : '*');
+          for (const key of keys) setField(args[0], key, readField(owner, key, arg, self), node);
+        }
+        calls.set(node, args[0]);
+        return;
+      }
+      if ((method === 'set' || method === 'defineProperty') && node.arguments[1]) {
+        const key = keyOf(node.arguments[1]);
+        if (method === 'set') setField(args[0], key, args[2], node);
+        else fields(args[0]).set(key, id(node));
+        return;
+      }
     }
-    return `${identityOf(expr.expression, checker)}.${key}`;
-  }
-  if (!ts.isIdentifier(expr)) return expr.kind === ts.SyntaxKind.ThisKeyword ? 'this' : `@${expr.getStart()}`;
-  const decl = declarationOf(expr, checker);
-  if (!decl) return expr.text;
-  const assignment = lastAssignment(decl);
-  if (assignment) return `@${decl.getStart()}:${assignment}`;
-  if (ts.isVariableDeclaration(decl) && decl.initializer) return identityOf(decl.initializer, checker);
-  const source = ts.isBindingElement(decl) && !decl.dotDotDotToken && !decl.initializer ? decl.parent.parent : null;
-  if (source && ts.isVariableDeclaration(source) && source.initializer) {
-    return `${identityOf(source.initializer, checker)}.${((decl as ts.BindingElement).propertyName ?? expr).getText()}`;
-  }
-  return `@${decl.getStart()}`;
+    if (receiver && (method === 'call' || method === 'apply')) {
+      const callback = sources.get(read(receiver, self));
+      if (callback && ts.isFunctionLike(callback)) {
+        const list = node.arguments[1];
+        const params = method === 'call' ? args.slice(1) : list && ts.isArrayLiteralExpression(list) ? list.elements.map((e) => read(e, self)) : [];
+        calls.set(node, invoke(callback, params, ts.isArrowFunction(callback) ? self : args[0], node));
+        return;
+      }
+    }
+    const callee = sources.get(read(node.expression, self));
+    const fn = callee && ts.isFunctionLike(callee) ? callee : calledFunction(node, checker);
+    if (fn && 'body' in fn && fn.body && !fn.getSourceFile().isDeclarationFile) {
+      calls.set(node, invoke(fn, args, receiver && !ts.isArrowFunction(fn) ? read(receiver, self) : self, node));
+      return;
+    }
+    // A call without a visible body may replace a field or run a supplied callback.
+    for (const arg of args) {
+      const callback = sources.get(arg);
+      if (callback && ts.isFunctionLike(callback)) invoke(callback, [], self, node);
+      else fields(arg).set('*', id(node));
+    }
+    if (receiver) fields(read(receiver, self)).set('*', id(node));
+  };
+  const visit = (node: ts.Node, self: string, returns?: Set<string>): void => {
+    if (!returns && node.pos >= object.pos) return;
+    if (ts.isFunctionLike(node) && (returns || !contains(node, object))) return;
+    ts.forEachChild(node, (child) => visit(child, self, returns));
+    if (!returns && node.end > object.getStart()) return;
+    if (ts.isObjectLiteralExpression(node)) {
+      // Capture the values now. A later assignment to a local does not change the object.
+      const owner = source(node);
+      for (const p of node.properties) {
+        const value = ts.isPropertyAssignment(p) ? p.initializer : ts.isShorthandPropertyAssignment(p) ? p.name : null;
+        if (value && p.name) fields(owner).set(propertyKey(p.name), read(value, self));
+      }
+    } else if (ts.isVariableDeclaration(node) && node.initializer) {
+      const value = read(node.initializer, self);
+      bindings.set(node, value);
+      if (ts.isObjectBindingPattern(node.name)) {
+        for (const binding of node.name.elements) {
+          const name = binding.propertyName ?? binding.name;
+          bindings.set(binding, readField(value, name.getText(), node.initializer, self));
+        }
+      }
+    } else if (ts.isBinaryExpression(node) && isAssignment(node.operatorToken.kind)) {
+      const conditional = ts.findAncestor(node, (n) => n === scope ? 'quit' : ts.isIfStatement(n) || ts.isConditionalExpression(n));
+      const value = read(node.right, self);
+      write(node.left, conditional ? choice(node, new Set([read(node.left, self), value])) : value, self);
+    } else if ((ts.isForOfStatement(node) || ts.isForInStatement(node)) && ts.isExpression(node.initializer)) {
+      write(node.initializer, id(node), self);
+    } else if (ts.isCallExpression(node)) call(node, self);
+    else if (ts.isReturnStatement(node) && node.expression) returns?.add(read(node.expression, self));
+  };
+  visit(scope, 'this');
+  return read(object, 'this');
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */

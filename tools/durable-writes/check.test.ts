@@ -994,7 +994,42 @@ test('#253 interrupted saves require a recovery record, including calls through 
 const overloadedSave = `function save(k: string): Promise<void>; function save(k: number): Promise<void>;
   async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
 const storageCases: typeof VERDICTS = {};
-for (const [label, setup, change, expected] of [
+for (const [label, setup, change, expected, receiver = 'h.s'] of [
+  ['setter through assign', 'const h = { value: s, get s() { return this.value; }, set swap(v: DurableObjectStorage) { this.value = v; } };', 'Object.assign(h, { swap: x });', 'multi'],
+  ['setter through reflection', 'const h = { value: s, get s() { return this.value; }, set swap(v: DurableObjectStorage) { this.value = v; } };', "Reflect.set(h, 'swap', x);", 'multi'],
+  ['conditional restore', 'const h = { s }; const restore = () => false;', 'h.s = x; if (restore()) h.s = s;', 'multi'],
+  ['wrapped callback', 'const h = { s }; const pass = (f: () => void) => f();', 'pass(() => { h.s = x; });', 'multi'],
+  ['array callback', 'const h = { s };', '[x].forEach(v => { h.s = v; });', 'multi'],
+  ['factory calls', 'function make(s: DurableObjectStorage) { return { s }; } const h = { active: make(s) }; const replacement = make(x);', 'h.active = replacement;', 'multi', 'h.active.s'],
+  ['captured original', 'const h = { active: { s } }; const first = h.active;', 'h.active = { s: x };', 'single', 'first.s'],
+  ['mutated captured alias', 'const h = { active: { s } }; const first = h.active;', 'Object.assign(first, { s: x });', 'multi', 'h.active.s'],
+  ['nested helper return', 'const h = { s }; const box = { h }; function choose(a: typeof box) { return a.h; }', 'Object.assign(choose(box), { s: x });', 'multi'],
+  ['retained field after reassignment', 'let value = s; const h = { s: value };', 'value = x;', 'single'],
+  ['loop assignment', 'const h = { s };', 'for (h.s of [x]) {}', 'multi'],
+  ['callback invoked via call', 'const h = { s }; function invoke(cb: () => void) { cb.call(undefined); }', 'invoke(() => { h.s = x; });', 'multi'],
+  ['callback forwarded twice', 'const h = { s }; const apply = (cb: () => void) => cb(); function invoke(cb: () => void) { apply(cb); }', 'invoke(() => { h.s = x; });', 'multi'],
+  ['selected helper return', 'const h = { s }, other = { s }; function choose(use: boolean) { return use ? h : other; }', 'Object.assign(choose(true), { s: x });', 'multi'],
+  ['alternative helper returns', 'const h = { s }, other = { s }; function choose(use: boolean) { if (use) return h; return other; }', 'Object.assign(choose(true), { s: x });', 'multi'],
+  ['helper restoring the same store', 'const h = { s }; function restore() { h.s = s; }', 'restore();', 'single'],
+  ['aliased parent before mutation', 'const h = { active: { s } }; const get = () => h; const box = get();', 'box.active = { s: x };', 'multi', 'h.active.s'],
+  ['computed update from dynamic key', "const h = { s }; const key: string = 's';", 'Object.assign(h, { [key]: x });', 'multi'],
+  ['update built later', 'const h = { s }; const update: Partial<typeof h> = {}; update.s = x;', 'Object.assign(h, update);', 'multi'],
+  ['update to another field built later', 'const h = { s, other: s }; const update: Partial<typeof h> = {}; update.other = x;', 'Object.assign(h, update);', 'single'],
+  ['nested mutation after parent switch', 'const h = { active: { s } }; const next = { s }; h.active = next;', 'next.s = x;', 'multi', 'h.active.s'],
+  ['object returned after an await', 'const h = { s }; async function getHolder() { return h; }', 'Object.assign(await getHolder(), { s: x });', 'multi'],
+  ['replaced parent', 'const h = { active: { s } };', 'h.active = { s: x };', 'multi', 'h.active.s'],
+  ['stable parent', 'const h = { active: { s } };', '', 'single', 'h.active.s'],
+  ['changed intermediate object', 'const h = { route: { active: { s }, standby: { s } } }; const r = h.route;', "Reflect.set(r, 'active', { s: x });", 'multi', 'h.route.active.s'],
+  ['unchanged intermediate object', 'const h = { route: { active: { s }, standby: { s } } }; const r = h.route;', "Reflect.set(r, 'standby', { s: x });", 'single', 'h.route.active.s'],
+  ['boxed alias', 'const h = { s }; const box = { h };', 'Object.assign(box.h, { s: x });', 'multi'],
+  ['boxed copy', 'const h = { s }; const box = { h: { ...h } };', 'Object.assign(box.h, { s: x });', 'single'],
+  ['returned holder', 'const h = { s }; function choose() { return h; }', 'Object.assign(choose(), { s: x });', 'multi'],
+  ['returned copy', 'const h = { s }; function choose() { return { ...h }; }', 'Object.assign(choose(), { s: x });', 'single'],
+  ['setter changing the backing field', 'class Holder { value = s; get s() { return this.value; } set next(v: DurableObjectStorage) { this.value = v; } } const h = new Holder();', 'h.next = x;', 'multi'],
+  ['unrelated setter call', 'class Holder { value = s; other = s; get s() { return this.value; } set next(v: DurableObjectStorage) { this.other = v; } } const h = new Holder();', 'h.next = x;', 'single'],
+  ['called callback', 'const h = { s }; function invoke(cb: () => void) { cb(); }', 'invoke(() => Object.assign(h, { s: x }));', 'multi'],
+  ['ignored callback', 'const h = { s }; function ignore(cb: () => void) {}', 'ignore(() => { h.s = x; });', 'single'],
+  ['unused closure', 'const h = { s }; const change = () => { h.s = x; };', '', 'single'],
   ['unchanged holder', 'const h = { s };', '', 'single'],
   ['constant key', "const h = { s }; const key = 's';", 'h[key] = x;', 'multi'],
   ['reflective change', 'const h = { s, other: s };', "Reflect.set(h, 's', x);", 'multi'],
@@ -1024,19 +1059,25 @@ for (const [label, setup, change, expected] of [
 ] as const) {
   const start = `export async function run(s: DurableObjectStorage, x: DurableObjectStorage) { ${setup}`;
   storageCases[`nested transactions with ${label}`] = ['run', expected, `${start}
-    await h.s.transaction(async t => {
+    await ${receiver}.transaction(async t => {
       await t.put('a', 1);
       ${change}
-      await h.s.transaction(async u => { await u.put('b', 1); });
+      await ${receiver}.transaction(async u => { await u.put('b', 2); });
       throw new Error('stop');
     });
   }`];
   storageCases[`alarm and KV with ${label}`] = ['run', expected, `${start}
-    void h.s.setAlarm(1); ${change} h.s.kv.put('b', 1);
+    void ${receiver}.setAlarm(1); ${change} ${receiver}.kv.put('b', 2);
   }`];
 }
 const followUps: typeof VERDICTS = {
   ...storageCases,
+  'returned parameter as mutation target': ['run', 'multi', `export function run(h: {s: DurableObjectStorage}, x: DurableObjectStorage) {
+    function choose() { return h; }
+    void h.s.setAlarm(1); Object.assign(choose(), { s: x }); h.s.kv.delete('k'); }`],
+  'stable backing field on this': ['Box.run', 'single', `export class Box {
+    constructor(private readonly value: DurableObjectStorage) {} get s() { return this.value; }
+    run() { void this.s.setAlarm(1); this.s.kv.delete('k'); } }`],
   'computed interface method': ['run', 'multi', `interface Port { computedWrite(): Promise<void> }
     const key = 'computedWrite'; class Writer implements Port { async [key]() { await bucket.delete('a'); } }
     export async function run(p: Port) { await p.computedWrite(); await bucket.delete('b'); }`],
