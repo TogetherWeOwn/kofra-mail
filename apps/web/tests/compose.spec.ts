@@ -298,27 +298,27 @@ test.describe('real outbound compose', () => {
     return writes;
   }
   /** Lets the server act on the next matching write and keeps its reply back. */
-  async function holdReply(page: Page, url: string) {
+  async function holdReply(page: Page, url: string, method: 'POST' | 'PUT' = 'POST') {
     let held = false;
     const reached = Promise.withResolvers<void>();
-    const released = Promise.withResolvers<void>();
+    const released = Promise.withResolvers<boolean>();
     const settled = Promise.withResolvers<void>();
     // Keep this route registered until the test ends: expiring a `{ times: 1 }` route
     // lets Playwright disable interception and auto-continue the held request.
     await page.route(url, async route => {
-      if (held || route.request().method() !== 'POST') return route.fallback();
+      if (held || route.request().method() !== method) return route.fallback();
       held = true;
       const response = await route.fetch();
       expect(response.ok()).toBe(true);
       reached.resolve();
-      await released.promise;
-      try { await route.fulfill({ response }); }
+      const lost = await released.promise;
+      try { await (lost ? route.abort() : route.fulfill({ response })); }
       finally { settled.resolve(); }
     });
     return {
       reached: reached.promise,
-      release: async () => {
-        released.resolve();
+      release: async (lost = false) => {
+        released.resolve(lost);
         await settled.promise;
       },
     };
@@ -346,6 +346,61 @@ test.describe('real outbound compose', () => {
     await page.evaluate(() => window.dispatchEvent(new Event('focus')));
     if (status === 401) await page.getByRole('button', { name: 'Try again' }).click();
     await reopened(compose);
+  }
+
+  for (const scenario of ['same text', 'new edits', 'save before reply', 'other tab edits', 'other tab saves identical text', 'lost reply']) {
+    test(`interrupted draft replacement with ${scenario}`, async ({ page, context }) => {
+      await page.goto('/');
+      const compose = await editor(page);
+      const save = compose.getByRole('button', { name: 'Save draft', exact: true });
+      const body = compose.getByLabel('Message body');
+      await compose.getByLabel('Subject').fill('Reopen');
+      await body.fill('Original');
+      await save.click();
+      await expect(compose).toBeHidden();
+      await drafts(page);
+      await page.getByRole('button', { name: 'Open draft Reopen' }).click();
+      await body.fill('Stored before interruption');
+      const reply = await holdReply(page, '**/api/v1/drafts/*', 'PUT');
+      await save.click();
+      await reply.reached;
+      const [saved] = await items(page, 'drafts');
+      expect(saved.body).toBe('Stored before interruption');
+
+      const otherTab = scenario.startsWith('other tab');
+      const stored = scenario === 'other tab edits' ? 'Other tab' : 'Stored before interruption';
+      if (otherTab) {
+        const other = await context.newPage();
+        await other.goto('/');
+        await drafts(other);
+        await other.getByRole('button', { name: 'Open draft Reopen' }).click();
+        await other.getByLabel('Message body').fill(stored);
+        await other.getByRole('button', { name: 'Save draft', exact: true }).click();
+        await expect(other.getByRole('dialog')).toBeHidden();
+        expect((await items(page, 'drafts'))[0].revision).not.toBe(saved.revision);
+      }
+
+      await interrupt(page, compose, scenario === 'same text' ? 401 : 403);
+      await expect(body).toHaveValue(saved.body);
+      const local = scenario === 'same text' ? 'Stored before interruption' : 'Edited after reopening';
+      if (local !== saved.body) await body.fill(local);
+      const early = scenario === 'save before reply' || scenario === 'other tab saves identical text';
+      if (early) await save.click();
+      const lost = scenario === 'lost reply';
+      const answered = lost ? page.waitForEvent('requestfailed', req => req.method() === 'PUT')
+        : page.waitForResponse(res => res.request().method() === 'PUT').then(res => res.finished());
+      await reply.release(lost);
+      await answered;
+      if (lost) await expect(compose.getByRole('alert')).toBeVisible();
+      if (!early) await save.click();
+      if (otherTab || lost) {
+        await expect(compose.getByRole('alert')).toContainText('This draft changed elsewhere');
+        await expect(body).toHaveValue(local);
+      } else {
+        await expect(compose).toBeHidden();
+      }
+      expect(await items(page, 'drafts')).toMatchObject([{ id: saved.id, body: otherTab || lost ? stored : local }]);
+    });
   }
 
   for (const status of [401, 403] as const) {

@@ -257,7 +257,7 @@
     if (document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, lostSend: undefined }).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, replacement: undefined, lostSend: undefined }).some((value) => value?.length);
   }
   // A second refusal can arrive after the first has closed Compose. The edits
   // kept by the first must outlive it.
