@@ -65,6 +65,19 @@ function sharedSecrets(text) {
   ];
 }
 
+// A ref can reach checkout through an environment variable or a script.
+// Check the source of the value, including inputs to reusable workflows.
+function usesPullRequestHead(workflow) {
+  const head = /\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref))\b|\bGITHUB_HEAD_REF\b/i;
+  function referencesHead(value) {
+    if (value && typeof value === "object") return Object.values(value).some(referencesHead);
+    return typeof value === "string" && head.test(value.replace(/\[\s*'(\w+)'\s*\]/g, ".$1").replace(/\s*\.\s*/g, "."));
+  }
+  return referencesHead(workflow.env) || Object.values(workflow.jobs).some((job) =>
+    [job, ...(job.steps ?? [])].some((item) =>
+      [item.env, item.with, item.run, item.outputs, item.strategy?.matrix].some(referencesHead)));
+}
+
 for (const { file, text, workflow } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
     const actions = Object.values(workflow.jobs).flatMap((job) => [job, ...(job.steps ?? [])]);
@@ -115,18 +128,23 @@ for (const { file, text, workflow } of workflows) {
 
   if (triggers(workflow).includes("pull_request_target")) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
-      for (const job of Object.values(workflow.jobs)) {
-        for (const step of [job, ...(job.steps ?? [])]) {
-          assert.doesNotMatch(
-            String(step.with?.ref ?? ""),
-            /\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/,
-            "pull_request_target runs with secrets; checking out the PR head runs untrusted code with them",
-          );
-        }
-      }
+      assert.equal(usesPullRequestHead(workflow), false, "Keep PR head refs out of privileged workflow inputs and scripts");
     });
   }
 }
+
+test("the PR head check follows the source of a ref through inputs, environment and scripts", () => {
+  const ref = "${{ github.event.pull_request.head.sha }}";
+  const checkout = { with: { ref: "${{ env.SOURCE }}" } };
+  for (const workflow of [
+    { env: { SOURCE: ref }, jobs: { a: { steps: [checkout] } } },
+    { jobs: { a: { env: { SOURCE: ref }, steps: [checkout] } } },
+    { jobs: { a: { steps: [{ env: { SOURCE: ref }, run: 'git checkout "$SOURCE"' }] } } },
+    { jobs: { a: { steps: [{ run: "git checkout ${{ github.event.pull_request.head['ref'] }}" }] } } },
+    { jobs: { a: { with: { ref } } } },
+  ]) assert.equal(usesPullRequestHead(workflow), true);
+  assert.equal(usesPullRequestHead({ jobs: { a: { steps: [{ with: { ref: "${{ github.event.repository.default_branch }}" } }] } } }), false);
+});
 
 test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
@@ -256,20 +274,29 @@ function requires(expression, match) {
   return match(expression);
 }
 
+const isRef = (arg) => arg.expr?.name?.lexeme.toLowerCase() === "github" && arg.index?.literal?.value === "ref";
+
 function isTagGuard(expression) {
   if (expression.functionName?.lexeme.toLowerCase() !== "startswith") return false;
   const [ref, prefix] = expression.args;
-  return ref.expr?.name?.lexeme.toLowerCase() === "github" && ref.index?.literal?.value === "ref" &&
-    prefix.literal?.value === "refs/tags/production-";
+  return isRef(ref) && prefix.literal?.value === "refs/tags/production-";
+}
+
+function isMainGuard({ operator, left, right }) {
+  if (operator?.lexeme !== "==") return false;
+  return (isRef(left) && right.literal?.value === "refs/heads/main") ||
+    (isRef(right) && left.literal?.value === "refs/heads/main");
 }
 
 const requiresSuccess = ({ asks, expression }) =>
   !asks || requires(expression, (arg) => arg.functionName?.lexeme.toLowerCase() === "success");
 
-function tagOnly(all, name) {
+function requiresRef(all, name, match) {
   const guard = condition(all[name]);
-  return requires(guard.expression, isTagGuard) || (requiresSuccess(guard) && needed(all[name]).some((need) => tagOnly(all, need)));
+  return requires(guard.expression, match) || (requiresSuccess(guard) && needed(all[name]).some((need) => requiresRef(all, need, match)));
 }
+
+const tagOnly = (all, name) => requiresRef(all, name, isTagGuard);
 
 // Fail on a context value the test doesn't vary instead of silently evaluating it as null.
 function strict(context, values) {
@@ -283,15 +310,21 @@ function strict(context, values) {
   return dict;
 }
 
-function evaluate(expression, github, inputs, results, status) {
+function evaluate(expression, github, inputs, results, outcomes = Object.values(results).map(({ result }) => result)) {
   const { data, Evaluator } = actions;
   const context = new data.Dictionary(
     { key: "github", value: strict("github", github) },
     { key: "inputs", value: strict("inputs", inputs) },
     { key: "needs", value: strict("needs", results) },
   );
+  const status = {
+    always: true,
+    success: outcomes.every((result) => result === "success"),
+    failure: outcomes.includes("failure"),
+    cancelled: outcomes.includes("cancelled"),
+  };
   const functions = new Map(statusFunctions.map((name) =>
-    [name, { call: () => new data.BooleanData(name === "always" || name === status) }]));
+    [name, { call: () => new data.BooleanData(status[name]) }]));
   return truthy(new Evaluator(expression, context, functions).evaluate());
 }
 
@@ -313,14 +346,14 @@ function jobResult(job, result) {
 
 // On a normal run, jobs that start succeed. A status function overrides the
 // implicit success() check, but still sees which prerequisites were skipped.
-function startsOnRun(all, name, github, inputs) {
+function startsNormally(all, name, github, inputs) {
   const outcomes = new Map();
   function outcome(id) {
     if (outcomes.has(id)) return outcomes.get(id);
     const { expression, asks } = condition(all[id]);
     const results = Object.fromEntries(needed(all[id]).map((need) => [need, outcome(need)]));
     const success = Object.values(results).every(({ result }) => result === "success");
-    const starts = (asks || success) && evaluate(expression, github, inputs, results, success ? "success" : "skipped");
+    const starts = (asks || success) && evaluate(expression, github, inputs, results);
     const value = jobResult(all[id], starts ? "success" : "skipped");
     outcomes.set(id, value);
     return value;
@@ -338,27 +371,24 @@ function canStart(all, name, ref, inputs = {}, event) {
   const runs = events.flatMap((event_name) =>
     attempts.flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
   );
-  const starts = runs.some((github) => startsOnRun(all, name, github, inputs));
+  // Failure-only paths cannot establish that an hourly or manual run works.
+  const starts = runs.some((github) => startsNormally(all, name, github, inputs));
   if (event || starts) return starts;
   const guard = condition(all[name]);
   const needs = needed(all[name]);
   if (requiresSuccess(guard)) {
     if (!needs.every((need) => canStart(all, need, ref, inputs))) return false;
     const results = Object.fromEntries(needs.map((need) => [need, jobResult(all[need], "success")]));
-    return runs.some((github) => evaluate(guard.expression, github, inputs, results, "success"));
+    return runs.some((github) => evaluate(guard.expression, github, inputs, results));
   }
 
   // Status checks can admit a mix of results. Fail closed if the matrix becomes too large.
   const states = ["success", "failure", "skipped", "cancelled"];
-  const matches = (results, status) => runs.some((github) => evaluate(guard.expression, github, inputs, results, status));
-  if (!needs.length) return states.some((status) => matches({}, status));
+  const matches = (results, outcomes) => runs.some((github) => evaluate(guard.expression, github, inputs, results, outcomes));
+  if (!needs.length) return states.some((status) => matches({}, [status]));
   assert.ok(states.length ** needs.length <= 4096, `Too many prerequisite combinations to check for ${name}`);
   function probe(index, results) {
-    if (index === needs.length) {
-      const outcomes = Object.values(results).map(({ result }) => result);
-      const status = ["cancelled", "failure", "skipped"].find((state) => outcomes.includes(state)) ?? "success";
-      return matches(results, status);
-    }
+    if (index === needs.length) return matches(results);
     const id = needs[index];
     return states.some((state) => probe(index + 1, { ...results, [id]: jobResult(all[id], state) }));
   }
@@ -437,6 +467,9 @@ test("off-main probes include mixed prerequisite results", () => {
   };
   assert.equal(canStart(jobs, "sweep", "refs/heads/feature"), true);
   assert.equal(canStart(jobs, "sweep", "refs/heads/main", {}, "schedule"), true);
+  jobs.sweep.if = "failure() && cancelled() && needs.prepare.result == 'failure' && needs.ready.result == 'cancelled'";
+  assert.equal(canStart(jobs, "sweep", "refs/heads/feature"), true);
+  assert.equal(canStart(jobs, "sweep", "refs/heads/main", {}, "schedule"), false);
 });
 
 test("a job must declare an output before a dependent job can use it", () => {
@@ -502,10 +535,19 @@ test("only the test-site sweep gets the test-sites environment, every hour and o
   const workflow = workflowFor("test-site-sweep.yml");
   assert.deepEqual(triggers(workflow).slice().sort(), ["schedule", "workflow_dispatch"]);
   assert.ok(hourlySweep(workflow), "test-site-sweep.yml must schedule one run every hour");
+  assert.ok(requiresRef(workflow.jobs, "sweep", isMainGuard), "the sweep must require main on every alternative");
   for (const event of ["schedule", "workflow_dispatch"]) {
     assert.equal(canStart(workflow.jobs, "sweep", "refs/heads/main", {}, event), true, event);
   }
   for (const ref of [productionTag, "refs/heads/feature"]) assert.equal(canStart(workflow.jobs, "sweep", ref), false, ref);
+});
+
+test("a branch or retry outside the sample cannot bypass the sweep's main guard", () => {
+  const main = "github.ref == 'refs/heads/main'";
+  for (const extra of ["github.ref_name == 'release'", "github.run_attempt > 2"]) {
+    assert.equal(requiresRef({ sweep: { if: `${main} || ${extra}` } }, "sweep", isMainGuard), false);
+    assert.equal(requiresRef({ sweep: { if: `${main} && (${extra} || github.ref_protected)` } }, "sweep", isMainGuard), true);
+  }
 });
 
 test("the sweep sees each prerequisite's result on the same event", () => {
