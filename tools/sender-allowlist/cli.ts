@@ -43,6 +43,6 @@ if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) 
       stdio: 'ignore', timeout: 20_000 });
     if (result.status !== 0) throw new Error('Checkout is not current main');
   };
-  process.exitCode = process.argv.length > 3 || process.env.MAIL_DEPLOY !== 'on' || process.env.GITHUB_REF !== 'refs/heads/main'
+  process.exitCode = process.argv.length > 3 || process.env.MAIL_DEPLOY !== 'on' || !process.env.GITHUB_REF?.startsWith('refs/tags/production-')
     ? 2 : await runCli(process.argv[2] ?? 'dry-run', process.env, { checkMain });
 }

@@ -606,7 +606,7 @@ test('a production deploy starts by hand only, in one job that no switch or appr
   assert.deepEqual(Object.keys(workflow.jobs), ['deploy']);
   const job = workflow.jobs.deploy;
   assert.deepEqual(job.concurrency, { group: 'mail-production', 'cancel-in-progress': false });
-  assert.match(job.if, /github\.ref == 'refs\/heads\/main'/);
+  assert.match(job.if, /startsWith\(github\.ref, 'refs\/tags\/production-'\)/);
   assert.equal(job.needs, undefined);
   assert.deepEqual(job.environment, { name: 'production' });
   assert.deepEqual(job.permissions, { checks: 'read', contents: 'read', statuses: 'write' });

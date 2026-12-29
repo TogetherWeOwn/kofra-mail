@@ -282,7 +282,7 @@ test('main becoming stale right before upload refuses the deploy', async (t) => 
 
 test('sender deploy shares the production slot, and the workflow checks both the switch and main tip', async () => {
   const workflow = await readFile(new URL('../../.github/workflows/sender-allowlist.yml', import.meta.url), 'utf8');
-  assert.match(workflow, /if:.*github\.ref == 'refs\/heads\/main'.*needs\.gate\.outputs\.deploy == 'true'/);
+  assert.match(workflow, /if:.*startsWith\(github\.ref, 'refs\/tags\/production-'\).*needs\.gate\.outputs\.deploy == 'true'/);
   const gate = workflow.slice(workflow.indexOf('\n  gate:'), workflow.indexOf('\n  sender-allowlist:'));
   assert.match(gate, /check-deploy-gate\.sh/);
   assert.doesNotMatch(gate, /environment:|secrets\./);

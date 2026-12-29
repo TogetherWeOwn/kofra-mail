@@ -10,8 +10,8 @@ permissions:
 jobs:
   deploy:
     name: Deploy production mail Workers
-    # A manual run from another branch would deploy that branch to production.
-    if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
+    # The production environment admits only these tags, and only the release app and organization owners can make them.
+    if: github.repository == 'TogetherWeOwn/kofra-mail' && startsWith(github.ref, 'refs/tags/production-')
     runs-on: ubuntu-24.04
     timeout-minutes: 27
     concurrency:
