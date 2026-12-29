@@ -249,3 +249,81 @@ test('a bound write cannot use a different mailbox discovered while obtaining CS
   await assert.rejects(mail.updateThreads({ ids: ['one'], set: { unread: false } }), error => isMailApiError(error, 'forbidden'));
   assert.equal(requests.length, 1);
 });
+
+test('a bound refusal that follows a newer session check is reported as late only for the mailbox it was sent to', async () => {
+  const refusals = [
+    { type: 'about:blank', title: 'Forbidden', status: 403, code: 'forbidden' },
+    { type: 'about:blank', title: 'Expired', status: 401, code: 'unauthenticated' },
+  ];
+  for (const refusal of refusals) for (const later of ['no check', 'the same mailbox', 'another mailbox', 'no mailbox'] as const) {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let current: Session = session;
+    const reports: unknown[] = [];
+    const { requests, fetch } = recording(
+      () => json(session),
+      async () => { await held; return json(refusal, refusal.status); },
+      () => json(session),
+    );
+    const mail = createHttpMailService({ fetch, expectedMailbox: () => current, onProblem: (error, operation, late) => reports.push([error.code, operation, late]) });
+    await mail.getSession();
+    const update = mail.updateThreads({ ids: ['one'], set: { folder: 'archive' } });
+    if (later !== 'no check') await mail.getSession();
+    if (later === 'another mailbox') current = { ...session, mailbox: { ...session.mailbox!, id: 'other' } };
+    if (later === 'no mailbox') current = { ...session, mailbox: undefined };
+    release();
+    await assert.rejects(update, error => isMailApiError(error, refusal.code as 'forbidden'));
+    assert.deepEqual(reports, later === 'no check' || later === 'the same mailbox' ? [[refusal.code, 'updateThreads', later !== 'no check']] : []);
+    assert.equal(requests.length, later === 'no check' ? 2 : 3);
+  }
+});
+
+test('a member write cannot use a different mailbox discovered while waiting on a session check', async () => {
+  for (const outcome of ['another mailbox', 'no mailbox', 'switched locally', 'the same mailbox'] as const) {
+    let release!: () => void;
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let current: Session = session;
+    const replies: ((request: Request) => Response | Promise<Response>)[] = [
+      () => json(session),
+      async () => {
+        await held;
+        return json({
+          ...session,
+          csrfToken: 'rotated',
+          mailbox: outcome === 'another mailbox' ? { ...session.mailbox!, id: 'other' } : outcome === 'no mailbox' ? undefined : session.mailbox,
+        });
+      },
+    ];
+    if (outcome === 'the same mailbox') {
+      replies.push(request => {
+        assert.equal(request.headers.get('X-CSRF-Token'), 'rotated');
+        return json({ id: 'label-1', name: 'Planning' }, 201);
+      });
+    }
+    const { requests, fetch } = recording(...replies);
+    const mail = createHttpMailService({ fetch, expectedMailbox: () => current });
+    await mail.getSession();
+    const checking = mail.getSession();
+    const write = mail.createLabel({ name: 'Planning' }, { idempotencyKey: 'label-1' });
+    const expectation = outcome === 'the same mailbox'
+      ? write.then(label => assert.deepEqual(label, { id: 'label-1', name: 'Planning' }))
+      : assert.rejects(write, error => isMailApiError(error, 'forbidden'));
+    if (outcome === 'switched locally') current = { ...session, mailbox: { ...session.mailbox!, id: 'other' } };
+    release();
+    await checking;
+    await expectation;
+    assert.equal(requests.length, outcome === 'the same mailbox' ? 3 : 2);
+  }
+});
+
+test('an admin write still runs after a session check when the caller has no mailbox', async () => {
+  const adminSession: Session = { ...session, mailbox: undefined, workspace: { ...session.workspace, role: 'admin' } };
+  const { requests, fetch } = recording(
+    () => json(adminSession),
+    () => json({ id: 'mailbox-2', primaryAddress: 'admin@example.com', displayName: 'Admin', ownerUserId: 'user-1', aliases: [] }, 201),
+  );
+  const mail = createHttpMailService({ fetch, expectedMailbox: () => adminSession });
+  const created = await mail.createMailbox({ primaryAddress: 'admin@example.com', displayName: 'Admin', ownerUserId: 'user-1' }, { idempotencyKey: 'mb-1' });
+  assert.equal(created.id, 'mailbox-2');
+  assert.equal(requests.length, 2);
+});
