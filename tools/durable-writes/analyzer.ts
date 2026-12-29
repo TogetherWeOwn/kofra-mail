@@ -244,7 +244,7 @@ function declarationOf(name: ts.Node, checker: ts.TypeChecker): ts.Declaration |
 const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignment && kind <= ts.SyntaxKind.LastAssignment;
 
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
-type Reassignment = { value: ts.Expression | null; appends: boolean };
+type Reassignment = { site: ts.Node; value: ts.Expression | null; appends: boolean };
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
 const assignmentSites = new WeakMap<ts.SourceFile, Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement>>();
 
@@ -278,18 +278,21 @@ function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassi
     }
     if (ts.isSpreadElement(target) || ts.isSpreadAssignment(target)) return isTarget(target.expression);
     if (ts.isBinaryExpression(target) && target.operatorToken.kind === ts.SyntaxKind.EqualsToken) return isTarget(target.left);
+    if (ts.isElementAccessExpression(target) && ts.isStringLiteralLike(target.argumentExpression)) {
+      return checker.getTypeAtLocation(target.expression).getProperty(target.argumentExpression.text)?.valueDeclaration === decl;
+    }
     const id = ts.isPropertyAccessExpression(target) ? target.name : target;
-    return ts.isIdentifier(id) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
+    return (ts.isIdentifier(id) || ts.isPrivateIdentifier(id)) && id.text === name && checker.getSymbolAtLocation(id)?.valueDeclaration === decl;
   };
   for (const n of assignmentsIn(decl.getSourceFile())) {
     if (ts.isBinaryExpression(n)) {
       const target = unwrapExpression(n.left);
       if (isTarget(target)) {
         const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
-        found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
+        found.push({ site: n, value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
       }
     } else if (isTarget(n.initializer)) {
-      found.push({ value: null, appends: false });
+      found.push({ site: n.expression, value: null, appends: false });
     }
   }
   reassignments.set(decl, found);
@@ -633,6 +636,15 @@ function isInCallbackOf(call: ts.Node, node: ts.Node): boolean {
   return false;
 }
 
+/** Only a transaction the outer callback waits for belongs to its commit. */
+function joinsTransaction(inner: ts.CallExpression, outer: ts.CallExpression): boolean {
+  const callback = outer.arguments[0];
+  if (!callback || ts.findAncestor(inner, ts.isFunctionLike) !== unwrapExpression(callback)) return false;
+  let result: ts.Expression = inner;
+  while (ts.isExpression(result.parent) && unwrapExpression(result.parent) === inner) result = result.parent;
+  return ts.isAwaitExpression(result.parent) || ts.isReturnStatement(result.parent) || ts.isArrowFunction(result.parent);
+}
+
 /** The transaction or batch call around a node. */
 function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node, checker: ts.TypeChecker): ts.CallExpression | null {
   let region: ts.CallExpression | null = null;
@@ -641,7 +653,7 @@ function enclosingAtomicRegion(node: ts.Node, boundary: ts.Node, checker: ts.Typ
     if (calledName(cur) === 'batch') return region ?? cur;
     if (!ATOMIC_WRAPPER_NAMES.has(calledName(cur))) continue;
     if (region) {
-      if (calledName(cur) !== 'transaction' || calledName(region) !== 'transaction' ||
+      if (calledName(cur) !== 'transaction' || calledName(region) !== 'transaction' || !joinsTransaction(region, cur) ||
           !ts.isPropertyAccessExpression(cur.expression) || !ts.isPropertyAccessExpression(region.expression) ||
           !isMemberOf(cur.expression, checker, ['DurableObjectStorage']) ||
           identityOf(cur.expression.expression, checker) !== identityOf(region.expression.expression, checker)) break;
@@ -662,16 +674,32 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
 /** The same for every name of one object: `const same = tx`, `const { tx } = context` and `context.tx`. */
 function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const expr = unwrapExpression(object);
+  const lastAssignment = (decl: ts.Declaration) => {
+    let last: number | undefined;
+    for (const { site } of reassignedValues(decl, checker)) {
+      const fn = ts.findAncestor(site, ts.isFunctionLike);
+      // A closure can run between the two uses regardless of where it is declared.
+      if (fn && !ts.isConstructorDeclaration(fn) && !contains(fn, expr)) return expr.getStart();
+      if (site.end <= expr.getStart()) last = site.end;
+    }
+    return last;
+  };
   if (ts.isPropertyAccessExpression(expr)) {
     const property = checker.getSymbolAtLocation(expr.name)?.valueDeclaration;
+    const assignment = property && lastAssignment(property);
+    if (assignment) return `${identityOf(expr.expression, checker)}.${expr.name.text}@${assignment}`;
+    const holder = ts.isIdentifier(expr.expression) && declarationOf(expr.expression, checker);
+    if (holder && lastAssignment(holder)) return `${identityOf(expr.expression, checker)}.${expr.name.text}`;
     if (property && ts.isShorthandPropertyAssignment(property)) return identityOf(property.name, checker);
-    if (property && ts.isPropertyAssignment(property) && reassignedValues(property, checker).length === 0) return identityOf(property.initializer, checker);
+    if (property && ts.isPropertyAssignment(property)) return identityOf(property.initializer, checker);
     return `${identityOf(expr.expression, checker)}.${expr.name.text}`;
   }
   if (!ts.isIdentifier(expr)) return expr.kind === ts.SyntaxKind.ThisKeyword ? 'this' : `@${expr.getStart()}`;
   const decl = declarationOf(expr, checker);
   if (!decl) return expr.text;
-  if (ts.isVariableDeclaration(decl) && decl.initializer && reassignedValues(decl, checker).length === 0) return identityOf(decl.initializer, checker);
+  const assignment = lastAssignment(decl);
+  if (assignment) return `@${decl.getStart()}:${assignment}`;
+  if (ts.isVariableDeclaration(decl) && decl.initializer) return identityOf(decl.initializer, checker);
   const source = ts.isBindingElement(decl) && !decl.dotDotDotToken && !decl.initializer ? decl.parent.parent : null;
   if (source && ts.isVariableDeclaration(source) && source.initializer) {
     return `${identityOf(source.initializer, checker)}.${((decl as ts.BindingElement).propertyName ?? expr).getText()}`;
@@ -695,6 +723,14 @@ function usedClassAccessors(node: ts.PropertyAccessExpression, checker: ts.TypeC
   return accessors.filter((a) => ts.isClassLike(a.parent) && (ts.isSetAccessor(a) ? sets : operator !== ts.SyntaxKind.EqualsToken));
 }
 
+function implementationOf(decl: ts.FunctionDeclaration | ts.MethodDeclaration, checker: ts.TypeChecker) {
+  if (decl.body) return decl;
+  if (!decl.name) return undefined;
+  return checker.getSymbolAtLocation(decl.name)?.declarations?.find(
+    (d): d is ts.FunctionDeclaration | ts.MethodDeclaration => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body,
+  );
+}
+
 /** Every function that a name can refer to, also through `const save = saveOne`, `f ? one : two`, a later assignment or `{ save: saveOne }`. */
 function namedFunctions(value: ts.Expression, checker: ts.TypeChecker, seen: Seen = new Set()): ts.SignatureDeclaration[] {
   const name = unwrapExpression(value);
@@ -705,9 +741,8 @@ function namedFunctions(value: ts.Expression, checker: ts.TypeChecker, seen: See
   const decl = declarationOf(ts.isIdentifier(name) ? name : name.name, checker);
   if (!decl || seen.has(decl)) return [];
   if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) {
-    // An overload has no body. An abstract method has none anywhere.
-    const declared = decl.name ? (checker.getSymbolAtLocation(decl.name)?.declarations ?? []) : [decl];
-    return declared.filter((d) => (ts.isFunctionDeclaration(d) || ts.isMethodDeclaration(d)) && !!d.body).slice(0, 1) as ts.SignatureDeclaration[];
+    const body = implementationOf(decl, checker);
+    return body ? [body] : [];
   }
   return all(possibleValues(decl, checker), new Set(seen).add(decl));
 }
@@ -721,13 +756,13 @@ function returnsPromise(node: ts.Node, decl: ts.Node, checker: ts.TypeChecker): 
 }
 
 /** A point where a function stops for other work: an `await`, a `yield` or a pass of `for await`. Synchronous writes commit together only until then. */
-type Pause = { at: number; fn: ts.Node };
+type Pause = { at: number; fn: ts.Node; node: ts.Node };
 
 function pausesIn(boundary: ts.Node): Pause[] {
   const found: Pause[] = [];
   const visit = (n: ts.Node, fn: ts.Node): void => {
-    if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) found.push({ at: n.end, fn });
-    if (ts.isForOfStatement(n) && n.awaitModifier) found.push({ at: n.expression.end, fn }, { at: n.end, fn });
+    if (ts.isAwaitExpression(n) || ts.isYieldExpression(n)) found.push({ at: n.end, fn, node: n });
+    if (ts.isForOfStatement(n) && n.awaitModifier) found.push({ at: n.expression.end, fn, node: n }, { at: n.end, fn, node: n });
     ts.forEachChild(n, (child) => visit(child, ts.isFunctionLike(n) ? n : fn));
   };
   visit(boundary, boundary);
@@ -1335,11 +1370,30 @@ function memberFunctions(node: ts.Node, checker: ts.TypeChecker): ts.SignatureDe
 function calledFunction(call: ts.CallExpression, checker: ts.TypeChecker): ts.SignatureDeclaration | null {
   const decl = checker.getResolvedSignature(call)?.declaration;
   if (!decl || !ts.isFunctionLike(decl)) return null;
+  if (ts.isFunctionDeclaration(decl) || ts.isMethodDeclaration(decl)) return implementationOf(decl, checker) ?? null;
   return 'body' in decl && decl.body ? decl : (namedFunctions(call.expression, checker)[0] ?? null);
 }
 
+/** An uninstantiated Writer<T> can implement Saver<string> when T can be string. */
+function fitsReceiver(owner: ts.Type, receiver: ts.Type, checker: ts.TypeChecker): boolean {
+  if (checker.isTypeAssignableTo(owner, receiver)) return true;
+  const decl = owner.getSymbol()?.valueDeclaration;
+  if (!decl || !ts.isClassLike(decl) || !decl.typeParameters || !receiver.getSymbol()) return false;
+  if (!(receiver.flags & ts.TypeFlags.Object) || !((receiver as ts.ObjectType).objectFlags & ts.ObjectFlags.Reference)) return false;
+  const args = checker.getTypeArguments(receiver as ts.TypeReference);
+  return !!decl.heritageClauses?.some((clause) => clause.types.some((base) => {
+    if (checker.getTypeAtLocation(base).getSymbol() !== receiver.getSymbol() || base.typeArguments?.length !== args.length) return false;
+    return base.typeArguments.every((param, i) => {
+      const type = checker.getTypeAtLocation(param);
+      if (!(type.flags & ts.TypeFlags.TypeParameter)) return checker.isTypeAssignableTo(type, args[i]);
+      const constraint = checker.getBaseConstraintOfType(type);
+      return !constraint || checker.isTypeAssignableTo(args[i], constraint);
+    });
+  }));
+}
+
 /** SQL arguments and writing calls must reach the same possible implementations. */
-function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
+function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker, uses: Uses) {
   const implementations = new Map<ts.CallExpression, ts.SignatureDeclaration[]>();
   const members = new Map<string, Array<{ fn: ts.SignatureDeclaration; owner: ts.Type }>>();
   const passedArgs: Array<{ param: ts.ParameterDeclaration; arg: ts.Expression | null | undefined }> = [];
@@ -1354,24 +1408,37 @@ function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
     step(node);
     ts.forEachChild(node, (child) => visit(child, step));
   };
-  const addMember = (node: ts.Node, owner: ts.Node) => {
-    const functions = memberFunctions(node, checker);
+  const register = (name: string, owner: ts.Node, functions: ts.SignatureDeclaration[]) => {
     if (!functions.length) return;
-    const name = (node as ts.NamedDeclaration).name?.getText().replace(/^['"]|['"]$/g, '');
-    if (!name) return;
     const entries = members.get(name) ?? [];
     const type = checker.getTypeAtLocation(owner);
     for (const fn of functions) entries.push({ fn, owner: type });
     members.set(name, entries);
   };
+  const addMember = (node: ts.Node, owner: ts.Node) => {
+    const functions = memberFunctions(node, checker);
+    if (!functions.length) return;
+    const name = (node as ts.NamedDeclaration).name?.getText().replace(/^['"]|['"]$/g, '');
+    if (!name) return;
+    if (ts.canHaveModifiers(node) && ts.getModifiers(node)?.some((m) => m.kind === ts.SyntaxKind.StaticKeyword)) {
+      // Static members belong to the constructor. It can itself be passed as the interface value.
+      const value = uses.get(owner)?.find((use) => checker.getContextualType(use));
+      if (value) register(name, value, functions);
+    } else register(name, owner, functions);
+  };
   for (const file of files) {
     visit(file, (node) => {
+      if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.EqualsToken && ts.isPropertyAccessExpression(node.left)) {
+        register(node.left.name.text, node.left.expression, namedFunctions(node.right, checker, new Set([node])));
+      }
       addMember(node, node.parent);
-      if (!ts.isClassLike(node) || !node.heritageClauses) return;
-      // A derived class can satisfy the interface even when the class defining the method does not.
+      const derived = ts.isClassLike(node) && node.heritageClauses;
+      const spread = ts.isObjectLiteralExpression(node) && node.properties.some(ts.isSpreadAssignment);
+      if (!derived && !spread) return;
+      // A subclass or a spread can supply the other members needed to satisfy the interface.
       for (const property of checker.getTypeAtLocation(node).getProperties()) {
         for (const decl of property.declarations ?? []) {
-          if (decl.parent !== node && ts.isClassLike(decl.parent)) addMember(decl, node);
+          if (decl.parent !== node && files.includes(decl.getSourceFile())) addMember(decl, node);
         }
       }
     });
@@ -1383,13 +1450,14 @@ function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
         if (!decl || !ts.isFunctionLike(decl) || !files.includes(decl.getSourceFile())) return;
         const fn = calledFunction(node, checker);
         if (fn) pass(fn, node.arguments);
-        if ((fn && !ts.isClassLike(fn.parent)) || !ts.isPropertyAccessExpression(node.expression)) return;
+        if (!ts.isPropertyAccessExpression(node.expression)) return;
+        if (fn && !ts.isClassLike(fn.parent) && !ts.isPropertyDeclaration(fn.parent)) return;
         if (node.expression.expression.kind === ts.SyntaxKind.SuperKeyword) return;
         // Through an interface or a base class, the member of any class or object that fits it can run.
         const type = checker.getTypeAtLocation(node.expression.expression);
         const receiver = checker.getNonNullableType(checker.getBaseConstraintOfType(type) ?? type);
         for (const member of members.get(calledName(node)) ?? []) {
-          if (member.fn === fn || !checker.isTypeAssignableTo(member.owner, receiver)) continue;
+          if (member.fn === fn || !fitsReceiver(member.owner, receiver, checker)) continue;
           pass(member.fn, node.arguments);
           const targets = implementations.get(node) ?? [];
           targets.push(member.fn);
@@ -1418,6 +1486,22 @@ function collectCalls(files: ts.SourceFile[], checker: ts.TypeChecker) {
     }
   }
   return { passed, implementations };
+}
+
+/** A shared S3 helper can send both reads and writes. Only specialize a literal GET passed straight to fetch. */
+function readsObject(call: ts.Node, target: ts.Node, fetch: ts.CallExpression, checker: ts.TypeChecker): boolean {
+  if (!ts.isCallExpression(call) || !ts.isFunctionLike(target) || !ts.isPropertyAccessExpression(fetch.expression)) return false;
+  const client = checker.getTypeAtLocation(fetch.expression.expression).getSymbol();
+  if (client?.name !== 'AwsClient' || !client.valueDeclaration?.getSourceFile().fileName.includes('/node_modules/aws4fetch/')) return false;
+  const init = fetch.arguments[1];
+  if (!init || !ts.isObjectLiteralExpression(init) || init.properties.some((p) => ts.isSpreadAssignment(p) || ts.isComputedPropertyName(p.name))) return false;
+  const methods = init.properties.filter((p) => p.name?.getText().replace(/^['"]|['"]$/g, '') === 'method');
+  if (methods.length !== 1 || !ts.isShorthandPropertyAssignment(methods[0])) return false;
+  const param = declarationOf(methods[0].name, checker);
+  if (!param || !ts.isParameter(param) || param.dotDotDotToken || param.parent !== target || reassignedValues(param, checker).length) return false;
+  const index = target.parameters.filter((p) => p.name.getText() !== 'this').indexOf(param);
+  const arg = call.arguments[index];
+  return !!arg && ts.isStringLiteral(arg) && arg.text === 'GET' && !call.arguments.slice(0, index).some(ts.isSpreadElement);
 }
 
 export function analyzeDurableWrites(root: string, extraFiles: Record<string, string> = {}): AnalysisResult {
@@ -1474,8 +1558,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   };
 
   const targetFiles = program.getSourceFiles().filter((sf) => isTargetFile(relPosix(root, sf.fileName)));
-  const { passed, implementations } = collectCalls(targetFiles, checker);
   const uses = collectUses(targetFiles, checker);
+  const { passed, implementations } = collectCalls(targetFiles, checker, uses);
   const uploads = collectUploads(targetFiles, uses, checker);
 
   for (const sf of program.getSourceFiles()) {
@@ -1497,8 +1581,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const addCallSite = (entry: ReturnType<typeof ensureFn>, decl: ts.SignatureDeclaration, node: ts.Node, owner: WriteOwner, asCallback = false) => {
       const targetFile = relPosix(root, decl.getSourceFile().fileName);
       if (!isTargetFile(targetFile)) return;
-      const targetOwner = enclosingNamedFunction(decl);
-      if (!targetOwner) return;
+      const targetOwner = enclosingNamedFunction(decl) ?? moduleLevelOwner(decl);
       const ownerId = `${targetFile}#${targetOwner.symbol}`;
       if (ownerId === `${rel}#${owner.symbol}`) {
         if (decl === owner.node || (ts.isPropertyDeclaration(owner.node) && memberFunctions(owner.node, checker).includes(decl))) {
@@ -1533,10 +1616,9 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
         const entry = ensureFn(owner.node, rel, owner.symbol, owner.isAsync);
 
         const classified = classifyWriteCall(node, checker, rel, owner.node, passed, uploads);
-        const decl = checker.getResolvedSignature(node)?.declaration;
         // `const save = f ? one : two; save()` can run both. TypeScript names only one.
         const called = namedFunctions(node.expression, checker);
-        const targets = new Set(called.length > 0 ? called : [decl]);
+        const targets = new Set(called.length > 0 ? called : [calledFunction(node, checker)]);
         // A classified store call (such as a mailbox RPC) already counts at this site.
         if (!classified) for (const fn of implementations.get(node) ?? []) targets.add(fn);
         for (const fn of targets) if (fn && ts.isFunctionLike(fn)) addCallSite(entry, fn, node, owner);
@@ -1592,23 +1674,26 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
   }
 
   const transitiveStores = new Map<ts.Node, Set<StoreKind>>();
-  const getStores = (node: ts.Node, stack = new Set<ts.Node>()): Set<StoreKind> => {
-    const cached = transitiveStores.get(node);
+  const getStores = (node: ts.Node, stack = new Set<ts.Node>(), call?: ts.Node): Set<StoreKind> => {
+    const entry = targets.get(node);
+    const reads = call && entry?.writes.filter((w) => w.site.operation === 's3.fetch' && readsObject(call, node, w.callNode, checker));
+    const cached = !reads?.length && transitiveStores.get(node);
     if (cached) return cached;
     if (stack.has(node)) return new Set();
     stack.add(node);
-    const entry = targets.get(node);
     const stores = new Set<StoreKind>();
     if (entry) {
-      for (const w of entry.writes) stores.add(w.site.store);
+      for (const w of entry.writes) if (!reads?.includes(w)) stores.add(w.site.store);
       for (const cs of entry.callSites) {
-        for (const store of getStores(cs.target, stack)) stores.add(store);
+        for (const store of getStores(cs.target, stack, cs.callNode)) stores.add(store);
       }
     }
     stack.delete(node);
-    transitiveStores.set(node, stores);
+    if (!reads?.length) transitiveStores.set(node, stores);
     return stores;
   };
+
+  const storesAt = (cs: CallSite) => getStores(cs.target, new Set(), cs.callNode);
 
   /** False for a helper that only prepares D1 statements for its caller to run. */
   const executesWrite = (id: ts.Node, stack = new Set<ts.Node>()): boolean => {
@@ -1627,7 +1712,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       [...getStores(id)].every((s) => !ASYNC_STORES.has(s)) &&
       pausesIn(entry.node).length === 0 &&
       !entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) &&
-      entry.callSites.every((cs) => getStores(cs.target).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.target, stack)))
+      entry.callSites.every((cs) => storesAt(cs).size === 0 || (!isPromiseChained(cs.callNode, entry.node) && writesAtOnce(cs.target, stack)))
     );
   };
 
@@ -1639,7 +1724,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const next = new Set(stack).add(cs.target);
     const used = [
       ...entry.writes.map((w) => w.site.atomicRegion),
-      ...entry.callSites.filter((inner) => getStores(inner.target).size > 0).map((inner) => transactionOf(inner, next)),
+      ...entry.callSites.filter((inner) => storesAt(inner).size > 0).map((inner) => transactionOf(inner, next)),
     ];
     const fn = ts.isFunctionLike(entry.node) ? entry.node : null;
     const received = used.map((region) => cs.transactions[fn?.parameters.findIndex((p) => region === `transaction:@${p.getStart()}`) ?? -1] ?? null);
@@ -1648,7 +1733,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
 
   const functions: FunctionWriteSummary[] = [];
   for (const [id, entry] of fnMap) {
-    const writingCallSites = entry.callSites.filter((cs) => getStores(cs.target).size > 0);
+    const writingCallSites = entry.callSites.filter((cs) => storesAt(cs).size > 0);
     const hasAwaitedWritingCall = writingCallSites.some((cs) => cs.awaited);
     const hasPromiseChain =
       entry.writes.some((w) => isPromiseChained(w.callNode, entry.node)) ||
@@ -1658,7 +1743,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const startsWork = writingCallSites.some(
       (cs) =>
         executesWrite(cs.target) &&
-        (cs.returnsPromise || [...getStores(cs.target)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
+        (cs.returnsPromise || [...storesAt(cs)].some((s) => ASYNC_STORES.has(s) && !TRANSACTION_STORES.has(s))),
     );
     const asyncBody = entry.isAsync || hasPromiseChain;
     const asyncControlFlow =
@@ -1738,7 +1823,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       );
     }
     for (const cs of asyncControlFlow ? writingCallSites : []) {
-      const targetStores = [...getStores(cs.target)];
+      const targetStores = [...storesAt(cs)];
       addStep(
         {
           node: cs.callNode,
@@ -1762,10 +1847,14 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
       entry.writes.every((w) => w.site.operation.startsWith('d1.prepare(')) &&
       writingCallSites.length === 0;
 
-    const recursiveWrite = entry.recursiveCalls.some((call) => effectiveSteps.some((step) =>
-      !step.inOneTransaction && !areMutuallyExclusive(call, step.node, entry.node) &&
-      (step.asyncStore || step.promiseChained || pauseBetween(call, step.node, pauses, uses, checker) ||
-       pauses.some((pause) => pause.fn === entry.node && pause.at < call.end))));
+    const recursiveWrite = entry.recursiveCalls.some((call) => effectiveSteps.some((step) => {
+      if (step.inOneTransaction || areMutuallyExclusive(call, step.node, entry.node)) return false;
+      if (step.asyncStore || step.promiseChained || isPromiseChained(call, entry.node)) return true;
+      const reachable = pauses.filter(({ node }) =>
+        !areMutuallyExclusive(node, call, entry.node) && !areMutuallyExclusive(node, step.node, entry.node));
+      return pauseBetween(call, step.node, reachable, uses, checker) ||
+        reachable.some((pause) => pause.fn === entry.node && pause.at < call.end);
+    }));
     const hasAwaitedLoopWrite = effectiveSteps.some(
       (s) =>
         !s.inOneTransaction &&
@@ -1836,7 +1925,7 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     const stores = new Set<StoreKind>(entry.writes.map((w) => w.site.store));
     if (asyncBody || multiStep) {
       for (const cs of writingCallSites) {
-        for (const s of getStores(cs.target)) stores.add(s);
+        for (const s of storesAt(cs)) stores.add(s);
       }
     }
 

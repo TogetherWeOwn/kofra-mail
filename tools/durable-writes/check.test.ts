@@ -991,7 +991,100 @@ test('#253 interrupted saves require a recovery record, including calls through 
   assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, files).errors, []);
 });
 
+const overloadedSave = `function save(k: string): Promise<void>; function save(k: number): Promise<void>;
+  async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
 const followUps: typeof VERDICTS = {
+  'the whole holder changed between writes': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    let holder = { s }; void holder.s.setAlarm(1); holder = { s: x }; holder.s.kv.delete('a'); }`],
+  'a write after two distinct instances of a field': ['run', 'multi', `class Holder { constructor(public s: DurableObjectStorage) {} }
+    export function run(a: Holder, b: Holder) { void a.s.setAlarm(1); b.s.kv.delete('a'); }`],
+  'a class passed as the interface value': ['run', 'multi', `interface Saver { saveClass(): Promise<void> }
+    class SaverClass { static async saveClass() { await bucket.delete('a'); } }
+    export async function run(s: Saver = SaverClass) { await s.saveClass(); await bucket.delete('b'); }`],
+  'a field switched by an earlier closure': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; const change = () => { holder.s = x; };
+    void holder.s.setAlarm(1); change(); holder.s.kv.delete('a'); }`],
+  'a reassigned interface method': ['run', 'multi', `interface Saver { rewrite(): Promise<void> }
+    const obj: Saver = { async rewrite() {} }; obj.rewrite = async () => { await bucket.delete('a'); };
+    export async function run(s: Saver) { await s.rewrite(); await bucket.delete('b'); }`],
+  'an incompatible generic constraint': ['run', 'single', `interface Saver<T> { value: T; saveNumber(): Promise<void> }
+    class Writer<T extends number> implements Saver<T> { constructor(public value: T) {} async saveNumber() { await bucket.delete('a'); } }
+    export async function run(s: Saver<string>) { await s.saveNumber(); await bucket.delete('b'); }`],
+  'a write supplied by a spread and then overridden': ['run', 'single', `interface Saver { tag: string; replaced(): Promise<void> }
+    const original = { async replaced() { await bucket.delete('a'); } };
+    const saver: Saver = { ...original, tag: 'x', async replaced() { await bucket.head('a'); } };
+    export async function run(s: Saver) { await s.replaced(); await bucket.delete('b'); }`],
+  'a storage assignment before both writes': ['run', 'single', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; holder.s = x; void holder.s.setAlarm(1); holder.s.kv.delete('a'); }`],
+  'a field assigned by key': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; void holder.s.setAlarm(1); holder['s'] = x; holder.s.kv.delete('a'); }`],
+  'a transaction returned for later': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    const next = await s.transaction(async t => { await t.put('a', 1); return () => s.transaction(async t2 => { await t2.put('b', 1); }); });
+    await next();
+  }`],
+  'a transaction assigned for later': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    let later!: () => Promise<void>;
+    await s.transaction(async t => { await t.put('a', 1); later = () => s.transaction(async t2 => { await t2.put('b', 1); }); });
+    await later();
+  }`],
+  'a transaction scheduled by a detached promise': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async t => { await t.put('a', 1); void Promise.resolve().then(() => s.transaction(async t2 => { await t2.put('b', 1); })); });
+  }`],
+  'a returned inner transaction promise': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async t => { await t.put('a', 1); return s.transaction(async t2 => { await t2.put('b', 1); }); });
+  }`],
+  'an overload returned by a helper': ['run', 'multi', `${overloadedSave}
+    function getSaver() { return save; }
+    export async function run() { await getSaver()('a'); await bucket.put('b', '2'); }`],
+  'an overload in an array': ['run', 'multi', `${overloadedSave}
+    const savers = [save]; export async function run() { await savers[0]('a'); await bucket.put('b', '2'); }`],
+  'an overloaded method called by key': ['run', 'multi', `class Saver {
+    save(k: string): Promise<void>; save(k: number): Promise<void>;
+    async save(k: string | number) { await bucket.put(String(k), '1'); }
+    } export async function run(s: Saver) { await s['save']('a'); await bucket.put('b', '2'); }`],
+  'an indirect read-only overload': ['run', 'single', `${overloadedSave.replace("put(String(k), '1')", "head(String(k))")}
+    export async function run() { await [save][0]('a'); await bucket.put('b', '2'); }`],
+  'an alarm and KV across a field assignment': ['Box.save', 'multi', `
+    export class Box { constructor(private storage: DurableObjectStorage) {}
+      async save(other: DurableObjectStorage) { void this.storage.setAlarm(1); this.storage = other; this.storage.kv.put('a', 1); } }`],
+  'an alarm and KV across a property assignment': ['save', 'multi', `export function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    const holder = { s }; void holder.s.setAlarm(1); holder.s = other; holder.s.kv.put('a', 1); }`],
+  'a transaction on a reassigned property': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    const holder = { store: s };
+    await holder.store.transaction(async t => { await t.put('a', 1); holder.store = other;
+      await holder.store.transaction(async inner => { await inner.put('b', 1); }); });
+  }`],
+  'an alarm and KV across a local reassignment': ['save', 'multi', `export function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    let store = s; void store.setAlarm(1); store = other; store.kv.put('a', 1); }`],
+  'a stable storage field': ['Box.save', 'single', `export class Box { constructor(private storage: DurableObjectStorage) {}
+    save() { void this.storage.setAlarm(1); this.storage.kv.put('a', 1); } }`],
+  'a static writer beside a read-only instance method': ['run', 'single', `
+    interface Saver { probeStatic(): Promise<void> }
+    class Reader implements Saver { async probeStatic() { await bucket.head('a'); } static async probeStatic() { await bucket.delete('a'); } }
+    export async function run(s: Saver) { await s.probeStatic(); await bucket.delete('b'); }`],
+  'a direct static writer': ['run', 'multi', `class Writer { static async store() { await bucket.delete('a'); } }
+    export async function run() { await Writer.store(); await bucket.delete('b'); }`],
+  'a pause only in the terminating branch': ['save', 'single', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    if (!n) { await bucket.head('done'); return; }
+    s.kv.put('a', n); return save(s, n - 1); }`],
+  'a pause between a write and recursion only on exit': ['save', 'single', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    s.kv.put('a', n); if (!n) { await bucket.head('done'); return; } return save(s, n - 1); }`],
+  'recursive saves in promise continuations': ['save', 'multi', `export function save(s: DurableObjectStorage, n: number): Promise<void> {
+    s.kv.put('a', n); return n ? Promise.resolve().then(() => save(s, n - 1)) : Promise.resolve(); }`],
+  'an overridden base arrow property': ['run', 'multi', `class Base { arrowSave = async () => {}; }
+    class Derived extends Base { override arrowSave = async () => { await bucket.delete('a'); }; }
+    export async function run(s: Base) { await s.arrowSave(); await bucket.delete('b'); }`],
+  'a spread supplies the writing member': ['run', 'multi', `interface Saver { key: number; spreadSave(): Promise<void> }
+    const writes = { async spreadSave() { await bucket.delete('a'); } };
+    const saver: Saver = { ...writes, key: 1 };
+    export async function run(s: Saver) { await s.spreadSave(); await bucket.delete('b'); }`],
+  'a reassigned member supplies the write': ['run', 'multi', `interface Saver { replaceSave(): Promise<void> }
+    const saver = { replaceSave: async () => {} };
+    saver.replaceSave = async () => { await bucket.delete('a'); };
+    export async function run(s: Saver) { await s.replaceSave(); await bucket.delete('b'); }`],
+  'a generic implementation of an interface': ['run', 'multi', `interface Saver<T> { value: T; saveValue(): Promise<void> }
+    class Writer<T> implements Saver<T> { constructor(public value: T) {} async saveValue() { await bucket.delete('a'); } }
+    export async function run(s: Saver<string>) { await s.saveValue(); await bucket.delete('b'); }`],
   ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source] satisfies [string, Verdict, string]])),
   'a reduce initializer called without a pause': ['run', 'single', interrupted.run.replace('await bucket.head("pause")', '')],
   'a reduceRight initializer called after a pause': ['run', 'multi', interrupted.run.replace('.reduce(', '.reduceRight(')],
@@ -1079,8 +1172,27 @@ const followUps: typeof VERDICTS = {
   'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
+const fetchFixture = `
+  import { AwsClient } from 'aws4fetch';
+  declare const client: AwsClient;
+  async function send(method: string) { await client.fetch('url', { method }); }
+  export async function read() { await send('GET'); await bucket.delete('a'); }
+  export async function write() { await send('PUT'); await bucket.delete('a'); }
+  export async function dynamic(method: string) { await send(method); await bucket.delete('a'); }
+  export async function changed(method: string) { method = 'DELETE'; await client.fetch('url', { method }); }
+  export async function overwritten() { await changed('GET'); await bucket.delete('a'); }
+`;
+const fetchFile = 'workers/mail-backend/src/synthetic-kofra.ts';
 const cases = { ...VERDICTS, ...followUps };
-const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])));
+const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, {
+  ...Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])),
+  [fetchFile]: verdictHead + fetchFixture,
+});
+test('#253 shared S3 helper follows the HTTP method supplied by each caller', () => {
+  for (const name of ['read', 'write', 'dynamic', 'overwritten']) {
+    assert.equal(verdictFunctions.find((f) => f.id === `${fetchFile}#${name}`)?.multiStep, name !== 'read', name);
+  }
+});
 for (const [i, [name, [symbol, verdict]]] of Object.entries(cases).entries()) {
   test(`#${name in followUps ? 253 : 163} ${name}`, () => {
     const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
