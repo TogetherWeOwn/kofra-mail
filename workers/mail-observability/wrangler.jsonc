@@ -6,6 +6,7 @@
   "preview_urls": false,
   "observability": {
     "enabled": false,
+    "issues": { "enabled": true },
     "redact_query_string": true,
     "logs": { "enabled": false, "invocation_logs": false, "head_sampling_rate": 1 },
     "traces": { "enabled": false, "head_sampling_rate": 1 }

@@ -23,7 +23,9 @@ if (generated) {
   }
   assert.deepEqual(config.services, services);
   assert.deepEqual(config.version_metadata, observed ? { binding: 'MAIL_VERSION' } : undefined);
-  assert.deepEqual(config.observability, { enabled: false, logs: { enabled: false }, traces: { enabled: false } });
+  assert.deepEqual(config.observability, {
+    enabled: false, issues: { enabled: true }, logs: { enabled: false }, traces: { enabled: false },
+  });
 }
 assert.deepEqual(config.send_email, mode === 'empty' || generated
   ? undefined : [{ name: 'EMAIL', allowed_sender_addresses: [quotedAddress] }]);

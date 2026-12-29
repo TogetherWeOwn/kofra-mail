@@ -22,9 +22,11 @@ const APP_ORIGIN = new URL('https://mail.riaklo.com');
 const WEB_RATES = Object.values(EXPECTED_BUCKETS);
 const FLOOD = { binding: 'LINK_FLOOD', limit: 120, period: 60 };
 const NATIVE_MAIL_TELEMETRY_OFF = { enabled: false, logs: { enabled: false }, traces: { enabled: false } };
+const SENDER_OBSERVABILITY = { ...NATIVE_MAIL_TELEMETRY_OFF, issues: { enabled: true } };
 const MAIL_TELEMETRY_SOURCES = ['backend', 'send', 'web'];
 const telemetrySettings = enabled => ({
   enabled, redact_query_string: true,
+  issues: { enabled: true },
   logs: { enabled, invocation_logs: false, head_sampling_rate: 1 },
   traces: { enabled, head_sampling_rate: 1 },
 });
@@ -326,14 +328,15 @@ function render(role, config, input, settings) {
   if (role === 'observability') {
     if (Object.keys(config).some(key => !['name', 'main', 'compatibility_date', 'workers_dev', 'preview_urls', 'observability'].includes(key)) ||
         config.main !== 'src/entry.ts' || !isDeepStrictEqual(config.observability, telemetrySettings(false))) {
-      refuse('observability: expected a private, unbound collector with telemetry off');
+      refuse('observability: expected a private, unbound collector with only Issues enabled');
     }
     return { ...config, observability: telemetrySettings(observability) };
   }
   if (MAIL_TELEMETRY_SOURCES.includes(role)) {
-    if (!isDeepStrictEqual(config.observability, NATIVE_MAIL_TELEMETRY_OFF) ||
+    const expected = role === 'send' ? SENDER_OBSERVABILITY : NATIVE_MAIL_TELEMETRY_OFF;
+    if (!isDeepStrictEqual(config.observability, expected) ||
         Object.hasOwn(config, 'tail_consumers') || Object.hasOwn(config, 'streaming_tail_consumers')) {
-      refuse(`${role}: native mail telemetry must be off`);
+      refuse(`${role}: unexpected mail observability settings`);
     }
     if (config.version_metadata || count(config, 'MAIL_OBSERVABILITY') || count(config, 'MAIL_VERSION')) {
       refuse(`${role}: observability bindings are generated`);

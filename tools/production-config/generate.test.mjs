@@ -153,11 +153,14 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
-test('native observations stay off and the private collector is opt-in', () => {
+test('only the sender and private collector enable Issues, independently of collector logs and traces', () => {
   const { configs } = generateProductionConfigs(templates(), inputs);
   const enabled = generateProductionConfigs(templates(), { ...inputs, MAIL_OBSERVABILITY_ENABLED: 'on' }).configs;
   for (const role of ['backend', 'web', 'send']) {
-    assert.deepEqual(enabled[role].observability, { enabled: false, logs: { enabled: false }, traces: { enabled: false } });
+    assert.deepEqual(enabled[role].observability, {
+      enabled: false, logs: { enabled: false }, traces: { enabled: false },
+      ...(role === 'send' && { issues: { enabled: true } }),
+    }, role);
     assert.deepEqual(enabled[role].observability, configs[role].observability);
     assert.equal(configs[role].version_metadata, undefined);
     assert.ok(!configs[role].services.some(service => service.binding === 'MAIL_OBSERVABILITY'));
@@ -169,6 +172,7 @@ test('native observations stay off and the private collector is opt-in', () => {
   for (const [mode, enabledFlag] of [[configs, false], [enabled, true]]) {
     assert.deepEqual(mode.observability.observability, {
       enabled: enabledFlag, redact_query_string: true,
+      issues: { enabled: true },
       logs: { enabled: enabledFlag, invocation_logs: false, head_sampling_rate: 1 },
       traces: { enabled: enabledFlag, head_sampling_rate: 1 },
     });
@@ -180,12 +184,12 @@ test('native observations stay off and the private collector is opt-in', () => {
   ]);
 });
 
-test('refuses native mail telemetry, bound collectors and invalid activation values', () => {
+test('refuses native sender logs, bound collectors and invalid activation values', () => {
   const fixtures = templates();
   assert.throws(() => generateProductionConfigs(fixtures, { ...inputs, MAIL_OBSERVABILITY_ENABLED: 'true' }),
     /MAIL_OBSERVABILITY_ENABLED: expected on or off/);
   fixtures.send = fixtures.send.replace('"logs": { "enabled": false }', '"logs": { "enabled": true }');
-  assert.throws(() => generateProductionConfigs(fixtures, inputs), /send: native mail telemetry must be off/);
+  assert.throws(() => generateProductionConfigs(fixtures, inputs), /send: unexpected mail observability settings/);
   const unsafe = templates();
   inject('observability', 'services', [{ binding: 'OTHER', service: 'other' }])(unsafe);
   assert.throws(() => generateProductionConfigs(unsafe, inputs), /private, unbound collector/);
@@ -251,14 +255,16 @@ test('the repository baseline matches the backend template and extends the Git b
   assert.deepEqual(configs.backend.migrations, baseline, 'a template adding a tag must also append it to the reviewed baseline');
 });
 
-test('Wrangler accepts the four generated configs without API credentials', () => {
+test('Wrangler preserves the generated observability settings without API credentials', () => {
   const { configs } = generateProductionConfigs(templates(), { ...inputs, ...content, MAIL_CONTENT_ENABLED: 'on' });
   const temporary = mkdtempSync(join(tmpdir(), 'production-config-'));
   try {
     for (const [role, config] of Object.entries(configs)) {
       const file = join(temporary, `${role}.json`);
       writeFileSync(file, JSON.stringify(config));
-      assert.equal(unstable_readConfig({ config: file }).name, config.name);
+      const resolved = unstable_readConfig({ config: file });
+      assert.equal(resolved.name, config.name);
+      assert.deepEqual(resolved.observability, config.observability, role);
     }
   } finally {
     rmSync(temporary, { recursive: true });

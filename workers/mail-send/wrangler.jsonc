@@ -28,5 +28,10 @@
     ]
   },
   "analytics_engine_datasets": [{ "binding": "MAIL_SEND_ERROR_METRICS", "dataset": "kofra_mail_send_errors" }],
-  "observability": { "enabled": false, "logs": { "enabled": false }, "traces": { "enabled": false } }
+  "observability": {
+    "enabled": false,
+    "issues": { "enabled": true },
+    "logs": { "enabled": false },
+    "traces": { "enabled": false }
+  }
 }
