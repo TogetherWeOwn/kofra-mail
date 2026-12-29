@@ -68,11 +68,14 @@ test('email and scheduled D1 errors fail without envelope, row, cause or stack f
 test('both delivery queues retain retries and sanitize failures of the invocation itself', async t => {
   capture(t);
   for (const queue of ['deliver', 'dead']) {
-    let retries = 0;
-    const message = { id: marker, body: id, retry() { retries++; } };
-    await worker.queue({ queue, messages: [message] }, env);
-    assert.equal(retries, 1);
-    await assert.rejects(worker.queue({ queue, messages: [{ ...message, retry: fault }] }, env), failure('queue_failed'));
+    const prepare = t.mock.fn(fault);
+    const broken = { ...env, DIRECTORY: { prepare } };
+    const message = { id: marker, body: id, ack: t.mock.fn(), retry: t.mock.fn() };
+    await worker.queue({ queue, messages: [message] }, broken);
+    assert.equal(prepare.mock.callCount(), 1);
+    assert.equal(message.ack.mock.callCount(), 0);
+    assert.equal(message.retry.mock.callCount(), 1);
+    await assert.rejects(worker.queue({ queue, messages: [{ ...message, retry: fault }] }, broken), failure('queue_failed'));
   }
   await assert.rejects(worker.queue({ queue: marker, messages: [] }, env), failure('queue_failed'));
 });
@@ -106,8 +109,15 @@ test('mailbox alarm and startup never expose a damaged lifecycle row', async t =
 const dispatch = {
   claimSend: [id], markSend: [id, fence, [0], []], authorizeDispatch: [id, fence, [0], 1],
   sendRequest: [id, fence], recordResult: [id, fence, { kind: 'try_later' }],
-  delaySend: [id, fence, 'gate', Date.now() + 60_000], abandonClaim: [id, fence, 1],
+  delaySend: [id, fence, 'gate'], abandonClaim: [id, fence, 1],
 };
+
+function invoke(instance, name, args) {
+  // The quota reset must still be in the future when the RPC validates it.
+  if (name === 'delaySend') return instance.delaySend(...args, Date.now() + 60_000);
+  return instance[name](...args);
+}
+
 test('send RPCs reject a malformed record from a ready mailbox', async t => {
   const ctx = context(sql => {
     if (sql.includes('SELECT value FROM lifecycle')) return rows({ value: JSON.stringify({ state: 'ready', scope }) });
@@ -118,7 +128,7 @@ test('send RPCs reject a malformed record from a ready mailbox', async t => {
   const box = new Mailbox(ctx, { ...env, MAIL_STAFF_WORKSPACE_ID: 'w', MAILBOX: ns, SWEEPER: ns });
   await ctx.startup;
   for (const [name, args] of Object.entries(dispatch)) {
-    await t.test(name, () => assert.rejects(box[name]('w', 'm', ...args), failure('stored_json_invalid')));
+    await t.test(name, () => assert.rejects(invoke(box, name, ['w', 'm', ...args]), failure('stored_json_invalid')));
   }
 });
 
@@ -166,7 +176,7 @@ test('all RPCs and alarms isolate SQL, namespace and service failures', async t 
         const broken = new SendQuota(context(() => rows()), { get MAIL_SEND_DAILY_RESET_UTC() { return fault(); } });
         return assert.rejects(broken.resetAt(), failure('SendQuota_resetAt_failed'));
       }
-      await assert.rejects(instance[name](...args), failure(service + '_' + name + '_failed'));
+      await assert.rejects(invoke(instance, name, args), failure(service + '_' + name + '_failed'));
     });
     await t.test(service + ' surface', () => assert.deepEqual(Object.getOwnPropertyNames(Object.getPrototypeOf(instance)).sort(),
       ['constructor', ...Object.keys(calls)].sort()));
