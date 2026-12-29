@@ -1259,6 +1259,23 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
   }`];
 }
 const followUps: typeof VERDICTS = {
+  'set of stores deletion is local': ['del', 'none', `
+    export function del(s: DurableObjectStorage) { const pending = new Set([s]); pending.delete(s); }`],
+  'map of transactions deletion is local': ['del', 'none', `
+    export function del(t: DurableObjectTransaction) { const pending = new Map([[0, t]]); pending.delete(0); }`],
+  'deleting a bucket reference is local': ['del', 'none', `
+    export function del(bucket: R2Bucket) { new Set([bucket]).delete(bucket); }`],
+  'deleting through a stored value still counts': ['del', 'multi', `
+    export async function del(s: DurableObjectStorage, bucket: R2Bucket) {
+      const byName = new Map([['active', s]]);
+      await byName.get('active')!.delete('a');
+      await bucket.delete('b');
+    }`],
+  'union with durable delete still counts': ['del', 'multi', `
+    export async function del(target: Map<string, DurableObjectStorage> | DurableObjectStorage, bucket: R2Bucket) {
+      await target.delete('a');
+      await bucket.delete('b');
+    }`],
   ...storageCases,
   'catch restores after rejected selection': ['run', 'single', `
     export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {

@@ -1967,6 +1967,15 @@ function classifyWriteCall(
     return null;
   }
 
+  // A store in a collection's type arguments does not own the collection's delete method.
+  if (method === 'delete' && !recvType.isUnionOrIntersection()) {
+    const declarations = checker.getSymbolAtLocation(expr.name)?.declarations;
+    if (declarations?.length && declarations.every((decl) =>
+      decl.getSourceFile().hasNoDefaultLib && ts.isInterfaceDeclaration(decl.parent) &&
+      ['Map', 'Set', 'WeakMap', 'WeakSet'].includes(decl.parent.name.text)
+    )) return null;
+  }
+
   // 2. DO KV & Alarms: DurableObjectStorage, the object passed to storage.transaction(), and synchronous storage.kv
   if (DO_SYNC_KV_METHODS.has(method) && isMemberOf(expr, checker, ['SyncKvStorage'])) {
     return { store: 'do_sync_kv', operation: `storage.kv.${method}` };
