@@ -276,12 +276,38 @@ function strict(context, values) {
   return dict;
 }
 
+function evaluate(expression, github, inputs, results, status) {
+  const { data, Evaluator } = actions;
+  const context = new data.Dictionary(
+    { key: "github", value: strict("github", github) },
+    { key: "inputs", value: strict("inputs", inputs) },
+    { key: "needs", value: strict("needs", results) },
+  );
+  const functions = new Map(statusFunctions.map((name) =>
+    [name, { call: () => new data.BooleanData(name === "always" || name === status) }]));
+  return truthy(new Evaluator(expression, context, functions).evaluate());
+}
+
+// On a normal run, jobs that start succeed. A status function overrides the
+// implicit success() check, but still sees which prerequisites were skipped.
+function startsOnRun(all, name, github, inputs) {
+  const outcomes = new Map();
+  function outcome(id) {
+    if (outcomes.has(id)) return outcomes.get(id);
+    const { expression, asks } = condition(all[id]);
+    const results = Object.fromEntries(needed(all[id]).map((need) => [need, outcome(need)]));
+    const success = Object.values(results).every(({ result }) => result === "success");
+    const starts = (asks || success) && evaluate(expression, github, inputs, results, success ? "success" : "skipped");
+    const value = starts ? { result: "success", outputs: { deploy: "true" } } : { result: "skipped", outputs: {} };
+    outcomes.set(id, value);
+    return value;
+  }
+  return outcome(name).result === "success";
+}
+
 // For a specific event, require the job to start on the first attempt. Otherwise
-// try each event and a retry to catch conditions that admit a different ref.
+// also probe retries and hypothetical results to catch unintended access.
 function canStart(all, name, ref, inputs = {}, event) {
-  const { expression, asks } = condition(all[name]);
-  const needs = needed(all[name]);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs, event))) return false;
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
   const known = { repository: "TogetherWeOwn/kofra-mail", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
   const events = event ? [event] : ["workflow_dispatch", "schedule", "push"];
@@ -289,18 +315,14 @@ function canStart(all, name, ref, inputs = {}, event) {
   const runs = events.flatMap((event_name) =>
     attempts.flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
   );
-  const { data, Evaluator } = actions;
-  const resultsToTry = event ? ["success"] : ["success", "failure", "skipped", "cancelled"];
-  return runs.some((github) => resultsToTry.some((result) => {
+  const starts = runs.some((github) => startsOnRun(all, name, github, inputs));
+  if (event || starts) return starts;
+  const { expression, asks } = condition(all[name]);
+  const needs = needed(all[name]);
+  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs))) return false;
+  return runs.some((github) => ["success", "failure", "skipped", "cancelled"].some((result) => {
     const results = Object.fromEntries(needs.map((need) => [need, { result, outputs: { deploy: "true" } }]));
-    const context = new data.Dictionary(
-      { key: "github", value: strict("github", github) },
-      { key: "inputs", value: strict("inputs", inputs) },
-      { key: "needs", value: strict("needs", results) },
-    );
-    const functions = new Map(statusFunctions.map((name) =>
-      [name, { call: () => new data.BooleanData(name === "always" || name === result) }]));
-    return truthy(new Evaluator(expression, context, functions).evaluate());
+    return evaluate(expression, github, inputs, results, result);
   }));
 }
 
@@ -415,6 +437,28 @@ test("only the test-site sweep gets the test-sites environment, every hour and o
     assert.equal(canStart(workflow.jobs, "sweep", "refs/heads/main", {}, event), true, event);
   }
   for (const ref of [productionTag, "refs/heads/feature"]) assert.equal(canStart(workflow.jobs, "sweep", ref), false, ref);
+});
+
+test("the sweep sees each prerequisite's result on the same event", () => {
+  const main = "github.ref == 'refs/heads/main'";
+  const jobs = {
+    prepare: { if: "github.event_name == 'workflow_dispatch'" },
+    ready: {},
+    sweep: { needs: ["prepare", "ready"] },
+  };
+  const starts = (event) => canStart(jobs, "sweep", "refs/heads/main", {}, event);
+  for (const guard of ["success() && needs.prepare.result == 'success'", "success()", "always() && needs.prepare.result == 'success'", "true"]) {
+    jobs.sweep.if = `${guard} && ${main}`;
+    assert.equal(starts("schedule"), false, guard);
+    assert.equal(starts("workflow_dispatch"), true, guard);
+  }
+  jobs.sweep.if = `always() && needs.prepare.result == 'skipped' && needs.ready.result == 'success' && ${main}`;
+  assert.equal(starts("schedule"), true);
+  assert.equal(starts("workflow_dispatch"), false);
+  jobs.prepare.if = main;
+  jobs.sweep.if = `success() && needs.prepare.result == 'success' && ${main}`;
+  assert.equal(starts("schedule"), true);
+  assert.equal(starts("workflow_dispatch"), true);
 });
 
 function hourlySweep({ on }) {
