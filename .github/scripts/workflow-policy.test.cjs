@@ -517,9 +517,11 @@ test("a job gets a production environment only on a production- tag", () => {
     "deploy-production.yml deploy",
     "sender-allowlist.yml sender-allowlist",
   ]);
-  const modes = [{ mode: "dry-run" }, { mode: "deploy" }];
   for (const { file, name, all } of found) {
-    assert.ok(modes.some((input) => canStart(all, name, productionTag, input, "workflow_dispatch")), `${file} ${name} refuses the tag`);
+    const modes = file === "sender-allowlist.yml" ? [{ mode: "dry-run" }, { mode: "deploy" }] : [{}];
+    for (const input of modes) {
+      assert.ok(canStart(all, name, productionTag, input, "workflow_dispatch"), `${file} ${name} refuses the tag for ${input.mode ?? "dispatch"}`);
+    }
     for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1", "refs/tags/production", "refs/tags/productionTest"]) {
       for (const input of modes) assert.equal(canStart(all, name, ref, input), false, `${file} ${name} gets production on ${ref}`);
     }
@@ -574,13 +576,32 @@ test("the sweep sees each prerequisite's result on the same event", () => {
 
 function hourlySweep({ on }) {
   const schedule = on.schedule;
-  return Array.isArray(schedule) && schedule.length === 1 && /^[0-5]?\d(?:\s+\*){4}$/.test(schedule[0].cron);
+  if (!Array.isArray(schedule) || schedule.length !== 1) return false;
+  const [minute, hours, ...days] = String(schedule[0]?.cron).trim().split(/\s+/);
+  if (!/^[0-5]?\d$/.test(minute) || days.length !== 3 || !days.every((field) => field === "*")) return false;
+  if (hours === "*" || hours === "*/1") return true;
+  const covered = new Set();
+  for (const part of hours.split(",")) {
+    const range = /^(\d{1,2})(?:-(\d{1,2})(?:\/1)?)?$/.exec(part);
+    if (!range) return false;
+    const first = Number(range[1]);
+    const last = Number(range[2] ?? range[1]);
+    if (first > last || last > 23) return false;
+    for (let hour = first; hour <= last; hour++) covered.add(hour);
+  }
+  return covered.size === 24;
 }
 
 test("the sweep schedule accepts one fixed minute per hour", () => {
   for (const [cron, hourly] of [
     ["0 * * * *", true],
     ["59 * * * *", true],
+    ["17 */1 * * *", true],
+    ["17 0-23 * * *", true],
+    ["17 0-11,12-23 * * *", true],
+    ["17 0-22 * * *", false],
+    ["17 */2 * * *", false],
+    ["17 0-23 * * 1", false],
     ["60 * * * *", false],
     ["17 9 * * *", false],
     ["*/15 * * * *", false],
@@ -603,13 +624,30 @@ test("the manual-run rule sees every way to name a production deploy", () => {
   assert.equal(reachesProduction(parse('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n')), false);
 });
 
+function canDispatch({ permissions, jobs }) {
+  const writes = (token) => token === "write-all" || token?.actions === "write";
+  if (!permissions || writes(permissions)) return true;
+  return Object.values(jobs).some((job) => writes(job.permissions) ||
+    [job, ...(job.steps ?? [])].some((item) => {
+      // An app token has its own permissions, independent of GITHUB_TOKEN.
+      const actions = item.with?.["permission-actions"];
+      return actions !== undefined && actions !== "read" && actions !== "none";
+    }));
+}
+
 test("no automatic workflow has a token that can start another workflow", () => {
-  const starts = ({ permissions, jobs }) => !permissions || [permissions, ...Object.values(jobs).map((job) => job.permissions)]
-    .some((token) => token === "write-all" || token?.actions === "write");
   // Closes issues without an answer; it needs the permission for its own saved state.
   const allowed = ["stale-needs-more-info.yml"];
-  const found = workflows.filter(({ file, workflow }) => starts(workflow) && triggers(workflow).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
+  const found = workflows.filter(({ file, workflow }) => canDispatch(workflow) && triggers(workflow).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
   assert.deepEqual(found.map(({ file }) => file), []);
+});
+
+test("an app token can grant Actions write access even with empty workflow permissions", () => {
+  for (const [permission, expected] of [["write", true], ["read", false], ["${{ inputs.permission }}", true]]) {
+    const app = { uses: "actions/create-github-app-token", with: { "permission-actions": permission } };
+    assert.equal(canDispatch({ permissions: {}, jobs: { build: { steps: [app] } } }), expected);
+    assert.equal(canDispatch({ permissions: {}, jobs: { call: { with: app.with } } }), expected);
+  }
 });
 
 test("the manual-run rule sees an automatic trigger in every form", () => {
