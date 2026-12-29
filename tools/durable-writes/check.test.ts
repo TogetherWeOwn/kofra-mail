@@ -995,6 +995,66 @@ const overloadedSave = `function save(k: string): Promise<void>; function save(k
   async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
 const storageCases: typeof VERDICTS = {};
 for (const [label, setup, change, expected, receiver = 'h.s'] of [
+  ['set clear', 'const h = { s }; const pending = new Set([s]);', 'h.s = x; pending.clear(); pending.forEach(v => { h.s = v; });', 'multi'],
+  ['unmodified set', 'const h = { s }; const pending = new Set([s]);', 'h.s = x; pending.forEach(v => { h.s = v; });', 'single'],
+  ['live map iterator', 'const h = { s }; const pending = new Map([[0, s]]); const saved = pending.values();', 'h.s = x; pending.clear(); for (const v of saved) h.s = v;', 'multi'],
+  ['map snapshot', 'const h = { s }; const pending = new Map([[0, s]]); const saved = Array.from(pending.values());', 'h.s = x; pending.clear(); for (const v of saved) h.s = v;', 'single'],
+  ['callback deleting next', 'const h = { s }; const pending = [x, s];', 'pending.forEach(v => { h.s = v; pending.pop(); });', 'multi'],
+  ['callback iterating copy', 'const h = { s }; const pending = [x, s];', 'pending.slice().forEach(v => { h.s = v; pending.pop(); });', 'single'],
+  ['set add', 'const h = { s }; const a = new Set([s]);', 'a.add(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set add first', 'const h = { s }; const a = new Set<DurableObjectStorage>();', 'a.add(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set delete', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.delete(s); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set deletes next', 'const h = { s }; const a = new Set([x, s]);', 'a.forEach(v => { h.s = v; a.delete(s); });', 'multi'],
+  ['set adds next', 'const h = { s }; const a = new Set([s]);', 'a.forEach(v => { h.s = v; a.add(x); });', 'multi'],
+  ['set retains insertion order', 'const h = { s }; const a = new Set([x, s]);', 'a.add(x); a.forEach(v => { h.s = v; });', 'single'],
+  ['set alias through add', 'const h = { s }; const a = new Set<typeof h>();', 'a.add(h).forEach(o => { o.s = x; });', 'multi'],
+  ['map deletes next', 'const h = { s }; const a = new Map([[0, x], [1, s]]);', 'a.forEach(v => { h.s = v; a.delete(1); });', 'multi'],
+  ['map replaces next', 'const h = { s }; const a = new Map([[0, x], [1, s]]);', 'a.forEach(v => { h.s = v; a.set(1, x); });', 'multi'],
+  ['map adds next', 'const h = { s }; const a = new Map([[0, s]]);', 'a.forEach(v => { h.s = v; a.set(1, x); });', 'multi'],
+  ['map for of value', 'const h = { s }; const a = new Map([[0, h]]);', 'for (const [, o] of a) o.s = x;', 'multi'],
+  ['map entries value', 'const h = { s }; const a = new Map([[0, h]]);', 'for (const [, o] of a.entries()) o.s = x;', 'multi'],
+  ['map for of key', 'const h = { s }; const a = new Map([[h, 0]]);', 'for (const [o] of a) o.s = x;', 'multi'],
+  ['map for of copy', 'const h = { s }; const a = new Map([[0, { ...h }]]);', 'for (const [, o] of a) o.s = x;', 'single'],
+  ['map view after clear', 'const h = { s }; const a = new Map([[0, s]]); const it = a.values();', 'h.s = x; a.clear(); Array.from(it).forEach(v => { h.s = v; });', 'multi'],
+  ['live array iterator', 'const h = { s }; const a = [s]; const it = a.values();', 'h.s = x; a.pop(); for (const v of it) h.s = v;', 'multi'],
+  ['array iterator snapshot', 'const h = { s }; const a = [s]; const snapshot = [...a.values()];', 'h.s = x; a.pop(); for (const v of snapshot) h.s = v;', 'single'],
+  ['array truncate', 'const h = { s }; const a = [s];', 'h.s = x; a.length = 0; a.forEach(v => { h.s = v; });', 'multi'],
+  ['array truncate during traversal', 'const h = { s }; const a = [x, s];', 'a.forEach(v => { h.s = v; a.length = 1; });', 'multi'],
+  ['array delete during traversal', 'const h = { s }; const a = [x, s];', 'a.forEach(v => { h.s = v; delete a[1]; });', 'multi'],
+  ['array pop during for of', 'const h = { s }; const a = [x, s];', 'for (const v of a) { h.s = v; a.pop(); }', 'multi'],
+  ['array pop during reduce', 'const h = { s }; const a = [x, s];', 'a.reduce((_, v) => { h.s = v; a.pop(); return v; }, s);', 'multi'],
+  ['array appended in forEach', 'const h = { s }; const a = [s];', 'a.forEach(v => { h.s = v; a.push(x); });', 'single'],
+  ['for of first captured holder', 'const h = { s }; const f: (() => void)[] = []; for (const o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[0]();', 'multi'],
+  ['for of second captured holder', 'const h = { s }; const f: (() => void)[] = []; for (const o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[1]();', 'single'],
+  ['for of first captured store', 'const h = { s }; const f: (() => void)[] = []; for (const v of [x, s]) f.push(() => { h.s = v; });', 'f[0]();', 'multi'],
+  ['catch restores on throw', 'const h = { s }; function fail() { throw new Error("failed"); }', 'try { h.s = x; fail(); } catch { h.s = s; }', 'single'],
+  ['catch restores on throwing argument', 'const h = { s }; function fail(stop: boolean) { if (stop) throw new Error("failed"); }', 'try { h.s = x; fail(true); } catch { h.s = s; }', 'single'],
+  ['catch restores on failed selection', 'const h = { s }; function select(): DurableObjectStorage { throw new Error("failed"); }', 'h.s = x; try { h.s = select(); } catch { h.s = s; }', 'single'],
+  ['catch restores on conditional selection', 'const h = { s }; function select(stop: boolean) { if (stop) throw new Error("failed"); return x; }', 'try { h.s = select(true); } catch { h.s = s; }', 'single'],
+  ['catch skips reset on successful selection', 'const h = { s }; function select(stop: boolean) { if (stop) throw new Error("failed"); return x; }', 'try { h.s = select(false); } catch { h.s = s; }', 'multi'],
+  ['set values after clear', 'const h = { s }; const a = new Set([s]); const it = a.values();', 'h.s = x; a.clear(); [...it].forEach(v => { h.s = v; });', 'multi'],
+  ['iterator after next', 'const h = { s }; const it = [s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['partly consumed iterator', 'const h = { s }; const it = [x, s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'single'],
+  ['conditional consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['unknown prior consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) Array.from(it); for (const v of it) h.s = v;', 'multi'],
+  ['set clear through element access', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a["clear"](); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set callback by index', 'const h = { s }; const a = new Set([x]);', 'a["forEach"](v => { h.s = v; });', 'multi'],
+  ['array iterator after replacement', 'const h = { s }; const a = [s]; const it = a.values();', 'a[0] = x; for (const v of it) h.s = v;', 'multi'],
+  ['map entries after clear', 'const h = { s }; const a = new Map([[0, s]]); const it = a.entries();', 'h.s = x; a.clear(); for (const [, v] of it) h.s = v;', 'multi'],
+  ['map callback by key', 'const h = { s }; const a = new Map([[0, s]]);', 'h.s = x; a.forEach((v, k) => { if (k === 0) h.s = v; });', 'single'],
+  ['array callback by index', 'const h = { s }; const a = [s];', 'h.s = x; a.forEach((v, i) => { if (i === 0) h.s = v; });', 'single'],
+  ['array fill empty slot', 'const h = { s }; const a = [s, x, s]; delete a[1];', 'a.forEach((v, i) => { h.s = v; if (i === 0) { a[1] = x; delete a[2]; } });', 'multi'],
+  ['array shrink by decrement', 'const h = { s }; const a = [s];', 'h.s = x; a.length--; a.forEach(v => { h.s = v; });', 'multi'],
+  ['array shrink via descriptor', 'const h = { s }; const a = [s];', 'h.s = x; Object.defineProperty(a, "length", { value: 0 }); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set insertion via helper', 'const h = { s }; const a = new Set([s]); function append(o: typeof a) { o.add(x); }', 'a.forEach(v => { h.s = v; append(a); });', 'multi'],
+  ['map entry capture', 'const h = { s }; const f: (() => void)[] = []; for (const [, o] of new Map([[0,h], [1,{ ...h }]])) f.push(() => { o.s = x; });', 'f[0]();', 'multi'],
+  ['mutable var in for of', 'const h = { s }; const f: (() => void)[] = []; for (var o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[0]();', 'single'],
+  ['catch after helper in declaration', 'const h = { s }; function fail(): never { throw new Error("failed"); }', 'h.s = x; try { const v = fail(); h.s = v; } catch { h.s = s; }', 'single'],
+  ['next after conditional advance', 'const h = { s }; const it = [s, x].values();', 'if (s !== x) it.next(); h.s = it.next().value!;', 'multi'],
+  ['next after skipped advance', 'const h = { s }; const it = [x, s].values();', 'if (s === x) it.next(); h.s = it.next().value!;', 'multi'],
+  ['next after unconditional advance', 'const h = { s }; const it = [x, s].values();', 'it.next(); h.s = it.next().value!;', 'single'],
+  ['async callback defers reset', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.forEach(async v => { await Promise.resolve(); h.s = v; });', 'multi'],
+  ['async callback resets before pause', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.forEach(async v => { h.s = v; await Promise.resolve(); });', 'single'],
   ['filter skips reset', 'const h = { s };', 'h.s = x; [s].filter(v => v === x).forEach(v => { h.s = v; });', 'multi'],
   ['filter restores original', 'const h = { s };', 'h.s = x; [s].filter(v => v === s).forEach(v => { h.s = v; });', 'single'],
   ['first closure', 'const h = { s }; function make(o: typeof h) { return () => { o.s = x; }; } const first = make(h); const second = make({ ...h });', 'first();', 'multi'],
@@ -1200,6 +1260,24 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
 }
 const followUps: typeof VERDICTS = {
   ...storageCases,
+  'catch restores after rejected selection': ['run', 'single', `
+    export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      const h = { s };
+      async function select(fail: boolean) { if (fail) throw 1; return x; }
+      await h.s.transaction(async t => {
+        await t.put('a', 1);
+        try { h.s = await select(true); } catch { h.s = s; }
+        await h.s.transaction(async u => { await u.put('b', 2); });
+      });
+    }`],
+  'rejected selection pauses between alarm and KV': ['run', 'multi', `
+    export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      const h = { s };
+      async function select(fail: boolean) { if (fail) throw 1; return x; }
+      void h.s.setAlarm(1);
+      try { h.s = await select(true); } catch { h.s = s; }
+      h.s.kv.put('b', 2);
+    }`],
   'returned parameter as mutation target': ['run', 'multi', `export function run(h: {s: DurableObjectStorage}, x: DurableObjectStorage) {
     function choose() { return h; }
     void h.s.setAlarm(1); Object.assign(choose(), { s: x }); h.s.kv.delete('k'); }`],

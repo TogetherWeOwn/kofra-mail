@@ -694,7 +694,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const objects = new Map<string, Map<string, string>>();
   const arrays = new Set<string>();
   const uncertainCollections = new Set<string>();
-  const maps = new Map<string, Map<string, string>>();
+  const maps = new Map<string, Map<string, [string, string]>>();
+  const sets = new Set<string>();
+  const views = new Map<string, { owner: string; iterator: Generator<string>; pending: string[] }>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
     if (known) return known;
@@ -788,7 +790,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
         const a = read(expr.left, self);
         const b = read(expr.right, self);
-        if (a === b && !alternatives.has(a)) return String(op === ts.SyntaxKind.EqualsEqualsEqualsToken);
+        const left = primitive(a);
+        const right = primitive(b);
+        const equal = op === ts.SyntaxKind.EqualsEqualsEqualsToken;
+        if (left !== undefined && right !== undefined) return String((left === right) === equal);
+        if (a === b && !alternatives.has(a)) return String(equal);
       }
       const right = takesRight(expr, self);
       if (right === undefined) return choice(expr, new Set([read(expr.left, self), read(expr.right, self)]));
@@ -817,6 +823,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   };
 
   const primitive = (value: string) => {
+    if (value?.startsWith('index:')) return Number(value.slice(6));
     if (value === 'true' || value === 'false') return value === 'true';
     const n = sources.get(value);
     if (!n) return undefined;
@@ -848,16 +855,61 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
   };
   const isList = (value: string) => variants(value).every((v) => arrays.has(v));
-  const items = (value: string, site: ts.Node) => [...keysOf(value)]
-    .filter((key) => /^\d+$/.test(key))
-    .sort((a, b) => Number(a) - Number(b))
-    .map((key) => {
-      // An absent element skips the callback. It does not supply an undefined argument.
-      const present = variants(value).flatMap((v) => fields(v).get(key) ?? []);
-      return choice(site, new Set(present));
-    });
-  // A list with unknown membership supplies possible aliases, never guaranteed iterations.
-  const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value);
+  // Iterators read the collection as they advance. Array callbacks fix the index
+  // range at the start, but still fetch each element just before calling back.
+  let incomplete = false;
+  // A callback can keep extending its own collection. A partial traversal cannot prove a reset.
+  let remainingSteps = 10_000;
+  const indexes = (value: string) => [...keysOf(value)].filter((k) => /^\d+$/.test(k)).map(Number);
+  const lengthOf = (value: string) => indexes(value).reduce((size, index) => Math.max(size, index + 1), 0);
+  function* entriesOf(owner: string, site: ts.Node, callback = false, reverse = false): Generator<[string, string]> {
+    const entries = maps.get(owner);
+    if (entries) {
+      for (const pair of entries.values()) {
+        if (--remainingSteps < 0) { incomplete = true; return; }
+        yield pair;
+      }
+      return;
+    }
+    const length = lengthOf(owner);
+    let limit = length;
+    for (let cursor = 0; cursor < limit; cursor++) {
+      if (--remainingSteps < 0) { incomplete = true; return; }
+      const index = reverse ? length - cursor - 1 : cursor;
+      const present = variants(owner).flatMap((v) => fields(v).get(String(index)) ?? []);
+      if (present.length) yield [`index:${index}`, choice(site, new Set(present))];
+      if (!callback && cursor + 1 === limit) limit = lengthOf(owner);
+    }
+  }
+  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
+    const view = views.get(owner);
+    if (view) {
+      // A conditional consumer may leave the iterator untouched.
+      const pending = view.pending.splice(0);
+      if (optional) uncertainCollections.add(owner);
+      for (const value of pending) {
+        if (optional) view.pending.push(value);
+        yield value;
+      }
+      for (let step = view.iterator.next(); !step.done; step = view.iterator.next()) {
+        if (optional) view.pending.push(step.value);
+        yield step.value;
+      }
+      return;
+    }
+    for (const [key, value] of entriesOf(owner, site)) {
+      if (kind === 'entries') {
+        const pair = `${id(site)}:entry:${++invocation}`;
+        arrays.add(pair);
+        replaceItems(pair, [key, value]);
+        yield pair;
+      } else yield kind === 'keys' ? key : value;
+    }
+  }
+  const items = (value: string, site: ts.Node) => [...iterate(value, site)];
+  const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
+  const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
+    uncertainCollections.has(views.get(value)?.owner ?? '');
   const replaceItems = (key: string, values: string[]) => {
     const properties = fields(key);
     for (const k of properties.keys()) if (/^\d+$/.test(k)) properties.delete(k);
@@ -910,12 +962,16 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   let possibleThrows = 0;
   let tryDepth = 0;
   const thrown = new Set<ts.Node>();
+  let detached = false;
   const invoke = (fn: ts.SignatureDeclaration, args: string[], self: string, site: ts.Node, target = ''): string => {
     if (!('body' in fn) || !fn.body || active.has(fn)) return id(site);
     active.add(fn);
     const spread = ts.isCallExpression(site) && site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self)));
     const caller = frame;
     const outer = scopes;
+    const callerOptional = optional;
+    const callerDetached = detached;
+    detached = ts.isCallExpression(site) && (!ts.isAwaitExpression(site.parent) || site.arguments.some((arg) => contains(arg, fn)));
     scopes = [new Map(), ...(captures.get(target) ?? outer)];
     frame = `${id(site)}#${++invocation}`;
     const params = fn.parameters.filter((p) => p.name.getText() !== 'this');
@@ -930,11 +986,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     else if (flow !== 'stop') returns.add('undefined');
     scopes = outer;
     frame = caller;
+    optional = callerOptional;
+    detached = callerDetached;
     active.delete(fn);
     return choice(site, returns);
   };
   const setField = (owner: string, key: string, value: string, site: ts.Expression) => {
     for (const target of alternatives.get(owner) ?? [owner]) {
+      if (arrays.has(target) && key === 'length') {
+        const length = primitive(value);
+        if (optional || alternatives.has(owner) || typeof length !== 'number') uncertainCollections.add(target);
+        else for (const i of indexes(target)) if (i >= length) fields(target).delete(String(i));
+        continue;
+      }
       const setter = member(target, key, site)?.declarations?.find(ts.isSetAccessor);
       if (setter?.body) invoke(setter, [value], target, site);
       else {
@@ -965,38 +1029,59 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   };
   const mapKey = (key: string) => JSON.stringify(primitive(key)) ?? key;
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
+    const view = views.get(list);
+    if (view && method === 'next') {
+      // A prior conditional advance leaves more than one possible next value.
+      const step = view.iterator.next();
+      const value = step.done ? 'undefined' : step.value;
+      const ambiguous = view.pending.length > 0;
+      const candidates = new Set([...view.pending, value]);
+      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
+      if (optional) uncertainCollections.add(list);
+      if (!optional) view.pending.shift();
+      if (!step.done && (optional || ambiguous)) view.pending.push(value);
+      const result = source(node);
+      fields(result).set('value', choice(node, candidates));
+      fields(result).set('done', done);
+      calls.set(node, result);
+      return true;
+    }
+    if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
+      const result = source(node);
+      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
+      calls.set(node, result);
+      return true;
+    }
     const entries = maps.get(list);
     if (entries) {
       if (method === 'has') return true;
-      if (method === 'values') {
-        calls.set(node, arrayValue(node, [...entries.values()], uncertain(list)));
-        return true;
-      }
+      const key = mapKey(args[0]);
       if (method === 'delete' || method === 'clear') {
-        if (optional) uncertainCollections.add(list);
-        else if (method === 'delete') entries.delete(mapKey(args[0]));
+        if (optional || alternatives.has(args[0])) uncertainCollections.add(list);
+        else if (method === 'delete') entries.delete(key);
         else entries.clear();
         return true;
       }
       const callback = sources.get(args[0]);
       if (method === 'forEach' && callback && ts.isFunctionLike(callback)) {
-        for (const [key, value] of [...entries]) {
-          const pass = () => invoke(callback, [value, key, list], self, node, args[0]);
+        for (const [k, value] of entriesOf(list, node, true)) {
+          const pass = () => invoke(callback, [value, k, list], self, node, args[0]);
           if (uncertain(list)) possibly(pass);
           else pass();
         }
         return true;
       }
-      const key = mapKey(args[0]);
-      if (method === 'set') {
+      if (method === 'set' || method === 'add') {
         if (optional && !entries.has(key)) uncertainCollections.add(list);
-        const previous = entries.get(key) ?? 'undefined';
-        entries.set(key, optional ? choice(node, new Set([previous, args[1]])) : args[1]);
+        const previous = entries.get(key)?.[1] ?? 'undefined';
+        const value = method === 'add' ? args[0] : args[1];
+        entries.set(key, [args[0], optional ? choice(node, new Set([previous, value])) : value]);
         calls.set(node, list);
         return true;
       }
       if (method === 'get') {
-        calls.set(node, entries.get(key) ?? choice(node, new Set([...entries.values(), 'undefined'])));
+        const possible = new Set([...entries.values()].map(([, value]) => value));
+        calls.set(node, entries.get(key)?.[1] ?? choice(node, possible.add('undefined')));
         return true;
       }
     }
@@ -1005,10 +1090,6 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let maySkip = uncertain(list);
       const index = primitive(args[0]);
       if (['has', 'includes', 'indexOf', 'lastIndexOf'].includes(method)) return true;
-      if (method === 'values') {
-        calls.set(node, arrayValue(node, input, maySkip));
-        return true;
-      }
       if (method === 'toReversed') {
         calls.set(node, arrayValue(node, input.reverse(), maySkip));
         return true;
@@ -1068,14 +1149,14 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       const callback = sources.get(args[0]);
       if (callback && ts.isFunctionLike(callback) && (method === 'reduce' || method === 'reduceRight')) {
-        if (method === 'reduceRight') input.reverse();
-        let value = args[1] ?? input.shift() ?? 'undefined';
-        for (const item of input) {
+        const entries = entriesOf(list, node, true, method === 'reduceRight');
+        let value = args[1] ?? entries.next().value?.[1] ?? 'undefined';
+        for (const [key, item] of entries) {
           const pass = () => {
-            const next = invoke(callback, [value, item, id(node), list], self, node, args[0]);
-            value = maySkip ? choice(node, new Set([value, next])) : next;
+            const next = invoke(callback, [value, item, key, list], self, node, args[0]);
+            value = uncertain(list) ? choice(node, new Set([value, next])) : next;
           };
-          if (maySkip) possibly(pass);
+          if (uncertain(list)) possibly(pass);
           else pass();
         }
         calls.set(node, value);
@@ -1083,9 +1164,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       if (callback && ts.isFunctionLike(callback) && ['forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].includes(method)) {
         const mapped: string[] = [];
-        for (const item of input) {
+        for (const [key, item] of entriesOf(list, node, true)) {
+          maySkip ||= uncertain(list);
           const pass = () => {
-            const result = invoke(callback, [item, id(node), list], self, node, args[0]);
+            const result = invoke(callback, [item, key, list], self, node, args[0]);
             if (method === 'map') mapped.push(result);
             if (method === 'flatMap') {
               maySkip ||= uncertain(result);
@@ -1109,8 +1191,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   };
   const call = (node: ts.CallExpression, self: string) => {
     const args = node.arguments.flatMap((arg) => ts.isSpreadElement(arg) ? items(read(arg.expression, self), arg) : [read(arg, self)]);
-    const receiver = ts.isPropertyAccessExpression(node.expression) ? node.expression.expression : undefined;
-    const method = calledName(node);
+    const calleeAccess = unwrapExpression(node.expression);
+    const receiver = ts.isPropertyAccessExpression(calleeAccess) || ts.isElementAccessExpression(calleeAccess) ? calleeAccess.expression : undefined;
+    const method = ts.isElementAccessExpression(calleeAccess) ? keyOf(calleeAccess.argumentExpression) : calledName(node);
     if (receiver && ts.isIdentifier(receiver) && ['Object', 'Reflect'].includes(receiver.text) && args.length) {
       if (method === 'assign') {
         for (const arg of node.arguments.slice(1)) {
@@ -1130,6 +1213,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if ((method === 'set' || method === 'defineProperty') && node.arguments[1]) {
         const key = keyOf(node.arguments[1]);
         if (method === 'set') setField(args[0], key, args[2], node);
+        else if (arrays.has(args[0]) && key === 'length') setField(args[0], key, fields(args[2]).get('value') ?? id(node), node);
         else fields(args[0]).set(key, id(node));
         return;
       }
@@ -1144,7 +1228,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
     }
     const list = receiver && read(receiver, self);
-    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && args.length === 1 && isList(args[0])) {
+    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && args.length === 1 && iterable(args[0])) {
       calls.set(node, arrayValue(node, items(args[0], node), uncertain(args[0])));
       return;
     }
@@ -1179,7 +1263,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (callback && ts.isFunctionLike(callback)) possibly(() => invoke(callback, [], self, node, alias));
         else {
           for (const child of fields(alias).values()) expose(child);
-          for (const child of maps.get(alias)?.values() ?? []) expose(child);
+          if (iterable(alias)) uncertainCollections.add(alias);
+          for (const [key, child] of maps.get(alias)?.values() ?? []) {
+            expose(key);
+            expose(child);
+          }
           fields(alias).set('*', id(node));
         }
       }
@@ -1260,9 +1348,24 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       });
       return exit ? 'maybe' : undefined;
     }
+    if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) && node.operator === ts.SyntaxKind.MinusMinusToken &&
+        ts.isPropertyAccessExpression(node.operand) && node.operand.name.text === 'length') {
+      const owner = read(node.operand.expression, self);
+      if (isList(owner)) setField(owner, 'length', `index:${lengthOf(owner) - 1}`, node.operand);
+    }
+    if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression)) {
+      const access = node.expression;
+      const owner = read(access.expression, self);
+      if (isList(owner)) {
+        const key = keyOf(access.argumentExpression);
+        if (optional || key === '*' || alternatives.has(owner)) uncertainCollections.add(owner);
+        else fields(owner).delete(key);
+        return;
+      }
+    }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
-      run(node.left);
+      if (run(node.left) === 'throw') return 'throw';
       const test = takesRight(node, self);
       if (test !== null) {
         const right = () => {
@@ -1273,7 +1376,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         else if (test) right();
         return;
       }
-      run(node.right);
+      if (run(node.right) === 'throw') return 'throw';
       if (isAssignment(op) && (returns || node.end <= object.getStart())) write(node.left, read(node.right, self), self);
       return;
     }
@@ -1281,14 +1384,22 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       run(node.expression);
       const list = read(node.expression, self);
       const pass = (item: string) => {
-        if (ts.isVariableDeclarationList(node.initializer)) bind(node.initializer.declarations[0], item, self, returns);
-        else write(node.initializer, item, self);
-        return run(node.statement);
+        const outer = scopes;
+        const caller = frame;
+        frame = `${id(node)}:iteration:${++invocation}`;
+        if (ts.isVariableDeclarationList(node.initializer)) {
+          if (node.initializer.flags & ts.NodeFlags.BlockScoped) scopes = [new Map(), ...scopes];
+          bind(node.initializer.declarations[0], item, self, returns);
+        } else write(node.initializer, item, self);
+        const flow = run(node.statement);
+        frame = caller;
+        scopes = outer;
+        return flow;
       };
-      if (ts.isForOfStatement(node) && isList(list)) {
-        let mayBreak = uncertain(list);
-        for (const item of items(list, node)) {
-          if (mayBreak) possibly(() => pass(item));
+      if (ts.isForOfStatement(node) && iterable(list)) {
+        let mayBreak = false;
+        for (const item of iterate(list, node)) {
+          if (uncertain(list) || mayBreak) possibly(() => { if (pass(item)) mayBreak = true; });
           else {
             const flow = pass(item);
             if (flow === 'break') break;
@@ -1317,8 +1428,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       });
       return exit ? 'maybe' : undefined;
     }
-    ts.forEachChild(node, (child) => { run(child); });
+    if (ts.forEachChild(node, (child) => run(child) === 'throw' || undefined)) return 'throw';
     if (!returns && node.end > object.getStart()) return;
+    // A caller that does not await this promise can reach its next write before the callback resumes.
+    if (detached && ts.isAwaitExpression(node)) optional = true;
     if (ts.isObjectLiteralExpression(node)) {
       const owner = fields(source(node));
       for (const p of node.properties) {
@@ -1331,17 +1444,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     } else if (ts.isArrayLiteralExpression(node)) {
       const values = node.elements.flatMap((e) => ts.isSpreadElement(e) ? items(read(e.expression, self), e) : [read(e, self)]);
       arrayValue(node, values, node.elements.some((e) => ts.isSpreadElement(e) && uncertain(read(e.expression, self))));
-    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === 'Set') {
+    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Set', 'Map', 'WeakMap'].includes(node.expression.text)) {
+      const owner = source(node);
+      const entries = new Map<string, [string, string]>();
+      maps.set(owner, entries);
+      if (node.expression.text === 'Set') sets.add(owner);
       const arg = node.arguments?.[0];
-      const input = arg && read(arg, self);
-      arrayValue(node, input ? items(input, node) : [], !!input && uncertain(input));
-    } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Map', 'WeakMap'].includes(node.expression.text)) {
-      const entries = new Map<string, string>();
-      maps.set(source(node), entries);
-      const arg = node.arguments?.[0];
-      if (arg) for (const pair of items(read(arg, self), node)) {
-        const [key, value] = items(pair, node);
-        if (key && value) entries.set(mapKey(key), value);
+      if (arg) {
+        const input = read(arg, self);
+        if (uncertain(input)) uncertainCollections.add(owner);
+        for (const item of iterate(input, node)) {
+          const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
+          if (key && value) entries.set(mapKey(key), [key, value]);
+        }
       }
     } else if (ts.isVariableDeclaration(node)) {
       bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
@@ -1360,7 +1475,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     else if (ts.isContinueStatement(node)) return 'maybe';
   };
   visit(scope, 'this');
-  return read(object, 'this');
+  return incomplete ? id(object) : read(object, 'this');
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
