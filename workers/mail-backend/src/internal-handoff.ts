@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { sha256 } from './bytes.ts';
 import { linkFloorBelow } from './file-links.ts';
 import { senderHolds } from './mailbox-send-sender.ts';
@@ -70,7 +71,7 @@ export async function readHandoff(db: D1Database, key: string): Promise<HandoffR
   const row = await db.withSession('first-primary').prepare(`SELECT ${COLUMNS} FROM internal_handoffs WHERE key = ?`).bind(key)
     .first<Omit<HandoffRow, 'addresses' | 'releasePending'> & { addresses: string; releasePending: number }>();
   if (!row) return null;
-  return { ...row, addresses: JSON.parse(row.addresses) as HandoffAddress[], releasePending: row.releasePending === 1 };
+  return { ...row, addresses: storedJson(row.addresses) as HandoffAddress[], releasePending: row.releasePending === 1 };
 }
 
 const PLAN = `UPDATE internal_handoffs SET plan = (
@@ -122,7 +123,7 @@ export async function childDeliveryId(key: string, kind: 'mailbox' | 'ndn', valu
 export type HandoffChild = { id: string; mailbox: string; kind: 'deliver' | 'file_sent'; to: string; holder: string; notice?: { idx: number; email: string } };
 
 export async function planChildren(row: HandoffRow): Promise<HandoffChild[]> {
-  const entries: unknown = row.plan === null ? null : JSON.parse(row.plan);
+  const entries: unknown = row.plan === null ? null : storedJson(row.plan);
   const emails = new Map(row.addresses.map(([idx, , , email]) => [idx, email]));
   if (!Array.isArray(entries) || entries.length !== row.addresses.length || entries.some(entry => !Array.isArray(entry) || entry.length !== 2 ||
       !emails.has(entry[0]) || (entry[1] !== null && (typeof entry[1] !== 'string' || !entry[1])))) {

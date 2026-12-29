@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Label, Upload } from '../../../contracts/mail-api/src/wire.ts';
 import type { Operation } from '../../../contracts/mail-api/src/service.ts';
@@ -54,7 +55,7 @@ export function resultEvent(operation: KeyedCreate, key: string, fingerprint: st
 }
 
 export function storedCreateOperation(result: string): KeyedCreate | undefined {
-  const stored = JSON.parse(result) as Committed | { operation?: KeyedCreate; status: number; body: Committed } | null;
+  const stored = storedJson(result) as Committed | { operation?: KeyedCreate; status: number; body: Committed } | null;
   if (!stored || typeof stored !== 'object') return;
   if ('operation' in stored && stored.operation) return stored.operation;
   const body = 'status' in stored ? stored.body : stored;
@@ -69,7 +70,7 @@ export const scheduleResult = (timers: TimerTable, event: Extract<JournalEvent, 
 
 export async function replayApiKey(index: MailboxIndex, row: IdempotentRow, fingerprint: string) {
   if (row.fingerprint !== fingerprint) return fail('idempotency_key_reused');
-  const stored = JSON.parse(row.result) as Committed | { status: number; body: Committed };
+  const stored = storedJson(row.result) as Committed | { status: number; body: Committed };
   const value = 'status' in stored ? stored.body : stored;
   return { body: 'label' in value ? value.label : 'upload' in value ? value.upload : await readDraft(index, value.draft),
     replayed: true, ...('status' in stored && { status: stored.status }) };

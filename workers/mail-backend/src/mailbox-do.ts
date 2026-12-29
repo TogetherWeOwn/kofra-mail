@@ -1,3 +1,4 @@
+import { mailInvocation } from './failures.ts';
 import { DurableObject } from 'cloudflare:workers';
 import type { Operation } from '../../../contracts/mail-api/src/service.ts';
 import { MailApiError } from '../../../contracts/mail-api/src/errors.ts';
@@ -149,7 +150,7 @@ export class Mailbox extends DurableObject<Env> {
         }
       }),
     });
-    void ctx.blockConcurrencyWhile(() => this.adoptArmedAlarm());
+    void ctx.blockConcurrencyWhile(() => mailInvocation('mailbox_startup', () => this.adoptArmedAlarm()));
   }
 
   private async adoptArmedAlarm(): Promise<void> {
@@ -922,7 +923,7 @@ export class Mailbox extends DurableObject<Env> {
           });
         } catch (error) {
           if (committed) return fail('idempotency_in_progress', { retryAfterSeconds: 1 });
-          this.ctx.waitUntil(index.releaseUpload(holder, objectKey));
+          this.ctx.waitUntil(mailInvocation('upload_release', () => index.releaseUpload(holder, objectKey)));
           throw error;
         }
       });

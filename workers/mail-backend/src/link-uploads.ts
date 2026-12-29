@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { LIMITS, MailApiError, problem, type LinkUpload, type MailErrorCode, type Operation } from '../../../contracts/mail-api/src/index.ts';
 import { credentialSecret, type S3Credentials } from '../../../packages/link-storage/src/credentials.ts';
 import { linkKek } from '../../../packages/link-storage/src/kek.ts';
@@ -98,7 +99,7 @@ const anchors = (row: LinkObject) => [row.workspace_id, row.mailbox_id, row.id] 
 function recordedParts(raw: string | null, count: number): { etag: string; sha256: string }[] | null {
   if (!raw) return null;
   let parsed: unknown;
-  try { parsed = JSON.parse(raw); } catch { return null; }
+  try { parsed = storedJson(raw); } catch { return null; }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
   const map = parsed as Record<string, unknown>;
   const parts: { etag: string; sha256: string }[] = [];

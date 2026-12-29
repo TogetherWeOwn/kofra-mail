@@ -1,6 +1,7 @@
 import { handleEmail, handleQueue, type Env } from '../../src/worker.ts';
 import { mailboxName } from '../../src/mailbox-name.ts';
-import { Mailbox, Sweeper } from '../../src/entry.ts';
+import { Mailbox } from '../../src/mailbox-do.ts';
+import { Sweeper } from '../../src/sweeper-do.ts';
 import { mailNamespace } from '../../src/staff-inbox.ts';
 import { SweepLedger } from '../../src/sweep-ledger.ts';
 import { JOURNAL_FLUSH, JOURNAL_FLUSH_REF } from '../../src/mailbox-timers.ts';

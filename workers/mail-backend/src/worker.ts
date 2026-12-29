@@ -1,3 +1,4 @@
+import { mailInvocation } from './failures.ts';
 import { ulid } from 'ulid';
 import { mailAlert, type AlertBinding } from './alerts.ts';
 import type { ObjectKind } from './object-key.ts';
@@ -181,14 +182,20 @@ export async function handleScheduled(_event: ScheduledController, env: Env, now
 
 export default {
   email(message: InboundMail, env: Env, ctx: ExecutionContext) {
-    return observeMailInvocation(ctx, env, 'mail-backend', 'email', () => handleEmail(message, env));
+    return mailInvocation('email', () => {
+      return observeMailInvocation(ctx, env, 'mail-backend', 'email', () => handleEmail(message, env));
+    });
   },
   queue(batch: MessageBatch<unknown>, env: Env, ctx: ExecutionContext) {
-    const operation = batch.queue === env.DELIVERY_QUEUE_NAME ? 'delivery'
-      : batch.queue === env.DEAD_LETTER_QUEUE_NAME ? 'delivery_dlq' : 'unexpected_queue';
-    return observeMailInvocation(ctx, env, 'mail-backend', operation, () => handleQueue(batch, env));
+    return mailInvocation('queue', () => {
+      const operation = batch.queue === env.DELIVERY_QUEUE_NAME ? 'delivery'
+        : batch.queue === env.DEAD_LETTER_QUEUE_NAME ? 'delivery_dlq' : 'unexpected_queue';
+      return observeMailInvocation(ctx, env, 'mail-backend', operation, () => handleQueue(batch, env));
+    });
   },
   scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
-    return observeMailInvocation(ctx, env, 'mail-backend', 'scheduled', () => handleScheduled(event, env));
+    return mailInvocation('scheduled', () => {
+      return observeMailInvocation(ctx, env, 'mail-backend', 'scheduled', () => handleScheduled(event, env));
+    });
   },
 };

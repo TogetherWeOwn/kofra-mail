@@ -1,3 +1,4 @@
+import { mailInvocation } from './failures.ts';
 import { WorkerEntrypoint } from 'cloudflare:workers';
 import { workspaceMailBucket } from './directory.ts';
 import { linkReadCredential, type LinkReadCredential } from './link-credentials.ts';
@@ -51,7 +52,8 @@ export class ContentLookup extends WorkerEntrypoint<LookupEnv> {
     const record: ContentRead = {
       rawKey: row.rawKey, attachments: row.attachments.map(({ part, objectKey }) => ({ part, objectKey })), verdict: row.verdict,
     };
-    if (withReporter) record.reportViewRefusal = reason => this.reportViewRefusal(ws, mb, sub, msg, reason, authorizedRead);
+    if (withReporter) record.reportViewRefusal = reason => mailInvocation('reportViewRefusal', () =>
+      this.reportViewRefusal(ws, mb, sub, msg, reason, authorizedRead));
     return record;
   }
 

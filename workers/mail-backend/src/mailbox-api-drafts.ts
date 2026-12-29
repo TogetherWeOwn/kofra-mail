@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { hasHeaderControl, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import { isLinkExpiry, LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { AddressInput, Draft, DraftAttachment, DraftInput } from '../../../contracts/mail-api/src/wire.ts';
@@ -70,7 +71,7 @@ async function loadDraft(index: MailboxIndex, ref: DraftObjectRef): Promise<{ dr
     throw new ObjectInvalidError('Invalid API draft object');
   }
   let draft: DraftObject;
-  try { draft = JSON.parse(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes)) as DraftObject; }
+  try { draft = storedJson(new TextDecoder('utf-8', { fatal: true, ignoreBOM: false }).decode(bytes)) as DraftObject; }
   catch { throw new ObjectInvalidError('Invalid API draft object'); }
   if (!isRecord(draft) || draft.version !== 1 || !isRecord(draft.fields)) throw new ObjectInvalidError('Unsupported draft object');
   return { draft, bytes: bytes.byteLength };
