@@ -929,9 +929,663 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
 };
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
-const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, Object.fromEntries(Object.values(VERDICTS).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])));
-for (const [i, [name, [symbol, verdict]]] of Object.entries(VERDICTS).entries()) {
-  test(`#163 ${name}`, () => {
+const interrupted = {
+  run: `
+    export async function run(s: DurableObjectStorage, handlers: (() => void)[] = []) {
+      const commit = handlers.reduce((_, handler) => handler, () => s.kv.put("after", 2))
+      s.kv.put("before", 1)
+      await bucket.head("pause")
+      commit()
+    }`,
+  throughInterface: `
+    interface Saver { save(): Promise<void> }
+    class Store implements Saver { async save() { await bucket.put('first', '1'); } }
+    export async function throughInterface(r: Saver) { await r.save(); await bucket.put('second', '2'); }`,
+  reduceThen: `
+    export async function reduceThen(ids: string[]) {
+      await ids.reduce((p, id) => p.then(async () => { await bucket.delete(id); }), Promise.resolve());
+    }`,
+  fallThrough: `
+    export async function fallThrough(n: number) {
+      switch (n) {
+        case 2: await bucket.put('first', '1');
+        case 3: await db.prepare('DELETE FROM deliveries').run();
+      }
+    }`,
+  recurKv: `
+    export async function recurKv(s: DurableObjectStorage, wait: () => Promise<void>, n: number): Promise<void> {
+      s.kv.put('a', n);
+      await wait();
+      if (n) await recurKv(s, wait, n - 1);
+    }`,
+};
+
+test('#253 interrupted saves require a recovery record, including calls through an interface', () => {
+  const rel = 'workers/mail-backend/src/synthetic-interrupted.ts';
+  const files = { [rel]: [verdictHead, ...Object.values(interrupted)].join('\n') };
+  const single = (stores: DurableWriteEntry['stores']): DurableWriteEntry => ({
+    subsystem: 'outbox', stores, multiStep: false, recovery: { kind: 'single_atomic', note: 'one save' }, crashTests: ['crash-delivery-inbound'],
+  });
+  const inventory: Record<string, DurableWriteEntry> = {
+    ...DURABLE_WRITE_INVENTORY,
+    [`${rel}#run`]: single(['do_sync_kv']),
+    [`${rel}#Store.save`]: single(['r2']),
+    [`${rel}#throughInterface`]: single(['r2']),
+    [`${rel}#reduceThen`]: single(['r2']),
+    [`${rel}#fallThrough`]: single(['r2', 'd1']),
+    [`${rel}#recurKv`]: single(['do_sync_kv']),
+  };
+  const { errors } = checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, files);
+  for (const name of Object.keys(interrupted)) {
+    assert.ok(errors.some((e) => e.includes(`(${name})`) && e.includes('multiStep=false')), name);
+    const id = `${rel}#${name}`;
+    inventory[id] = {
+      ...inventory[id],
+      multiStep: true,
+      recovery: {
+        kind: 'durable_record', table: 'deliveries', column: 'claim_owner', schemaFile: 'workers/mail-backend/migrations',
+        note: 'The delivery lease identifies interrupted work.',
+      },
+    };
+  }
+  assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, files).errors, []);
+});
+
+const overloadedSave = `function save(k: string): Promise<void>; function save(k: number): Promise<void>;
+  async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
+const storageCases: typeof VERDICTS = {};
+for (const [label, setup, change, expected, receiver = 'h.s'] of [
+  ['sparse literal skips reset', 'const h = { s }; const a = [,];', 'h.s = x; a.forEach(() => { h.s = s; });', 'multi'],
+  ['sparse literal skips change', 'const h = { s }; const a = [,];', 'a.forEach(() => { h.s = x; });', 'single'],
+  ['sparse map keeps last index', 'const h = { s }; const a = [s, , x];', 'a.map(v => v).forEach((v, i) => { if (i === 2 && v) h.s = v; });', 'multi'],
+  ['Array.from callback receiver', 'const h = { s };', 'Array.from([x], function(this: typeof h, v) { this.s = v; }, h);', 'multi'],
+  ['forEach callback receiver', 'const h = { s };', '[x].forEach(function(this: typeof h, v) { this.s = v; }, h);', 'multi'],
+  ['Map callback receiver', 'const h = { s };', 'new Map([[0, x]]).forEach(function(this: typeof h, v) { this.s = v; }, h);', 'multi'],
+  ['Set callback restores via receiver', 'const h = { s };', 'h.s = x; new Set([s]).forEach(function(this: typeof h, v) { this.s = v; }, h);', 'single'],
+  ['counter read before postfix', 'const h = { s }; let i = 0;', 'if (i === i++) h.s = x;', 'multi'],
+  ['counter read before prefix', 'const h = { s }; let i = 0;', 'h.s = x; if (i === ++i) h.s = s;', 'multi'],
+  ['compound shrink', 'const h = { s }; const a = [s];', 'h.s = x; a.length -= 1; a.forEach(v => { h.s = v; });', 'multi'],
+  ['compound zero', 'const h = { s }; const a = [s];', 'h.s = x; a.length -= 0; a.forEach(v => { h.s = v; });', 'single'],
+  ['subtract from two', 'const h = { s }; const a = [s, s];', 'h.s = x; a.length -= 1; a.forEach(v => { h.s = v; });', 'single'],
+  ['increment executes branch', 'const h = { s }; let i = 0;', 'i++; if (i === 1) h.s = x;', 'multi'],
+  ['increment skips branch', 'const h = { s }; let i = 0;', 'i++; if (i === 0) h.s = x;', 'single'],
+  ['explicit increment', 'const h = { s }; let i = 0;', 'i += 1; if (i === 1) h.s = x;', 'multi'],
+  ['fill selects second store', 'const h = { s }; const a = [s];', 'a.fill(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['fill restores first store', 'const h = { s }; const a = [x];', 'h.s = x; a.fill(s).forEach(v => { h.s = v; });', 'single'],
+  ['partial fill keeps last', 'const h = { s }; const a = [s, s];', 'a.fill(x, 0, 1); a.forEach(v => { h.s = v; });', 'single'],
+  ['fill from negative index', 'const h = { s }; const a = [s, s];', 'a.fill(x, -1); a.forEach(v => { h.s = v; });', 'multi'],
+  ['increment before switch', 'const h = { s }; let i = 0;', 'i++; switch (i) { case 1: h.s = x; break; }', 'multi'],
+  ['increment before loop break', 'const h = { s }; let i = 0;', 'for (const v of [x, s]) { h.s = v; i++; if (i === 1) break; }', 'multi'],
+  ['increment skips loop break', 'const h = { s }; let i = 0;', 'for (const v of [x, s]) { h.s = v; i++; if (i === 0) break; }', 'single'],
+  ['optional call skips argument', 'const h = { s }; function get(): {reset(v: DurableObjectStorage): void} | undefined { return undefined; }', 'h.s = x; get()?.reset(h.s = s);', 'multi'],
+  ['optional call takes argument', 'const h = { s }; function get() { return { reset(v: DurableObjectStorage) {} }; }', 'h.s = x; get()?.reset(h.s = s);', 'single'],
+  ['optional call skips change', 'const h = { s }; function get(): {reset(v: DurableObjectStorage): void} | undefined { return undefined; }', 'get()?.reset(h.s = x);', 'single'],
+  ['optional function skips argument', 'const h = { s }; function get(): ((v: DurableObjectStorage) => void) | null { return null; }', 'h.s = x; get()?.(h.s = s);', 'multi'],
+  ['generator not started', 'const h = { s }; function* reset() { h.s = s; yield 1; }', 'h.s = x; reset();', 'multi'],
+  ['generator started', 'const h = { s }; function* reset() { h.s = s; yield 1; }', 'h.s = x; reset().next();', 'single'],
+  ['generator suspended', 'const h = { s }; function* reset() { yield 1; h.s = s; }', 'h.s = x; reset().next();', 'multi'],
+  ['generator resumed', 'const h = { s }; function* reset() { yield 1; h.s = s; }', 'h.s = x; const g = reset(); g.next(); g.next();', 'single'],
+  ['generator unused change', 'const h = { s }; function* move() { h.s = x; yield 1; }', 'move();', 'single'],
+  ['getter read for effect', 'const h = { s }; const holder = { get active() { h.s = x; return 0; } };', 'void holder.active;', 'multi'],
+  ['getter restores', 'const h = { s }; const holder = { get active() { h.s = s; return 0; } };', 'h.s = x; void holder.active;', 'single'],
+  ['getter unused', 'const h = { s }; const holder = { get active() { h.s = x; return 0; } };', 'void holder;', 'single'],
+  ['Array.from callback restores', 'const h = { s };', 'h.s = x; Array.from([s], v => { h.s = v; });', 'single'],
+  ['Array.from callback changes', 'const h = { s };', 'Array.from([x], v => { h.s = v; });', 'multi'],
+  ['successful Map.delete restores', 'const h = { s }; const a = new Map([[0, x]]);', 'h.s = x; if (a.delete(0)) h.s = s;', 'single'],
+  ['failed Map.delete skips restore', 'const h = { s }; const a = new Map([[0, x]]);', 'h.s = x; if (a.delete(1)) h.s = s;', 'multi'],
+  ['decrement counter', 'const h = { s }; let i = 2;', '--i; if (i === 1) h.s = x;', 'multi'],
+  ['postfix returns old value', 'const h = { s }; let i = 0;', 'if (i++ === 0 && i === 1) h.s = x;', 'multi'],
+  ['prefix returns new value', 'const h = { s }; let i = 0;', 'if (++i === 0) h.s = x;', 'single'],
+  ['increment property', 'const h = { s }; const box = { i: 0 };', 'box.i++; if (box.i === 1) h.s = x;', 'multi'],
+  ['multiply length by zero', 'const h = { s }; const a = [s];', 'h.s = x; a.length *= 0; a.forEach(v => { h.s = v; });', 'multi'],
+  ['length expression restores', 'const h = { s }; const a = [s, s];', 'h.s = x; a.length = a.length - 1; a.forEach(v => { h.s = v; });', 'single'],
+  ['getter during spread', 'const h = { s }; const holder = { get active() { h.s = x; return 0; } };', 'const copy = { ...holder };', 'multi'],
+  ['getter during destructuring', 'const h = { s }; const holder = { get active() { h.s = x; return 0; } };', 'const { active } = holder;', 'multi'],
+  ['getter during assignment', 'const h = { s }; const holder = { get active() { h.s = x; return 0; } };', 'Object.assign({}, holder);', 'multi'],
+  ['getter on write target', 'const h = { s }; const holder = { get active() { h.s = x; return 0; }, set active(v: number) {} };', 'holder.active = 1;', 'single'],
+  ['getter runs once', 'const h = { s }; let count = 0; const holder = { get active() { count++; return 0; } };', 'const v = holder.active; if (count === 1) h.s = x;', 'multi'],
+  ['conditional generator yield', 'const h = { s }; function* reset(wait: boolean) { if (wait) yield 1; h.s = s; }', 'h.s = x; reset(true).next();', 'multi'],
+  ['skipped generator yield', 'const h = { s }; function* reset(wait: boolean) { if (wait) yield 1; h.s = s; }', 'h.s = x; reset(false).next();', 'single'],
+  ['yield in a nested block', 'const h = { s }; function* reset() { { yield 1; h.s = s; } }', 'h.s = x; reset().next();', 'multi'],
+  ['resume in nested block', 'const h = { s }; function* reset() { { yield 1; h.s = x; } }', 'const g = reset(); g.next(); g.next();', 'multi'],
+  ['generator stores before yielding', 'const h = { s }; function* change() { h.s = x; yield 1; h.s = s; }', 'change().next();', 'multi'],
+  ['generator iterated', 'const h = { s }; function* change() { yield x; }', 'for (const v of change()) h.s = v;', 'multi'],
+  ['array length extension', 'const h = { s }; const a = [s];', 'h.s = x; a.length += 1; a.length -= 1; a.forEach(v => { h.s = v; });', 'single'],
+  ['fill extended array', 'const h = { s }; const a: DurableObjectStorage[] = [];', 'a.length = 2; a.fill(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['fill after delete', 'const h = { s }; const a = [s];', 'delete a[0]; a.fill(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['fill with copyWithin', 'const h = { s }; const a = [x, s];', 'a.copyWithin(1, 0, 1).forEach(v => { h.s = v; });', 'multi'],
+  ['optional empty chain', 'const h = { s }; function get(): { nested: { f(v: DurableObjectStorage): void } } | undefined { return undefined; }', 'h.s = x; get()?.nested.f(h.s = s);', 'multi'],
+  ['optional computed key', 'const h = { s }; function get(): number[] | undefined { return undefined; }', 'h.s = x; get()?.[(h.s = s, 0)];', 'multi'],
+  ['optional missing method', 'const h = { s }; const obj: { reset?: (v: DurableObjectStorage) => void } = {};', 'obj.reset?.(h.s = x);', 'single'],
+  ['optional argument result', 'const h = { s }; const obj = { set(v: DurableObjectStorage) { h.s = v; } };', 'obj?.set(x);', 'multi'],
+  ['Map.delete twice', 'const h = { s }; const a = new Map([[0, x]]);', 'h.s = x; a.delete(0); if (a.delete(0)) h.s = s;', 'multi'],
+  ['Array.from callback over Set', 'const h = { s }; const a = new Set([s]);', 'h.s = x; Array.from(a, v => { h.s = v; });', 'single'],
+  ['Array.from callback over empty Set', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.clear(); Array.from(a, v => { h.s = v; });', 'multi'],
+  ['set clear', 'const h = { s }; const pending = new Set([s]);', 'h.s = x; pending.clear(); pending.forEach(v => { h.s = v; });', 'multi'],
+  ['unmodified set', 'const h = { s }; const pending = new Set([s]);', 'h.s = x; pending.forEach(v => { h.s = v; });', 'single'],
+  ['live map iterator', 'const h = { s }; const pending = new Map([[0, s]]); const saved = pending.values();', 'h.s = x; pending.clear(); for (const v of saved) h.s = v;', 'multi'],
+  ['map snapshot', 'const h = { s }; const pending = new Map([[0, s]]); const saved = Array.from(pending.values());', 'h.s = x; pending.clear(); for (const v of saved) h.s = v;', 'single'],
+  ['callback deleting next', 'const h = { s }; const pending = [x, s];', 'pending.forEach(v => { h.s = v; pending.pop(); });', 'multi'],
+  ['callback iterating copy', 'const h = { s }; const pending = [x, s];', 'pending.slice().forEach(v => { h.s = v; pending.pop(); });', 'single'],
+  ['set add', 'const h = { s }; const a = new Set([s]);', 'a.add(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set add first', 'const h = { s }; const a = new Set<DurableObjectStorage>();', 'a.add(x); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set delete', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.delete(s); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set deletes next', 'const h = { s }; const a = new Set([x, s]);', 'a.forEach(v => { h.s = v; a.delete(s); });', 'multi'],
+  ['set adds next', 'const h = { s }; const a = new Set([s]);', 'a.forEach(v => { h.s = v; a.add(x); });', 'multi'],
+  ['set retains insertion order', 'const h = { s }; const a = new Set([x, s]);', 'a.add(x); a.forEach(v => { h.s = v; });', 'single'],
+  ['set alias through add', 'const h = { s }; const a = new Set<typeof h>();', 'a.add(h).forEach(o => { o.s = x; });', 'multi'],
+  ['map deletes next', 'const h = { s }; const a = new Map([[0, x], [1, s]]);', 'a.forEach(v => { h.s = v; a.delete(1); });', 'multi'],
+  ['map replaces next', 'const h = { s }; const a = new Map([[0, x], [1, s]]);', 'a.forEach(v => { h.s = v; a.set(1, x); });', 'multi'],
+  ['map adds next', 'const h = { s }; const a = new Map([[0, s]]);', 'a.forEach(v => { h.s = v; a.set(1, x); });', 'multi'],
+  ['map for of value', 'const h = { s }; const a = new Map([[0, h]]);', 'for (const [, o] of a) o.s = x;', 'multi'],
+  ['map entries value', 'const h = { s }; const a = new Map([[0, h]]);', 'for (const [, o] of a.entries()) o.s = x;', 'multi'],
+  ['map for of key', 'const h = { s }; const a = new Map([[h, 0]]);', 'for (const [o] of a) o.s = x;', 'multi'],
+  ['map for of copy', 'const h = { s }; const a = new Map([[0, { ...h }]]);', 'for (const [, o] of a) o.s = x;', 'single'],
+  ['map view after clear', 'const h = { s }; const a = new Map([[0, s]]); const it = a.values();', 'h.s = x; a.clear(); Array.from(it).forEach(v => { h.s = v; });', 'multi'],
+  ['live array iterator', 'const h = { s }; const a = [s]; const it = a.values();', 'h.s = x; a.pop(); for (const v of it) h.s = v;', 'multi'],
+  ['array iterator snapshot', 'const h = { s }; const a = [s]; const snapshot = [...a.values()];', 'h.s = x; a.pop(); for (const v of snapshot) h.s = v;', 'single'],
+  ['array truncate', 'const h = { s }; const a = [s];', 'h.s = x; a.length = 0; a.forEach(v => { h.s = v; });', 'multi'],
+  ['array truncate during traversal', 'const h = { s }; const a = [x, s];', 'a.forEach(v => { h.s = v; a.length = 1; });', 'multi'],
+  ['array delete during traversal', 'const h = { s }; const a = [x, s];', 'a.forEach(v => { h.s = v; delete a[1]; });', 'multi'],
+  ['array pop during for of', 'const h = { s }; const a = [x, s];', 'for (const v of a) { h.s = v; a.pop(); }', 'multi'],
+  ['array pop during reduce', 'const h = { s }; const a = [x, s];', 'a.reduce((_, v) => { h.s = v; a.pop(); return v; }, s);', 'multi'],
+  ['array appended in forEach', 'const h = { s }; const a = [s];', 'a.forEach(v => { h.s = v; a.push(x); });', 'single'],
+  ['for of first captured holder', 'const h = { s }; const f: (() => void)[] = []; for (const o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[0]();', 'multi'],
+  ['for of second captured holder', 'const h = { s }; const f: (() => void)[] = []; for (const o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[1]();', 'single'],
+  ['for of first captured store', 'const h = { s }; const f: (() => void)[] = []; for (const v of [x, s]) f.push(() => { h.s = v; });', 'f[0]();', 'multi'],
+  ['catch restores on throw', 'const h = { s }; function fail() { throw new Error("failed"); }', 'try { h.s = x; fail(); } catch { h.s = s; }', 'single'],
+  ['catch restores on throwing argument', 'const h = { s }; function fail(stop: boolean) { if (stop) throw new Error("failed"); }', 'try { h.s = x; fail(true); } catch { h.s = s; }', 'single'],
+  ['catch restores on failed selection', 'const h = { s }; function select(): DurableObjectStorage { throw new Error("failed"); }', 'h.s = x; try { h.s = select(); } catch { h.s = s; }', 'single'],
+  ['catch restores on conditional selection', 'const h = { s }; function select(stop: boolean) { if (stop) throw new Error("failed"); return x; }', 'try { h.s = select(true); } catch { h.s = s; }', 'single'],
+  ['catch skips reset on successful selection', 'const h = { s }; function select(stop: boolean) { if (stop) throw new Error("failed"); return x; }', 'try { h.s = select(false); } catch { h.s = s; }', 'multi'],
+  ['set values after clear', 'const h = { s }; const a = new Set([s]); const it = a.values();', 'h.s = x; a.clear(); [...it].forEach(v => { h.s = v; });', 'multi'],
+  ['iterator after next', 'const h = { s }; const it = [s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['partly consumed iterator', 'const h = { s }; const it = [x, s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'single'],
+  ['conditional consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['unknown prior consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) Array.from(it); for (const v of it) h.s = v;', 'multi'],
+  ['set clear through element access', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a["clear"](); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set callback by index', 'const h = { s }; const a = new Set([x]);', 'a["forEach"](v => { h.s = v; });', 'multi'],
+  ['array iterator after replacement', 'const h = { s }; const a = [s]; const it = a.values();', 'a[0] = x; for (const v of it) h.s = v;', 'multi'],
+  ['map entries after clear', 'const h = { s }; const a = new Map([[0, s]]); const it = a.entries();', 'h.s = x; a.clear(); for (const [, v] of it) h.s = v;', 'multi'],
+  ['map callback by key', 'const h = { s }; const a = new Map([[0, s]]);', 'h.s = x; a.forEach((v, k) => { if (k === 0) h.s = v; });', 'single'],
+  ['array callback by index', 'const h = { s }; const a = [s];', 'h.s = x; a.forEach((v, i) => { if (i === 0) h.s = v; });', 'single'],
+  ['array fill empty slot', 'const h = { s }; const a = [s, x, s]; delete a[1];', 'a.forEach((v, i) => { h.s = v; if (i === 0) { a[1] = x; delete a[2]; } });', 'multi'],
+  ['array shrink by decrement', 'const h = { s }; const a = [s];', 'h.s = x; a.length--; a.forEach(v => { h.s = v; });', 'multi'],
+  ['array shrink via descriptor', 'const h = { s }; const a = [s];', 'h.s = x; Object.defineProperty(a, "length", { value: 0 }); a.forEach(v => { h.s = v; });', 'multi'],
+  ['set insertion via helper', 'const h = { s }; const a = new Set([s]); function append(o: typeof a) { o.add(x); }', 'a.forEach(v => { h.s = v; append(a); });', 'multi'],
+  ['map entry capture', 'const h = { s }; const f: (() => void)[] = []; for (const [, o] of new Map([[0,h], [1,{ ...h }]])) f.push(() => { o.s = x; });', 'f[0]();', 'multi'],
+  ['mutable var in for of', 'const h = { s }; const f: (() => void)[] = []; for (var o of [h, { ...h }]) f.push(() => { o.s = x; });', 'f[0]();', 'single'],
+  ['catch after helper in declaration', 'const h = { s }; function fail(): never { throw new Error("failed"); }', 'h.s = x; try { const v = fail(); h.s = v; } catch { h.s = s; }', 'single'],
+  ['next after conditional advance', 'const h = { s }; const it = [s, x].values();', 'if (s !== x) it.next(); h.s = it.next().value!;', 'multi'],
+  ['next after skipped advance', 'const h = { s }; const it = [x, s].values();', 'if (s === x) it.next(); h.s = it.next().value!;', 'multi'],
+  ['next after unconditional advance', 'const h = { s }; const it = [x, s].values();', 'it.next(); h.s = it.next().value!;', 'single'],
+  ['async callback defers reset', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.forEach(async v => { await Promise.resolve(); h.s = v; });', 'multi'],
+  ['async callback resets before pause', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a.forEach(async v => { h.s = v; await Promise.resolve(); });', 'single'],
+  ['filter skips reset', 'const h = { s };', 'h.s = x; [s].filter(v => v === x).forEach(v => { h.s = v; });', 'multi'],
+  ['filter restores original', 'const h = { s };', 'h.s = x; [s].filter(v => v === s).forEach(v => { h.s = v; });', 'single'],
+  ['first closure', 'const h = { s }; function make(o: typeof h) { return () => { o.s = x; }; } const first = make(h); const second = make({ ...h });', 'first();', 'multi'],
+  ['second closure', 'const h = { s }; function make(o: typeof h) { return () => { o.s = x; }; } const first = make(h); const second = make({ ...h });', 'second();', 'single'],
+  ['successful selection skips catch', 'const h = { s };', 'try { h.s = x; } catch { h.s = s; }', 'multi'],
+  ['helper skips catch', 'const h = { s }; function move() { try { h.s = x; } catch { h.s = s; } }', 'move();', 'multi'],
+  ['branch in try', 'const h = { s }; function move() { try { if (s !== x) h.s = x; } catch { h.s = s; } }', 'move();', 'multi'],
+  ['return inside try', 'const h = { s }; function move() { try { h.s = x; return; } catch {} h.s = s; }', 'move();', 'multi'],
+  ['finally resets before return', 'const h = { s }; function move() { try { h.s = x; return; } finally { h.s = s; } }', 'move();', 'single'],
+  ['catch after throw', 'const h = { s };', 'try { h.s = x; throw 1; } catch { h.s = s; }', 'single'],
+  ['array at', 'const h = { s };', '[h].at(0)!.s = x;', 'multi'],
+  ['array pop', 'const h = { s };', '[h].pop()!.s = x;', 'multi'],
+  ['array slice', 'const h = { s };', '[h].slice()[0].s = x;', 'multi'],
+  ['map lookup', 'const h = { s }; const map = new Map([["active", h]]);', 'map.get("active")!.s = x;', 'multi'],
+  ['map insertion', 'const h = { s }; const map = new Map<string, typeof h>(); map.set("active", h);', 'map.get("active")!.s = x;', 'multi'],
+  ['distinct map entries', 'const h = { s }; const map = new Map([["active", h], ["copy", { ...h }]]);', 'map.get("copy")!.s = x;', 'single'],
+  ['array at copy', 'const h = { s };', '[h, { ...h }].at(-1)!.s = x;', 'single'],
+  ['array pop copy', 'const h = { s };', '[h, { ...h }].pop()!.s = x;', 'single'],
+  ['array slice copy', 'const h = { s };', '[h, { ...h }].slice(1)[0].s = x;', 'single'],
+  ['empty filter skips alias change', 'const h = { s };', '[h].filter(() => false).forEach(o => { o.s = x; });', 'single'],
+  ['unknown filter result', 'const h = { s };', 'h.s = x; [s].filter(v => v !== s).map(v => v).forEach(v => { h.s = v; });', 'multi'],
+  ['empty filtered loop', 'const h = { s };', 'h.s = x; for (const v of [s].filter(() => false)) h.s = v;', 'multi'],
+  ['empty filtered spread', 'const h = { s };', 'h.s = x; [...[s].filter(v => v === x)].forEach(v => { h.s = v; });', 'multi'],
+  ['empty array after pop', 'const h = { s }; const a = [s];', 'h.s = x; a.pop(); a.forEach(v => { h.s = v; });', 'multi'],
+  ['empty slice', 'const h = { s };', 'h.s = x; [s].slice(1).forEach(v => { h.s = v; });', 'multi'],
+  ['alias from shift', 'const h = { s };', '[h].shift()!.s = x;', 'multi'],
+  ['alias from concat', 'const h = { s }; const a: (typeof h)[] = [];', 'a.concat([h])[0].s = x;', 'multi'],
+  ['closure with captured local', 'const h = { s }; function make(o: typeof h) { const alias = o; return () => { alias.s = x; }; } const first = make(h); make({ ...h });', 'first();', 'multi'],
+  ['closure over reassigned parameter', 'const h = { s }; function make(o: typeof h) { const fn = () => { o.s = x; }; o = { ...o }; return fn; } const first = make(h);', 'first();', 'single'],
+  ['closure through array', 'const h = { s }; const make = (o: typeof h) => () => { o.s = x; }; const changes = [make(h), make({ ...h })];', 'changes[0]();', 'multi'],
+  ['filtered element changes index', 'const h = { s }; const a = [{ ...h }, h];', 'a.filter(o => o === h)[0].s = x;', 'multi'],
+  ['array iterator via from', 'const h = { s };', 'Array.from([h])[0].s = x;', 'multi'],
+  ['array iterator via values', 'const h = { s };', 'for (const obj of [h].values()) obj.s = x;', 'multi'],
+  ['set values', 'const h = { s }; const a = new Set([h]);', 'for (const obj of a) obj.s = x;', 'multi'],
+  ['values of map', 'const h = { s }; const a = new Map([[0, h]]);', 'for (const obj of a.values()) obj.s = x;', 'multi'],
+  ['flat array', 'const h = { s };', '[[h]].flat()[0].s = x;', 'multi'],
+  ['reverse changes index', 'const h = { s }; const a = [{ ...h }, h];', 'a.reverse()[0].s = x;', 'multi'],
+  ['mutating splice', 'const h = { s }; const a = [h];', 'a.splice(0, 1)[0].s = x;', 'multi'],
+  ['unknown index in map', 'const h = { s }; const k = s === x ? 1 : 0; const a = new Map([[0, h], [1, { ...h }]]);', 'a.get(k)!.s = x;', 'multi'],
+  ['throw in helper', 'const h = { s }; function stop() { throw 1; }', 'try { h.s = x; stop(); h.s = s; } catch {}', 'multi'],
+  ['throw after return', 'const h = { s }; function move() { try { h.s = x; if (s !== x) return; throw 1; } catch { h.s = s; } }', 'move();', 'multi'],
+  ['named returned closure', 'const h = { s }; function make(o: typeof h) { function fn() { o.s = x; } return fn; } const first = make(h); make({ ...h });', 'first();', 'multi'],
+  ['parameter in nested helper', 'function swap() { s = x; }', 'swap();', 'multi', 's'],
+  ['conditional callback on values', 'const h = { s }; const a = [s].filter(v => v === x);', 'h.s = x; Array.from(a).forEach(v => { h.s = v; });', 'multi'],
+  ['filter through flatMap', 'const h = { s }; const a = [s].flatMap(v => v === x ? [v] : []);', 'h.s = x; a.forEach(v => { h.s = v; });', 'multi'],
+  ['unknown alias through nested array', 'const h = { s }; const a = [{ h }];', 'Array.from(a)[0].h.s = x;', 'multi'],
+  ['copy through array from', 'const h = { s };', 'Array.from([{ ...h }])[0].s = x;', 'single'],
+  ['read only set', 'const h = { s }; const a = new Set([h]);', 'a.has(h);', 'single'],
+  ['array membership read', 'const h = { s }; const a = [h];', 'a.includes(h);', 'single'],
+  ['map membership read', 'const h = { s }; const a = new Map([[h, x]]);', 'a.has(h);', 'single'],
+  ['filtered reset in copy', 'const h = { s }; const a = [{ ...h }];', 'a.filter(v => v.s === x).forEach(o => { o.s = x; });', 'single'],
+  ['different callback activations', 'const h = { s }; const a = [h, { ...h }].map(o => () => { o.s = x; });', 'a[0]();', 'multi'],
+  ['second callback activation', 'const h = { s }; const a = [h, { ...h }].map(o => () => { o.s = x; });', 'a[1]();', 'single'],
+  ['conditional throw in helper', 'const h = { s }; function stop() { if (x !== s) throw 1; }', 'try { h.s = x; stop(); h.s = s; } catch {}', 'multi'],
+  ['map callback', 'const h = { s }; const a = new Map([[0, h]]);', 'a.forEach(v => { v.s = x; });', 'multi'],
+  ['map callback on copy', 'const h = { s }; const a = new Map([[0, { ...h }]]);', 'a.forEach(v => { v.s = x; });', 'single'],
+  ['collection result alias', 'const h = { s }; const a = [h];', 'a.toReversed()[0].s = x;', 'multi'],
+  ['collection result copy', 'const h = { s }; const a = [{ ...h }];', 'a.toReversed()[0].s = x;', 'single'],
+  ['empty collection skips callback', 'const h = { s }; const a = new Map([[0, s]]);', 'h.s = x; a.delete(0); a.forEach(v => { h.s = v; });', 'multi'],
+  ['alias from reduce', 'const h = { s }; const a = [h];', 'a.reduce((_, o) => o, { ...h }).s = x;', 'multi'],
+  ['copy from reduce', 'const h = { s }; const a = [h];', 'a.reduce((_, o) => ({ ...o }), { ...h }).s = x;', 'single'],
+  ['unknown order after sort', 'const h = { s }; const a = [{ ...h }, h];', 'a.sort(() => -1)[0].s = x;', 'multi'],
+  ['conditional exception in declaration', 'const h = { s }; function stop() { if (x !== s) throw 1; }', 'try { h.s = x; const res = stop(); h.s = s; } catch {}', 'multi'],
+  ['conditional map membership', 'const h = { s }; const a = new Map([[0, s]]);', 'h.s = x; if (s !== x) a.delete(0); a.forEach(v => { h.s = v; });', 'multi'],
+  ['uncertain callback skips restore', 'const h = { s }; const a = [s].filter(v => v === x);', 'h.s = x; a.forEach(() => { h.s = s; });', 'multi'],
+  ['uncertain spread into rest', 'const h = { s }; const a = [s].filter(v => v === x); function reset(...v: DurableObjectStorage[]) { v.forEach(() => { h.s = s; }); }', 'h.s = x; reset(...a);', 'multi'],
+  ['optional iteration retains original', 'const h = { s };', '[s].filter(v => v === x).forEach(v => { h.s = v; });', 'single'],
+  ['optional iteration keeps copied original', 'const h = { s };', 'for (const v of [s].filter(v => v === x)) h.s = v;', 'single'],
+  ['unknown exception skips restore', 'const h = { s };', 'try { h.s = x; JSON.parse("bad"); h.s = s; } catch {}', 'multi'],
+  ['unknown exception with finally', 'const h = { s };', 'try { h.s = x; JSON.parse("bad"); } catch {} finally { h.s = s; }', 'single'],
+  ['setter through assign', 'const h = { value: s, get s() { return this.value; }, set swap(v: DurableObjectStorage) { this.value = v; } };', 'Object.assign(h, { swap: x });', 'multi'],
+  ['setter through reflection', 'const h = { value: s, get s() { return this.value; }, set swap(v: DurableObjectStorage) { this.value = v; } };', "Reflect.set(h, 'swap', x);", 'multi'],
+  ['conditional restore', 'const h = { s }; const restore = () => false;', 'h.s = x; if (restore()) h.s = s;', 'multi'],
+  ['wrapped callback', 'const h = { s }; const pass = (f: () => void) => f();', 'pass(() => { h.s = x; });', 'multi'],
+  ['array callback', 'const h = { s };', '[x].forEach(v => { h.s = v; });', 'multi'],
+  ['factory calls', 'function make(s: DurableObjectStorage) { return { s }; } const h = { active: make(s) }; const replacement = make(x);', 'h.active = replacement;', 'multi', 'h.active.s'],
+  ['captured original', 'const h = { active: { s } }; const first = h.active;', 'h.active = { s: x };', 'single', 'first.s'],
+  ['mutated captured alias', 'const h = { active: { s } }; const first = h.active;', 'Object.assign(first, { s: x });', 'multi', 'h.active.s'],
+  ['nested helper return', 'const h = { s }; const box = { h }; function choose(a: typeof box) { return a.h; }', 'Object.assign(choose(box), { s: x });', 'multi'],
+  ['retained field after reassignment', 'let value = s; const h = { s: value };', 'value = x;', 'single'],
+  ['loop assignment', 'const h = { s };', 'for (h.s of [x]) {}', 'multi'],
+  ['callback invoked via call', 'const h = { s }; function invoke(cb: () => void) { cb.call(undefined); }', 'invoke(() => { h.s = x; });', 'multi'],
+  ['callback forwarded twice', 'const h = { s }; const apply = (cb: () => void) => cb(); function invoke(cb: () => void) { apply(cb); }', 'invoke(() => { h.s = x; });', 'multi'],
+  ['selected helper return', 'const h = { s }, other = { s }; function choose(use: boolean) { return use ? h : other; }', 'Object.assign(choose(true), { s: x });', 'multi'],
+  ['alternative helper returns', 'const h = { s }, other = { s }; function choose(use: boolean) { if (use) return h; return other; }', 'Object.assign(choose(true), { s: x });', 'multi'],
+  ['helper restoring the same store', 'const h = { s }; function restore() { h.s = s; }', 'restore();', 'single'],
+  ['aliased parent before mutation', 'const h = { active: { s } }; const get = () => h; const box = get();', 'box.active = { s: x };', 'multi', 'h.active.s'],
+  ['computed update from dynamic key', "const h = { s }; const key: string = 's';", 'Object.assign(h, { [key]: x });', 'multi'],
+  ['update built later', 'const h = { s }; const update: Partial<typeof h> = {}; update.s = x;', 'Object.assign(h, update);', 'multi'],
+  ['update to another field built later', 'const h = { s, other: s }; const update: Partial<typeof h> = {}; update.other = x;', 'Object.assign(h, update);', 'single'],
+  ['nested mutation after parent switch', 'const h = { active: { s } }; const next = { s }; h.active = next;', 'next.s = x;', 'multi', 'h.active.s'],
+  ['object returned after an await', 'const h = { s }; async function getHolder() { return h; }', 'Object.assign(await getHolder(), { s: x });', 'multi'],
+  ['default receiver', 'const h = { s }; function swap(target = h) { target.s = x; }', 'swap();', 'multi'],
+  ['undefined argument', 'const h = { s }; function swap(target = h) { target.s = x; }', 'swap(undefined);', 'multi'],
+  ['explicit receiver', 'const h = { s }; function swap(target = h) { target.s = x; }', 'swap(h);', 'multi'],
+  ['explicit copy', 'const h = { s }; function swap(target = h) { target.s = x; }', 'swap({ ...h });', 'single'],
+  ['destructured parameter', 'const h = { s }; function swap({ target }: {target: typeof h}) { target.s = x; }', 'swap({ target: h });', 'multi'],
+  ['destructured default', 'const h = { s }; function swap({ target = h }: {target?: typeof h} = {}) { target.s = x; }', 'swap();', 'multi'],
+  ['array index', 'const h = { s }; const items = [h];', 'items[0].s = x;', 'multi'],
+  ['array element copy', 'const h = { s }; const items = [{ ...h }];', 'items[0].s = x;', 'single'],
+  ['for-of binding', 'const h = { s };', 'for (const item of [h]) item.s = x;', 'multi'],
+  ['forEach binding', 'const h = { s };', '[h].forEach(item => { item.s = x; });', 'multi'],
+  ['forEach copy', 'const h = { s };', '[{ ...h }].forEach(item => { item.s = x; });', 'single'],
+  ['nested alias in spread', 'const h = { s }; const box = { h }; const copy = { ...box };', 'copy.h.s = x;', 'multi'],
+  ['skipped reset after return', 'const h = { s }; function move(reset = false) { h.s = x; if (!reset) return; h.s = s; }', 'move();', 'multi'],
+  ['taken reset after return', 'const h = { s }; function move(reset = false) { h.s = x; if (!reset) return; h.s = s; }', 'move(true);', 'single'],
+  ['conditional function reset', 'const h = { s }; function reset() { h.s = s; }', 'h.s = x; if (s === x) reset();', 'multi'],
+  ['conditional arrow reset', 'const h = { s }; const reset = () => { h.s = s; };', 'h.s = x; if (s === x) reset();', 'multi'],
+  ['conditional assign reset', 'const h = { s };', 'h.s = x; if (s === x) Object.assign(h, { s });', 'multi'],
+  ['short circuit reset', 'const h = { s };', 'h.s = x; s === x && (h.s = s);', 'multi'],
+  ['logical assignment reset', 'const h = { s };', 'h.s = x; h.s ||= s;', 'multi'],
+  ['nullish reset', 'const h = { s };', 'h.s = x; h.s ??= s;', 'multi'],
+  ['ineffective nullish change', 'const h = { s };', 'h.s ??= x;', 'single'],
+  ['switch alternatives', 'const h = { s };', 'switch (s === x) { case false: h.s = x; break; default: h.s = s; }', 'multi'],
+  ['unreachable switch default', 'const h = { s };', 'switch (1) { case 1: break; default: h.s = x; }', 'single'],
+  ['opposite helper calls', 'const h = { s }; function set(v: DurableObjectStorage) { h.s = v; }', 'if (s !== x) set(x); else set(s);', 'multi'],
+  ['possible default receiver', 'const h = { s }; function swap(o = h) { o.s = x; }', 'swap(s === x ? { ...h } : undefined);', 'multi'],
+  ['array pattern in a helper', 'const h = { s }; function swap([o]: (typeof h)[]) { o.s = x; }', 'swap([h]);', 'multi'],
+  ['rest arguments passed to forEach', 'const h = { s }; function swap(...objects: (typeof h)[]) { objects.forEach(o => { o.s = x; }); }', 'swap(h);', 'multi'],
+  ['destructuring into an existing variable', 'const h = { s }; let o = { ...h };', '[o] = [h]; o.s = x;', 'multi'],
+  ['shallow array spread', 'const h = { s }; const a = [h]; const list = [...a];', 'list[0].s = x;', 'multi'],
+  ['shallow copy of a nested holder', 'const h = { s }; const original = { nested: { h } }; const copy = { ...original };', 'copy.nested.h.s = x;', 'multi'],
+  ['shadowing a spread field', 'const h = { s }; const original = { h }; const copy = { ...original, h: { ...h } };', 'copy.h.s = x;', 'single'],
+  ['conditional nullish restore', 'const h = { s }; const initial = () => s;', 'h.s = x; initial() ?? (h.s = s);', 'multi'],
+  ['restore skipped by short circuit', 'const h = { s }; function reset() { h.s = s; }', 'h.s = x; false && reset();', 'multi'],
+  ['unconditional restore', 'const h = { s }; function reset() { h.s = s; }', 'h.s = x; reset();', 'single'],
+  ['helper that may exit', 'const h = { s }; function move(stop: boolean) { h.s = x; if (stop) return; h.s = s; }', 'move(s !== x);', 'multi'],
+  ['skipped reset in a loop', 'const h = { s };', 'for (const v of [x, s]) { h.s = v; if (v !== s) break; }', 'multi'],
+  ['skipped reset in a callback', 'const h = { s };', '[x, s].some(v => { h.s = v; return v === x; });', 'multi'],
+  ['switch with assignment in a helper', 'const h = { s }; const set = (v: DurableObjectStorage) => { h.s = v; };', 'switch (s === x) { case false: set(x); break; default: set(s); }', 'multi'],
+  ['conditional array', 'const h = { s }; const a = s !== x ? [h] : [{ ...h }];', 'a.forEach(o => { o.s = x; });', 'multi'],
+  ['conditional copy', 'const h = { s }; const a = s !== x ? [{ ...h }] : [{ ...h }];', 'a.forEach(o => { o.s = x; });', 'single'],
+  ['conditional spread', 'const h = { s }; const a = s !== x ? { h } : { h: { ...h } };', '({ ...a }).h.s = x;', 'multi'],
+  ['implicit return uses default', 'const h = { s }; function pick() { if (s === x) return { ...h }; } function change(target = h) { target.s = x; }', 'change(pick());', 'multi'],
+  ['early return in loop', 'const h = { s }; function change() { h.s = x; for (const o of [x]) { if (o !== s) return; } h.s = s; }', 'change();', 'multi'],
+  ['object rest contains alias', 'const h = { s }; const { ...rest } = { h };', 'rest.h.s = x;', 'multi'],
+  ['array rest contains alias', 'const h = { s }; const [, ...rest] = [x, h] as const;', 'rest[0].s = x;', 'multi'],
+  ['mapping an alias', 'const h = { s }; const a = [h].map(o => o);', 'a[0].s = x;', 'multi'],
+  ['mapping a copy', 'const h = { s }; const a = [h].map(o => ({ ...o }));', 'a[0].s = x;', 'single'],
+  ['appending an alias', 'const h = { s }; const a: (typeof h)[] = []; a.push(h);', 'for (const o of a) o.s = x;', 'multi'],
+  ['appending a copy', 'const h = { s }; const a: (typeof h)[] = []; a.push({ ...h });', 'for (const o of a) o.s = x;', 'single'],
+  ['short circuit alias', 'const h = { s }; const a = (s !== x && h) || { ...h };', 'a.s = x;', 'multi'],
+  ['nullish alias', 'const h = { s }; const a = (s === x ? { ...h } : undefined) ?? h;', 'a.s = x;', 'multi'],
+  ['skipped change on copy', 'const h = { s }; const copy = { ...h }; const a = copy || h;', 'a.s = x;', 'single'],
+  ['filtered array', 'const h = { s }; const a = [h].filter(o => o.s !== x);', 'a[0].s = x;', 'multi'],
+  ['array search', 'const h = { s }; const a = [h].find(o => o.s !== x)!;', 'a.s = x;', 'multi'],
+  ['early return in while', 'const h = { s }; function move() { h.s = x; while (s !== x) return; h.s = s; }', 'move();', 'multi'],
+  ['guarded reset in a loop', 'const h = { s };', 'for (const v of [x]) { h.s = v; if (v !== s) continue; h.s = s; }', 'multi'],
+  ['conditional callback', 'const h = { s }; const change = s === x ? () => { h.s = s; } : () => { h.s = x; };', 'change();', 'multi'],
+  ['callback passed a copy', 'const h = { s }; const a = { ...h }; const change = s !== x ? () => { a.s = x; } : () => { a.s = s; };', 'change();', 'single'],
+  ['replaced parent', 'const h = { active: { s } };', 'h.active = { s: x };', 'multi', 'h.active.s'],
+  ['stable parent', 'const h = { active: { s } };', '', 'single', 'h.active.s'],
+  ['changed intermediate object', 'const h = { route: { active: { s }, standby: { s } } }; const r = h.route;', "Reflect.set(r, 'active', { s: x });", 'multi', 'h.route.active.s'],
+  ['unchanged intermediate object', 'const h = { route: { active: { s }, standby: { s } } }; const r = h.route;', "Reflect.set(r, 'standby', { s: x });", 'single', 'h.route.active.s'],
+  ['boxed alias', 'const h = { s }; const box = { h };', 'Object.assign(box.h, { s: x });', 'multi'],
+  ['boxed copy', 'const h = { s }; const box = { h: { ...h } };', 'Object.assign(box.h, { s: x });', 'single'],
+  ['returned holder', 'const h = { s }; function choose() { return h; }', 'Object.assign(choose(), { s: x });', 'multi'],
+  ['returned copy', 'const h = { s }; function choose() { return { ...h }; }', 'Object.assign(choose(), { s: x });', 'single'],
+  ['setter changing the backing field', 'class Holder { value = s; get s() { return this.value; } set next(v: DurableObjectStorage) { this.value = v; } } const h = new Holder();', 'h.next = x;', 'multi'],
+  ['unrelated setter call', 'class Holder { value = s; other = s; get s() { return this.value; } set next(v: DurableObjectStorage) { this.other = v; } } const h = new Holder();', 'h.next = x;', 'single'],
+  ['called callback', 'const h = { s }; function invoke(cb: () => void) { cb(); }', 'invoke(() => Object.assign(h, { s: x }));', 'multi'],
+  ['ignored callback', 'const h = { s }; function ignore(cb: () => void) {}', 'ignore(() => { h.s = x; });', 'single'],
+  ['unused closure', 'const h = { s }; const change = () => { h.s = x; };', '', 'single'],
+  ['unchanged holder', 'const h = { s };', '', 'single'],
+  ['constant key', "const h = { s }; const key = 's';", 'h[key] = x;', 'multi'],
+  ['reflective change', 'const h = { s, other: s };', "Reflect.set(h, 's', x);", 'multi'],
+  ['reflective change elsewhere', 'const h = { s, other: s };', "Reflect.set(h, 'other', x);", 'single'],
+  ['assigned object', 'const h = { s };', 'Object.assign(h, { s: x });', 'multi'],
+  ['typed alias', 'const h = { s }; const a: { s: DurableObjectStorage } = h;', 'a.s = x;', 'multi'],
+  ['helper parameter', 'const h = { s }; function swap(o: { s: DurableObjectStorage }) { o.s = x; }', 'swap(h);', 'multi'],
+  ['changing getter', 'let first = true; const h = { get s() { const prev = first; first = false; return prev ? s : x; } };', '', 'multi'],
+  ['backing field', 'const h = { current: s, get s() { return this.current; } };', 'h.current = x;', 'multi'],
+  ['stable getter', 'const h = { current: s, get s() { return this.current; } };', '', 'single'],
+  ['unrelated property', 'const h = { s, other: s };', 'Object.assign(h, { other: x });', 'single'],
+  ['other holder', 'const h = { s }; const other = { s };', 'other.s = x;', 'single'],
+  ['read-only helper', 'const h = { s }; function read(o: { s: DurableObjectStorage }) { return o.s; }', 'read(h);', 'single'],
+  ['closed-over alias', 'const h = { s }; const change = () => Object.assign(h, { s: x });', 'change();', 'multi'],
+  ['typed getter', 'let count = 0; const h: { s: DurableObjectStorage } = { get s() { return count++ ? x : s; } };', '', 'multi'],
+  ['captured method', 'const h = { s }; class Switch { swap() { h.s = x; } }', 'new Switch().swap();', 'multi'],
+  ['getter on a class', 'class Holder { value = s; get s() { return this.value; } } const h = new Holder();', 'h.value = x;', 'multi'],
+  ['helper forwarding', 'const h = { s }; type H = { s: DurableObjectStorage }; function set(a: H) { a.s = x; } function relay(a: H) { set(a); }', 'relay(h);', 'multi'],
+  ['unrelated setter', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder(); const other = new Holder();', 'other.change();', 'single'],
+  ['changed object under a stable alias', 'const h = { s }; const alias = h;', 'Object.defineProperty(alias, "s", { value: x });', 'multi'],
+  ['alias assigned later', 'const h = { s }; let alias: { s: DurableObjectStorage }; alias = h;', 'alias.s = x;', 'multi'],
+  ['getter replaced', 'const h = { get s() { return s; } };', "Object.defineProperty(h, 's', { value: x });", 'multi'],
+  ['another instance of one class', 'class Holder { s = s; } const h = new Holder(); const other = new Holder();', 'other.s = x;', 'single'],
+  ['a getter backed by a changing getter', 'let n = 0; const h = { get v() { return n++ ? x : s; }, get s() { return this.v; } };', '', 'multi'],
+  ['unused method', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder();', '', 'single'],
+  ['called method', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder();', 'h.change();', 'multi'],
+] as const) {
+  const start = `export async function run(s: DurableObjectStorage, x: DurableObjectStorage) { ${setup}`;
+  storageCases[`nested transactions with ${label}`] = ['run', expected, `${start}
+    await ${receiver}.transaction(async t => {
+      await t.put('a', 1);
+      ${change}
+      await ${receiver}.transaction(async u => { await u.put('b', 2); });
+      throw new Error('stop');
+    });
+  }`];
+  storageCases[`alarm and KV with ${label}`] = ['run', expected, `${start}
+    void ${receiver}.setAlarm(1); ${change} ${receiver}.kv.put('b', 2);
+  }`];
+}
+const followUps: typeof VERDICTS = {
+  'set of stores deletion is local': ['del', 'none', `
+    export function del(s: DurableObjectStorage) { const pending = new Set([s]); pending.delete(s); }`],
+  'map of transactions deletion is local': ['del', 'none', `
+    export function del(t: DurableObjectTransaction) { const pending = new Map([[0, t]]); pending.delete(0); }`],
+  'deleting a bucket reference is local': ['del', 'none', `
+    export function del(bucket: R2Bucket) { new Set([bucket]).delete(bucket); }`],
+  'deleting through a stored value still counts': ['del', 'multi', `
+    export async function del(s: DurableObjectStorage, bucket: R2Bucket) {
+      const byName = new Map([['active', s]]);
+      await byName.get('active')!.delete('a');
+      await bucket.delete('b');
+    }`],
+  'union with durable delete still counts': ['del', 'multi', `
+    export async function del(target: Map<string, DurableObjectStorage> | DurableObjectStorage, bucket: R2Bucket) {
+      await target.delete('a');
+      await bucket.delete('b');
+    }`],
+  ...storageCases,
+  'catch restores after rejected selection': ['run', 'single', `
+    export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      const h = { s };
+      async function select(fail: boolean) { if (fail) throw 1; return x; }
+      await h.s.transaction(async t => {
+        await t.put('a', 1);
+        try { h.s = await select(true); } catch { h.s = s; }
+        await h.s.transaction(async u => { await u.put('b', 2); });
+      });
+    }`],
+  'rejected selection pauses between alarm and KV': ['run', 'multi', `
+    export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      const h = { s };
+      async function select(fail: boolean) { if (fail) throw 1; return x; }
+      void h.s.setAlarm(1);
+      try { h.s = await select(true); } catch { h.s = s; }
+      h.s.kv.put('b', 2);
+    }`],
+  'returned parameter as mutation target': ['run', 'multi', `export function run(h: {s: DurableObjectStorage}, x: DurableObjectStorage) {
+    function choose() { return h; }
+    void h.s.setAlarm(1); Object.assign(choose(), { s: x }); h.s.kv.delete('k'); }`],
+  'stable backing field on this': ['Box.run', 'single', `export class Box {
+    constructor(private readonly value: DurableObjectStorage) {} get s() { return this.value; }
+    run() { void this.s.setAlarm(1); this.s.kv.delete('k'); } }`],
+  'computed interface method': ['run', 'multi', `interface Port { computedWrite(): Promise<void> }
+    const key = 'computedWrite'; class Writer implements Port { async [key]() { await bucket.delete('a'); } }
+    export async function run(p: Port) { await p.computedWrite(); await bucket.delete('b'); }`],
+  'getter supplies interface method': ['run', 'multi', `interface Port { fromGetter(): Promise<void> }
+    class Writer implements Port { get fromGetter() { return async () => { await bucket.delete('a'); }; } }
+    export async function run(p: Port) { await p.fromGetter(); await bucket.delete('b'); }`],
+  'getter returns a named writing function': ['run', 'multi', `interface Port { getterFn(): Promise<void> }
+    async function remove() { await bucket.delete('a'); }
+    const writer: Port = { get getterFn() { return remove; } };
+    export async function run(p: Port) { await p.getterFn(); await bucket.delete('b'); }`],
+  'constructor passed through an alias': ['run', 'multi', `interface Port { staticWrite(): Promise<void> }
+    class Writer { static async staticWrite() { await bucket.delete('a'); } }
+    const alias = Writer; export const port: Port = alias;
+    export async function run(p: Port) { await p.staticWrite(); await bucket.delete('b'); }`],
+  'a class used only to construct instances': ['run', 'single', `interface Port { instanceRead(): Promise<void> }
+    class Reader { static async instanceRead() { await bucket.delete('a'); } async instanceRead() { await bucket.head('a'); } }
+    const alias = Reader; export const port: Port = new alias();
+    export async function run(p: Port) { await p.instanceRead(); await bucket.delete('b'); }`],
+  'the whole holder changed between writes': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    let holder = { s }; void holder.s.setAlarm(1); holder = { s: x }; holder.s.kv.delete('a'); }`],
+  'a write after two distinct instances of a field': ['run', 'multi', `class Holder { constructor(public s: DurableObjectStorage) {} }
+    export function run(a: Holder, b: Holder) { void a.s.setAlarm(1); b.s.kv.delete('a'); }`],
+  'a class passed as the interface value': ['run', 'multi', `interface Saver { saveClass(): Promise<void> }
+    class SaverClass { static async saveClass() { await bucket.delete('a'); } }
+    export async function run(s: Saver = SaverClass) { await s.saveClass(); await bucket.delete('b'); }`],
+  'a field switched by an earlier closure': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; const change = () => { holder.s = x; };
+    void holder.s.setAlarm(1); change(); holder.s.kv.delete('a'); }`],
+  'a reassigned interface method': ['run', 'multi', `interface Saver { rewrite(): Promise<void> }
+    const obj: Saver = { async rewrite() {} }; obj.rewrite = async () => { await bucket.delete('a'); };
+    export async function run(s: Saver) { await s.rewrite(); await bucket.delete('b'); }`],
+  'an incompatible generic constraint': ['run', 'single', `interface Saver<T> { value: T; saveNumber(): Promise<void> }
+    class Writer<T extends number> implements Saver<T> { constructor(public value: T) {} async saveNumber() { await bucket.delete('a'); } }
+    export async function run(s: Saver<string>) { await s.saveNumber(); await bucket.delete('b'); }`],
+  'a write supplied by a spread and then overridden': ['run', 'single', `interface Saver { tag: string; replaced(): Promise<void> }
+    const original = { async replaced() { await bucket.delete('a'); } };
+    const saver: Saver = { ...original, tag: 'x', async replaced() { await bucket.head('a'); } };
+    export async function run(s: Saver) { await s.replaced(); await bucket.delete('b'); }`],
+  'a storage assignment before both writes': ['run', 'single', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; holder.s = x; void holder.s.setAlarm(1); holder.s.kv.delete('a'); }`],
+  'a field assigned by key': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+    const holder = { s }; void holder.s.setAlarm(1); holder['s'] = x; holder.s.kv.delete('a'); }`],
+  'a transaction returned for later': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    const next = await s.transaction(async t => { await t.put('a', 1); return () => s.transaction(async t2 => { await t2.put('b', 1); }); });
+    await next();
+  }`],
+  'a transaction assigned for later': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    let later!: () => Promise<void>;
+    await s.transaction(async t => { await t.put('a', 1); later = () => s.transaction(async t2 => { await t2.put('b', 1); }); });
+    await later();
+  }`],
+  'a transaction scheduled by a detached promise': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async t => { await t.put('a', 1); void Promise.resolve().then(() => s.transaction(async t2 => { await t2.put('b', 1); })); });
+  }`],
+  'a returned inner transaction promise': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async t => { await t.put('a', 1); return s.transaction(async t2 => { await t2.put('b', 1); }); });
+  }`],
+  'an overload returned by a helper': ['run', 'multi', `${overloadedSave}
+    function getSaver() { return save; }
+    export async function run() { await getSaver()('a'); await bucket.put('b', '2'); }`],
+  'an overload in an array': ['run', 'multi', `${overloadedSave}
+    const savers = [save]; export async function run() { await savers[0]('a'); await bucket.put('b', '2'); }`],
+  'an overloaded method called by key': ['run', 'multi', `class Saver {
+    save(k: string): Promise<void>; save(k: number): Promise<void>;
+    async save(k: string | number) { await bucket.put(String(k), '1'); }
+    } export async function run(s: Saver) { await s['save']('a'); await bucket.put('b', '2'); }`],
+  'an indirect read-only overload': ['run', 'single', `${overloadedSave.replace("put(String(k), '1')", "head(String(k))")}
+    export async function run() { await [save][0]('a'); await bucket.put('b', '2'); }`],
+  'an alarm and KV across a field assignment': ['Box.save', 'multi', `
+    export class Box { constructor(private storage: DurableObjectStorage) {}
+      async save(other: DurableObjectStorage) { void this.storage.setAlarm(1); this.storage = other; this.storage.kv.put('a', 1); } }`],
+  'an alarm and KV across a property assignment': ['save', 'multi', `export function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    const holder = { s }; void holder.s.setAlarm(1); holder.s = other; holder.s.kv.put('a', 1); }`],
+  'a transaction on a reassigned property': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    const holder = { store: s };
+    await holder.store.transaction(async t => { await t.put('a', 1); holder.store = other;
+      await holder.store.transaction(async inner => { await inner.put('b', 1); }); });
+  }`],
+  'an alarm and KV across a local reassignment': ['save', 'multi', `export function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    let store = s; void store.setAlarm(1); store = other; store.kv.put('a', 1); }`],
+  'a stable storage field': ['Box.save', 'single', `export class Box { constructor(private storage: DurableObjectStorage) {}
+    save() { void this.storage.setAlarm(1); this.storage.kv.put('a', 1); } }`],
+  'a static writer beside a read-only instance method': ['run', 'single', `
+    interface Saver { probeStatic(): Promise<void> }
+    class Reader implements Saver { async probeStatic() { await bucket.head('a'); } static async probeStatic() { await bucket.delete('a'); } }
+    export async function run(s: Saver) { await s.probeStatic(); await bucket.delete('b'); }`],
+  'a direct static writer': ['run', 'multi', `class Writer { static async store() { await bucket.delete('a'); } }
+    export async function run() { await Writer.store(); await bucket.delete('b'); }`],
+  'a pause only in the terminating branch': ['save', 'single', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    if (!n) { await bucket.head('done'); return; }
+    s.kv.put('a', n); return save(s, n - 1); }`],
+  'a pause between a write and recursion only on exit': ['save', 'single', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    s.kv.put('a', n); if (!n) { await bucket.head('done'); return; } return save(s, n - 1); }`],
+  'recursive saves in promise continuations': ['save', 'multi', `export function save(s: DurableObjectStorage, n: number): Promise<void> {
+    s.kv.put('a', n); return n ? Promise.resolve().then(() => save(s, n - 1)) : Promise.resolve(); }`],
+  'an overridden base arrow property': ['run', 'multi', `class Base { arrowSave = async () => {}; }
+    class Derived extends Base { override arrowSave = async () => { await bucket.delete('a'); }; }
+    export async function run(s: Base) { await s.arrowSave(); await bucket.delete('b'); }`],
+  'a spread supplies the writing member': ['run', 'multi', `interface Saver { key: number; spreadSave(): Promise<void> }
+    const writes = { async spreadSave() { await bucket.delete('a'); } };
+    const saver: Saver = { ...writes, key: 1 };
+    export async function run(s: Saver) { await s.spreadSave(); await bucket.delete('b'); }`],
+  'a reassigned member supplies the write': ['run', 'multi', `interface Saver { replaceSave(): Promise<void> }
+    const saver = { replaceSave: async () => {} };
+    saver.replaceSave = async () => { await bucket.delete('a'); };
+    export async function run(s: Saver) { await s.replaceSave(); await bucket.delete('b'); }`],
+  'a generic implementation of an interface': ['run', 'multi', `interface Saver<T> { value: T; saveValue(): Promise<void> }
+    class Writer<T> implements Saver<T> { constructor(public value: T) {} async saveValue() { await bucket.delete('a'); } }
+    export async function run(s: Saver<string>) { await s.saveValue(); await bucket.delete('b'); }`],
+  ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source] satisfies [string, Verdict, string]])),
+  'a reduce initializer called without a pause': ['run', 'single', interrupted.run.replace('await bucket.head("pause")', '')],
+  'a reduceRight initializer called after a pause': ['run', 'multi', interrupted.run.replace('.reduce(', '.reduceRight(')],
+  'a read through super and one write in the override': ['Child.persistProbe', 'single', `
+    class Base { async persistProbe() { await bucket.head('a'); } }
+    export class Child extends Base { override async persistProbe() { await super.persistProbe(); await bucket.delete('b'); } }`],
+  'writes in both the base and the override': ['Child.persistBoth', 'multi', `
+    class Base { async persistBoth() { await bucket.delete('a'); } }
+    export class Child extends Base { override async persistBoth() { await super.persistBoth(); await bucket.delete('b'); } }`],
+  'a subclass supplies the interface field and inherits the write': ['run', 'multi', `
+    interface Saver { requiredKey: string; save(): Promise<void> }
+    class Base { async save() { await bucket.delete('a'); } }
+    class Child extends Base implements Saver { requiredKey = 'key'; }
+    export async function run(s: Saver) { await s.save(); await bucket.delete('b'); }`],
+  'a subclass overrides the inherited write with a read': ['run', 'single', `
+    interface Reader { readKey: string; save(): Promise<void> }
+    class Base { async save() { await bucket.delete('a'); } }
+    class Child extends Base implements Reader { readKey = 'key'; override async save() { await bucket.head('a'); } }
+    export async function run(s: Reader) { await s.save(); await bucket.delete('b'); }`],
+  'an interface property selects a writing function': ['run', 'multi', `
+    interface Saver { key: number; save(): Promise<void> }
+    declare const flag: boolean;
+    async function noop() {}
+    async function remove() { await bucket.delete('a'); }
+    const saver: Saver = { key: 1, save: flag ? noop : remove };
+    export async function run(s: Saver) { await s.save(); await bucket.delete('b'); }`],
+  'an abstract method followed by another write': ['save', 'multi', `abstract class Base { abstract persist(): Promise<void> }
+    class Store extends Base { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
+  'a concrete base with a writing override': ['save', 'multi', `class Base { async persist() {} }
+    class Store extends Base { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
+  'a quoted object method through an interface': ['save', 'multi', `interface Saver { saveKey(): Promise<void> }
+    const writer: Saver = { async 'saveKey'() { await bucket.delete('a'); } };
+    export async function save(s: Saver) { await s.saveKey(); await bucket.delete('b'); }`],
+  'a read-only implementation with the same inventory name as a writer': ['save', 'single', `
+    interface Reader { kind: 'read'; access(): Promise<void> }
+    class Factory {
+      reader(): Reader { return { kind: 'read', access: async () => { await bucket.head('a'); } }; }
+      writer() { return { kind: 'write', access: async () => { await bucket.delete('a'); } }; }
+    }
+    export async function save(s: Reader) { await s.access(); await bucket.delete('b'); }`],
+  'an object implementing a function property': ['save', 'multi', `interface Saver { persist: () => Promise<void> }
+    const writer: Saver = { persist: async () => { await bucket.delete('a'); } };
+    export async function save(s: Saver) { await s.persist(); await bucket.delete('b'); }`],
+  'alternative implementations of one call': ['save', 'single', `interface Saver { persist(): Promise<void> }
+    class A { async persist() { await bucket.delete('a'); } } class B { async persist() { await bucket.delete('b'); } }
+    export async function save(s: Saver) { await s.persist(); }`],
+  'a different receiver with the same method name': ['save', 'single', `interface Reader { readOnly: true; persist(): Promise<void> }
+    class Writer { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Reader) { await s.persist(); await bucket.delete('b'); }`],
+  'a named reducer with a writing promise chain': ['save', 'multi', `function remove(p: Promise<void>, id: string) {
+    return p.then(() => bucket.delete(id)); }
+    export function save(ids: string[]) { return ids.reduce(remove, Promise.resolve()); }`],
+  'a reduction only runs its initializer once': ['save', 'single', `export async function save(ids: string[]) {
+    await ids.reduce(p => p, bucket.delete('init')); }`],
+  'a synchronous reduction': ['save', 'single', `export async function save(s: DurableObjectStorage, ids: string[]) {
+    ids.reduce((n, id) => { s.kv.put(id, n); return n + 1; }, 0); }`],
+  'a reduction with an awaited accumulator': ['save', 'multi', `export async function save(s: DurableObjectStorage, ids: string[]) {
+    await ids.reduce(async (p, id) => { await p; s.kv.put(id, 1); }, Promise.resolve()); }`],
+  'a switch with a break before default': ['save', 'single', `export async function save(n: number) {
+    switch (n) { case 1: await bucket.delete('a'); case 2: break; default: await bucket.delete('b'); } }`],
+  'an awaited read before each recursive save': ['save', 'multi', `export async function save(s: DurableObjectStorage, n: number): Promise<void> {
+    await bucket.head('a'); s.kv.put('a', n); if (n) await save(s, n - 1); }`],
+  'only the base case writes': ['save', 'single', `export async function save(n: number): Promise<void> {
+    if (n) return save(n - 1); await bucket.delete('a'); }`],
+  'synchronous recursion': ['save', 'single', `export function save(s: DurableObjectStorage, n: number): void {
+    s.kv.put('a', n); if (n) save(s, n - 1); }`],
+  'synchronous KV arguments of Promise.all': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.kv.put('a', 1), s.kv.put('b', 1)]); }`],
+  'synchronous SQL arguments of Promise.all': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.sql.exec('DELETE FROM a'), s.sql.exec('DELETE FROM b')]); }`],
+  'a pause between Promise.all arguments': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.kv.put('a', 1), s.kv.put('b', !!(await bucket.head('b')))]); }`],
+  'an alarm beside synchronous KV': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    void s.setAlarm(1); s.kv.put('a', 1); await Promise.resolve(); }`],
+  'an alarm on another store': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    void s.setAlarm(1); other.kv.put('a', 1); }`],
+  'an alarm awaited before synchronous KV': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.setAlarm(1); s.kv.put('a', 1); }`],
+  'a nested transaction on one store': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); }); await s.put('b', 1); }); }`],
+  'a nested transaction on another store': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    await s.transaction(async () => { await other.transaction(async t => { await t.put('a', 1); }); await s.put('b', 1); }); }`],
+  'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
+};
+const fetchFixture = `
+  import { AwsClient } from 'aws4fetch';
+  declare const client: AwsClient;
+  async function send(method: string) { await client.fetch('url', { method }); }
+  export async function read() { await send('GET'); await bucket.delete('a'); }
+  export async function write() { await send('PUT'); await bucket.delete('a'); }
+  export async function dynamic(method: string) { await send(method); await bucket.delete('a'); }
+  export async function changed(method: string) { method = 'DELETE'; await client.fetch('url', { method }); }
+  export async function overwritten() { await changed('GET'); await bucket.delete('a'); }
+`;
+const fetchFile = 'workers/mail-backend/src/synthetic-kofra.ts';
+const cases = { ...VERDICTS, ...followUps };
+const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, {
+  ...Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])),
+  [fetchFile]: verdictHead + fetchFixture,
+});
+test('#253 shared S3 helper follows the HTTP method supplied by each caller', () => {
+  for (const name of ['read', 'write', 'dynamic', 'overwritten']) {
+    assert.equal(verdictFunctions.find((f) => f.id === `${fetchFile}#${name}`)?.multiStep, name !== 'read', name);
+  }
+});
+for (const [i, [name, [symbol, verdict]]] of Object.entries(cases).entries()) {
+  test(`#${name in followUps ? 253 : 163} ${name}`, () => {
     const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
     assert.equal(found ? (found.multiStep ? 'multi' : 'single') : 'none', verdict);
   });
