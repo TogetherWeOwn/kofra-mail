@@ -9,7 +9,7 @@ import { verifyMailWebDns } from './web-dns.mjs';
 import { staffDirectoryBatch } from './staff-inbox.mjs';
 import { senderFiles, verifySender } from './sender.mjs';
 import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
-  verifyDomainMappings, productionTarget, DeployError, versionId, WORKERS } from './deploy.mjs';
+  verifyDomainMappings, productionTarget, DeployError, TemporaryReadError, readAfterWrite, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { observability: 'workers/mail-observability', backend: 'workers/mail-backend',
@@ -78,13 +78,24 @@ export function runtime(work, domains = {}, directoryId, {
     });
   }
   async function get(path, mayNotExist = false, envelope = false) {
-    const response = await fetch(base + path, {
-      headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15_000),
-    });
-    const body = await response.json();
+    const endpoint = path.split('?')[0].replaceAll(account, '[account]').replaceAll(token, '[token]');
+    const failure = `Cloudflare GET ${endpoint} failed`;
+    let response;
+    try {
+      response = await fetch(base + path, {
+        headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new TemporaryReadError(`${failure} (no HTTP response)`);
+    }
+    const body = await response.json().catch(() => null);
     if (mayNotExist && response.status === 404 && body?.success === false && Array.isArray(body.errors) &&
         body.errors.length === 1 && [10007, 10090, 10092].includes(body.errors[0]?.code)) return null;
-    if (!response.ok || body?.success !== true || body.result == null) throw new DeployError('Cloudflare verification read failed');
+    if (!response.ok || body?.success !== true || body.result == null) {
+      const { status } = response;
+      const ErrorType = [404, 408, 429].includes(status) || status >= 500 ? TemporaryReadError : DeployError;
+      throw new ErrorType(`${failure} (HTTP ${status})`);
+    }
     return envelope ? body : body.result;
   }
   async function write(method, path, payload) {
@@ -181,7 +192,7 @@ export function runtime(work, domains = {}, directoryId, {
       return entry.version_id;
     },
     async ensureTriggers(role, version) {
-      await reconcileTriggers(WORKERS[role], readConfig(role), { get, write, async assertCurrent() {
+      await reconcileTriggers(WORKERS[role], readConfig(role), { get: path => readAfterWrite(() => get(path)), write, async assertCurrent() {
         if ((await ports.snapshot(role)).version !== version) throw new DeployError(`${role}: active version changed during trigger verification`);
         ports.assertCurrent();
       } });

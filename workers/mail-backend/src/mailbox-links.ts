@@ -1,4 +1,5 @@
 import type { FileLink } from '../../../contracts/mail-api/src/wire.ts';
+import type { LinkIdentity } from '../../../packages/link-storage/src/multipart.ts';
 import { HOUR_MS, isLinkId, LINK_HOURLY_FACTOR, LINK_TOTAL_FACTOR, linkUnexpired, linkUrl, type SendLink } from './file-links.ts';
 import { type LinkLocationRef } from './link-values.ts';
 import { iso } from './mailbox-api-input.ts';
@@ -74,14 +75,14 @@ export function chargeLink(sql: SqlStorage, linkId: string, bytes: number, now: 
 
 export type LinkTarget =
   | { status: 'live'; name: string; size: number; sender: { name: string; email: string }; expiresAt: number | null;
-      location: LinkLocationRef; key: string; fingerprint: string; token?: never }
+      location: LinkLocationRef; key: string; fingerprint: string; identity: LinkIdentity; token?: never }
   | { status: 'limit' };
 
-export function linkTarget(live: LiveLink, sql: SqlStorage, now: number, budget: LinkBudget): LinkTarget {
+export function linkTarget(live: LiveLink, sql: SqlStorage, now: number, budget: LinkBudget, identity: LinkIdentity): LinkTarget {
   if (budgetSpent(sql, live.link, now, budget)) return { status: 'limit' };
   const { link, send } = live;
   return { status: 'live', name: link.name, size: link.size, sender: { name: send.record.from.name, email: send.record.from.email },
-    expiresAt: link.expiresAt, location: link.location, key: link.key, fingerprint: link.fingerprint };
+    expiresAt: link.expiresAt, location: link.location, key: link.key, fingerprint: link.fingerprint, identity };
 }
 
 export function wireFileLink(sql: SqlStorage, row: LinkRow, send: SendRow, link: SendLink, now: number): FileLink {

@@ -57,7 +57,7 @@
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
     expectedMailbox: () => session,
-    onProblem: handleProblem,
+    onProblem: (failure, operation, late) => late ? void recheckMailbox(failure, operation) : handleProblem(failure, operation),
   });
   let labels = $state<Label[]>([]);
   let views = $state<ViewList>();
@@ -104,7 +104,7 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<unknown>; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -134,6 +134,7 @@
   let listState: string | undefined;
   let checkingForChanges = false;
   let recoveringAccess = $state(false);
+  let recoveryQueued = false;
   const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
@@ -163,6 +164,13 @@
     if (!updateErrors.includes(message)) {
       cancelledNotices.add(message);
       updateErrors.push(message);
+    }
+  }
+  function reportUpdate(change: PendingChange, message: string, cancelled = false) {
+    if (change.scope === access) (cancelled ? showCancelled : showUpdateError)(message);
+    else if (heldSearch?.changes.includes(change) && !heldSearch.errors.includes(message)) {
+      if (cancelled) cancelledNotices.add(message); else cancelledNotices.delete(message);
+      heldSearch.errors.push(message);
     }
   }
   function matchingMailbox<T extends { userId: string; workspaceId: string; mailboxId: string }>(saved: T | undefined, current: Session | undefined): T | undefined {
@@ -223,14 +231,24 @@
       await restoreRetainedDraft();
     }
   }
-  async function recoverSession() {
-    if (recoveringAccess) return;
+  async function recoverSession(queue = false) {
+    if (recoveringAccess) {
+      if (queue) recoveryQueued = true;
+      return;
+    }
     recoveringAccess = true;
     try {
-      const next = await checkMailbox();
-      if (next) reconcileSearch(next.state);
-    } catch {
-    } finally { recoveringAccess = false; }
+      do {
+        recoveryQueued = false;
+        try {
+          const next = await checkMailbox();
+          if (next) reconcileSearch(next.state);
+        } catch {}
+      } while (recoveryQueued && session?.mailboxUnconfirmed);
+    } finally {
+      recoveryQueued = false;
+      recoveringAccess = false;
+    }
   }
   async function retryMailbox() {
     error = '';
@@ -248,6 +266,17 @@
     if (!session?.mailbox || !edits || !hasContent(edits)) return retainedDraft;
     return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, edits };
   }
+  function hideUnconfirmedMailbox(queue = false) {
+    if (!session?.mailbox) return;
+    const unsaved = unsavedDraft();
+    const held = clickToHold();
+    applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
+    heldSearch = held;
+    // applySession forgot them because the unconfirmed session has no
+    // mailbox. The next session read decides whether they come back.
+    retainedDraft = unsaved;
+    void recoverSession(queue);
+  }
   function handleProblem(failure: MailApiError, operation: Operation) {
     if (operation === 'getSession' && isMailApiError(failure, 'unauthenticated')) {
       retainedDraft = unsavedDraft();
@@ -255,20 +284,26 @@
       return;
     }
     if (isMailApiError(failure, 'forbidden') && ROUTES[operation].access === 'member') {
-      const unsaved = operation === 'getSession' ? undefined : unsavedDraft();
-      if (operation === 'getSession') applySession(undefined);
-      else if (session?.mailbox) {
-        const held = clickToHold();
-        applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
-        heldSearch = held;
-        void recoverSession();
-      }
-      // applySession forgot them because the unconfirmed session has no
-      // mailbox. The next session read decides whether they come back.
-      retainedDraft = unsaved;
+      if (operation === 'getSession') {
+        forgetRetainedDraft();
+        applySession(undefined);
+      } else hideUnconfirmedMailbox();
       return;
     }
     if (operation !== 'getSession' && (failure.status === 401 || failure.status === 403)) void recoverSession();
+  }
+  // The newer check may still have found the old mailbox, or already have
+  // confirmed this one. Keep the mail and any newer click until a fresh read
+  // decides. If that read fails, hide the mailbox until a read confirms it.
+  async function recheckMailbox(failure: MailApiError, operation: Operation) {
+    if (failure.status !== 401 && failure.status !== 403) return;
+    const scope = access;
+    try { await checkMailbox(); }
+    catch {
+      if (scope !== access) return;
+      if (session?.mailbox) hideUnconfirmedMailbox(true);
+      else handleProblem(failure, operation);
+    }
   }
   function clearSearchResults() {
     if (!thread) threadRequest++;
@@ -934,9 +969,20 @@
     let saved: SavedUpdate | undefined;
     const listTicket = request;
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending = { scope };
+    const pending: PendingChange = { scope, folder: change.folder, saved: false, ended: pendingUpdate, newerMoves: new Map() };
+    if (change.folder) {
+      // Restored access allows a newer move before this one ends.
+      for (const earlier of pendingChanges) for (const id of ids) earlier.newerMoves.set(id, pending);
+      latestMove = pending;
+    }
+    // A move that changed nothing leaves the outcome to a newer one. Any other failed move may still arrive last,
+    // which only a saved move to the same folder makes harmless.
+    const replaced = (changedNothing: boolean) => ids.every(id => {
+      const newer = pending.newerMoves.get(id);
+      return newer && (changedNothing || (newer.saved && newer.folder === change.folder));
+    });
+    const unfinishedRetry = () => ids.map(id => pending.newerMoves.get(id)).find(newer => newer && newer.folder === change.folder && !newer.saved && pendingChanges.has(newer));
     pendingChanges.add(pending);
-    if (change.folder) latestMove = pending;
     try {
       if (waited && shown && !conversation) {
         const latest = await readThread(shown.thread.id, ticket);
@@ -949,13 +995,15 @@
         }
       }
       const changed = await updateThreads(ids, change, conversation ?? shown);
-      if (pending.scope !== access) return;
       if (!changed) {
         if (conversation && ticket === threadRequest) showUpdateError(conversationChanged);
-        else if (change.folder) showCancelled(`The move to ${destination} was cancelled. Check your search results and try again.`);
-        else if (conversation) reportClosed();
+        else if (change.folder) {
+          if (!replaced(true)) reportUpdate(pending, `The move to ${destination} was cancelled. Check your search results and try again.`, true);
+        } else if (conversation) reportClosed();
         return;
       }
+      pending.saved = true;
+      if (pending.scope !== access) return;
       saved = { scope, ids, change: requested };
       const superseded = listTicket !== request || ticket !== threadRequest;
       const movedOpen = change.folder && latestOpen && ids.includes(latestOpen.id);
@@ -983,16 +1031,11 @@
     } catch (cause) {
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
-      if (pending.scope !== access) {
-        if (heldSearch?.changes.includes(pending) && !heldSearch.errors.includes(message)) {
-          cancelledNotices.delete(message);
-          heldSearch.errors.push(message);
-        }
-        return;
-      }
-      listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
-      showUpdateError(message);
-      if (!moved) return;
+      if (pending.scope === access) listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
+      // A retry that is still being sent decides whether this warning matters.
+      if (change.folder && !moved) for (let newer = unfinishedRetry(); newer; newer = unfinishedRetry()) await newer.ended;
+      if (!change.folder || !replaced(moved)) reportUpdate(pending, message);
+      if (pending.scope !== access || !moved) return;
       const newerOpen = view === 'search' && ticket !== threadRequest && latestOpen?.ticket === threadRequest ? latestOpen : undefined;
       if (view === 'search') invalidateSearchPages(!!newerOpen);
       if (newerOpen) return await finishNewerOpen(newerOpen);
