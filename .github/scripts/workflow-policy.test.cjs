@@ -146,6 +146,12 @@ test("the PR head check follows the source of a ref through inputs, environment 
   assert.equal(usesPullRequestHead({ jobs: { a: { steps: [{ with: { ref: "${{ github.event.repository.default_branch }}" } }] } } }), false);
 });
 
+test("a trailing line of spaces does not hide a project command from the write-token check", () => {
+  const job = parse("permissions: { contents: write }\nsteps:\n  - run: |-\n      echo\n      npm ci\n        \n");
+  assert.ok(canWrite(job, {}) && runsProjectCode(job));
+  assert.equal(runsProjectCode({ steps: [{ run: "echo" }] }), false);
+});
+
 test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
 });
@@ -421,6 +427,14 @@ ${indent}  steps: [{ run: echo }]`);
 }
 
 const tagGuard = "startsWith(github.ref, 'refs/tags/production-')";
+test("a tag expression must occupy the entire condition", () => {
+  const wrapped = "${{ " + tagGuard + " }}";
+  assert.equal(tagOnly({ deploy: { if: wrapped } }, "deploy"), true);
+  for (const value of [wrapped + " ", wrapped + "\n", " " + wrapped]) {
+    assert.throws(() => tagOnly({ deploy: { if: value } }, "deploy"), /entire condition/);
+  }
+});
+
 for (const [form, condition] of [
   ["a blank line", `>-\n      ${tagGuard}\n\n      || github.ref_name == 'main'`],
   ["one extra space", `${tagGuard}\n     || github.ref_name == 'main'`],
@@ -642,11 +656,27 @@ test("no automatic workflow has a token that can start another workflow", () => 
   assert.deepEqual(found.map(({ file }) => file), []);
 });
 
-test("an app token can grant Actions write access even with empty workflow permissions", () => {
-  for (const [permission, expected] of [["write", true], ["read", false], ["${{ inputs.permission }}", true]]) {
-    const app = { uses: "actions/create-github-app-token", with: { "permission-actions": permission } };
-    assert.equal(canDispatch({ permissions: {}, jobs: { build: { steps: [app] } } }), expected);
-    assert.equal(canDispatch({ permissions: {}, jobs: { call: { with: app.with } } }), expected);
+for (const [grant, expected] of [["write", true], ["read", false]]) {
+  test(`the token check ${expected ? "flags" : "allows"} Actions ${grant} access in step and job inputs`, () => {
+    for (const key of ["permission-actions", "actions", "token-actions", "github_actions"]) {
+      const inputs = parse(`"${key}": '${grant}'`);
+      const app = { uses: "actions/create-github-app-token", with: inputs };
+      const call = { uses: "./.github/workflows/build.yml", with: inputs };
+      for (const job of [{ steps: [app] }, call]) {
+        assert.equal(canDispatch({ on: "push", permissions: {}, jobs: { build: job } }), expected, key);
+      }
+    }
+  });
+}
+
+test("token permissions can also be supplied as a single input", () => {
+  for (const [inputs, expected] of [
+    [{ permissions: "contents: read\nactions: write" }, true],
+    [{ permissions: "actions: read" }, false],
+    [{ permissions: "write-all" }, true],
+    [{ "permission-actions": "${{ inputs.permission }}" }, true],
+  ]) {
+    assert.equal(canDispatch({ permissions: {}, jobs: { call: { with: inputs } } }), expected);
   }
 });
 
