@@ -34,13 +34,23 @@ async function withLinks(run: (h: Fixture, mail: MailService, from: string, link
 
 type LinkInput = { linkUploadId: string; name: string; size: number; expiry: LinkExpiry; link: StoredFileLink };
 let uploads = 0;
-async function linkFile(links: Links, bytes: Uint8Array<ArrayBuffer>, options: { name?: string; expiry?: LinkExpiry; kind?: 'deployment' | 'workspace' } = {}): Promise<LinkInput> {
+async function linkFile(h: Fixture, links: Links, bytes: Uint8Array<ArrayBuffer>, options: { name?: string; expiry?: LinkExpiry; kind?: 'deployment' | 'workspace' } = {}): Promise<LinkInput> {
   const kind = options.kind ?? 'deployment';
   const fields = kind === 'deployment' ? DEPLOYMENT_LOCATION : WORKSPACE_LOCATION;
-  const key = `${fields.prefix}ws/${WS}/${MB}/upload-${++uploads}`;
+  const id = crypto.randomUUID();
+  const key = `${fields.prefix}ws/${WS}/${MB}/${id}`;
+  const locationId = kind === 'deployment' ? 'links' : WORKSPACE_LOCATION_ID;
+  const fingerprint = await locationFingerprint(fields);
+  const name = options.name ?? `file-${++uploads}.bin`;
+  const now = await h.sends.now();
   links.put(kind, key, bytes);
-  return { linkUploadId: `upload-${uploads}`, name: options.name ?? `file-${uploads}.bin`, size: bytes.byteLength, expiry: options.expiry ?? 30,
-    link: { location: { kind, id: kind === 'deployment' ? 'links' : WORKSPACE_LOCATION_ID }, key, fingerprint: await locationFingerprint(fields) } };
+  await h.directoryChange(`INSERT INTO link_objects
+    (workspace_id, mailbox_id, id, location_kind, location_id, fingerprint, object_key, name, size, parts, state, etag, request_fingerprint, idem_expires, created_at, day)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'complete', ?, ?, ?, ?, ?)`,
+  WS, MB, id, kind, locationId, fingerprint, key, name, bytes.byteLength, Math.max(1, Math.ceil(bytes.byteLength / (16 * 1024 * 1024))),
+  sha(bytes), JSON.stringify([['name', name], ['size', bytes.byteLength]]), now + day, now, Math.floor(now / day));
+  return { linkUploadId: id, name, size: bytes.byteLength, expiry: options.expiry ?? 30,
+    link: { location: { kind, id: locationId }, key, fingerprint, uploadId: id } };
 }
 const bytesOf = (size: number, seed = 1) => Uint8Array.from({ length: size }, (_, i) => (i * 31 + seed) & 0xff);
 
@@ -327,6 +337,89 @@ test('an R2 override releases an upload whose completion version is absent on HE
   assert.equal(sha(await download.arrayBuffer()), sha(bytes));
 }, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true } }));
 
+test('a saved upload only serves its original bytes on full and resumed downloads', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90);
+  const upload = await realUpload(mail, 'saved-version', new Blob([approved]));
+  const draft = await realDraft(mail, from, upload.id);
+  const attachment = { kind: 'file_link' as const, linkUploadId: upload.id, expiry: 7 };
+  const saved = await mail.replaceDraft(draft.id, { ...bodyOf(from), attachments: [attachment] }, { ifMatch: draft.revision });
+  const send = await mail.sendDraft(saved.id, { idempotencyKey: 'send-saved-version', ifMatch: saved.revision });
+  const [link] = await frozen(h, send.id);
+  await h.advance(UNDO);
+  const download = () => links.fetch(path(link, '/download'));
+  const original = await download();
+  assert.equal(original.status, 200);
+  assert.equal(sha(await original.arrayBuffer()), sha(approved));
+  const etag = original.headers.get('etag');
+  assert.ok(etag);
+  const resume = () => links.fetch(path(link, '/download'), { headers: { range: 'bytes=40-', 'if-range': etag } });
+
+  links.put('workspace', link.key, bytesOf(approved.length, 2));
+  assert.equal((await download()).status, 502);
+  assert.deepEqual(await mail.completeLinkUpload(upload.id), upload);
+  assert.equal((await resume()).status, 502);
+  assert.deepEqual(links.stores.workspace.calls.slice(-2).map(call => call.status), [412, 412]);
+  assert.ok(links.stores.workspace.objects.delete(link.key));
+  assert.equal((await download()).status, 502);
+
+  links.put('workspace', link.key, approved);
+  const restored = await resume();
+  assert.equal(restored.status, 206);
+  assert.equal(sha(await restored.arrayBuffer()), sha(approved.slice(40)));
+  assert.equal(await emailCalls(h), 0);
+}, { fileLinks: { uploads: true, hourlyFactor: 2, totalFactor: 2 } }));
+
+test('links to files uploaded before bucket versioning keep serving only the original object', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90);
+  const changed = bytesOf(90, 2);
+  const store = links.stores.workspace;
+  const submit = async (name: string) => {
+    const upload = await realUpload(mail, name, new Blob([approved]));
+    assert.deepEqual(await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id), [{ version_id: null }]);
+    const draft = await realDraft(mail, from, upload.id);
+    const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-${name}`, ifMatch: draft.revision });
+    return { send, link: (await frozen(h, send.id))[0] };
+  };
+  const { send, link } = await submit('mailed-before-versioning');
+  await h.advance(UNDO);
+  await h.consumer('drain', WS, MB);
+  assert.equal((await mail.getSend(send.id)).state, 'sent');
+  const download = (headers?: Record<string, string>) => links.fetch(path(link, '/download'), { headers });
+  const before = await download();
+  assert.equal(before.status, 200);
+  assert.equal(sha(await before.arrayBuffer()), sha(approved));
+  const resume = { range: 'bytes=40-', 'if-range': before.headers.get('etag')! };
+  const queued = await submit('queued-before-versioning');
+
+  store.enableVersioning();
+  const full = await download();
+  assert.equal(full.status, 200);
+  assert.equal(sha(await full.arrayBuffer()), sha(approved));
+  const partial = await download(resume);
+  assert.equal(partial.status, 206);
+  assert.equal(sha(await partial.arrayBuffer()), sha(approved.slice(40)));
+  await h.advance(UNDO);
+  await h.consumer('drain', WS, MB);
+  assert.equal((await mail.getSend(queued.send.id)).state, 'sent');
+
+  store.objects.set(link.key, changed);
+  assert.equal((await download()).status, 502);
+  assert.equal((await download(resume)).status, 502);
+  assert.deepEqual(store.calls.slice(-2).map(call => call.status), [412, 412]);
+
+  const forward = store.fetch;
+  store.fetch = async () => new Response(changed, { headers: {
+    etag: `"${sha(changed)}"`, 'content-length': String(changed.byteLength), 'x-amz-version-id': 'null' } });
+  assert.equal((await download()).status, 502);
+  store.fetch = forward;
+
+  store.objects.set(link.key, approved);
+  store.versions.push({ key: link.key, versionId: 'v-replacement' });
+  assert.equal((await download()).status, 502);
+  assert.equal((await download(resume)).status, 502);
+  assert.deepEqual(store.calls.slice(-2).map(call => call.status), [200, 206]);
+}, uploadOptions));
+
 test('link release rejects a missing or changed ETag, changed size or conflicting version before EMAIL', () => {
   const headers: Record<string, string> = {};
   return withLinks(async (h, mail, from, links) => {
@@ -354,18 +447,28 @@ test('link release rejects a missing or changed ETag, changed size or conflictin
 
 test('a legacy upload without a saved ETag still requires an exact version match', () => {
   const headers: Record<string, string> = {};
-  return withLinks(async (h, mail, from) => {
-    for (const match of [false, true]) {
-      const upload = await realUpload(mail, `legacy-${match}`);
+  return withLinks(async (h, mail, from, links) => {
+    for (const state of ['unidentified', 'missing', 'matching']) {
+      const match = state === 'matching';
+      const upload = await realUpload(mail, `legacy-${state}`);
       const [row] = await h.directoryRows('SELECT version_id FROM link_objects WHERE id = ?', upload.id);
-      await h.directoryChange('UPDATE link_objects SET etag = NULL WHERE id = ?', upload.id);
+      await h.directoryChange('UPDATE link_objects SET etag = NULL, version_id = ? WHERE id = ?',
+        state === 'unidentified' ? null : row.version_id, upload.id);
       if (match) headers['x-amz-version-id'] = String(row.version_id);
       const draft = await realDraft(mail, from, upload.id);
-      const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-legacy-${match}`, ifMatch: draft.revision });
+      const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-legacy-${state}`, ifMatch: draft.revision });
       await h.advance(UNDO);
       await h.consumer('drain', WS, MB);
       assert.equal((await mail.getSend(send.id)).state, match ? 'sent' : 'failed');
       assert.equal(await emailCalls(h), match ? 1 : 0);
+      if (match) {
+        const [link] = await frozen(h, send.id);
+        const response = await links.fetch(path(link, '/download'));
+        assert.equal(response.status, 200);
+        assert.equal(sha(await response.arrayBuffer()), sha(bytesOf(90)));
+        delete headers['x-amz-version-id'];
+        assert.equal((await links.fetch(path(link, '/download'))).status, 502);
+      }
     }
   }, { fileLinks: { uploads: true, workspaceVersionIdsOnly: true, objectHeaders: headers } });
 });
@@ -512,7 +615,7 @@ test('the frozen link block is escaped in HTML and release replay builds identic
 
 test('a sent file link routes by its token hash, serves its page and its bytes, and only the hash is stored', () => withLinks(async (h, mail, from, links) => {
   const bytes = bytesOf(70_000);
-  const id = await submit(h, mail, from, [await linkFile(links, bytes, { name: 'Plan.pdf' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytes, { name: 'Plan.pdf' })]);
   const [link] = await frozen(h, id);
   assert.match(link.token, /^[A-Za-z0-9_-]{21}[AQgw]$/, '128 random bits');
   assert.equal(link.host, LINK_HOST);
@@ -535,7 +638,7 @@ test('a sent file link routes by its token hash, serves its page and its bytes, 
 }));
 
 test('a file link has no routing row and is not live until its release is published', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10))]);
   const [link] = await frozen(h, id);
   await h.publishFailure(true);
   await h.advance(UNDO);
@@ -549,8 +652,8 @@ test('a file link has no routing row and is not live until its release is publis
 }));
 
 test('every request after a revocation, a deletion or expiresAt answers 404, and the list shows the link state', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(500)), await linkFile(links, bytesOf(600), { expiry: 1 }),
-    await linkFile(links, bytesOf(700))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(500)), await linkFile(h, links, bytesOf(600), { expiry: 1 }),
+    await linkFile(h, links, bytesOf(700))]);
   const [revoked, expiring, deleted] = await frozen(h, id);
   assert.deepEqual((await mail.listLinks({})).items.map(link => link.state), ['pending', 'pending', 'pending'], 'not live before the release is published');
   await h.advance(UNDO);
@@ -581,7 +684,7 @@ test('every request after a revocation, a deletion or expiresAt answers 404, and
 }));
 
 test('a token reveals nothing: unknown, malformed, revoked and expired links answer the same 404', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10)), await linkFile(links, bytesOf(10), { expiry: 1 })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10)), await linkFile(h, links, bytesOf(10), { expiry: 1 })]);
   const [revoked, expired] = await frozen(h, id);
   await h.advance(UNDO);
   await mail.revokeLink(revoked.id);
@@ -599,7 +702,7 @@ test('a token reveals nothing: unknown, malformed, revoked and expired links ans
     assert.deepEqual(await shape(target), reference, target);
   }
   assert.ok(!reference.body.includes(revoked.token) && !reference.body.includes(expired.token));
-  const live = (await frozen(h, await submit(h, mail, from, [await linkFile(links, bytesOf(10), { expiry: 'never' })])))[0];
+  const live = (await frozen(h, await submit(h, mail, from, [await linkFile(h, links, bytesOf(10), { expiry: 'never' })])))[0];
   await h.advance(UNDO);
   assert.equal((await links.fetch(path(live))).status, 200);
   const forged = `${'D'.repeat(21)}A`;
@@ -611,7 +714,7 @@ test('a token reveals nothing: unknown, malformed, revoked and expired links ans
 }));
 
 test('revokeLink answers only after the publish barrier; the revocation already stops downloads', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await h.publishFailure(true);
@@ -629,7 +732,7 @@ test('revokeLink answers only after the publish barrier; the revocation already 
 }));
 
 test('a revocation survives a restore, from the snapshot and from a delta', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100)), await linkFile(links, bytesOf(100)), await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100)), await linkFile(h, links, bytesOf(100)), await linkFile(h, links, bytesOf(100))]);
   const [early, late, kept] = await frozen(h, id);
   await h.advance(UNDO);
   await h.consumer('drain', WS, MB);
@@ -644,7 +747,7 @@ test('a revocation survives a restore, from the snapshot and from a delta', () =
 }));
 
 test('the operator revokes a link by id or by token hash', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100)), await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100)), await linkFile(h, links, bytesOf(100))]);
   const [byId, byHash] = await frozen(h, id);
   await h.advance(UNDO);
   await h.publishFailure(true);
@@ -659,7 +762,7 @@ test('the operator revokes a link by id or by token hash', () => withLinks(async
 
 test('ranged requests count their bytes, counters answer 429, and the total budget holds across hours', () => withLinks(async (h, mail, from, links) => {
   const size = 1000;
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(size))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(size))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   const ranged = await links.fetch(path(link, '/download'), { headers: { range: 'bytes=0-99' } });
@@ -682,7 +785,7 @@ test('ranged requests count their bytes, counters answer 429, and the total budg
 
 test('concurrent downloads cannot exceed the byte budget', () => withLinks(async (h, mail, from, links) => {
   const size = 4096;
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(size))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(size))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   const answers = await Promise.all(Array.from({ length: 12 }, async () => {
@@ -695,7 +798,7 @@ test('concurrent downloads cannot exceed the byte budget', () => withLinks(async
 
 test('Range resumes work, an If-Range mismatch serves the whole file, and a range past the end answers 416', () => withLinks(async (h, mail, from, links) => {
   const bytes = bytesOf(100_000, 7);
-  const id = await submit(h, mail, from, [await linkFile(links, bytes)]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytes)]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   const first = await links.fetch(path(link, '/download'), { headers: { range: 'bytes=0-39999' } });
@@ -724,7 +827,7 @@ test('Range resumes work, an If-Range mismatch serves the whole file, and a rang
 }));
 
 test('download headers follow content-origin 3.4 whatever the provider returns', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(300), { name: 'report "final"; v2.html' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(300), { name: 'report "final"; v2.html' })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   for (const range of [undefined, 'bytes=10-19']) {
@@ -745,7 +848,7 @@ test('download headers follow content-origin 3.4 whatever the provider returns',
   'access-control-allow-origin': '*', 'cache-control': 'public, max-age=31536000', 'content-security-policy': 'default-src *', 'x-amz-meta-note': 'hello' } } }));
 
 test('a provider answer of another length or range is never served, and nothing is charged for it', () => withLinks(async (h, mail, from, links) => {
-  const file = await linkFile(links, bytesOf(1000));
+  const file = await linkFile(h, links, bytesOf(1000));
   const id = await submit(h, mail, from, [file]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
@@ -758,22 +861,23 @@ test('a provider answer of another length or range is never served, and nothing 
 
 test('a workspace location serves with its own read key, and a repointed location is never read', () => withLinks(async (h, mail, from, links) => {
   const bytes = bytesOf(2048, 3);
-  const id = await submit(h, mail, from, [await linkFile(links, bytes, { kind: 'workspace' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytes, { kind: 'workspace' })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
+  const before = links.stores.workspace.calls.length;
   const response = await links.fetch(path(link, '/download'));
   assert.equal(response.status, 200);
   assert.equal(sha(await response.arrayBuffer()), sha(bytes));
-  assert.deepEqual(links.stores.workspace.calls.map(call => [call.op, call.signedBy]), [['GetObject', 'ws-reader-0001']], 'only the read key reads');
+  assert.deepEqual(links.stores.workspace.calls.slice(before).map(call => [call.op, call.signedBy]), [['GetObject', 'ws-reader-0001']], 'only the read key reads');
   await h.directoryChange("UPDATE link_storage_locations SET bucket = 'other-bucket' WHERE location_id = ?", WORKSPACE_LOCATION_ID);
   assert.equal((await links.fetch(path(link, '/download'))).status, 502, 'the location fingerprint no longer matches');
-  assert.equal(links.stores.workspace.calls.length, 1, 'and nothing was read from it');
+  assert.equal(links.stores.workspace.calls.length, before + 1, 'and nothing was read from it');
 }));
 
 test('a location with a routed link cannot be deleted, and release step 4b writes no reference to a location being deleted', () => withLinks(async (h, mail, from, links) => {
   const location = { workspaceId: WS, locationId: WORKSPACE_LOCATION_ID };
   assert.equal(await links.control('inUse', [location]), false);
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(64), { kind: 'workspace' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(64), { kind: 'workspace' })]);
   const [link] = await frozen(h, id);
   await h.directoryChange("UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'x', delete_claimed_at = ? WHERE location_id = ?",
     await h.sends.now(), WORKSPACE_LOCATION_ID);
@@ -794,8 +898,60 @@ test('a location with a routed link cannot be deleted, and release step 4b write
   await assert.rejects(h.as('admin').deleteLinkLocation(WORKSPACE_LOCATION_ID), { code: 'location_in_use' });
 }));
 
+test('queued mail waits on a live or renewed delete claim and dispatches once after an interrupted deletion expires', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90, 1);
+  const upload = await realUpload(mail, 'interrupted-delete', new Blob([approved]));
+  const draft = await realDraft(mail, from, upload.id);
+  const send = await mail.sendDraft(draft.id, { idempotencyKey: 'send-interrupted-delete', ifMatch: draft.revision });
+  const [link] = await frozen(h, send.id);
+  assert.equal(link.location.kind, 'workspace');
+  assert.equal(link.location.id, WORKSPACE_LOCATION_ID);
+  const locationState = () => h.directoryRows(
+    'SELECT state, delete_claim, delete_claimed_at FROM link_storage_locations WHERE workspace_id = ? AND location_id = ?',
+    WS, WORKSPACE_LOCATION_ID);
+
+  const claimedAt = await h.sends.now();
+  await h.directoryChange(
+    "UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'interrupted-1', delete_claimed_at = ? WHERE workspace_id = ? AND location_id = ?",
+    claimedAt, WS, WORKSPACE_LOCATION_ID);
+  await h.advance(UNDO);
+  assert.equal((await h.sendState(send.id)).row?.state, 'queued');
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  assert.deepEqual(await h.sends.queue(), []);
+  assert.equal((await links.fetch(path(link))).status, 404);
+  assert.deepEqual(await locationState(), [{ state: 'deleting', delete_claim: 'interrupted-1', delete_claimed_at: claimedAt }]);
+
+  const [due1] = (await h.sendState(send.id)).drive;
+  const renewedAt = due1 - 59_999;
+  await h.directoryChange(
+    "UPDATE link_storage_locations SET state = 'deleting', delete_claim = 'renewed-2', delete_claimed_at = ? WHERE workspace_id = ? AND location_id = ?",
+    renewedAt, WS, WORKSPACE_LOCATION_ID);
+  await h.advance(due1 - await h.sends.now());
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  assert.deepEqual(await h.sends.queue(), []);
+  assert.deepEqual(await locationState(), [{ state: 'deleting', delete_claim: 'renewed-2', delete_claimed_at: renewedAt }]);
+
+  const [due2] = (await h.sendState(send.id)).drive;
+  assert.ok(due2 >= renewedAt + 60_000);
+  await h.advance(due2 - await h.sends.now());
+  assert.deepEqual(await locationState(), [{ state: 'active', delete_claim: null, delete_claimed_at: null }]);
+  assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), [{ link_id: link.id }]);
+  assert.deepEqual(await h.sends.queue(), [{ kind: 'dispatch', ws: WS, mb: MB, sendId: send.id }]);
+
+  const download = await links.fetch(path(link, '/download'));
+  assert.equal(download.status, 200);
+  assert.equal(sha(await download.arrayBuffer()), sha(approved));
+  links.put('workspace', link.key, bytesOf(approved.byteLength, 2));
+  assert.equal((await links.fetch(path(link, '/download'))).status, 502);
+  assert.equal(links.stores.workspace.calls.at(-1)?.status, 412);
+  links.put('workspace', link.key, approved);
+  await h.consumer('drain', WS, MB);
+  assert.equal(await emailCalls(h), 1);
+  assert.equal((await mail.getSend(send.id)).state, 'sent');
+}, uploadOptions));
+
 test('a routing row that already names another link holds the send as a breach and enqueues nothing', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(64))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(64))]);
   const [link] = await frozen(h, id);
   await h.directoryChange(`INSERT INTO file_links (token_hash, link_id, workspace_id, mailbox_id, location_kind, location_id, created_at)
     VALUES (?, ?, ?, 'other-mailbox', 'deployment', 'links', 0)`, tokenHash(link.token), 'a'.repeat(26), WS);
@@ -810,7 +966,7 @@ test('a location no link uses is deleted', () => withLinks(async h => {
 }));
 
 test('the flood bucket runs before any lookup', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await links.floodCap(0);
@@ -828,7 +984,7 @@ test('the flood bucket runs before any lookup', () => withLinks(async (h, mail, 
 }));
 
 test('a report reaches the operator alert with the link id only, at most 10 per link', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   const reported = await links.fetch(path(link, '/report'), { method: 'POST', body: 'why=spam' });
@@ -848,7 +1004,7 @@ test('a report reaches the operator alert with the link id only, at most 10 per 
 }));
 
 test('no token or token hash appears in any log', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100)), await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100)), await linkFile(h, links, bytesOf(100))]);
   const [kept, revoked] = await frozen(h, id);
   await h.advance(UNDO);
   await h.consumer('drain', WS, MB);
@@ -872,7 +1028,7 @@ test('no token or token hash appears in any log', () => withLinks(async (h, mail
 }));
 
 test('a send claimed after its links passed the floor ends link_expired with no EMAIL call, and the sender sees why', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await h.advance(link.expiresAt! - hour + minute - await h.sends.now());
@@ -885,7 +1041,7 @@ test('a send claimed after its links passed the floor ends link_expired with no 
 }));
 
 test('a send claimed at or after its links expired ends link_expired with no EMAIL call', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await h.advance(link.expiresAt! - await h.sends.now());
@@ -897,7 +1053,7 @@ test('a send claimed at or after its links expired ends link_expired with no EMA
 }));
 
 test('the floor is checked again in authorizeDispatch, immediately before the EMAIL call', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await h.advance(link.expiresAt! - hour - 2 * minute - await h.sends.now());
@@ -915,7 +1071,7 @@ test('the floor is checked again in authorizeDispatch, immediately before the EM
 }));
 
 test('an internal recipient below the floor at the handoff decision ends link_expired and receives nothing', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })], [OTHER]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })], [OTHER]);
   const [link] = await frozen(h, id);
   await h.box('member', 'setOutboxDown', true);
   await h.advance(UNDO);
@@ -933,7 +1089,7 @@ test('an internal recipient below the floor at the handoff decision ends link_ex
 }));
 
 test('the handoff floor is read at the decision, after the remote waits before it', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })], [OTHER]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })], [OTHER]);
   const [link] = await frozen(h, id);
   await h.sends.shortHandlerBudget();
   await h.box('member', 'pauseAt', 'handoff:decide');
@@ -947,7 +1103,7 @@ test('the handoff floor is read at the decision, after the remote waits before i
 }));
 
 test('an accepted handoff whose sent commit is lost and reruns below the floor is still delivered', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100), { expiry: 1 })], [OTHER]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100), { expiry: 1 })], [OTHER]);
   const [link] = await frozen(h, id);
   await h.box('member', 'crashAtHandoff', 'handoff:commit');
   await h.advance(UNDO);
@@ -962,8 +1118,8 @@ test('an accepted handoff whose sent commit is lost and reruns below the floor i
 }));
 
 test('the message carries one line per file link from the frozen record; a never-expiring link says so', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(5 * 1024 * 1024 + 1), { name: 'Video.mp4', expiry: 7 }),
-    await linkFile(links, bytesOf(10), { name: 'Notes.txt', expiry: 'never' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(5 * 1024 * 1024 + 1), { name: 'Video.mp4', expiry: 7 }),
+    await linkFile(h, links, bytesOf(10), { name: 'Notes.txt', expiry: 'never' })]);
   const [video, notes] = await frozen(h, id);
   assert.equal(notes.expiresAt, null);
   await h.advance(UNDO);
@@ -982,7 +1138,7 @@ test('the message carries one line per file link from the frozen record; a never
 }));
 
 test('release step 4b routes every link before the enqueue; an outage of the routing table waits', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(100))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(100))]);
   const [link] = await frozen(h, id);
   await links.control('routesDown', [true]);
   await h.advance(UNDO);
@@ -996,7 +1152,7 @@ test('release step 4b routes every link before the enqueue; an outage of the rou
   assert.equal((await h.sends.queue()).length, 1);
 }));
 
-test('drafts take a file link only with a valid expiry; a carried link keeps its upload; sendDraft needs a link host', () => withLinks(async (h, mail, from, links) => {
+test('drafts take a file link only with a valid expiry; a carried link keeps its upload; sendDraft needs a link host', () => withLinks(async (h, mail, from) => {
   const base = { from, to: [{ email: OUTSIDE }], cc: [], bcc: [], subject: 'S', body: 'B' };
   await assert.rejects(mail.createDraft({ ...base, attachments: [{ kind: 'file_link', linkUploadId: 'nope' }] }, { idempotencyKey: 'a' }), { code: 'not_found' });
   for (const expiry of [0, 3651, 1.5, 'forever', null]) {
@@ -1005,23 +1161,22 @@ test('drafts take a file link only with a valid expiry; a carried link keeps its
   }
   const tooMany = Array.from({ length: 33 }, (_, i) => ({ kind: 'file_link' as const, linkUploadId: `u${i}` }));
   await assert.rejects(mail.createDraft({ ...base, attachments: tooMany }, { idempotencyKey: 'many' }), { code: 'invalid_request' });
-  const file = await linkFile(links, bytesOf(10), { expiry: 7 });
-  const seeded = await links.control<{ id: string; revision: string }>('seedDraft', [{ from, to: [OUTSIDE], links: [file] }]);
-  const draft = await mail.getDraft(seeded.id);
-  assert.deepEqual(draft.attachments, [{ kind: 'file_link', linkUploadId: file.linkUploadId, name: file.name, size: 10, expiry: 7 }]);
-  const replaced = await mail.replaceDraft(seeded.id, { ...base, attachments: [{ kind: 'file_link', linkUploadId: file.linkUploadId, expiry: 'never' }] },
+  const upload = await realUpload(mail, 'carried', new Blob([bytesOf(10)]));
+  const draft = await realDraft(mail, from, upload.id, 7);
+  assert.deepEqual(draft.attachments, [{ kind: 'file_link', linkUploadId: upload.id, name: upload.name, size: 10, expiry: 7 }]);
+  const replaced = await mail.replaceDraft(draft.id, { ...base, attachments: [{ kind: 'file_link', linkUploadId: upload.id, expiry: 'never' }] },
     { ifMatch: draft.revision });
-  assert.deepEqual(replaced.attachments, [{ kind: 'file_link', linkUploadId: file.linkUploadId, name: file.name, size: 10, expiry: 'never' }]);
-  const sent = await mail.sendDraft(seeded.id, { idempotencyKey: 'send', ifMatch: replaced.revision });
+  assert.deepEqual(replaced.attachments, [{ kind: 'file_link', linkUploadId: upload.id, name: upload.name, size: 10, expiry: 'never' }]);
+  const sent = await mail.sendDraft(draft.id, { idempotencyKey: 'send', ifMatch: replaced.revision });
   assert.equal((await frozen(h, sent.id))[0].expiresAt, null);
   assert.deepEqual((await mail.listLinks({})).items.map(link => link.state), ['pending']);
   const restored = await mail.undoSend(sent.id, { idempotencyKey: 'undo' });
   assert.equal(restored.attachments[0].kind, 'file_link');
   assert.deepEqual((await mail.listLinks({})).items, []);
-}));
+}, uploadOptions));
 
 test('without a link host only a draft with file links cannot be sent; every other draft sends', () => withLinks(async (h, mail, from, links) => {
-  const seeded = await links.control<{ id: string; revision: string }>('seedDraft', [{ from, to: [OUTSIDE], links: [await linkFile(links, bytesOf(10))] }]);
+  const seeded = await links.control<{ id: string; revision: string }>('seedDraft', [{ from, to: [OUTSIDE], links: [await linkFile(h, links, bytesOf(10))] }]);
   await assert.rejects(mail.sendDraft(seeded.id, { idempotencyKey: 'k', ifMatch: seeded.revision }), { code: 'feature_unavailable' });
   const plain = await mail.createDraft({ from, to: [{ email: OUTSIDE }], cc: [], bcc: [], subject: 'No links', body: 'Text only', attachments: [] },
     { idempotencyKey: 'plain' });
@@ -1041,7 +1196,7 @@ test('link uploads are not served yet and session features say so', () => withLi
 }));
 
 test('the flood bucket keys IPv6 clients by their /64 and IPv4 clients by address', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10))]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   await links.floodCap(1);
@@ -1055,13 +1210,15 @@ test('the flood bucket keys IPv6 clients by their /64 and IPv4 clients by addres
 }));
 
 test('a frozen key outside the location prefix, or with a dot segment, is never read', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10)), await linkFile(links, bytesOf(10))]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10)), await linkFile(h, links, bytesOf(10))]);
   const [outside, dotted] = await frozen(h, id);
   await h.advance(UNDO);
   links.put('deployment', 'elsewhere/secret', bytesOf(10));
   links.put('deployment', 'secret', bytesOf(10));
   await links.control('setKey', [id, 0, 'elsewhere/secret']);
   await links.control('setKey', [id, 1, 'files/../secret']);
+  await h.directoryChange('UPDATE link_objects SET object_key = ? WHERE id = ?', 'elsewhere/secret', outside.uploadId!);
+  await h.directoryChange('UPDATE link_objects SET object_key = ? WHERE id = ?', 'files/../secret', dotted.uploadId!);
   const before = links.stores.deployment.calls.length;
   assert.equal((await links.fetch(path(outside, '/download'))).status, 502, 'outside the prefix');
   assert.equal((await links.fetch(path(dotted, '/download'))).status, 502, 'a dot segment');
@@ -1071,18 +1228,19 @@ test('a frozen key outside the location prefix, or with a dot segment, is never 
 test('a workspace location inside a refused zone is not read at serve time, and without the zones no workspace link is served', async () => {
   for (const refusedZones of [JSON.stringify(['mail.example', 'example.test']), null]) {
     await withLinks(async (h, mail, from, links) => {
-      const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10), { kind: 'workspace' }), await linkFile(links, bytesOf(10))]);
+      const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10), { kind: 'workspace' }), await linkFile(h, links, bytesOf(10))]);
       const [workspace, deployment] = await frozen(h, id);
       await h.advance(UNDO);
+      const before = links.stores.workspace.calls.length;
       assert.equal((await links.fetch(path(workspace, '/download'))).status, 502, String(refusedZones));
-      assert.equal(links.stores.workspace.calls.length, 0, 'nothing was read from the workspace location');
+      assert.equal(links.stores.workspace.calls.length, before, 'nothing was read from the workspace location');
       assert.equal((await links.fetch(path(deployment, '/download'))).status, 200, 'the deployment location is the operator\'s own');
     }, { fileLinks: { refusedZones } });
   }
 });
 
 test('a report after the sent alert was pruned raises no second alert', () => withLinks(async (h, mail, from, links) => {
-  const id = await submit(h, mail, from, [await linkFile(links, bytesOf(10), { expiry: 'never' })]);
+  const id = await submit(h, mail, from, [await linkFile(h, links, bytesOf(10), { expiry: 'never' })]);
   const [link] = await frozen(h, id);
   await h.advance(UNDO);
   for (let n = 1; n <= 10; n++) assert.equal((await links.fetch(path(link, '/report'), { method: 'POST' })).status, 200);
@@ -1097,3 +1255,214 @@ test('a report after the sent alert was pruned raises no second alert', () => wi
   assert.deepEqual(await h.directoryRows("SELECT key FROM mail_alerts WHERE key LIKE 'link_reported:%'"), []);
   assert.equal((await reported()).length, 1, 'no second alert');
 }));
+
+test('links without upload IDs fail closed at draft carry, send submission, release and download', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90, 1);
+  const replacement = bytesOf(90, 2);
+  const key = `${DEPLOYMENT_LOCATION.prefix}ws/${WS}/${MB}/legacy-no-id`;
+  links.put('deployment', key, approved);
+  const legacyFile: LinkInput = {
+    linkUploadId: 'legacy-no-id', name: 'legacy.bin', size: approved.byteLength, expiry: 30,
+    link: { location: { kind: 'deployment', id: 'links' }, key, fingerprint: await locationFingerprint(DEPLOYMENT_LOCATION) },
+  };
+  const seeded = await links.control<{ id: string; revision: string }>('seedDraft', [{ from, to: [OUTSIDE], links: [legacyFile] }]);
+  await assert.rejects(mail.replaceDraft(seeded.id, {
+    ...bodyOf(from), attachments: [{ kind: 'file_link', linkUploadId: legacyFile.linkUploadId, expiry: 'never' }],
+  }, { ifMatch: seeded.revision }), { code: 'not_found' });
+  await assert.rejects(mail.sendDraft(seeded.id, { idempotencyKey: 'send-legacy-draft', ifMatch: seeded.revision }), { code: 'not_found' });
+
+  for (const replace of [false, true]) {
+    const upload = await realUpload(mail, `drop-pre-${replace}`, new Blob([approved]));
+    const draft = await realDraft(mail, from, upload.id);
+    const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-drop-pre-${replace}`, ifMatch: draft.revision });
+    const [link] = await frozen(h, send.id);
+    await links.control('dropUploadId', [send.id, 0]);
+    if (replace) links.put('workspace', link.key, replacement);
+    await h.advance(UNDO);
+    assert.equal((await mail.getSend(send.id)).state, 'failed');
+    assert.deepEqual(ledgerOf(await h.sendState(send.id)), ['external:failed:delivery_error']);
+    assert.equal(await emailCalls(h), 0);
+    assert.deepEqual(await h.directoryRows('SELECT link_id FROM file_links'), []);
+  }
+
+  for (const replace of [false, true]) {
+    const upload = await realUpload(mail, `drop-post-${replace}`, new Blob([approved]));
+    const draft = await realDraft(mail, from, upload.id);
+    const send = await mail.sendDraft(draft.id, { idempotencyKey: `send-drop-post-${replace}`, ifMatch: draft.revision });
+    const [link] = await frozen(h, send.id);
+    await h.advance(UNDO);
+    assert.equal((await links.fetch(path(link, '/download'))).status, 200);
+    await links.control('dropUploadId', [send.id, 0]);
+    if (replace) links.put('workspace', link.key, replacement);
+    const before = links.stores.workspace.calls.length;
+    assert.equal((await links.fetch(path(link))).status, 404);
+    assert.equal((await links.fetch(path(link, '/download'))).status, 404);
+    assert.equal(links.stores.workspace.calls.length, before);
+  }
+}, uploadOptions));
+
+test('replacement during lost-completion recovery, pre-completion injection and part tampering fail closed', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90, 1);
+  const replacement = bytesOf(90, 2);
+  const store = links.stores.workspace;
+  const keyOf = async (id: string) => String((await h.directoryRows('SELECT object_key FROM link_objects WHERE id = ?', id))[0].object_key);
+  const expectUploading = async (id: string) => {
+    assert.deepEqual(await h.directoryRows('SELECT state, etag FROM link_objects WHERE id = ?', id), [{ state: 'uploading', etag: null }]);
+    await assert.rejects(realDraft(mail, from, id), { code: 'not_found' });
+  };
+
+  // Lost completion followed by same-size replacement before retry.
+  const lost = await mail.createLinkUpload({ name: 'lost-replace.bin', size: approved.byteLength }, { idempotencyKey: 'lost-replace' });
+  await mail.putLinkPart(lost.id, 1, { bytes: new Blob([approved]) });
+  store.loseNextComplete();
+  await assert.rejects(mail.completeLinkUpload(lost.id), { code: 'unavailable' });
+  store.objects.set(await keyOf(lost.id), replacement);
+  await assert.rejects(mail.completeLinkUpload(lost.id), { code: 'invalid_request' });
+  await expectUploading(lost.id);
+
+  // Replacement racing between recovery HEAD and recovery GET.
+  const raced = await mail.createLinkUpload({ name: 'lost-race.bin', size: approved.byteLength }, { idempotencyKey: 'lost-race' });
+  await mail.putLinkPart(raced.id, 1, { bytes: new Blob([approved]) });
+  const racedKey = await keyOf(raced.id);
+  store.loseNextComplete();
+  await assert.rejects(mail.completeLinkUpload(raced.id), { code: 'unavailable' });
+  const forward = store.fetch;
+  let swapped = false;
+  store.fetch = async (request: Request) => {
+    const response = await forward(request);
+    if (!swapped && request.method === 'HEAD' && new URL(request.url).pathname.endsWith(`/${racedKey}`)) {
+      swapped = true;
+      store.objects.set(racedKey, replacement);
+    }
+    return response;
+  };
+  await assert.rejects(mail.completeLinkUpload(raced.id), { code: 'unavailable' });
+  store.fetch = forward;
+  assert.equal(swapped, true);
+  assert.equal(store.calls.at(-1)?.status, 412);
+  await assert.rejects(mail.completeLinkUpload(raced.id), { code: 'invalid_request' });
+  await expectUploading(raced.id);
+
+  // Pre-completion object injection before any part upload, and after uploading all parts.
+  for (const withPart of [false, true]) {
+    const injected = await mail.createLinkUpload({ name: `inject-${withPart}.bin`, size: approved.byteLength }, { idempotencyKey: `inject-${withPart}` });
+    if (withPart) await mail.putLinkPart(injected.id, 1, { bytes: new Blob([approved]) });
+    store.objects.set(await keyOf(injected.id), replacement);
+    await assert.rejects(mail.completeLinkUpload(injected.id), { code: 'invalid_request' });
+    await expectUploading(injected.id);
+  }
+
+  // Same-size part tampering in storage before completion.
+  const tampered = await mail.createLinkUpload({ name: 'tampered.bin', size: approved.byteLength }, { idempotencyKey: 'tampered' });
+  await mail.putLinkPart(tampered.id, 1, { bytes: new Blob([approved]) });
+  const [{ provider_upload: providerUpload }] = await h.directoryRows('SELECT provider_upload FROM link_objects WHERE id = ?', tampered.id);
+  store.uploads.get(String(providerUpload))!.set(1, replacement);
+  await assert.rejects(mail.completeLinkUpload(tampered.id), { code: 'invalid_request' });
+  await expectUploading(tampered.id);
+
+  // Valid lost-completion recovery on an unversioned store serves only the approved digest.
+  const valid = await mail.createLinkUpload({ name: 'valid-recovery.bin', size: approved.byteLength }, { idempotencyKey: 'valid-recovery' });
+  await mail.putLinkPart(valid.id, 1, { bytes: new Blob([approved]) });
+  store.loseNextComplete();
+  await assert.rejects(mail.completeLinkUpload(valid.id), { code: 'unavailable' });
+  assert.equal((await mail.completeLinkUpload(valid.id)).state, 'complete');
+  const draft = await realDraft(mail, from, valid.id);
+  const send = await mail.sendDraft(draft.id, { idempotencyKey: 'send-valid-recovery', ifMatch: draft.revision });
+  const [link] = await frozen(h, send.id);
+  await h.advance(UNDO);
+  const original = await links.fetch(path(link, '/download'));
+  assert.equal(original.status, 200);
+  assert.equal(sha(await original.arrayBuffer()), sha(approved));
+  const resume = () => links.fetch(path(link, '/download'), { headers: { range: 'bytes=40-', 'if-range': original.headers.get('etag')! } });
+  const partial = await resume();
+  assert.equal(partial.status, 206);
+  assert.equal(sha(await partial.arrayBuffer()), sha(approved.slice(40)));
+  store.objects.set(link.key, replacement);
+  assert.equal((await links.fetch(path(link, '/download'))).status, 502);
+  assert.equal(store.calls.at(-1)?.status, 412);
+}, uploadOptions));
+
+test('a provider omitting ETag or version ID fails closed at every stage', () => withLinks(async (h, mail, from, links) => {
+  const approved = bytesOf(90, 1);
+  const store = links.stores.workspace;
+  const forward = store.fetch;
+  let strip: ((request: Request, response: Response) => boolean) | undefined;
+  let ignoreIfMatch = false;
+  store.fetch = async (request: Request) => {
+    const req = ignoreIfMatch && request.headers.has('if-match')
+      ? new Request(request, { headers: Object.fromEntries([...request.headers].filter(([k]) => k !== 'if-match')) }) : request;
+    const response = await forward(req);
+    if (!strip?.(req, response)) return response;
+    const headers = new Headers(response.headers);
+    headers.delete('etag');
+    headers.delete('x-amz-version-id');
+    const body = req.method === 'POST' && new URL(req.url).searchParams.has('uploadId')
+      ? (await response.text()).replace(/<ETag>[^<]*<\/ETag>/, '') : req.method === 'HEAD' ? null : response.body;
+    return new Response(body, { status: response.status, headers });
+  };
+  const isPart = (r: Request) => r.method === 'PUT' && new URL(r.url).searchParams.has('partNumber');
+  const isComplete = (r: Request) => r.method === 'POST' && new URL(r.url).searchParams.has('uploadId');
+
+  // UploadPart without ETag
+  const noPart = await mail.createLinkUpload({ name: 'no-part-etag.bin', size: approved.byteLength }, { idempotencyKey: 'no-part-etag' });
+  strip = isPart;
+  await assert.rejects(mail.putLinkPart(noPart.id, 1, { bytes: new Blob([approved]) }), { code: 'unavailable' });
+
+  // CompleteMultipart without ETag
+  const noComplete = await mail.createLinkUpload({ name: 'no-complete-etag.bin', size: approved.byteLength }, { idempotencyKey: 'no-complete-etag' });
+  strip = undefined;
+  await mail.putLinkPart(noComplete.id, 1, { bytes: new Blob([approved]) });
+  strip = isComplete;
+  await assert.rejects(mail.completeLinkUpload(noComplete.id), { code: 'unavailable' });
+  assert.deepEqual(await h.directoryRows('SELECT state, etag, version_id FROM link_objects WHERE id = ?', noComplete.id),
+    [{ state: 'uploading', etag: null, version_id: null }]);
+
+  // Recovery HEAD and recovery GET without ETag
+  for (const method of ['HEAD', 'GET'] as const) {
+    const u = await mail.createLinkUpload({ name: `no-rec-${method}.bin`, size: approved.byteLength }, { idempotencyKey: `no-rec-${method}` });
+    strip = undefined;
+    await mail.putLinkPart(u.id, 1, { bytes: new Blob([approved]) });
+    store.loseNextComplete();
+    await assert.rejects(mail.completeLinkUpload(u.id), { code: 'unavailable' });
+    strip = r => r.method === method;
+    await assert.rejects(mail.completeLinkUpload(u.id), { code: 'unavailable' });
+    assert.deepEqual(await h.directoryRows('SELECT state, etag, version_id FROM link_objects WHERE id = ?', u.id),
+      [{ state: 'uploading', etag: null, version_id: null }]);
+  }
+
+  // Release HEAD without ETag
+  strip = undefined;
+  const rel = await realUpload(mail, 'no-rel-etag', new Blob([approved]));
+  const relDraft = await realDraft(mail, from, rel.id);
+  const relSend = await mail.sendDraft(relDraft.id, { idempotencyKey: 'send-no-rel-etag', ifMatch: relDraft.revision });
+  strip = r => r.method === 'HEAD';
+  await h.advance(UNDO);
+  assert.equal((await mail.getSend(relSend.id)).state, 'failed');
+  assert.deepEqual(ledgerOf(await h.sendState(relSend.id)), ['external:failed:delivery_error']);
+  assert.equal(await emailCalls(h), 0);
+
+  // Download GET without ETag (nothing charged)
+  strip = undefined;
+  const dl = await realUpload(mail, 'no-dl-etag', new Blob([approved]));
+  const dlDraft = await realDraft(mail, from, dl.id);
+  const dlSend = await mail.sendDraft(dlDraft.id, { idempotencyKey: 'send-no-dl-etag', ifMatch: dlDraft.revision });
+  const [dlLink] = await frozen(h, dlSend.id);
+  await h.advance(UNDO);
+  ignoreIfMatch = true;
+  strip = r => r.method === 'GET';
+  assert.equal((await links.fetch(path(dlLink, '/download'))).status, 502);
+  ignoreIfMatch = false;
+  strip = undefined;
+
+  // Saved row with neither ETag nor version ID fails closed before calling storage (nothing charged)
+  await h.directoryChange('UPDATE link_objects SET etag = NULL, version_id = NULL WHERE id = ?', dl.id);
+  const before = store.calls.length;
+  assert.equal((await links.fetch(path(dlLink, '/download'))).status, 502);
+  assert.equal(store.calls.length, before);
+
+  // Restoring the saved ETag serves the full approved bytes using the untouched budget
+  await h.directoryChange('UPDATE link_objects SET etag = ? WHERE id = ?', sha(approved), dl.id);
+  const ok = await links.fetch(path(dlLink, '/download'));
+  assert.equal(ok.status, 200);
+  assert.equal(sha(await ok.arrayBuffer()), sha(approved));
+}, { fileLinks: { uploads: true, hourlyFactor: 1, totalFactor: 1 } }));

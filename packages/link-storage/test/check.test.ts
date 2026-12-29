@@ -1,9 +1,28 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import { checkLinkLocation, linkEndpoint, locationFields, refusedZones, S3Credentials, type LinkLocationFields } from '../src/index.ts';
 import { ALL_OPS, fakeS3, MULTIPART_OPS, READ_OPS, type FakeS3Options, type S3Op } from './fake-s3.ts';
-import { LinkMultipart } from '../src/multipart.ts';
+import { LinkMultipart, matchesLinkIdentity } from '../src/multipart.ts';
 import { objectUrl, s3Request } from '../src/s3.ts';
+
+class NodeDigestStream extends WritableStream<ArrayBufferView> {
+  readonly digest: Promise<ArrayBuffer>;
+  constructor(algorithm: string) {
+    if (algorithm !== 'SHA-256') throw new Error(`Unsupported digest ${algorithm}`);
+    const hash = createHash('sha256');
+    let done!: (value: ArrayBuffer) => void;
+    let fail!: (reason: unknown) => void;
+    super({
+      write(chunk) { hash.update(new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength)); },
+      close() { done(new Uint8Array(hash.digest()).buffer); },
+      abort(reason) { fail(reason); },
+    });
+    this.digest = new Promise((resolve, reject) => { done = resolve; fail = reject; });
+  }
+}
+if (!('DigestStream' in crypto)) Object.assign(crypto, { DigestStream: NodeDigestStream });
+const sha256 = (bytes: Uint8Array) => createHash('sha256').update(bytes).digest('hex');
 
 const READ = { accessKeyId: 'FAKEREADKEY0001', secretAccessKey: 'fake-read-secret-value-0001' };
 const WRITE = { accessKeyId: 'FAKEWRITEKEY002', secretAccessKey: 'fake-write-secret-value-0002' };
@@ -201,9 +220,68 @@ test('a streamed part can finish after a simulated minute without exceeding its 
     request.signal.throwIfAborted();
     assert.deepEqual((await reader.read()).value, Uint8Array.of(23));
     assert.equal((await reader.read()).done, true);
-    return new Response(null, { status: 200 });
+    return new Response(null, { status: 200, headers: { etag: '"part-1"' } });
   });
-  await multipart.part('upload', 1, body, 2);
+  assert.deepEqual(await multipart.part('upload', 1, body, 2), { etag: 'part-1', sha256: sha256(Uint8Array.of(17, 23)) });
+});
+
+test('part and complete reject missing ETags, and verifyParts checks multi-part digests and identity', async () => {
+  const existing = Object.getOwnPropertyDescriptor(globalThis, 'FixedLengthStream');
+  Object.defineProperty(globalThis, 'FixedLengthStream', { configurable: true, value: class extends TransformStream { constructor() { super(); } } });
+  try {
+    const missingPartEtag = new LinkMultipart(fields, credentials.write, 'riaklo/no-etag', async () => new Response(null, { status: 200 }));
+    await assert.rejects(missingPartEtag.part('upload', 1, new Blob([Uint8Array.of(1)]).stream(), 1), /Unexpected link storage response/);
+
+    const missingCompleteEtag = new LinkMultipart(fields, credentials.write, 'riaklo/no-etag', async () =>
+      new Response('<CompleteMultipartUploadResult><Key>riaklo/no-etag</Key></CompleteMultipartUploadResult>'));
+    await assert.rejects(missingCompleteEtag.complete('upload', [{ number: 1, etag: '"a"' }]), /Unexpected link storage response/);
+
+    const first = Uint8Array.of(1, 2, 3), second = Uint8Array.of(4, 5);
+    const whole = Uint8Array.of(1, 2, 3, 4, 5);
+    const parts = [{ size: first.byteLength, sha256: sha256(first) }, { size: second.byteLength, sha256: sha256(second) }];
+    const saved = { etag: sha256(whole), version: 'v1' };
+    const answer = (response: Response) => new LinkMultipart(fields, credentials.write, 'riaklo/verify', async () => response).verifyParts(saved, parts);
+    const okHeaders = (extra: Record<string, string> = {}) => ({ etag: `"${saved.etag}"`, 'content-length': String(whole.byteLength), 'x-amz-version-id': 'v1', ...extra });
+    const chunked = (bytes: Uint8Array, step: number) => new ReadableStream<Uint8Array>({
+      start(controller) {
+        for (let i = 0; i < bytes.byteLength; i += step) controller.enqueue(bytes.slice(i, i + step));
+        controller.close();
+      },
+    });
+    assert.deepEqual(await answer(new Response(chunked(whole, 2), { status: 200, headers: okHeaders() })), saved);
+    assert.equal(await answer(new Response(Uint8Array.of(1, 2, 3, 4, 9), { status: 200, headers: okHeaders() })), 'mismatch');
+    assert.equal(await answer(new Response(null, { status: 412 })), null);
+    assert.equal(await answer(new Response(whole, { status: 200, headers: { 'content-length': String(whole.byteLength) } })), null);
+    assert.equal(await answer(new Response(whole, { status: 200, headers: okHeaders({ 'x-amz-version-id': 'v2' }) })), null);
+  } finally {
+    if (existing) Object.defineProperty(globalThis, 'FixedLengthStream', existing);
+    else Reflect.deleteProperty(globalThis, 'FixedLengthStream');
+  }
+});
+
+test('an upload saved without a version matches the null version of the same ETag and nothing else', () => {
+  const cases: [saved: [string | null, string | null], actual: [string | null, string | null], expected: boolean][] = [
+    [['a', null], ['a', null], true],
+    [['a', null], ['a', 'null'], true],
+    [['a', null], ['b', 'null'], false],
+    [['a', null], [null, 'null'], false],
+    [['a', null], ['a', 'v1'], false],
+    [['a', null], ['a', ''], false],
+    [['a', 'null'], ['a', 'null'], true],
+    [['a', 'null'], ['a', 'v1'], false],
+    [['a', 'v1'], ['a', 'v1'], true],
+    [['a', 'v1'], ['a', null], true],
+    [['a', 'v1'], ['a', 'null'], false],
+    [['a', 'v1'], ['a', 'v2'], false],
+    [[null, null], ['a', 'null'], false],
+    [[null, null], [null, null], false],
+    [[null, 'v1'], ['a', 'v1'], true],
+    [[null, 'v1'], ['a', 'null'], false],
+  ];
+  for (const [saved, actual, expected] of cases) {
+    assert.equal(matchesLinkIdentity({ etag: saved[0], version: saved[1] }, { etag: actual[0], version: actual[1] }), expected,
+      JSON.stringify({ saved, actual }));
+  }
 });
 
 test('in a versioned bucket every probe version is deleted, not hidden behind a delete marker', async () => {

@@ -236,9 +236,10 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       KOFRA_S3_ENDPOINT: 'https://object-store.example.test', KOFRA_S3_ACCESS_KEY_ID: 'fixture', KOFRA_S3_SECRET_ACCESS_KEY: 'fixture',
       ...(realContent && { MAIL_CONTENT_ENABLED: 'on', REAL_CONTENT_ORIGIN: realContent.contentOrigin }),
       ...(fileLinks && { LINK_HOST, LINK_CRED_KEK: LINK_KEK,
-        ...(fileLinks.uploads && { MAIL_FILE_LINKS_ENABLED: 'on', MAIL_FILE_LINK_SWEEP_ENABLED: 'on', LINK_REFUSED_ZONES: JSON.stringify(['mail.example', 'content.example', LINK_HOST]),
-          LINK_LOCATIONS: JSON.stringify({ current: 'links', locations: { links: DEPLOYMENT_LOCATION } }),
-          LINK_WRITE_CREDENTIALS: JSON.stringify({ links: LINK_WRITE }) }),
+        LINK_REFUSED_ZONES: JSON.stringify(['mail.example', 'content.example', LINK_HOST]),
+        LINK_LOCATIONS: JSON.stringify({ current: 'links', locations: { links: DEPLOYMENT_LOCATION } }),
+        LINK_WRITE_CREDENTIALS: JSON.stringify({ links: LINK_WRITE }),
+        ...(fileLinks.uploads && { MAIL_FILE_LINKS_ENABLED: 'on', MAIL_FILE_LINK_SWEEP_ENABLED: 'on' }),
         ...(fileLinks.hourlyFactor && { LINK_HOURLY_FACTOR: String(fileLinks.hourlyFactor) }),
         ...(fileLinks.totalFactor && { LINK_TOTAL_FACTOR: String(fileLinks.totalFactor) }) }) },
     ...(realContent && { serviceBindings: { MAIL_CONTENT: { name: 'mail-content', entrypoint: 'ContentMint' },
@@ -246,7 +247,7 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
     outboundService: async (req: LocalRequest) => {
       const { host, pathname } = new NodeURL(req.url);
       const store = host === 'links.example.test' ? linkStores?.deployment : host === 'ws-links.example.test' ? linkStores?.workspace : undefined;
-      if (store && fileLinks?.uploads) {
+      if (store) {
         const answer = await store.fetch(new Request(req.url, { method: req.method, headers: Object.fromEntries(req.headers),
           ...(req.method === 'GET' || req.method === 'HEAD' ? {} : { body: await req.arrayBuffer() }) }));
         return new LocalResponse(req.method === 'HEAD' ? null : answer.body, { status: answer.status, headers: Object.fromEntries(answer.headers) });

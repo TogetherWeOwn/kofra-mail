@@ -2,7 +2,7 @@ import { LIMITS, MailApiError, problem, type LinkUpload, type MailErrorCode, typ
 import { credentialSecret, type S3Credentials } from '../../../packages/link-storage/src/credentials.ts';
 import { linkKek } from '../../../packages/link-storage/src/kek.ts';
 import { deploymentLocations, locationFields, locationFingerprint, refusedZones, type LinkLocationFields } from '../../../packages/link-storage/src/location.ts';
-import { LINK_PART_TIMEOUT_MS, LinkMultipart } from '../../../packages/link-storage/src/multipart.ts';
+import { LINK_PART_TIMEOUT_MS, LinkMultipart, objectEtag } from '../../../packages/link-storage/src/multipart.ts';
 import { LinkStorageStore, type LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { isLinkFileName, isLinkHost, isLinkUploadId, type StoredFileLink } from './link-values.ts';
 
@@ -29,7 +29,7 @@ export type LinkObject = {
   workspace_id: string; mailbox_id: string; id: string; location_kind: 'workspace' | 'deployment'; location_id: string;
   fingerprint: string; object_key: string; name: string; size: number; parts: number;
   state: 'opening' | 'uploading' | 'complete' | 'deleting' | 'retiring' | 'deleted'; provider_upload: string | null;
-  version_id: string | null; etag: string | null;
+  version_id: string | null; etag: string | null; uploaded_parts: string | null;
   abandoned: number;
   idem_key: string | null; request_fingerprint: string; idem_expires: number; created_at: number; sweep_at: number | null; wake_rev: number;
   confirmed: number; confirm_since: number | null; delete_since: number | null; alert_at: number | null; lease: string | null; lease_until: number | null;
@@ -94,6 +94,25 @@ function wire(row: LinkObject, state: LinkUpload['state']): LinkUpload {
 }
 const partSize = (row: LinkObject, part: number) => part === row.parts ? row.size - (part - 1) * PART : PART;
 const anchors = (row: LinkObject) => [row.workspace_id, row.mailbox_id, row.id] as const;
+
+function recordedParts(raw: string | null, count: number): { etag: string; sha256: string }[] | null {
+  if (!raw) return null;
+  let parsed: unknown;
+  try { parsed = JSON.parse(raw); } catch { return null; }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return null;
+  const map = parsed as Record<string, unknown>;
+  const parts: { etag: string; sha256: string }[] = [];
+  for (let i = 1; i <= count; i++) {
+    const key = `p${i}`;
+    if (!Object.hasOwn(map, key)) return null;
+    const entry = map[key];
+    if (!Array.isArray(entry) || entry.length !== 2 || typeof entry[0] !== 'string' || typeof entry[1] !== 'string') return null;
+    const tag = objectEtag(entry[0]);
+    if (tag === null || !/^[0-9a-f]{64}$/.test(entry[1])) return null;
+    parts.push({ etag: tag, sha256: entry[1] });
+  }
+  return parts;
+}
 
 async function claimUploadIo(db: LinkDatabase, row: LinkObject, now: number): Promise<string> {
   const lease = crypto.randomUUID();
@@ -216,7 +235,12 @@ export async function runLinkUpload(op: Operation, ctx: UploadContext): Promise<
       if (!request || !part || part > row.parts || request.headers.get('content-length') !== String(partSize(row, part)) || !request.body) return fail('invalid_request');
       const lease = await claimUploadIo(db, row, now);
       try {
-        await (await objectMultipart(db, env, row)).part(row.provider_upload, part, request.body, partSize(row, part));
+        const uploaded = await (await objectMultipart(db, env, row)).part(row.provider_upload, part, request.body, partSize(row, part));
+        const saved = await db.prepare(`UPDATE link_objects
+          SET uploaded_parts = json_set(COALESCE(uploaded_parts, '{}'), ?, json_array(?, ?))
+          WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state = 'uploading' AND lease = ?`)
+          .bind(`$.p${part}`, uploaded.etag, uploaded.sha256, ...anchors(row), lease).run();
+        if (saved.meta.changes !== 1) return unavailable();
         return {};
       } finally { await releaseUploadIo(db, row, lease); }
     }
@@ -225,25 +249,34 @@ export async function runLinkUpload(op: Operation, ctx: UploadContext): Promise<
     if (!row.provider_upload) return fail('not_found');
     const lease = await claimUploadIo(db, row, now);
     try {
-      const provider = await objectMultipart(db, env, row);
+      const fresh = await linkObject(db, ws, mb, id);
+      if (!fresh || fresh.state !== 'uploading' || fresh.lease !== lease || !fresh.provider_upload) return unavailable();
+      const expected = recordedParts(fresh.uploaded_parts, fresh.parts);
+      if (!expected) return fail('invalid_request');
+      const provider = await objectMultipart(db, env, fresh);
       const object = await provider.head();
       let identity: { etag: string; version: string | null };
       if (object) {
-        if (object.size !== row.size) return fail('invalid_request');
+        if (object.size !== fresh.size) return fail('invalid_request');
         if (object.etag === null) return unavailable();
-        identity = { etag: object.etag, version: object.version };
+        const verified = await provider.verifyParts({ etag: object.etag, version: object.version },
+          expected.map((part, i) => ({ size: partSize(fresh, i + 1), sha256: part.sha256 })));
+        if (verified === 'mismatch') return fail('invalid_request');
+        if (!verified) return unavailable();
+        identity = verified;
       } else {
-        const parts = await provider.parts(row.provider_upload);
+        const parts = await provider.parts(fresh.provider_upload);
         if (!parts) return unavailable();
         parts.sort((a, b) => a.number - b.number);
-        if (parts.length !== row.parts || parts.some((part, i) => part.number !== i + 1 || part.size !== partSize(row, i + 1))) return fail('invalid_request');
-        identity = await provider.complete(row.provider_upload, parts);
+        if (parts.length !== fresh.parts || parts.some((part, i) => part.number !== i + 1 || part.size !== partSize(fresh, i + 1) ||
+          objectEtag(part.etag) !== expected[i].etag)) return fail('invalid_request');
+        identity = await provider.complete(fresh.provider_upload, parts);
       }
-      const done = await db.prepare(`UPDATE link_objects SET state = 'complete', version_id = ?, etag = ?, lease = NULL, lease_until = NULL
+      const done = await db.prepare(`UPDATE link_objects SET state = 'complete', version_id = ?, etag = ?, uploaded_parts = NULL, lease = NULL, lease_until = NULL
         WHERE workspace_id = ? AND mailbox_id = ? AND id = ? AND state = 'uploading' AND lease = ?`)
-        .bind(identity.version, identity.etag, ...anchors(row), lease).run();
+        .bind(identity.version, identity.etag, ...anchors(fresh), lease).run();
       if (done.meta.changes !== 1) return unavailable();
-      return { body: wire(row, 'complete') };
+      return { body: wire(fresh, 'complete') };
     } finally {
       await releaseUploadIo(db, row, lease);
     }

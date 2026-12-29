@@ -476,13 +476,19 @@ export class HttpMailbox extends Mailbox {
         subject: input.subject ?? 'Files for you', body: input.body ?? 'Here are the files.' },
         attachments: input.links.map(({ link, ...wire }) => ({ wire: { kind: 'file_link' as const, ...wire }, link })) };
       const ref = await index.prepareApiDraft(crypto.randomUUID(), encodeDraftObject(draft), this.mailApiNow(), []);
-      index.changeMany([{ type: 'draft', ...ref, attachmentKeys: [], uploadIds: [] }]);
+      const linkUploadIds = input.links.flatMap(({ link }) => link.uploadId ? [link.uploadId] : []);
+      index.changeMany([{ type: 'draft', ...ref, attachmentKeys: [], uploadIds: [], ...(linkUploadIds.length && { linkUploadIds }) }]);
       return { id: ref.id, revision: ref.revision };
     });
   }
   setLinkKey(sendId: string, idx: number, key: string) {
     if (!Number.isSafeInteger(idx) || idx < 0) throw new Error('Invalid fixture link index');
     this.ctx.storage.sql.exec(`UPDATE mailbox_sends SET record = json_set(record, '$.links[${idx}].key', ?) WHERE id = ?`, key, sendId);
+  }
+  dropLinkUploadId(sendId: string, idx: number) {
+    if (!Number.isSafeInteger(idx) || idx < 0) throw new Error('Invalid fixture link index');
+    this.ctx.storage.sql.exec(`UPDATE mailbox_sends SET record = json_remove(record, '$.links[${idx}].uploadId') WHERE id = ?`, sendId);
+    this.ctx.storage.sql.exec('DELETE FROM mailbox_link_claims WHERE send_id = ?', sendId);
   }
   linkTargetCalls = 0;
   override async fileLinkTarget(...args: Parameters<Mailbox['fileLinkTarget']>) {
@@ -1067,6 +1073,7 @@ export default {
           case 'lookups': return Response.json({ lookups: linkLookups, targets: await box.linkCalls() });
           case 'routesDown': await box.setLinkRoutesDown(args[0] === true); return Response.json(null);
           case 'setKey': await box.setLinkKey(args[0] as string, args[1] as number, args[2] as string); return Response.json(null);
+          case 'dropUploadId': await box.dropLinkUploadId(args[0] as string, args[1] as number); return Response.json(null);
           default: throw new Error('Unknown fixture link method');
         }
       }
