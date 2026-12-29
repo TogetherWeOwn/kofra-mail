@@ -929,9 +929,106 @@ const VERDICTS: Record<string, [symbol: string, verdict: Verdict, source: string
 };
 const verdictFile = (i: number) => `workers/mail-backend/src/synthetic-verdict-${i}.ts`;
 const verdictHead = 'declare const db: D1Database; declare const bucket: R2Bucket; declare function build(): string;';
-const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, Object.fromEntries(Object.values(VERDICTS).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])));
-for (const [i, [name, [symbol, verdict]]] of Object.entries(VERDICTS).entries()) {
-  test(`#163 ${name}`, () => {
+const interrupted = {
+  throughInterface: `
+    interface Saver { save(): Promise<void> }
+    class Store implements Saver { async save() { await bucket.put('first', '1'); } }
+    export async function throughInterface(r: Saver) { await r.save(); await bucket.put('second', '2'); }`,
+  reduceThen: `
+    export async function reduceThen(ids: string[]) {
+      await ids.reduce((p, id) => p.then(async () => { await bucket.delete(id); }), Promise.resolve());
+    }`,
+  fallThrough: `
+    export async function fallThrough(n: number) {
+      switch (n) {
+        case 2: await bucket.put('first', '1');
+        case 3: await db.prepare('DELETE FROM deliveries').run();
+      }
+    }`,
+  recurKv: `
+    export async function recurKv(s: DurableObjectStorage, wait: () => Promise<void>, n: number): Promise<void> {
+      s.kv.put('a', n);
+      await wait();
+      if (n) await recurKv(s, wait, n - 1);
+    }`,
+};
+
+test('#253 interrupted saves require a recovery record, including calls through an interface', () => {
+  const rel = 'workers/mail-backend/src/synthetic-interrupted.ts';
+  const files = { [rel]: [verdictHead, ...Object.values(interrupted)].join('\n') };
+  const single = (stores: DurableWriteEntry['stores']): DurableWriteEntry => ({
+    subsystem: 'outbox', stores, multiStep: false, recovery: { kind: 'single_atomic', note: 'one save' }, crashTests: ['crash-delivery-inbound'],
+  });
+  const inventory: Record<string, DurableWriteEntry> = {
+    ...DURABLE_WRITE_INVENTORY,
+    [`${rel}#Store.save`]: single(['r2']),
+    [`${rel}#throughInterface`]: single(['r2']),
+    [`${rel}#reduceThen`]: single(['r2']),
+    [`${rel}#fallThrough`]: single(['r2', 'd1']),
+    [`${rel}#recurKv`]: single(['do_sync_kv']),
+  };
+  const { errors } = checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, files);
+  for (const name of Object.keys(interrupted)) {
+    assert.ok(errors.some((e) => e.includes(`(${name})`) && e.includes('multiStep=false')), name);
+    const id = `${rel}#${name}`;
+    inventory[id] = {
+      ...inventory[id],
+      multiStep: true,
+      recovery: {
+        kind: 'durable_record', table: 'deliveries', column: 'claim_owner', schemaFile: 'workers/mail-backend/migrations',
+        note: 'The delivery lease identifies interrupted work.',
+      },
+    };
+  }
+  assert.deepEqual(checkDurableWrites(ROOT, inventory, ALLOWLISTED_GAP_IDS, files).errors, []);
+});
+
+const followUps: typeof VERDICTS = {
+  ...Object.fromEntries(Object.entries(interrupted).map(([name, source]) => [name, [name, 'multi', source]])),
+  'an abstract method followed by another write': ['save', 'multi', `abstract class Base { abstract persist(): Promise<void> }
+    class Store extends Base { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
+  'a concrete base with a writing override': ['save', 'multi', `class Base { async persist() {} }
+    class Store extends Base { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Base) { await s.persist(); await bucket.delete('b'); }`],
+  'an object implementing a function property': ['save', 'multi', `interface Saver { persist: () => Promise<void> }
+    const writer: Saver = { persist: async () => { await bucket.delete('a'); } };
+    export async function save(s: Saver) { await s.persist(); await bucket.delete('b'); }`],
+  'alternative implementations of one call': ['save', 'single', `interface Saver { persist(): Promise<void> }
+    class A { async persist() { await bucket.delete('a'); } } class B { async persist() { await bucket.delete('b'); } }
+    export async function save(s: Saver) { await s.persist(); }`],
+  'a different receiver with the same method name': ['save', 'single', `interface Reader { readOnly: true; persist(): Promise<void> }
+    class Writer { async persist() { await bucket.delete('a'); } }
+    export async function save(s: Reader) { await s.persist(); await bucket.delete('b'); }`],
+  'a synchronous reduction': ['save', 'single', `export async function save(s: DurableObjectStorage, ids: string[]) {
+    ids.reduce((n, id) => { s.kv.put(id, n); return n + 1; }, 0); }`],
+  'a reduction with an awaited accumulator': ['save', 'multi', `export async function save(s: DurableObjectStorage, ids: string[]) {
+    await ids.reduce(async (p, id) => { await p; s.kv.put(id, 1); }, Promise.resolve()); }`],
+  'a switch with a break before default': ['save', 'single', `export async function save(n: number) {
+    switch (n) { case 1: await bucket.delete('a'); case 2: break; default: await bucket.delete('b'); } }`],
+  'synchronous recursion': ['save', 'single', `export function save(s: DurableObjectStorage, n: number): void {
+    s.kv.put('a', n); if (n) save(s, n - 1); }`],
+  'synchronous KV arguments of Promise.all': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.kv.put('a', 1), s.kv.put('b', 1)]); }`],
+  'synchronous SQL arguments of Promise.all': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.sql.exec('DELETE FROM a'), s.sql.exec('DELETE FROM b')]); }`],
+  'a pause between Promise.all arguments': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await Promise.all([s.kv.put('a', 1), s.kv.put('b', !!(await bucket.head('b')))]); }`],
+  'an alarm beside synchronous KV': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    void s.setAlarm(1); s.kv.put('a', 1); await Promise.resolve(); }`],
+  'an alarm awaited before synchronous KV': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.setAlarm(1); s.kv.put('a', 1); }`],
+  'a nested transaction on one store': ['save', 'single', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); }); await s.put('b', 1); }); }`],
+  'a nested transaction on another store': ['save', 'multi', `export async function save(s: DurableObjectStorage, other: DurableObjectStorage) {
+    await s.transaction(async () => { await other.transaction(async t => { await t.put('a', 1); }); await s.put('b', 1); }); }`],
+  'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
+    await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
+};
+const cases = { ...VERDICTS, ...followUps };
+const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])));
+for (const [i, [name, [symbol, verdict]]] of Object.entries(cases).entries()) {
+  test(`#${name in followUps ? 253 : 163} ${name}`, () => {
     const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
     assert.equal(found ? (found.multiStep ? 'multi' : 'single') : 'none', verdict);
   });
