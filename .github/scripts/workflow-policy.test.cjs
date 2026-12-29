@@ -249,19 +249,26 @@ function condition(job) {
 
 // Sampling refs alone misses a condition that admits just one other branch. Require the
 // tag check on every alternative, either here or in a job that must have succeeded.
-function requiresTag(expression) {
-  if (expression.group) return requiresTag(expression.group);
-  if (expression.operator?.lexeme === "&&") return expression.args.some(requiresTag);
-  if (expression.operator?.lexeme === "||") return expression.args.every(requiresTag);
+function requires(expression, match) {
+  if (expression.group) return requires(expression.group, match);
+  if (expression.operator?.lexeme === "&&") return expression.args.some((arg) => requires(arg, match));
+  if (expression.operator?.lexeme === "||") return expression.args.every((arg) => requires(arg, match));
+  return match(expression);
+}
+
+function isTagGuard(expression) {
   if (expression.functionName?.lexeme.toLowerCase() !== "startswith") return false;
   const [ref, prefix] = expression.args;
   return ref.expr?.name?.lexeme.toLowerCase() === "github" && ref.index?.literal?.value === "ref" &&
     prefix.literal?.value === "refs/tags/production-";
 }
 
+const requiresSuccess = ({ asks, expression }) =>
+  !asks || requires(expression, (arg) => arg.functionName?.lexeme.toLowerCase() === "success");
+
 function tagOnly(all, name) {
-  const { expression, asks } = condition(all[name]);
-  return requiresTag(expression) || (!asks && needed(all[name]).some((need) => tagOnly(all, need)));
+  const guard = condition(all[name]);
+  return requires(guard.expression, isTagGuard) || (requiresSuccess(guard) && needed(all[name]).some((need) => tagOnly(all, need)));
 }
 
 // Fail on a context value the test doesn't vary instead of silently evaluating it as null.
@@ -288,6 +295,23 @@ function evaluate(expression, github, inputs, results, status) {
   return truthy(new Evaluator(expression, context, functions).evaluate());
 }
 
+function jobResult(job, result) {
+  const outputs = {};
+  if (result !== "skipped") {
+    for (const [key, value] of Object.entries(job.outputs ?? {})) {
+      // Exercise the enabled sender-allowlist switch. Other expressions need their own fixture.
+      if (value === "${{ steps.switch.outputs.deploy }}" && job.steps?.some((step) =>
+        step.id === "switch" && step.run === "bash tools/production-config/check-deploy-gate.sh")) {
+        outputs[key] = "true";
+      } else {
+        assert.doesNotMatch(String(value), /\$\{\{/, `Give this test a value for output ${key}`);
+        outputs[key] = String(value);
+      }
+    }
+  }
+  return { result, outputs };
+}
+
 // On a normal run, jobs that start succeed. A status function overrides the
 // implicit success() check, but still sees which prerequisites were skipped.
 function startsOnRun(all, name, github, inputs) {
@@ -298,7 +322,7 @@ function startsOnRun(all, name, github, inputs) {
     const results = Object.fromEntries(needed(all[id]).map((need) => [need, outcome(need)]));
     const success = Object.values(results).every(({ result }) => result === "success");
     const starts = (asks || success) && evaluate(expression, github, inputs, results, success ? "success" : "skipped");
-    const value = starts ? { result: "success", outputs: { deploy: "true" } } : { result: "skipped", outputs: {} };
+    const value = jobResult(all[id], starts ? "success" : "skipped");
     outcomes.set(id, value);
     return value;
   }
@@ -317,13 +341,29 @@ function canStart(all, name, ref, inputs = {}, event) {
   );
   const starts = runs.some((github) => startsOnRun(all, name, github, inputs));
   if (event || starts) return starts;
-  const { expression, asks } = condition(all[name]);
+  const guard = condition(all[name]);
   const needs = needed(all[name]);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs))) return false;
-  return runs.some((github) => ["success", "failure", "skipped", "cancelled"].some((result) => {
-    const results = Object.fromEntries(needs.map((need) => [need, { result, outputs: { deploy: "true" } }]));
-    return evaluate(expression, github, inputs, results, result);
-  }));
+  if (requiresSuccess(guard)) {
+    if (!needs.every((need) => canStart(all, need, ref, inputs))) return false;
+    const results = Object.fromEntries(needs.map((need) => [need, jobResult(all[need], "success")]));
+    return runs.some((github) => evaluate(guard.expression, github, inputs, results, "success"));
+  }
+
+  // Status checks can admit a mix of results. Fail closed if the matrix becomes too large.
+  const states = ["success", "failure", "skipped", "cancelled"];
+  const matches = (results, status) => runs.some((github) => evaluate(guard.expression, github, inputs, results, status));
+  if (!needs.length) return states.some((status) => matches({}, status));
+  assert.ok(states.length ** needs.length <= 4096, `Too many prerequisite combinations to check for ${name}`);
+  function probe(index, results) {
+    if (index === needs.length) {
+      const outcomes = Object.values(results).map(({ result }) => result);
+      const status = ["cancelled", "failure", "skipped"].find((state) => outcomes.includes(state)) ?? "success";
+      return matches(results, status);
+    }
+    const id = needs[index];
+    return states.some((state) => probe(index + 1, { ...results, [id]: jobResult(all[id], state) }));
+  }
+  return probe(0, {});
 }
 
 function manualWorkflow(jobs) {
@@ -374,9 +414,39 @@ test("a required gate protects a job unless the job can run after a skip", () =>
     assert.equal(tagOnly(jobs, "deploy"), true, needs);
     assert.equal(canStart(jobs, "deploy", "refs/heads/main"), false, needs);
     assert.equal(canStart(jobs, "deploy", productionTag), true, needs);
+    jobs.deploy.if = "success() && github.event_name == 'workflow_dispatch'";
+    assert.equal(tagOnly(jobs, "deploy"), true, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), false, needs);
+    assert.equal(canStart(jobs, "deploy", productionTag), true, needs);
+    jobs.deploy.if = "success() || github.ref_name == 'main'";
+    assert.equal(tagOnly(jobs, "deploy"), false, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), true, needs);
     jobs.deploy.if = "always() && needs.gate.result == 'skipped'";
     assert.equal(tagOnly(jobs, "deploy"), false, needs);
     assert.equal(canStart(jobs, "deploy", "refs/heads/main"), true, needs);
+  }
+});
+
+test("off-main probes include mixed prerequisite results", () => {
+  const jobs = {
+    prepare: {},
+    ready: {},
+    sweep: {
+      needs: ["prepare", "ready"],
+      if: "github.ref == 'refs/heads/main' || (failure() && needs.prepare.result == 'success' && needs.ready.result == 'failure')",
+    },
+  };
+  assert.equal(canStart(jobs, "sweep", "refs/heads/feature"), true);
+  assert.equal(canStart(jobs, "sweep", "refs/heads/main", {}, "schedule"), true);
+});
+
+test("a job must declare an output before a dependent job can use it", () => {
+  const jobs = { gate: {}, deploy: { needs: "gate", if: "needs.gate.outputs.deploy == 'true'" } };
+  for (const [outputs, expected] of [[{}, false], [{ deploy: "false" }, false], [{ deploy: "true" }, true]]) {
+    jobs.gate.outputs = outputs;
+    for (const event of [undefined, "workflow_dispatch"]) {
+      assert.equal(canStart(jobs, "deploy", productionTag, {}, event), expected);
+    }
   }
 });
 
