@@ -1,5 +1,5 @@
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import baseline from '../../workers/mail-backend/wrangler.do-migrations.json' with { type: 'json' };
@@ -7,8 +7,9 @@ import { verifyProductionNamespaces } from '../production-config/production-name
 import { reconcileTriggers } from './triggers.mjs';
 import { verifyMailWebDns } from './web-dns.mjs';
 import { staffDirectoryBatch } from './staff-inbox.mjs';
+import { senderFiles, verifySender } from './sender.mjs';
 import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWrangler, checkUploadResult, uploadArgs,
-  verifyDomainMappings, productionTarget, DeployError, StaleTipError, versionId, WORKERS } from './deploy.mjs';
+  verifyDomainMappings, productionTarget, DeployError, TemporaryReadError, readAfterWrite, versionId, WORKERS } from './deploy.mjs';
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { observability: 'workers/mail-observability', backend: 'workers/mail-backend',
@@ -77,13 +78,24 @@ export function runtime(work, domains = {}, directoryId, {
     });
   }
   async function get(path, mayNotExist = false, envelope = false) {
-    const response = await fetch(base + path, {
-      headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15_000),
-    });
-    const body = await response.json();
+    const endpoint = path.split('?')[0].replaceAll(account, '[account]').replaceAll(token, '[token]');
+    const failure = `Cloudflare GET ${endpoint} failed`;
+    let response;
+    try {
+      response = await fetch(base + path, {
+        headers: { authorization: `Bearer ${token}` }, redirect: 'error', signal: AbortSignal.timeout(15_000),
+      });
+    } catch {
+      throw new TemporaryReadError(`${failure} (no HTTP response)`);
+    }
+    const body = await response.json().catch(() => null);
     if (mayNotExist && response.status === 404 && body?.success === false && Array.isArray(body.errors) &&
         body.errors.length === 1 && [10007, 10090, 10092].includes(body.errors[0]?.code)) return null;
-    if (!response.ok || body?.success !== true || body.result == null) throw new DeployError('Cloudflare verification read failed');
+    if (!response.ok || body?.success !== true || body.result == null) {
+      const { status } = response;
+      const ErrorType = [404, 408, 429].includes(status) || status >= 500 ? TemporaryReadError : DeployError;
+      throw new ErrorType(`${failure} (HTTP ${status})`);
+    }
     return envelope ? body : body.result;
   }
   async function write(method, path, payload) {
@@ -111,11 +123,12 @@ export function runtime(work, domains = {}, directoryId, {
   const ports = {
     statePath,
     assertCurrent() {
-      const check = spawnSync('bash', [mainCheck, '--classify'], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
+      const check = spawnSync('bash', [mainCheck], { cwd: fileURLToPath(root), stdio: 'ignore', timeout: 20_000,
         env: { PATH: environment.PATH, GITHUB_SHA: environment.GITHUB_SHA } });
-      if (check.status === 1) throw new StaleTipError('Current main advanced; this run will not deploy another commit');
+      if (check.status === 1) throw new DeployError('Current main advanced; this run will not deploy another commit');
       if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
+    verifySender: () => verifySender(get, senderFiles(work, wrangler)),
     async verifyRoutePreflight() {
       await verifyMappings();
       const webHost = Object.keys(domains).find(host => domains[host] === WORKERS.web);
@@ -168,7 +181,7 @@ export function runtime(work, domains = {}, directoryId, {
     },
     async upload(role, message) {
       const output = join(work, `${role}-output.jsonl`);
-      const result = run(role, uploadArgs(message), { WRANGLER_OUTPUT_FILE_PATH: output });
+      const result = run(role, uploadArgs(message, environment.GITHUB_SHA), { WRANGLER_OUTPUT_FILE_PATH: output });
       checkUploadResult(role, result);
       const reports = readFileSync(output, 'utf8').split('\n').filter(Boolean).map(line => JSON.parse(line));
       const deployments = reports.filter(line => line?.type === 'deploy');
@@ -179,7 +192,7 @@ export function runtime(work, domains = {}, directoryId, {
       return entry.version_id;
     },
     async ensureTriggers(role, version) {
-      await reconcileTriggers(WORKERS[role], readConfig(role), { get, write, async assertCurrent() {
+      await reconcileTriggers(WORKERS[role], readConfig(role), { get: path => readAfterWrite(() => get(path)), write, async assertCurrent() {
         if ((await ports.snapshot(role)).version !== version) throw new DeployError(`${role}: active version changed during trigger verification`);
         ports.assertCurrent();
       } });
@@ -237,10 +250,11 @@ if (import.meta.main) {
         if (mode === 'apply') {
           const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
           const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
+          const sending = configs.backend.vars?.MAIL_SEND_ENABLED === 'on';
           const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, process.env.MAIL_STAFF_DIRECTORY);
           const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
           const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
-          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff },
+          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff, sending },
             runtime(work, domains, directoryId, { staffBatch, staffScope: staff ? configs.backend.vars : undefined,
               accessIssuer: staff ? configs.web.vars.MAIL_ACCESS_ISSUER : undefined }));
         } else {
@@ -252,7 +266,6 @@ if (import.meta.main) {
       }
     }
   } catch (error) {
-    if (error instanceof StaleTipError && process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, 'handoff=true\n');
     console.error(error instanceof DeployError ? error.message : 'Production deployment step failed');
     process.exitCode = 1;
   }

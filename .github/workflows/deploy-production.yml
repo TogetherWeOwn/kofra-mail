@@ -1,9 +1,6 @@
 name: Deploy production
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
 
 permissions:
@@ -16,13 +13,14 @@ jobs:
     # A manual run from another branch would deploy that branch to production.
     if: github.repository == 'TogetherWeOwn/kofra-mail' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 27
     concurrency:
       group: mail-production
       cancel-in-progress: false
     environment:
       name: production
     permissions:
+      checks: read
       contents: read
       statuses: write
     steps:
@@ -30,7 +28,13 @@ jobs:
         timeout-minutes: 1
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
           persist-credentials: false
+      - name: Check the release commit
+        timeout-minutes: 1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/scripts/release-gate.sh
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         timeout-minutes: 1
         with:
@@ -87,6 +91,18 @@ jobs:
         env:
           WRANGLER_SEND_METRICS: 'false'
         run: npm run build
+      # After the build, which must not see the credentials, and before anything changes production.
+      - name: Check the pending migrations against production
+        timeout-minutes: 3
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_D1_DATABASE_ID: ${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}
+        # The Workers of this deploy that are bound to the database.
+        run: |
+          scripts/shared-check live-base --worker mail-backend --worker kofra-mail-web \
+            --d1 "workers/mail-backend/migrations/=$CLOUDFLARE_D1_DATABASE_ID" -- \
+            node .github/scripts/check-migration-safety.cjs {base} workers/mail-backend/migrations/
       - id: apply
         name: Migrate the directory, deploy and verify production Workers
         timeout-minutes: 4

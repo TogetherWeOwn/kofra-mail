@@ -1,3 +1,4 @@
+import { liveCommit } from '../production-config/live-commit.ts';
 import { verifyProductionNamespaces } from '../production-config/production-namespaces.ts';
 
 export const WORKER_NAME = 'mail-send';
@@ -10,6 +11,7 @@ export function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 export class CloudflareMail {
+  private readonly base: string;
   private readonly directoryUrl: string;
   private readonly deploymentsUrl: string;
   private readonly namespacesUrl: string;
@@ -25,6 +27,7 @@ export class CloudflareMail {
       throw new Error('Missing or invalid Cloudflare credentials');
     }
     const base = `${API}/accounts/${account}`;
+    this.base = base;
     this.directoryUrl = `${base}/d1/database/${database}/query`;
     this.deploymentsUrl = `${base}/workers/scripts/${WORKER_NAME}/deployments`;
     this.namespacesUrl = `${base}/workers/durable_objects/namespaces`;
@@ -49,6 +52,10 @@ export class CloudflareMail {
 
   async requireBackendClasses(): Promise<void> {
     await verifyProductionNamespaces(query => this.result(`${this.namespacesUrl}?${query}`, {}, true), ['Mailbox', 'SendQuota']);
+  }
+
+  async backendCommit(): Promise<string | undefined> {
+    return liveCommit('mail-backend', path => this.result(this.base + path));
   }
 
   async query(sql: string, params: string[]): Promise<Record<string, unknown>> {

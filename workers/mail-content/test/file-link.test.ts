@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parse, type DefaultTreeAdapterMap } from 'parse5';
-import { floodKey, keyWithin, linkHosts, parseRange, serveFileLink, type FileLinkEnv } from '../src/file-link.ts';
+import { locationFingerprint } from '../../../packages/link-storage/src/location.ts';
+import type { LinkIdentity } from '../../../packages/link-storage/src/multipart.ts';
+import { floodKey, keyWithin, linkHosts, parseRange, serveFileLink, type FileLinkEnv, type FileLinkView } from '../src/file-link.ts';
 import { escapeHtml, limitPage, linkDisposition, linkPage, visibleText } from '../src/link-page.ts';
 
 const RLO = String.fromCodePoint(0x202e), LRI = String.fromCodePoint(0x2066), PDI = String.fromCodePoint(0x2069), ALM = String.fromCodePoint(0x061c);
@@ -163,4 +165,36 @@ test('the download limit page still offers Report abuse', () => {
   const html = limitPage(TOKEN);
   assert.ok(html.includes(`<form method="post" action="/f/${TOKEN}/report"><button class="report" type="submit">Report abuse</button></form>`));
   assert.throws(() => limitPage('"><x'));
+});
+
+test('download fails closed without a saved upload identity', async () => {
+  const location = { endpoint: 'https://links.example.test', region: 'auto', bucket: 'links', prefix: 'files/', pathStyle: true };
+  const fingerprint = await locationFingerprint(location);
+  const request = () => new Request(`https://files.example.test/f/${TOKEN}/download`, { headers: { 'cf-connecting-ip': '203.0.113.9' } });
+  const run = async (identity: unknown) => {
+    let charges = 0;
+    const view = {
+      status: 'live', handle: { ws: 'w1', mb: 'mailbox-a', linkId: 'a'.repeat(26) }, name: 'a.bin', size: 4,
+      sender: { name: 'Sender', email: 'sender@example.test' }, expiresAt: null,
+      location: { kind: 'workspace', id: 'b'.repeat(26) }, key: 'files/a.bin', fingerprint, fields: location,
+      identity: identity as LinkIdentity,
+    } satisfies FileLinkView;
+    const env: FileLinkEnv = {
+      MAIL_CONTENT_ENABLED: 'on',
+      LINK_REFUSED_ZONES: JSON.stringify(['mail.example']),
+      LINK_FLOOD: { async limit() { return { success: true }; } },
+      MAIL_LOOKUP: {
+        async fileLink() { return view; },
+        async reportFileLink() { return 'gone'; },
+        async chargeFileLink() { charges++; return 'ok'; },
+        async linkReadCredential() { throw new Error('storage credentials must not be requested'); },
+      },
+    };
+    const response = await serveFileLink(request(), env);
+    assert.equal(charges, 0);
+    return response.status;
+  };
+  assert.equal(await run(null), 503);
+  assert.equal(await run(undefined), 503);
+  assert.equal(await run({ etag: null, version: null }), 502);
 });

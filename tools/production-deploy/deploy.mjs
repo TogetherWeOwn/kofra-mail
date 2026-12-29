@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { createHash } from 'node:crypto';
 
 const S2 = ['observability', 'backend', 'web'];
@@ -8,7 +9,28 @@ export const versionId = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 export const LEDGER_SQL = 'SELECT name FROM d1_migrations ORDER BY id';
 export const EMPTY_DATABASE_SQL = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
 export class DeployError extends Error {}
-export class StaleTipError extends DeployError {}
+export class TemporaryReadError extends DeployError {}
+
+export async function readAfterWrite(read, stale = () => false) {
+  for (const wait of [500, 1000, 2000]) {
+    try {
+      const result = await read();
+      if (!stale(result)) return result;
+    } catch (error) {
+      if (!(error instanceof TemporaryReadError)) throw error;
+    }
+    await delay(wait);
+  }
+  return read();
+}
+
+function updatedSnapshot(ports, role, previous) {
+  return readAfterWrite(
+    async () => validSnapshot(await ports.snapshot(role), role),
+    snapshot => snapshot.version === null || snapshot.version === previous,
+  );
+}
+
 const refuse = (message) => { throw new DeployError(message); };
 const targetPattern = /^m1:[a-f0-9]{40}:[a-zA-Z0-9_-]{43}$/;
 const runPattern = /^mail-ci-\d+\.\d+$/;
@@ -75,7 +97,8 @@ export function ensureDirectory(names, run, assertCurrent = () => {}) {
   if (!same(readRows(run(query(LEDGER_SQL))), names)) refuse('Applied migration ledger is incomplete');
 }
 
-export const uploadArgs = message => ['deploy', '--strict', '--message', message];
+// The tag and the variable RELEASE_SHA tell the next deploy which commit serves.
+export const uploadArgs = (message, commit) => ['deploy', '--strict', '--message', message, '--tag', commit];
 
 const commandOutput = result => `${result.stdout ?? ''}\n${result.stderr ?? ''}`;
 export function checkUploadResult(role, result) {
@@ -113,7 +136,7 @@ function validSnapshot(snapshot, role) {
   }
   return snapshot;
 }
-export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target, staff = false }, ports) {
+export async function deployProduction({ phase, roles, migrations, baseline, tags, message, target, staff = false, sending = false }, ports) {
   if (!validRoles(roles) || !['s2', 'bootstrap', 'verified'].includes(phase) ||
       (phase === 's2') === roles.includes('content') || !runPattern.test(message) || !targetPattern.test(target) ||
       `${target} ${message}`.length > 120) refuse('Invalid deployment plan');
@@ -126,6 +149,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
   if (priorTag !== null && !baseline.some(entry => entry.tag === priorTag)) refuse('Unknown active Durable Object migration tag');
   if (staff && previous.backend.staffPlacement !== true) refuse('Stage staff mailbox storage with access off before activation');
   if (phase === 'verified' || staff) await ports.verifyRoutePreflight();
+  if (sending) await ports.verifySender();
   for (const role of roles) ports.log(`${role}: rollback target ${previous[role].version ?? 'none'}`);
   const state = { roles, previous, attempted: [], message, target };
   const annotation = `${target} ${message}`;
@@ -150,7 +174,7 @@ export async function deployProduction({ phase, roles, migrations, baseline, tag
     ports.assertCurrent(role);
     const uploaded = await ports.upload(role, annotation);
     if (!versionId.test(uploaded)) refuse(`${role}: upload did not return a version`);
-    const active = validSnapshot(await ports.snapshot(role), role);
+    const active = await updatedSnapshot(ports, role, snapshot.version);
     if (active.version !== uploaded || active.annotation !== annotation || (role === 'backend' && active.tag !== tags.at(-1))) {
       refuse(`${role}: deployment verification failed`);
     }
@@ -183,7 +207,7 @@ export async function rollbackProduction(state, ports) {
       const current = validSnapshot(await ports.snapshot(role), role);
       if (current.version !== active.version || current.tag !== active.tag) refuse('Rollback target changed during verification');
       await ports.rollback(role, prior.version, state.message);
-      if ((await ports.snapshot(role)).version !== prior.version) refuse('Rollback verification failed');
+      if ((await updatedSnapshot(ports, role, active.version)).version !== prior.version) refuse('Rollback verification failed');
       ports.log(`${role}: Worker version rollback PASS; triggers and migrations were not restored`);
     } catch (error) {
       ports.log(error instanceof DeployError ? `${role}: ${error.message}` : `${role}: rollback failed`);
