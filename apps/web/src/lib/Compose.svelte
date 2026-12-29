@@ -65,13 +65,12 @@
   let sendUnconfirmed = $state(!!lostSend);
   /** Whether the server refused the latest send while no earlier one was open, so that nothing went out. */
   let sendRefused = lostSend?.refused;
-  void earlierReplacement?.catch(() => undefined).then(saved => {
-    if (replacement !== earlierReplacement) return;
-    replacement = undefined;
-    if (!saved || !('id' in form) || form.id !== saved.id) return;
+  const restoring = earlierReplacement?.then(saved => {
+    if (!('id' in form) || form.id !== saved.id) return;
     acceptSave(saved);
     if (error === startError) error = '';
-  });
+  }).finally(() => { replacement = undefined; });
+  void restoring?.catch(failure);
   // The reply can arrive after Compose closed and reopened.
   void lostSend?.refused?.then(refused => {
     if (!refused || sendRefused !== lostSend.refused) return;
@@ -204,7 +203,12 @@
     savedInput = fingerprint;
     sendUnconfirmed = recovered = false;
   }
+  async function waitForReplacement() {
+    await restoring;
+    if (closed) throw new Error('Compose closed before the draft was saved.');
+  }
   async function persist(reuseSaved = false) {
+    if (replacement) await waitForReplacement();
     const body = input();
     const fingerprint = JSON.stringify(body);
     await finishEarlierSave(fingerprint);
@@ -298,7 +302,6 @@
     pending = true;
     try {
       form = start(await api.getDraft(form.id));
-      replacement = undefined;
       savedInput = undefined;
       sendUnconfirmed = recovered = false;
       ccVisible = !!form.ccText || !!form.bccText;
@@ -310,6 +313,7 @@
     if (pending || conflict) return;
     pending = true; error = '';
     try {
+      if (replacement) await waitForReplacement();
       if ('id' in form) await api.deleteDraft(form.id, { ifMatch: form.revision });
       onStatus('Draft discarded.'); finish();
     } catch (cause) { failure(cause); }
