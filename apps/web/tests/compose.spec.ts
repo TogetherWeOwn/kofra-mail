@@ -382,13 +382,13 @@ test.describe('real outbound compose', () => {
 
       await interrupt(page, compose, scenario === 'same text' ? 401 : 403);
       await expect(body).toHaveValue(saved.body);
+      const local = scenario === 'same text' ? 'Stored before interruption' : 'Edited after reopening';
+      if (local !== saved.body) await body.fill(local);
       const lost = scenario === 'lost reply';
       const answered = lost ? page.waitForEvent('requestfailed', req => req.method() === 'PUT')
         : page.waitForResponse(res => res.request().method() === 'PUT').then(res => res.finished());
       await reply.release(lost);
       await answered;
-      const local = scenario === 'same text' ? 'Stored before interruption' : 'Edited after reopening';
-      if (local !== saved.body) await body.fill(local);
       await save.click();
       if (otherTab || lost) {
         await expect(compose.getByRole('alert')).toContainText('This draft changed elsewhere');

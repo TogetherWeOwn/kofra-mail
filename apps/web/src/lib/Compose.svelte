@@ -3,7 +3,7 @@
   import type { MailAttempt } from './mail-action';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
-  export type DraftEdits = FormEdits & { lostSave?: MailAttempt; lostSend?: LostSend };
+  export type DraftEdits = FormEdits & { lostSave?: MailAttempt; replacement?: Promise<Draft>; lostSend?: LostSend };
   type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
   /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
   type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined; refused: Promise<boolean> | undefined };
@@ -29,17 +29,18 @@
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
   function startInitial() {
-    const { lostSave, lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
-    return { lostSave, lostSend, edits };
+    const { lostSave, replacement, lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
+    return { lostSave, replacement, lostSend, edits };
   }
-  const { lostSave, lostSend, edits } = startInitial();
+  const { lostSave, replacement: earlierReplacement, lostSend, edits } = startInitial();
+  let replacement = earlierReplacement;
   let form = $state<FormEdits>(edits);
-  /** The edits, with the keys of a first save and a send that the server may have accepted. */
   export function snapshotEdits(): DraftEdits {
     const saveOpen = !('id' in form) && (creating || createUnconfirmed);
     const sendOpen = sending || sendUnconfirmed;
     return {
       ...$state.snapshot(form),
+      replacement,
       ...(saveOpen && { lostSave: create.current() }),
       ...(sendOpen && { lostSend: { savedInput, attempt: submission.current(), refused: sendRefused } }),
     };
@@ -64,6 +65,13 @@
   let sendUnconfirmed = $state(!!lostSend);
   /** Whether the server refused the latest send while no earlier one was open, so that nothing went out. */
   let sendRefused = lostSend?.refused;
+  void earlierReplacement?.catch(() => undefined).then(saved => {
+    if (replacement !== earlierReplacement) return;
+    replacement = undefined;
+    if (!saved || !('id' in form) || form.id !== saved.id) return;
+    acceptSave(saved);
+    if (error === startError) error = '';
+  });
   // The reply can arrive after Compose closed and reopened.
   void lostSend?.refused?.then(refused => {
     if (!refused || sendRefused !== lostSend.refused) return;
@@ -191,16 +199,23 @@
   function finish() { finished = true; modal.close(); onClose(); }
   // A repeated Escape or Back closes a dialog even when its cancel event was prevented.
   function stayOpen() { if (!finished) modal.showModal(); }
+  function acceptSave(saved: Draft, fingerprint?: string) {
+    form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
+    savedInput = fingerprint;
+    sendUnconfirmed = recovered = false;
+  }
   async function persist(reuseSaved = false) {
     const body = input();
     const fingerprint = JSON.stringify(body);
     await finishEarlierSave(fingerprint);
     if (reuseSaved && 'id' in form && savedInput === fingerprint) return form;
-    const saved = 'id' in form ? await api.replaceDraft(form.id, body, { ifMatch: form.revision })
-      : await createDraft(body);
-    form = { ...form, id: saved.id, revision: saved.revision, updatedAt: saved.updatedAt };
-    savedInput = fingerprint;
-    sendUnconfirmed = recovered = false;
+    let saved: Draft;
+    if ('id' in form) {
+      replacement = api.replaceDraft(form.id, body, { ifMatch: form.revision });
+      try { saved = await replacement; }
+      finally { replacement = undefined; }
+    } else saved = await createDraft(body);
+    acceptSave(saved, fingerprint);
     return saved;
   }
   const draftGoneError = 'This draft was already sent or discarded. Check Sent before you send it again. To keep this text, save it as a new draft.';
@@ -283,6 +298,7 @@
     pending = true;
     try {
       form = start(await api.getDraft(form.id));
+      replacement = undefined;
       savedInput = undefined;
       sendUnconfirmed = recovered = false;
       ccVisible = !!form.ccText || !!form.bccText;
