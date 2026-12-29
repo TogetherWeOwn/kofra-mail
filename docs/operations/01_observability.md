@@ -10,6 +10,14 @@ The event fields are the `MailObservation` type in [observability.ts](../../pack
 
 Collection runs through a private RPC entrypoint with no routes, public hostname, storage or outbound bindings. Cloudflare can attach URL paths, email envelopes and storage identifiers to automatic telemetry. Mail processing Workers keep native Logs and Traces disabled and forward only the fields above. The collector records the operation duration as an attribute on its own RPC span. Each queue batch or retry has a fresh reference.
 
+## Workers Issues
+
+The sender and private collector enable [Workers Issues](https://developers.cloudflare.com/workers/observability/issues/) independently of Logs and Traces. Leave `MAIL_OBSERVABILITY_ENABLED` unset for Issues alone. The collector then receives no forwarded events.
+
+Keep Issues off on web and backend. Cloudflare can retain a caller-supplied path on a web 5xx response and database values in backend exceptions.
+
+After both releases, check the Issues setting on each Worker. To disable Issues, revert the template and generator changes and repeat both releases. A version rollback leaves this setting in place.
+
 ## Turning collection on and off
 
 `MAIL_OBSERVABILITY_ENABLED` defaults to `off`. Set it to `on` in the production environment for a reviewed release. The protected CI deploy configures the collector before the backend and web. Converge the sender via the protected Sender allow-list dispatch after confirming the approved sender list is unchanged. Sender error counts remain available in Analytics Engine independently of collection.
