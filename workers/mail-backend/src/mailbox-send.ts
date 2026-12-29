@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { hasHeaderControl } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Draft, Send } from '../../../contracts/mail-api/src/wire.ts';
@@ -122,7 +123,7 @@ function checkSendable(draft: DraftObject): SendRecipient[] {
 // Email Service accepts one Reply-To address, so settings freeze only the first.
 function replyToFromSettings(sql: SqlStorage): SendRecord['replyTo'] {
   const row = sql.exec<{ definition: string }>('SELECT definition FROM mailbox_api_settings WHERE id = 1').toArray()[0];
-  const value = row ? (JSON.parse(row.definition) as { replyTo?: unknown }).replyTo : undefined;
+  const value = row ? (storedJson(row.definition) as { replyTo?: unknown }).replyTo : undefined;
   const invalidReplyTo = () => fail('invalid_header', { errors: [{ field: '/replyTo', code: 'invalid' }] });
   if (value === undefined) return [];
   if (!Array.isArray(value)) return invalidReplyTo();
@@ -137,7 +138,7 @@ function replyToFromSettings(sql: SqlStorage): SendRecord['replyTo'] {
 
 function settingsUndoSeconds(sql: SqlStorage): number {
   const row = sql.exec<{ definition: string }>('SELECT definition FROM mailbox_api_settings WHERE id = 1').toArray()[0];
-  const seconds = row ? (JSON.parse(row.definition) as { undoSeconds?: unknown }).undoSeconds : undefined;
+  const seconds = row ? (storedJson(row.definition) as { undoSeconds?: unknown }).undoSeconds : undefined;
   return LIMITS.undoSecondsOptions.includes(seconds as never) ? seconds as number : 10;
 }
 
@@ -157,7 +158,7 @@ export class SendApi {
     const row = committedKey(this.sql, key);
     if (!row || row.expiresAt <= now) return;
     if (row.fingerprint !== fingerprint) return fail('idempotency_key_reused');
-    const stored = JSON.parse(row.result) as { operation?: string; body?: { send?: string; draft?: DraftObjectRef } };
+    const stored = storedJson(row.result) as { operation?: string; body?: { send?: string; draft?: DraftObjectRef } };
     if (stored.operation !== operation) return fail('idempotency_key_reused');
     return stored.body ?? {};
   }

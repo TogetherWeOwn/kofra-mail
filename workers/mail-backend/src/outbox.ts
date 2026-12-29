@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 export const DELIVERY_HOLDER = 'delivery:';
 
 export type NewDelivery = {
@@ -44,7 +45,7 @@ const EPOCH = `(SELECT recovery_epoch FROM mailboxes AS m
 function decode(row: Row | null): Delivery | null {
   if (!row) return null;
   const { encodedMailboxIds, ...delivery } = row;
-  const mailboxIds: unknown = JSON.parse(encodedMailboxIds);
+  const mailboxIds: unknown = storedJson(encodedMailboxIds);
   if (!Array.isArray(mailboxIds) || mailboxIds.length !== 1 || typeof mailboxIds[0] !== 'string' || !mailboxIds[0]) {
     throw new Error('Invalid delivery recipients');
   }

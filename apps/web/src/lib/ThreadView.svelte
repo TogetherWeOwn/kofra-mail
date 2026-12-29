@@ -88,7 +88,7 @@
               {#each message.attachments as file (file.part)}
                 <li><Paperclip size={20} /><span><strong>{file.name}</strong><small>{file.size.toLocaleString()} bytes</small></span>
                   {#if staffInbox}
-                    <a class="icon" aria-label={`Download ${file.name}`} href={`/api/staff/messages/${encodeURIComponent(message.id)}/attachments/${file.part}`} download><Download size={18} /></a>
+                    <a class="icon" aria-label={`Download ${file.name}`} href={`/api/staff/attachment?messageId=${encodeURIComponent(message.id)}&part=${file.part}`} download><Download size={18} /></a>
                   {:else}
                     <button class="icon" aria-label={`Download ${file.name}`} onclick={() => onDownload(message.id, file)}><Download size={18} /></button>
                     <button class="icon" aria-label={`Save ${file.name} to Drive`} disabled={!drive} onclick={() => onSaveToDrive(message.id, file)}><HardDrive size={18} /></button>

@@ -135,7 +135,6 @@
   let checkingForChanges = false;
   let recoveringAccess = $state(false);
   let recoveryQueued = false;
-  const checksMoves = $derived(view === 'search' || view === 'inbox' || view === 'starred' || view === 'all');
   const refreshingSearch = $derived(view === 'search' && busy);
   const canUseMail = $derived(!!session?.mailbox && !initializing);
   const staffInbox = $derived(session?.features.staffInbox === true);
@@ -257,7 +256,7 @@
     if (document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
-    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, lostSend: undefined }).some((value) => value?.length);
+    return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, replacement: undefined, lostSend: undefined }).some((value) => value?.length);
   }
   // A second refusal can arrive after the first has closed Compose. The edits
   // kept by the first must outlive it.
@@ -814,9 +813,10 @@
         }
       }
     }
-    const ifFolders = checksMoves && set.folder && set.folder !== 'trash'
-      // The server refuses to move messages out of Trash when Trash is not listed. Report spam restores nothing, so it lists Trash.
-      ? Object.fromEntries(seen.filter(({ id }) => ids.includes(id)).map(({ id, folders }) => [id, folders.filter(folder => folder !== 'trash' || set.folder === 'spam')])) : undefined;
+    const ifFolders = set.folder && set.folder !== 'trash'
+      // The server refuses to move messages out of Trash when Trash is not listed. Report spam restores nothing, and a move
+      // from the Trash view restores on purpose, so both list Trash.
+      ? Object.fromEntries(seen.filter(({ id }) => ids.includes(id)).map(({ id, folders }) => [id, folders.filter(folder => folder !== 'trash' || set.folder === 'spam' || view === 'trash')])) : undefined;
     return { ...await api.updateThreads({ ids, set, ifFolders }), checkedState };
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
@@ -838,7 +838,7 @@
       }
       if (isDiscarded(latest)) {
         if (revision) return;
-        if (checksMoves && view !== 'search') {
+        if (view !== 'search') {
           error = `This conversation was moved to ${latest.thread.folders.includes('trash') ? 'Trash' : 'Spam'}. Open it there to change it.`;
           await refresh(true);
           await tick();
@@ -910,10 +910,11 @@
     } catch (cause) { if (ticket === request) showError(cause); }
   }
   function isDiscarded({ thread }: Conversation) {
-    return thread.folders.every(folder => folder === 'trash' || folder === 'spam');
+    // Mail opened from Trash or Spam is where the user expects it.
+    return thread.folders.every(folder => folder !== view && (folder === 'trash' || folder === 'spam'));
   }
   async function closeDiscarded() {
-    if (!checksMoves || !thread || !isDiscarded(thread)) return;
+    if (!thread || !isDiscarded(thread)) return;
     discardedTicket = threadRequest;
     await closeThread();
   }
@@ -927,7 +928,7 @@
     else await focusHeading();
   }
   function clearMoved(change: ThreadChange) {
-    if (checksMoves && change.folder && status.startsWith('Moved to ')) status = '';
+    if (change.folder && status.startsWith('Moved to ')) status = '';
   }
   async function update(ids: string[], change: ThreadChange) {
     if (!ids.length) return;
@@ -963,6 +964,7 @@
     const maximum = session?.limits.batchThreads;
     if (maximum !== undefined && ids.length > maximum) { showUpdateError(`Select no more than ${maximum} conversations at once.`); return; }
     clearMoved(change);
+    const fromTrash = view === 'trash';
     mutating = true;
     let settle: (saved?: SavedUpdate) => void = () => {};
     pendingUpdate = new Promise(resolve => { settle = resolve; });
@@ -1030,7 +1032,7 @@
       }
     } catch (cause) {
       const moved = isMailApiError(cause, 'revision_mismatch');
-      const message = moved ? (partlyInTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
+      const message = moved ? (partlyInTrash && !fromTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
       if (pending.scope === access) listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;
       // A retry that is still being sent decides whether this warning matters.
       if (change.folder && !moved) for (let newer = unfinishedRetry(); newer; newer = unfinishedRetry()) await newer.ended;

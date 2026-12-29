@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { Operation } from '../../../contracts/mail-api/src/service.ts';
 import type { Label, Settings } from '../../../contracts/mail-api/src/wire.ts';
@@ -61,7 +62,7 @@ export class MailboxApi {
     const row = this.sql.exec<{ definition: string }>('SELECT definition FROM mailbox_api_settings WHERE id = 1').toArray()[0];
     const defaults: Settings = { signature: '', undoSeconds: 10, defaultFrom: canSendAs[0] ?? pendingPrimary ?? '', replyFromReceivedAddress: true };
     if (!row) return defaults;
-    const stored = JSON.parse(row.definition) as Settings;
+    const stored = storedJson(row.definition) as Settings;
     return { ...stored, defaultFrom: canSendAs.includes(stored.defaultFrom) ? stored.defaultFrom : defaults.defaultFrom };
   }
 

@@ -3,6 +3,14 @@ import type { Operation } from './service.ts';
 /** All routes are under this prefix on the mail app host. Same origin only: no CORS. */
 export const API_PREFIX = '/api/v1';
 
+// Production staff endpoints keep resource IDs out of paths retained on 5xx.
+// The general API contract still applies to the loopback test service.
+export const STAFF_TARGETS: Partial<Record<Operation, { path: string; param: string }>> = {
+  getThread: { path: '/thread', param: 'threadId' },
+  renameLabel: { path: '/label', param: 'labelId' },
+  deleteLabel: { path: '/label', param: 'labelId' },
+};
+
 export interface RouteSpec {
   method: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   /** `{name}` segments are path parameters, percent-encoded. */

@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { authVerdict, AUTH_VERDICT, INTERNAL_VERDICT } from './auth-verdict.ts';
 import { MAX_RAW_BYTES, sha256 } from './bytes.ts';
 import { isObjectKey } from './kofra.ts';
@@ -72,7 +73,7 @@ export function storedLifecycle<T>(storage: DurableObjectStorage): T | null {
   storage.sql.exec(MAILBOX_SCHEMA);
   upgradeMailboxSchema(storage.sql);
   const row = storage.sql.exec<{ value: string }>('SELECT value FROM lifecycle WHERE id = 1').toArray()[0];
-  return row ? JSON.parse(row.value) as T : null;
+  return row ? storedJson(row.value) as T : null;
 }
 
 function searchNames(parts: { part: number; name: string }[], kept: number) {
@@ -182,7 +183,7 @@ export class MailboxIndex {
 
   lifecycle<T>(): T | null {
     const row = this.sql.exec<{ value: string }>('SELECT value FROM lifecycle WHERE id = 1').toArray()[0];
-    return row ? JSON.parse(row.value) as T : null;
+    return row ? storedJson(row.value) as T : null;
   }
 
   setLifecycle<T extends { state: string; incarnation: string }>(value: T): void {
@@ -217,7 +218,7 @@ export class MailboxIndex {
   private duplicateKeys(rawKey: string, { messageId, dedupeKey }: ParsedMail): string[] {
     const copy = this.sql.exec<{ attKeys: string }>('SELECT att_keys AS attKeys FROM messages WHERE message_id IS ? AND dedupe_key = ?',
       messageId, dedupeKey).toArray()[0];
-    return [...new Set([rawKey, ...JSON.parse(copy?.attKeys ?? '[]') as string[]])];
+    return [...new Set([rawKey, ...storedJson(copy?.attKeys ?? '[]') as string[]])];
   }
 
   fileSent(id: string, messageId: string, folderRev: number): void {
@@ -378,7 +379,7 @@ export class MailboxIndex {
       const row = this.sql.exec<{ rowid: number; threadId: string; attKeys: string }>(
         'SELECT rowid, thread_id AS threadId, att_keys AS attKeys FROM messages WHERE id = ? AND indexed = 0', id).toArray()[0];
       if (!row) return;
-      const attKeys = new Set<string>(JSON.parse(row.attKeys) as string[]);
+      const attKeys = new Set<string>(storedJson(row.attKeys) as string[]);
       for (const a of prepared.attachments) if (a.key) attKeys.add(a.key);
       this.sql.exec(`UPDATE messages SET size = ?, sent_date = ?, sender = ?, recipients = ?, cc = ?, subject = ?, snippet = ?,
         message_id = ?, att_keys = ?, indexed = 1 WHERE id = ?`, prepared.size, prepared.sentDate, prepared.sender, prepared.to,
@@ -657,14 +658,14 @@ export class MailboxIndex {
         break;
       case 'api_settings':
         if (!bounded(event.definition, 64 * 1024)) throw new Error('Invalid API settings');
-        JSON.parse(event.definition);
+        storedJson(event.definition);
         this.sql.exec('INSERT OR REPLACE INTO mailbox_api_settings VALUES (1, ?)', event.definition);
         break;
       case 'api_result':
         if (!bounded(event.key, 64) || !SUBJECT_KEY.test(event.fingerprint) || !count(event.expiresAt) || !bounded(event.result, 4096)) {
           throw new Error('Invalid API result');
         }
-        JSON.parse(event.result);
+        storedJson(event.result);
         this.sql.exec('INSERT OR REPLACE INTO mailbox_api_idempotency VALUES (?, ?, ?, ?)', event.key, event.fingerprint, event.expiresAt, event.result);
         break;
       case 'api_result_expire':
@@ -705,7 +706,7 @@ export class MailboxIndex {
         if ((event.kind !== 'filter' && event.kind !== 'send-as') || !bounded(event.id, 256) || !bounded(event.definition, 8192)) {
           throw new Error('Invalid mailbox setting');
         }
-        JSON.parse(event.definition);
+        storedJson(event.definition);
         this.sql.exec('INSERT INTO settings VALUES (?, ?, ?) ON CONFLICT(kind, id) DO UPDATE SET definition=excluded.definition',
           event.kind, event.id, event.definition);
         break;
@@ -995,7 +996,7 @@ export class MailboxIndex {
     const message = this.sql.exec<{ key: string; attKeys: string }>(
       'SELECT raw_key AS key, att_keys AS attKeys FROM messages WHERE id = ?', id).toArray()[0];
     if (!message) return [];
-    const keys = new Set([message.key, ...JSON.parse(message.attKeys) as string[]]);
+    const keys = new Set([message.key, ...storedJson(message.attKeys) as string[]]);
     for (const row of this.sql.exec<{ key: string }>(
       'SELECT object_key AS key FROM attachments WHERE message_id = ? AND object_key IS NOT NULL ORDER BY part', id)) keys.add(row.key);
     return [...keys];
@@ -1117,7 +1118,7 @@ export class MailboxIndex {
   }
 
   restoreSnapshotRow(row: SnapshotRow): PendingConfirmation | undefined {
-    const value: unknown = JSON.parse(row.value);
+    const value: unknown = storedJson(row.value);
     if (row.kind === 'message') {
       const message = value as SnapshotMessage;
       validMessage({ ...message, type: 'message' }, true);
@@ -1218,7 +1219,7 @@ export class MailboxIndex {
       return;
     }
     if (row.seq !== this.journal.revision() + 1) throw new Error('Mailbox journal gap');
-    const event = JSON.parse(row.event) as JournalEvent;
+    const event = storedJson(row.event) as JournalEvent;
     if (event.type === 'message') {
       validMessage(event);
       this.upsertThread(event.threadId, '', event.subjectKey, event.createdAt);

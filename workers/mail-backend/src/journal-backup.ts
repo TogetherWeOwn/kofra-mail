@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import type { MailJournal, JournalRow } from './mail-journal.ts';
 import { JOURNAL_PAGE_SIZE } from './mail-journal.ts';
 import type { MailboxIndex } from './mailbox-index.ts';
@@ -39,7 +40,7 @@ export async function writeDelta(journal: MailJournal, bucket: Pick<R2Bucket, 'p
 export async function readDelta(bucket: Pick<R2Bucket, 'get'>, key: string, range: { from: number; last: number }): Promise<JournalRow[]> {
   const object = await bucket.get(key);
   if (!object || object.size > MAX_SEGMENT_BYTES) throw new Error('Missing or oversized mailbox journal segment');
-  const payload = await object.json<{ version: number; rows: JournalRow[] }>();
+  const payload = storedJson<{ version: number; rows: JournalRow[] }>(await object.text());
   if (payload.version !== 1 || !Array.isArray(payload.rows) || payload.rows.length !== range.last - range.from + 1 ||
       payload.rows.length > JOURNAL_PAGE_SIZE ||
       payload.rows.some((row, i) => !row || row.seq !== range.from + i || typeof row.event !== 'string')) {

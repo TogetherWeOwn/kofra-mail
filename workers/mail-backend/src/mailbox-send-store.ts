@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { hasHeaderControl, isSafeMessageId, threadingHeaders, type ThreadingHeaders } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import type { RecipientStatus, Send, SendState, SendSummaryState } from '../../../contracts/mail-api/src/wire.ts';
@@ -28,7 +29,7 @@ export type LedgerRow = { idx: number; kind: SendRecipientKind; state: 'pending'
 const columns = `id, draft_id AS draftId, state, created_at AS createdAt, undo_until AS undoUntil, holder, record,
   created_seq AS createdSeq, release_seq AS releaseSeq, queued_seq AS queuedSeq, terminal_seq AS terminalSeq,
   message_id AS messageId, reason, finish_pending AS finishPending`;
-const decode = (row: StoredSendRow): SendRow => ({ ...row, record: JSON.parse(row.record) as SendRecord, finishPending: row.finishPending === 1 });
+const decode = (row: StoredSendRow): SendRow => ({ ...row, record: storedJson(row.record) as SendRecord, finishPending: row.finishPending === 1 });
 
 export function sendRow(sql: SqlStorage, id: string): SendRow | undefined {
   const row = sql.exec<StoredSendRow>(`SELECT ${columns} FROM mailbox_sends WHERE id = ?`, id).toArray()[0];
