@@ -39,6 +39,7 @@ import { isDeliveryId, Outbox, PRUNE_PAGE } from './outbox.ts';
 import { isLinkId, linkTestExpirySeconds, linkTokenHash } from './file-links.ts';
 import { isLinkUploadId } from './link-values.ts';
 import { LINK_UPLOAD_OPS, linkObject, linkUploadGate, objectMultipart, runLinkUpload, storedLink } from './link-uploads.ts';
+import { matchesLinkIdentity, type LinkIdentity } from '../../../packages/link-storage/src/multipart.ts';
 import type { LinkDatabase } from '../../../packages/link-storage/src/store.ts';
 import { chargeLink, fileLink, linkBudget, linkPage, linkRow, linkStateEvent, linkTarget, liveLink, type ChargeAnswer, type LinkTarget } from './mailbox-links.ts';
 import type { LinkDisposition } from './link-sweep.ts';
@@ -194,15 +195,12 @@ export class Mailbox extends DurableObject<Env> {
       get linkRoutes() { return self.linkRouteDatabase(); },
       linkFloorMs: typeof linkTestExpirySeconds(this.env) === 'number' ? 30_000 : undefined,
       headLink: async (scope, link) => {
-        if (!link.uploadId) return true;
+        if (!link.uploadId) return false;
         const db = this.linkDatabase();
         const row = await linkObject(db, scope.workspaceId, scope.mailboxId, link.uploadId);
         if (!row || row.state === 'retiring' || row.state === 'deleted' || row.object_key !== link.key || row.fingerprint !== link.fingerprint) return false;
         const head = await (await objectMultipart(db, this.env, row)).head();
-        if (!head || head.size !== link.size) return false;
-        if (row.etag === null) return head.version === row.version_id;
-        // R2 can return an opaque version on Complete that it omits on HEAD.
-        return head.etag === row.etag && (head.version === null || head.version === row.version_id);
+        return !!head && head.size === link.size && matchesLinkIdentity({ etag: row.etag, version: row.version_id }, head);
       },
       clock: () => this.mailApiNow(),
     };
@@ -563,10 +561,11 @@ export class Mailbox extends DurableObject<Env> {
     return { state: 'retry' };
   }
 
-  private async linkObjectPresent(workspaceId: string, mailboxId: string, link: import('./file-links.ts').SendLink): Promise<boolean> {
-    if (!link.uploadId) return true;
+  private async linkIdentity(workspaceId: string, mailboxId: string, link: import('./file-links.ts').SendLink): Promise<LinkIdentity | 'gone'> {
+    if (!link.uploadId) return 'gone';
     const row = await linkObject(this.linkDatabase(), workspaceId, mailboxId, link.uploadId);
-    return !!row && (row.state === 'complete' || row.state === 'deleting') && row.object_key === link.key && row.fingerprint === link.fingerprint;
+    if (!row || (row.state !== 'complete' && row.state !== 'deleting') || row.object_key !== link.key || row.fingerprint !== link.fingerprint) return 'gone';
+    return { etag: row.etag, version: row.version_id };
   }
 
   async fileLinkTarget(workspaceId: string, mailboxId: string, linkId: string, tokenHash: string): Promise<LinkTarget | { status: 'gone' | 'unavailable' }> {
@@ -580,12 +579,14 @@ export class Mailbox extends DurableObject<Env> {
     if (this.lifecycleState() !== 'ready') return { status: 'unavailable' };
     const before = liveLink(sql, linkId, this.mailApiNow());
     if (!before) return { status: 'gone' };
-    try { if (!await this.linkObjectPresent(workspaceId, mailboxId, before.link)) return { status: 'gone' }; }
+    let identity;
+    try { identity = await this.linkIdentity(workspaceId, mailboxId, before.link); }
     catch { return { status: 'unavailable' }; }
+    if (identity === 'gone') return { status: 'gone' };
     if (this.lifecycleState() !== 'ready') return { status: 'unavailable' };
     const now = this.mailApiNow();
     const live = liveLink(sql, linkId, now);
-    return live?.link.token === before.link.token ? linkTarget(live, sql, now, linkBudget(this.env)) : { status: 'gone' };
+    return live?.link.token === before.link.token ? linkTarget(live, sql, now, linkBudget(this.env), identity) : { status: 'gone' };
   }
 
   async chargeFileLink(workspaceId: string, mailboxId: string, linkId: string, bytes: number): Promise<ChargeAnswer | 'unavailable'> {
@@ -594,7 +595,7 @@ export class Mailbox extends DurableObject<Env> {
     if (this.lifecycleState() !== 'ready') return 'unavailable';
     const live = liveLink(this.ctx.storage.sql, linkId, this.mailApiNow());
     if (!live) return 'gone';
-    try { if (!await this.linkObjectPresent(workspaceId, mailboxId, live.link)) return 'gone'; }
+    try { if (await this.linkIdentity(workspaceId, mailboxId, live.link) === 'gone') return 'gone'; }
     catch { return 'unavailable'; }
     if (this.lifecycleState() !== 'ready') return 'unavailable';
     return chargeLink(this.ctx.storage.sql, linkId, bytes, this.mailApiNow(), linkBudget(this.env));

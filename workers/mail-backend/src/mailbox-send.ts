@@ -205,6 +205,7 @@ export class SendApi {
       ? [{ wire: attachment.wire, link: attachment.link }] : []);
     if (fileLinks.length > LIMITS.fileLinksPerMessage) return invalid('/attachments', 'too_many');
     if (fileLinks.length && (!isLinkHost(this.linkHost) || this.testLinkSeconds === null)) return fail('feature_unavailable');
+    if (fileLinks.some(({ link }) => !link.uploadId)) return fail('not_found');
     const builder = this.mime.get(fileLinks.some(({ link }) => link.uploadId) ? LINK_SEND_MIME_VERSION : this.mime.current);
     if (!builder) return fail('unavailable');
     const minted = fileLinks.map(() => ({ id: newLinkId(), token: newLinkToken() }));
@@ -604,7 +605,8 @@ export class SendDriver {
     if (!ports.linkRoutes) return false;
     const { workspaceId, mailboxId } = start.scope;
     let outcome: Awaited<ReturnType<typeof routeLinks>>;
-    try { outcome = await routeLinks(ports.linkRoutes, workspaceId, mailboxId, links, this.timer.now); }
+    const routedAt = Math.max(this.timer.now, ports.clock?.() ?? this.timer.now);
+    try { outcome = await routeLinks(ports.linkRoutes, workspaceId, mailboxId, links, routedAt); }
     catch {
       console.error({ code: 'link_route_retry' });
       return false;

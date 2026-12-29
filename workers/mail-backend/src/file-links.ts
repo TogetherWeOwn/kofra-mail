@@ -1,6 +1,6 @@
 import { isLinkExpiry, LIMITS, mailTextHtml } from '../../../contracts/mail-api/src/limits.ts';
 import type { LinkExpiry } from '../../../contracts/mail-api/src/wire.ts';
-import { newLocationId } from '../../../packages/link-storage/src/store.ts';
+import { DELETE_CLAIM_MS, newLocationId } from '../../../packages/link-storage/src/store.ts';
 import { isLocationId } from '../../../packages/link-storage/src/location.ts';
 import type { LinkLocationUsage } from '../../../packages/link-storage/src/store.ts';
 import { formatExpiry, formatSize } from './link-format.ts';
@@ -128,9 +128,13 @@ export function draftLinkExpiry(value: unknown): LinkExpiry | undefined {
 
 export type LinkRoute = { linkId: string; workspaceId: string; mailboxId: string; locationKind: LinkLocationRef['kind']; locationId: string };
 
+const HEAL_EXPIRED_DELETE = `UPDATE link_storage_locations
+  SET state = 'active', delete_claim = NULL, delete_claimed_at = NULL
+  WHERE workspace_id = ?1 AND location_id = ?2 AND state = 'deleting' AND delete_claimed_at <= ?3`;
+
 const ROUTE_INSERT = `INSERT OR IGNORE INTO file_links (token_hash, link_id, workspace_id, mailbox_id, location_kind, location_id, created_at, upload_id)
   SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8
-  WHERE ?8 IS NOT NULL OR ?5 = 'deployment' OR EXISTS (SELECT 1 FROM link_storage_locations
+  WHERE ?5 = 'deployment' OR EXISTS (SELECT 1 FROM link_storage_locations
     WHERE workspace_id = ?3 AND location_id = ?6 AND state = 'active')`;
 
 export type RouteOutcome = 'routed' | 'retry' | 'breach';
@@ -138,8 +142,13 @@ export type RouteOutcome = 'routed' | 'retry' | 'breach';
 export async function routeLinks(db: D1Database, workspaceId: string, mailboxId: string, links: readonly SendLink[], now: number): Promise<RouteOutcome> {
   if (!links.length) return 'routed';
   const hashes = await Promise.all(links.map(link => linkTokenHash(link.token)));
-  await db.batch(links.map((link, i) => db.prepare(ROUTE_INSERT)
-    .bind(hashes[i], link.id, workspaceId, mailboxId, link.location.kind, link.location.id, now, link.uploadId ?? null)));
+  const workspaceLocations = [...new Set(links.filter(link => link.location.kind === 'workspace').map(link => link.location.id))];
+  const expiredAt = now - DELETE_CLAIM_MS;
+  await db.batch([
+    ...workspaceLocations.map(locationId => db.prepare(HEAL_EXPIRED_DELETE).bind(workspaceId, locationId, expiredAt)),
+    ...links.map((link, i) => db.prepare(ROUTE_INSERT)
+      .bind(hashes[i], link.id, workspaceId, mailboxId, link.location.kind, link.location.id, now, link.uploadId ?? null)),
+  ]);
   const { results } = await db.withSession('first-primary').prepare(`SELECT token_hash AS hash, link_id AS linkId, workspace_id AS workspaceId,
       mailbox_id AS mailboxId FROM file_links WHERE token_hash IN (SELECT value FROM json_each(?))`)
     .bind(JSON.stringify(hashes)).all<{ hash: string; linkId: string; workspaceId: string; mailboxId: string }>();

@@ -16,8 +16,6 @@ const { startMailHttpFixture } = await import(fixture.href);
 let backend;
 let contentHttp;
 
-const { DEPLOYMENT_LOCATION } = await import(fixture.href);
-const { locationFingerprint } = await import(new URL('../../../../packages/link-storage/src/location.ts', import.meta.url).href);
 const sending = process.argv.includes('--sending');
 
 async function releaseSend(backend, sendId, outcome) {
@@ -47,11 +45,14 @@ async function sendFileLink(fixture) {
   await fixture.activatePrimary(mailbox.primaryAddress);
   await fixture.directoryChange('INSERT OR REPLACE INTO mailbox_profiles (workspace_id, mailbox_id, display_name) VALUES (?, ?, ?)',
     'w1', mailbox.id, senderName);
-  const key = `${DEPLOYMENT_LOCATION.prefix}ws/w1/${mailbox.id}/playwright`;
-  fixture.links.put('deployment', key, bytes);
-  const link = { location: { kind: 'deployment', id: 'links' }, key, fingerprint: await locationFingerprint(DEPLOYMENT_LOCATION) };
-  const draft = await fixture.links.control('seedDraft', [{ from: mailbox.primaryAddress, to: ['friend@example.net'],
-    links: [{ linkUploadId: 'playwright', name, size: bytes.byteLength, expiry: 30, link }] }], 'demo');
+  const upload = await mail.createLinkUpload({ name, size: bytes.byteLength }, { idempotencyKey: 'playwright-link-upload' });
+  await mail.putLinkPart(upload.id, 1, { bytes: new Blob([bytes]) });
+  await mail.completeLinkUpload(upload.id);
+  const draft = await mail.createDraft({
+    from: mailbox.primaryAddress, to: [{ email: 'friend@example.net' }], cc: [], bcc: [],
+    subject: 'Files for you', body: 'Here are the files.',
+    attachments: [{ kind: 'file_link', linkUploadId: upload.id, expiry: 30 }],
+  }, { idempotencyKey: 'playwright-link-draft' });
   await mail.sendDraft(draft.id, { idempotencyKey: 'playwright-file-link', ifMatch: draft.revision });
   await fixture.advance(10_000, 'all-mailboxes');
   const [sent] = (await mail.listLinks({})).items;
