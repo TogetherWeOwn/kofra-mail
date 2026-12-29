@@ -4,17 +4,21 @@
 
 ## How a deploy happens
 
-Start a deploy of the head of `main` once its `Check` is green:
+Once the `Check` of the head of `main` is green, tag that commit and start a deploy on the tag:
 
 ```sh
-gh workflow run deploy-production.yml --ref main
+tag=production-$(date -u +%Y%m%d-%H%M%S)
+gh api 'repos/{owner}/{repo}/git/refs' -f ref="refs/tags/$tag" -f sha="$(gh api 'repos/{owner}/{repo}/commits/main' --jq .sha)"
+gh workflow run deploy-production.yml --ref "$tag"
 ```
 
-No push, schedule or other event starts [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no approval and no staging run. `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Start a new run then; a rerun keeps the old commit. The workflow runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is a `main`-only branch policy, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
+The `production` environment gives its secrets only to a run on a `production-*` tag, and only the release app and organization owners can make or move one. So a run on `main`, also an old one that starts late, gets none of them.
 
-A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced deploy never runs. Start **Deploy production** on `main` again then.
+No push, schedule or other event starts [`.github/workflows/deploy-production.yml`](../../.github/workflows/deploy-production.yml). There is no approval and no staging run. `.github/scripts/release-gate.sh` runs before the job reads a secret and stops the run when `main` has moved on or its `Check` has not passed. Tag the new head and start again then; a rerun keeps the old commit. The workflow runs the D1 directory migrations first, then deploys `mail-observability`, `mail-backend` and `kofra-mail-web` (plus `mail-content` in the S3 phases), verifies the result, and posts a `deploy / production` commit status. The job runs in the `production` environment, whose only protection is that it admits `production-*` tags alone, in the `mail-production` concurrency group (`cancel-in-progress: false` protects the running job; GitHub keeps only one pending run per group, see below). It refuses to deploy a commit that is no longer the tip of `main`, and it rolls back only the versions it installed if it fails.
 
-The deploy does not wait for CI: it stops when `Check` on the commit has not passed yet. No approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a `workflow_dispatch` of **Deploy production** on `main` redeploys after a variable or secret change.
+A run that is queued behind a running deploy waits in a single pending slot, and a newer run in the group replaces the pending one. A sender deploy queued behind a pending production deploy can therefore replace it, and the replaced deploy never runs. Start **Deploy production** again then, on a tag of the head of `main`.
+
+The deploy does not wait for CI: it stops when `Check` on the commit has not passed yet. No approving review is required. A deploy that finds the live release already at the commit uploads nothing, so a new run of **Deploy production** on the same tag redeploys after a variable or secret change.
 
 `MAIL_S3_PHASE` selects the phase: leave it unset for S2 (setting it to `s2` is rejected), or set `bootstrap` or `verified`. In S2, stage the staff inbox storage scope with access off first; every deploy checks that the staff mailbox stays in its configured scope.
 
@@ -50,7 +54,7 @@ Drive saves roll back in a fixed order. A Mail release from before derived Drive
 
 Instead of a staging environment, add the `preview` label to a same-repository pull request to deploy its web Worker to a throwaway `*.workers.dev` test site named `ts-kofra-mail-pr<N>-web` ([`mail-preview.yml`](../../.github/workflows/mail-preview.yml)). Removing the label or closing the pull request deletes it ([`mail-preview-cleanup.yml`](../../.github/workflows/mail-preview-cleanup.yml), with a daily retry). The hourly test-site sweep reads the `CLOUDFLARE_ACCOUNT_ID` account, so it backstops previews only if `PREVIEW_CLOUDFLARE_ACCOUNT_ID` names that same account. Previews never touch a production domain, route, database or queue. The preview job runs the pull request's own code with account credentials, so the `preview` environment's `PREVIEW_CLOUDFLARE_API_TOKEN` must be scoped to test sites only, never the production token.
 
-`mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on `main` in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
+`mail-send` never deploys from CI. The [Sender allow-list workflow](../../.github/workflows/sender-allowlist.yml), dispatched on a `production-*` tag in `deploy` mode, is its only deployer. It requires a successful `Check` on the exact `main` commit, needs the repository variable `MAIL_DEPLOY=on` (a switch for this workflow only), and shares the `mail-production` slot. See [tools/sender-allowlist](../../tools/sender-allowlist/README.md).
 
 ### Release the sender
 
@@ -59,7 +63,7 @@ The sender workflow deploys `mail-send` and nothing else. `mail-send` bundles co
 - The sender deploy stops unless `mail-backend` serves the same commit.
 - With `MAIL_SEND_ENABLED=on`, **Deploy production** stops before it changes anything when a file that Wrangler puts into `mail-send`, or its `wrangler.jsonc`, differs between the live sender and `main`. It also stops when the live sender does not name its commit.
 
-While sending is off, start **Deploy production** and then the sender workflow, both on the same commit. While sending is on and the sender's code has changed, release in this order. Due sends are held while sending is off.
+While sending is off, start **Deploy production** and then the sender workflow, both on the same tag. While sending is on and the sender's code has changed, release in this order. Due sends are held while sending is off.
 
 1. Set `MAIL_SEND_ENABLED=off` and run **Deploy production**.
 2. Set `MAIL_SEND_ENABLED=on` and run the sender workflow in `deploy` mode.
@@ -71,7 +75,7 @@ Merge nothing between these steps: every deploy needs the head of `main`.
 
 The hourly [test-site sweep](../../.github/workflows/test-site-sweep.yml) checks Worker custom domains and inventories Workers, D1 databases, R2 buckets and queues. It groups resources by site under `ts-kofra-mail-`. Keep R2 in the inventory. A web preview has no bucket, but `mail-backend` rejects mail without its `MAIL_STATE` binding, so a backend test site needs its own bucket.
 
-The scheduled sweep uses its own read-only token, the `production` environment's `TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN`. Create it on the `CLOUDFLARE_ACCOUNT_ID` account with only Workers Scripts Read, D1 Metadata Read, Workers R2 Storage Metadata Read and Queues Metadata Read. Do not grant Workers R2 Storage Read, because it can also read the stored mail in `mail-state`. Never store the deploy token under this name.
+The scheduled sweep runs on `main` in the `test-sites` environment, which admits only `main` and holds no production credential. It uses its own read-only token, that environment's `TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN`. Create it on the `CLOUDFLARE_ACCOUNT_ID` account with only Workers Scripts Read, D1 Metadata Read, Workers R2 Storage Metadata Read and Queues Metadata Read. Do not grant Workers R2 Storage Read, because it can also read the stored mail in `mail-state`. Never store the deploy token under this name.
 
 If the sweep stops with `Add TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN`, the secret is missing. If it stops with `GET <listing> failed (HTTP 403, code 10000)`, check that listing's permission and the token's account. The listings run in the order Worker domains, Workers, D1, R2, queues, so a later one can still fail. The sweep has recovered only when a scheduled run on `main` exits 0 and prints `summary:`. This token cannot delete anything. Keep `TEST_SITE_SWEEP_APPLY` unset. Turning deletion on needs its own token decision and safety review.
 
