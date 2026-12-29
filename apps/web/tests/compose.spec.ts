@@ -348,7 +348,7 @@ test.describe('real outbound compose', () => {
     await reopened(compose);
   }
 
-  for (const scenario of ['same text', 'new edits', 'other tab edits', 'other tab saves identical text', 'lost reply']) {
+  for (const scenario of ['same text', 'new edits', 'save before reply', 'other tab edits', 'other tab saves identical text', 'lost reply']) {
     test(`interrupted draft replacement with ${scenario}`, async ({ page, context }) => {
       await page.goto('/');
       const compose = await editor(page);
@@ -384,12 +384,15 @@ test.describe('real outbound compose', () => {
       await expect(body).toHaveValue(saved.body);
       const local = scenario === 'same text' ? 'Stored before interruption' : 'Edited after reopening';
       if (local !== saved.body) await body.fill(local);
+      const early = scenario === 'save before reply' || scenario === 'other tab saves identical text';
+      if (early) await save.click();
       const lost = scenario === 'lost reply';
       const answered = lost ? page.waitForEvent('requestfailed', req => req.method() === 'PUT')
         : page.waitForResponse(res => res.request().method() === 'PUT').then(res => res.finished());
       await reply.release(lost);
       await answered;
-      await save.click();
+      if (lost) await expect(compose.getByRole('alert')).toBeVisible();
+      if (!early) await save.click();
       if (otherTab || lost) {
         await expect(compose.getByRole('alert')).toContainText('This draft changed elsewhere');
         await expect(body).toHaveValue(local);
