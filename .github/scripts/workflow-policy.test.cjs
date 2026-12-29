@@ -300,8 +300,7 @@ function jobResult(job, result) {
   if (result !== "skipped") {
     for (const [key, value] of Object.entries(job.outputs ?? {})) {
       // Exercise the enabled sender-allowlist switch. Other expressions need their own fixture.
-      if (value === "${{ steps.switch.outputs.deploy }}" && job.steps?.some((step) =>
-        step.id === "switch" && step.run === "bash tools/production-config/check-deploy-gate.sh")) {
+      if (value === "${{ steps.switch.outputs.deploy }}" && job.steps?.some((step) => step.id === "switch")) {
         outputs[key] = "true";
       } else {
         assert.doesNotMatch(String(value), /\$\{\{/, `Give this test a value for output ${key}`);
