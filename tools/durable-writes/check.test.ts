@@ -993,7 +993,68 @@ test('#253 interrupted saves require a recovery record, including calls through 
 
 const overloadedSave = `function save(k: string): Promise<void>; function save(k: number): Promise<void>;
   async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
+const storageCases: typeof VERDICTS = {};
+for (const [label, setup, change, expected] of [
+  ['unchanged holder', 'const h = { s };', '', 'single'],
+  ['constant key', "const h = { s }; const key = 's';", 'h[key] = x;', 'multi'],
+  ['reflective change', 'const h = { s, other: s };', "Reflect.set(h, 's', x);", 'multi'],
+  ['reflective change elsewhere', 'const h = { s, other: s };', "Reflect.set(h, 'other', x);", 'single'],
+  ['assigned object', 'const h = { s };', 'Object.assign(h, { s: x });', 'multi'],
+  ['typed alias', 'const h = { s }; const a: { s: DurableObjectStorage } = h;', 'a.s = x;', 'multi'],
+  ['helper parameter', 'const h = { s }; function swap(o: { s: DurableObjectStorage }) { o.s = x; }', 'swap(h);', 'multi'],
+  ['changing getter', 'let first = true; const h = { get s() { const prev = first; first = false; return prev ? s : x; } };', '', 'multi'],
+  ['backing field', 'const h = { current: s, get s() { return this.current; } };', 'h.current = x;', 'multi'],
+  ['stable getter', 'const h = { current: s, get s() { return this.current; } };', '', 'single'],
+  ['unrelated property', 'const h = { s, other: s };', 'Object.assign(h, { other: x });', 'single'],
+  ['other holder', 'const h = { s }; const other = { s };', 'other.s = x;', 'single'],
+  ['read-only helper', 'const h = { s }; function read(o: { s: DurableObjectStorage }) { return o.s; }', 'read(h);', 'single'],
+  ['closed-over alias', 'const h = { s }; const change = () => Object.assign(h, { s: x });', 'change();', 'multi'],
+  ['typed getter', 'let count = 0; const h: { s: DurableObjectStorage } = { get s() { return count++ ? x : s; } };', '', 'multi'],
+  ['captured method', 'const h = { s }; class Switch { swap() { h.s = x; } }', 'new Switch().swap();', 'multi'],
+  ['getter on a class', 'class Holder { value = s; get s() { return this.value; } } const h = new Holder();', 'h.value = x;', 'multi'],
+  ['helper forwarding', 'const h = { s }; type H = { s: DurableObjectStorage }; function set(a: H) { a.s = x; } function relay(a: H) { set(a); }', 'relay(h);', 'multi'],
+  ['unrelated setter', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder(); const other = new Holder();', 'other.change();', 'single'],
+  ['changed object under a stable alias', 'const h = { s }; const alias = h;', 'Object.defineProperty(alias, "s", { value: x });', 'multi'],
+  ['alias assigned later', 'const h = { s }; let alias: { s: DurableObjectStorage }; alias = h;', 'alias.s = x;', 'multi'],
+  ['getter replaced', 'const h = { get s() { return s; } };', "Object.defineProperty(h, 's', { value: x });", 'multi'],
+  ['another instance of one class', 'class Holder { s = s; } const h = new Holder(); const other = new Holder();', 'other.s = x;', 'single'],
+  ['a getter backed by a changing getter', 'let n = 0; const h = { get v() { return n++ ? x : s; }, get s() { return this.v; } };', '', 'multi'],
+  ['unused method', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder();', '', 'single'],
+  ['called method', 'class Holder { s = s; change() { this.s = x; } } const h = new Holder();', 'h.change();', 'multi'],
+] as const) {
+  const start = `export async function run(s: DurableObjectStorage, x: DurableObjectStorage) { ${setup}`;
+  storageCases[`nested transactions with ${label}`] = ['run', expected, `${start}
+    await h.s.transaction(async t => {
+      await t.put('a', 1);
+      ${change}
+      await h.s.transaction(async u => { await u.put('b', 1); });
+      throw new Error('stop');
+    });
+  }`];
+  storageCases[`alarm and KV with ${label}`] = ['run', expected, `${start}
+    void h.s.setAlarm(1); ${change} h.s.kv.put('b', 1);
+  }`];
+}
 const followUps: typeof VERDICTS = {
+  ...storageCases,
+  'computed interface method': ['run', 'multi', `interface Port { computedWrite(): Promise<void> }
+    const key = 'computedWrite'; class Writer implements Port { async [key]() { await bucket.delete('a'); } }
+    export async function run(p: Port) { await p.computedWrite(); await bucket.delete('b'); }`],
+  'getter supplies interface method': ['run', 'multi', `interface Port { fromGetter(): Promise<void> }
+    class Writer implements Port { get fromGetter() { return async () => { await bucket.delete('a'); }; } }
+    export async function run(p: Port) { await p.fromGetter(); await bucket.delete('b'); }`],
+  'getter returns a named writing function': ['run', 'multi', `interface Port { getterFn(): Promise<void> }
+    async function remove() { await bucket.delete('a'); }
+    const writer: Port = { get getterFn() { return remove; } };
+    export async function run(p: Port) { await p.getterFn(); await bucket.delete('b'); }`],
+  'constructor passed through an alias': ['run', 'multi', `interface Port { staticWrite(): Promise<void> }
+    class Writer { static async staticWrite() { await bucket.delete('a'); } }
+    const alias = Writer; export const port: Port = alias;
+    export async function run(p: Port) { await p.staticWrite(); await bucket.delete('b'); }`],
+  'a class used only to construct instances': ['run', 'single', `interface Port { instanceRead(): Promise<void> }
+    class Reader { static async instanceRead() { await bucket.delete('a'); } async instanceRead() { await bucket.head('a'); } }
+    const alias = Reader; export const port: Port = new alias();
+    export async function run(p: Port) { await p.instanceRead(); await bucket.delete('b'); }`],
   'the whole holder changed between writes': ['run', 'multi', `export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
     let holder = { s }; void holder.s.setAlarm(1); holder = { s: x }; holder.s.kv.delete('a'); }`],
   'a write after two distinct instances of a field': ['run', 'multi', `class Holder { constructor(public s: DurableObjectStorage) {} }
