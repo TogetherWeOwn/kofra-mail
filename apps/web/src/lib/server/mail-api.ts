@@ -1,4 +1,4 @@
-import { API_PREFIX, LIMITS, ROUTES, MailApiError, attachmentDisposition, mailboxContext, problem } from '@riaklo/mail-contract';
+import { API_PREFIX, LIMITS, ROUTES, STAFF_TARGETS, MailApiError, attachmentDisposition, mailboxContext, problem } from '@riaklo/mail-contract';
 import type { ContentUrl, MailErrorCode, Member, Operation, Problem, RouteSpec, Session } from '@riaklo/mail-contract';
 import { contentFrameUrl, separateContentOrigin } from '../content-origin.ts';
 import { LINK_STORAGE_OPS, runLinkStorage, type LinkStorageEnvironment } from './link-storage.ts';
@@ -197,10 +197,21 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     if (!local && (env.MAIL_STAFF_INBOX_ENABLED !== 'on' || url.protocol !== 'https:')) fail('not_found');
     const origin = request.headers.get('origin');
     if (request.method === 'GET' && origin && origin !== url.origin) fail('forbidden');
-    const matched = matchers.find(({ route, pattern }) => request.method === route.method && pattern.test(url.pathname));
+    const matched = matchers.find(({ op, route, pattern }) => {
+      if (request.method !== route.method) return false;
+      if (local) return pattern.test(url.pathname);
+      return staffInboxOperation(op) && url.pathname === API_PREFIX + (STAFF_TARGETS[op]?.path ?? route.path);
+    });
     if (!matched) fail('not_found');
     const { route, op, pattern } = matched;
-    if (!local && !staffInboxOperation(op)) fail('not_found');
+    const target = !local && STAFF_TARGETS[op];
+    let staffParams: Record<string, string> | undefined;
+    if (target) {
+      const values = url.searchParams.getAll(target.param);
+      if (values.length !== 1 || !keyPattern.test(values[0])) fail('invalid_request');
+      staffParams = { [target.param]: values[0] };
+      url.searchParams.delete(target.param);
+    }
     if (!local && !env.DIRECTORY) fail('unavailable');
     const staff = !local && env.DIRECTORY ? await resolveStaffInbox(request, env, env.DIRECTORY) : undefined;
     const principal = local ? await local.resolve(request) : staff?.principal;
@@ -263,7 +274,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
     const httpWrite = keyedMailbox ? { stream: request.body, mediaType: request.headers.get('content-type') ?? '',
       contentLength: request.headers.get('content-length'), query: [...url.searchParams] } : undefined;
     const query = httpWrite ? {} : parseQuery(url, route);
-    const params = undoParams ?? parsePath(pattern, url.pathname);
+    const params = staffParams ?? undoParams ?? parsePath(pattern, url.pathname);
     const input = !httpWrite && route.body === 'json' ? await readJson(request, op) : query;
     if (op === 'getBodyUrl' && (!('remoteImages' in input) || typeof input.remoteImages !== 'boolean')) fail('invalid_request', { errors: [{ field: '/remoteImages', code: 'invalid' }] });
 
@@ -354,7 +365,7 @@ export async function handleMailApi(request: Request, env: MailApiEnvironment = 
   }
 }
 
-export async function handleStaffAttachment(request: Request, env: MailApiEnvironment, messageId: string, part: string): Promise<Response> {
+export async function handleStaffAttachment(request: Request, env: MailApiEnvironment): Promise<Response> {
   const headers = new Headers({
     'cache-control': 'no-store',
     'content-security-policy': "sandbox; default-src 'none'",
@@ -363,7 +374,10 @@ export async function handleStaffAttachment(request: Request, env: MailApiEnviro
   });
   try {
     const url = new URL(request.url);
+    const [messageId, extraId] = url.searchParams.getAll('messageId');
+    const [part, extraPart] = url.searchParams.getAll('part');
     if (env.MAIL_STAFF_INBOX_ENABLED !== 'on' || url.protocol !== 'https:' ||
+        url.pathname !== '/api/staff/attachment' || !messageId || !part || extraId !== undefined || extraPart !== undefined ||
         !keyPattern.test(messageId) || !/^[1-9]\d{0,8}$/.test(part)) fail('not_found');
     const origin = request.headers.get('origin');
     if (origin && origin !== url.origin) fail('forbidden');

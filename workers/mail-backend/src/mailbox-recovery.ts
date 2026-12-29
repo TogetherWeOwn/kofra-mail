@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { deltaRange, INCARNATION, journalPrefix, readDelta, writeDelta } from './journal-backup.ts';
 import { sha256 } from './bytes.ts';
 import { MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
@@ -75,7 +76,7 @@ async function getJson<T>(bucket: Bucket, key: string): Promise<{ value: T; etag
   const object = await bucket.get(key);
   if (!object) return null;
   if (object.size > MAX_ARTIFACT_BYTES) throw new Error('Oversized mailbox backup artifact');
-  return { value: await object.json<T>(), etag: object.etag };
+  return { value: storedJson<T>(await object.text()), etag: object.etag };
 }
 
 function encode(value: unknown): string {

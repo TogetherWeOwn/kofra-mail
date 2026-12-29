@@ -22,12 +22,16 @@ test('only an assigned Access identity can read the shared inbox or download its
 
   let assigned = true;
   let calls = 0;
+  const operations: unknown[] = [];
   const namespace = {
     getByName(name: string) {
       assert.equal(name, '["fixture","staff-inbox"]');
       calls++;
       return {
-        async mailApi() { return { body: { state: 'fixture-state' } }; },
+        async mailApi(_ws: string, _mb: string, op: string, params: Record<string, string>) {
+          operations.push([op, params]);
+          return { body: { state: 'fixture-state' } };
+        },
         async mailContent() {
           return { body: { stream: new Blob(['fixture']).stream(), name: 'example.txt', sizeBytes: 7 } };
         },
@@ -37,6 +41,7 @@ test('only an assigned Access identity can read the shared inbox or download its
   const env: MailApiEnvironment = {
     MAIL_STAFF_INBOX_ENABLED: 'on', MAIL_STAFF_WORKSPACE_ID: 'fixture', MAIL_STAFF_MAILBOX_ID: 'staff-inbox',
     MAIL_ACCESS_ISSUER: issuer, MAIL_ACCESS_AUDIENCE: audience,
+    MAIL_RATE_WRITES: { limit: async () => ({ success: true }) },
     MAIL_RATE_READS: { limit: async () => ({ success: true }) },
     DIRECTORY: {
       prepare() { assert.fail('must read assignment from primary'); },
@@ -77,20 +82,22 @@ test('only an assigned Access identity can read the shared inbox or download its
   const request = (jwt?: string, path = '/api/v1/session') => new Request('https://mail.example.test' + path,
     jwt ? { headers: { 'cf-access-jwt-assertion': jwt } } : {});
   const valid = await token();
+  const download = (jwt?: string) => handleStaffAttachment(request(jwt, '/api/staff/attachment?messageId=message&part=1'), env);
   for (const denied of [undefined, await token({ aud: ['b'.repeat(64)] }), await token({ exp: now - 1 }),
     await token({ sub: 'unassigned' }), await token({ email: 'someone-else@example.test' }), await token({ type: 'org' })]) {
     assert.equal((await handleMailApi(request(denied), env)).status, 401);
-    assert.equal((await handleStaffAttachment(request(denied), env, 'message', '1')).status, 401);
+    assert.equal((await download(denied)).status, 401);
   }
   assert.equal(calls, 0);
 
   const session = await handleMailApi(request(valid), env);
   assert.equal(session.status, 200);
-  assert.deepEqual((await session.json()).features, {
+  const { features, csrfToken } = await session.json();
+  assert.deepEqual(features, {
     drive: false, htmlContent: false, m3: false, draftUploads: false, fileLinks: false, staffInbox: true,
   });
   assert.equal((await handleMailApi(request(valid, '/drafts'), env)).status, 404);
-  const attachment = await handleStaffAttachment(request(valid), env, 'message', '1');
+  const attachment = await download(valid);
   assert.equal(attachment.status, 200);
   assert.equal(attachment.headers.get('cache-control'), 'no-store');
   assert.equal(attachment.headers.get('content-type'), 'application/octet-stream');
@@ -98,15 +105,35 @@ test('only an assigned Access identity can read the shared inbox or download its
   assert.equal(await attachment.text(), 'fixture');
   assert.equal(calls, 2);
 
+  const thread = request(valid, '/api/v1/thread?threadId=message&bound=1');
+  thread.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
+  assert.equal((await handleMailApi(thread, env)).status, 200);
+  for (const method of ['PATCH', 'DELETE']) {
+    const change = () => new Request(request(valid, '/api/v1/label?labelId=work'), {
+      method, body: method === 'PATCH' ? JSON.stringify({ name: 'Work' }) : undefined,
+    });
+    assert.equal((await handleMailApi(change(), env)).status, 403);
+    const write = change();
+    write.headers.set('origin', 'https://mail.example.test');
+    write.headers.set('x-csrf-token', csrfToken);
+    write.headers.set('content-type', 'application/json');
+    assert.equal((await handleMailApi(write, env)).status, method === 'PATCH' ? 200 : 204);
+  }
+  assert.deepEqual(operations, [
+    ['getSession', {}], ['getThread', { threadId: 'message' }],
+    ['renameLabel', { labelId: 'work' }], ['deleteLabel', { labelId: 'work' }],
+  ]);
+  assert.equal(calls, 5);
+
   const read = request(valid, '/api/v1/threads?q=floor&bound=1');
   read.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
   const revoked = await handleMailApi(read, {
     ...env, MAIL_RATE_READS: { async limit() { assigned = false; return { success: true }; } },
   });
   assert.equal(revoked.status, 403);
-  assert.equal(calls, 2);
+  assert.equal(calls, 5);
   assert.equal(assigned, false);
   assert.equal((await handleMailApi(request(valid), env)).status, 401);
-  assert.equal((await handleStaffAttachment(request(valid), env, 'message', '1')).status, 401);
-  assert.equal(calls, 2);
+  assert.equal((await download(valid)).status, 401);
+  assert.equal(calls, 5);
 });

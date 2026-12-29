@@ -1,7 +1,7 @@
 import { ERROR_STATUS, MailApiError, isMailApiError, problem } from './errors.ts';
 import type { MailErrorCode, Problem } from './errors.ts';
 import { mailboxContext } from './headers.ts';
-import { API_PREFIX, ROUTES } from './routes.ts';
+import { API_PREFIX, ROUTES, STAFF_TARGETS } from './routes.ts';
 import type { Conditional, Idempotent, MailService, Operation, UploadInput } from './service.ts';
 import type { Session } from './wire.ts';
 
@@ -44,6 +44,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
   while (end > 0 && baseUrl[end - 1] === '/') end--;
   const base = baseUrl.slice(0, end);
   let csrfToken: string | undefined;
+  let staffInbox = false;
   let generation = 0;
   let latestSession: Promise<Session>;
   let pending = false;
@@ -59,6 +60,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
         csrfToken = undefined;
         throw new MailApiError(problem('internal', { title: 'Mail session is missing a CSRF token' }));
       }
+      staffInbox = session.features?.staffInbox === true;
       csrfToken = session.csrfToken;
       return session;
     }, cause => {
@@ -70,12 +72,6 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
 
   async function request<K extends Operation>(operation: K, call: Call = {}): Promise<Awaited<ReturnType<MailService[K]>>> {
     const route = ROUTES[operation];
-    const path = route.path.replace(/\{([A-Za-z]+)\}/g, (_part, name: string) => {
-      const segment = String(call.params?.[name]);
-      // The URL parser normalizes dot segments even if they are percent-encoded.
-      if (segment === '.' || segment === '..') throw new MailApiError(problem('invalid_request'));
-      return encodeURIComponent(segment);
-    });
     const query = new URLSearchParams();
     for (const [name, value] of Object.entries(call.query ?? {})) {
       if (value !== undefined) query.set(name, String(value));
@@ -89,7 +85,6 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       query.set('bound', '1');
       headers.set('X-Mail-Context', context);
     }
-    const search = query.size ? `?${query}` : '';
     let token = csrfToken;
     if (route.method !== 'GET' && (pending || !token)) {
       const next = await (pending ? latestSession : getSession());
@@ -98,6 +93,15 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       }
       token = next.csrfToken;
     }
+    const target = staffInbox ? STAFF_TARGETS[operation] : undefined;
+    const path = target?.path ?? route.path.replace(/\{([A-Za-z]+)\}/g, (_part, name: string) => {
+      const segment = String(call.params?.[name]);
+      // The URL parser normalizes dot segments even if they are percent-encoded.
+      if (segment === '.' || segment === '..') throw new MailApiError(problem('invalid_request'));
+      return encodeURIComponent(segment);
+    });
+    if (target) query.set(target.param, String(call.params?.[target.param]));
+    const search = query.size ? `?${query}` : '';
     const version = generation;
     if (route.method !== 'GET' && token !== undefined) headers.set('X-CSRF-Token', token);
     if (route.idempotency === 'required' && call.options?.idempotencyKey !== undefined) {

@@ -1,3 +1,4 @@
+import { storedJson } from './failures.ts';
 import { indexedAttachmentName } from '../../../contracts/mail-api/src/headers.ts';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
 import { VIEWS, type Address, type Conversation, type Folder, type Label, type Message, type MessageAttachment,
@@ -23,7 +24,7 @@ const verdictOf = (flags: number): Verdict => folderOf(flags) === 'spam'
   ? { level: 'spam', reasons: ['user_reported'] } : { level: 'none', reasons: [] };
 const unread = (flags: number) => !(flags & READ);
 const starred = (flags: number) => !!(flags & STARRED);
-const idList = (value: string) => JSON.parse(value) as string[];
+const idList = (value: string) => storedJson(value) as string[];
 
 export type MessageRow = {
   id: string; raw_key: string; thread_id: string; size: number; internal_date: number; sent_date: string | null;
@@ -32,7 +33,7 @@ export type MessageRow = {
 };
 export type AttachmentRow = { part: number; name: string; mime_type: string; size: number; object_key: string | null };
 export function displayOf(row: Pick<MessageRow, 'display'>): MessageDisplay | undefined {
-  return row.display ? JSON.parse(row.display) as MessageDisplay : undefined;
+  return row.display ? storedJson(row.display) as MessageDisplay : undefined;
 }
 
 const active = (alias: string) => `${alias}.indexed = 1 AND min(

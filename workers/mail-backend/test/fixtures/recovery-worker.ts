@@ -1,4 +1,5 @@
-import { Mailbox, Sweeper } from '../../src/entry.ts';
+import { Mailbox } from '../../src/mailbox-do.ts';
+import { Sweeper } from '../../src/sweeper-do.ts';
 import { storedLifecycle } from '../../src/mailbox-index.ts';
 import { INDEX_OPTIONS, WORKING_SET_BYTES } from '../../src/bounded-mime.ts';
 import { SETTINGS_FLUSH_MS, type Lifecycle } from '../../src/mailbox-recovery.ts';
