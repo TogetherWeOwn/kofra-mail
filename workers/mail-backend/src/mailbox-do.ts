@@ -32,7 +32,7 @@ import { SEND_DRIVE, sendRow, UnpublishedSend, unpublishedProgress, validSendId 
 import { SendStalls } from './mailbox-send-stalls.ts';
 import {
   SendDispatcher, CLOCK_SKEW_MS, type AbandonAnswer, type AuthorizeAnswer, type ClaimAnswer, type DelayAnswer, type MarkAnswer, type ProviderResult,
-  type ReportAnswer, type RequestAnswer, type StoredAnswer,
+  type AuthorizeStep, type ReportAnswer, type RequestAnswer, type StoredAnswer,
 } from './mailbox-send-dispatch.ts';
 import { accountSendQuota, validFence, type QuotaPort, type SendFence } from './mailbox-send-quota.ts';
 import { HANDOFF_CALL_MS, type HandoffPorts, type HandoffStep } from './internal-handoff.ts';
@@ -281,17 +281,17 @@ export class Mailbox extends DurableObject<Env> {
   protected async sendStoredSelectCheckpoint(): Promise<void> {}
   protected async sendRecheckTakeCheckpoint(): Promise<void> {}
 
-  private exclusiveStep<A, T>(io: () => Promise<A>, step: (timers: TimerTable, value: A) => T): Promise<T> {
+  private exclusiveStep<A>(io: () => Promise<A>, step: (timers: TimerTable, value: A) => AuthorizeStep): Promise<AuthorizeAnswer> {
     return this.work.run(async () => {
       const value = await io();
-      let result!: T;
+      let result!: AuthorizeStep;
       const timers = this.timerTable();
       await this.rearm(() => {
         result = this.ctx.storage.transactionSync(() => {
           try { return step(timers, value); } finally { timers.revoke(); }
         });
       }, true);
-      return result;
+      return typeof result === 'function' ? result() : result;
     });
   }
 

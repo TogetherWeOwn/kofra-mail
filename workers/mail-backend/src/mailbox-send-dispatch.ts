@@ -53,6 +53,7 @@ export type ClaimAnswer =
 export type MarkAnswer = { status: 'ok' | 'stale' };
 export type RequestAnswer = { status: 'ok'; request: SendRequest } | { status: 'stale' | 'invalid' };
 export type AuthorizeAnswer = { status: 'ok'; remainingMs: number } | { status: 'stale' } | { status: 'quota_window'; retryAfter: number };
+export type AuthorizeStep = Exclude<AuthorizeAnswer, { status: 'ok' }> | (() => AuthorizeAnswer);
 export type ReportAnswer = { status: 'recorded' | 'stale' | 'restoring' | 'unpublished' | 'gone' };
 export type DelayAnswer = { status: 'delayed'; until: number } | { status: 'stale' | 'restoring' | 'gone' };
 export type AbandonAnswer = { status: 'ok' | 'stale' | 'restoring' | 'gone' };
@@ -68,7 +69,7 @@ export type DispatchPorts = {
   ready(scope: DispatchScope): Promise<boolean>;
   current(): Ready | undefined;
   local: TimerRun['local'];
-  exclusive<A, T>(io: () => Promise<A>, step: (timers: TimerTable, value: A) => T): Promise<T>;
+  exclusive<A>(io: () => Promise<A>, step: (timers: TimerTable, value: A) => AuthorizeStep): Promise<AuthorizeAnswer>;
   senderCheckpoint?(phase: 'before' | 'after'): Promise<void>;
   beforeRecord?(fence: SendFence): Promise<void>;
   afterRecordCommit?(): Promise<void>;
@@ -544,7 +545,7 @@ export class SendDispatcher {
       const active = await senderActive(ports.directory, { ...scope, ownerUserId: record.ownerUserId, from: record.from.email });
       await ports.senderCheckpoint?.('after');
       return active;
-    }, (timers, sender): AuthorizeAnswer => {
+    }, (timers, sender): AuthorizeStep => {
       const ready = ports.current();
       const m = ready && this.load(id);
       if (!ready || !m || sender === null) return { status: 'stale' };
@@ -552,7 +553,7 @@ export class SendDispatcher {
       const row = m.fence(fence);
       if (!row) return { status: 'stale' };
       const current = !m.finished && fence.epoch === ctx.epoch && sameFence(m.lease(), fence);
-      const stale = (): AuthorizeAnswer => {
+      const stale = (): AuthorizeStep => {
         if (current && !row.authorized) {
           for (const { idx } of m.markSet(fence)) if (m.recipient(idx)?.state === 'attempting' && sameFence(m.attemptingFence(idx), fence)) m.setRecipient(idx, 'pending');
           this.commit(m, ready, timers, null);
@@ -573,9 +574,12 @@ export class SendDispatcher {
       if (m.d.leaseUntil! - ctx.now < DISPATCH_WINDOW_MS + ctx.skew) return stale();
       if (quotaDayEnd - ctx.now < DISPATCH_WINDOW_MS + 2 * ctx.skew) return { status: 'quota_window', retryAfter: quotaDayEnd + ctx.skew };
       this.stalls.reached(id, ctx.now);
-      m.putFence({ ...row, authorized: true });
-      this.commit(m, ready, timers, null);
-      return { status: 'ok', remainingMs: DISPATCH_WINDOW_MS };
+      ports.journalDue(timers);
+      return () => {
+        m.putFence({ ...row, authorized: true });
+        ready.index.changeMany([m.event()!]);
+        return { status: 'ok', remainingMs: DISPATCH_WINDOW_MS };
+      };
     });
   }
 

@@ -68,9 +68,23 @@ test('crash-send-external: external send through release, quota, dispatch, recor
   for (const ce of report.counterexamples) {
     console.log(`[crash-lab:send-external] counterexample @ ${ce.point} write=${JSON.stringify(ce.write)}`);
   }
-  // Known #115 architectural gaps (allows fixed outcomes where actual === base, rejects zero sends,
-  // unexpected crash points, and any mixed/additional state differences):
-  validateExternalSendReport(report);
+  const { confirm, prepare, rearm, handoff, send, result } = validateExternalSendReport(report);
+  for (const [{ n: k }, charged, released] of [
+    [confirm, [2], [1]],
+    [prepare, [2], [1]],
+    [rearm, [2], [1]],
+    [handoff, [1, 2], []],
+    [send, [1, 2], []],
+    [result, [1], []],
+  ] as const) {
+    const quota = JSON.parse(await lab.quota().inspectWorkspace(`ws-send-external-k${k}`)) as {
+      charges: { attempt: number; expires_at: number | null }[];
+      released: { attempt: number }[];
+    };
+    assert.deepEqual(quota.charges.map(c => c.attempt), charged, `charged attempts at k=${k}`);
+    assert.ok(quota.charges.every(c => c.expires_at === null));
+    assert.deepEqual(quota.released.map(r => r.attempt), released, `released attempts at k=${k}`);
+  }
 });
 
 test('crash-send-quota-alarm: quota gate hit queues alert and SendQuota.alarm delivers and marks sent_at across every write 1..N', { timeout: 120_000 }, async (t) => {
