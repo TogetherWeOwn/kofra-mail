@@ -17,15 +17,20 @@ const workflows = readdirSync(dir)
 
 const workflowFor = (file) => workflows.find((w) => w.file === file).workflow;
 const { "runs-on": image } = workflowFor("ci.yml").jobs.lint;
-function canWrite(job, workflow) {
-  const permissions = job.permissions ?? workflow.permissions;
-  return permissions === "write-all" || permissions?.contents === "write" || permissions?.packages === "write" ||
-    /create-github-app-token/.test(JSON.stringify(job));
+
+function someScalar(value, matches, key = "") {
+  if (!value || typeof value !== "object") return matches(String(value), key);
+  return Object.entries(value).some(([name, item]) => matches(name, "") || someScalar(item, matches, name));
 }
 
-function someScalar(value, matches) {
-  if (!value || typeof value !== "object") return matches(String(value));
-  return Object.entries(value).some(([key, item]) => matches(key) || someScalar(item, matches));
+function declaresWrite({ permissions }) {
+  return permissions === "write-all" || permissions?.contents === "write" || permissions?.packages === "write";
+}
+
+function canWrite(job, workflow) {
+  if (job.permissions == null && declaresWrite(workflow)) return true;
+  const grant = /(?:contents|packages)["']?:\s*["']?write|write-all|create-github-app-token/;
+  return someScalar(job, (text, key) => grant.test(`${key}: ${text}`));
 }
 
 function runsProjectCode(job) {
@@ -75,13 +80,7 @@ function sharedSecrets(text) {
 // Check the source of the value, including inputs to reusable workflows.
 function usesPullRequestHead(workflow) {
   const head = /\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref))\b|\bGITHUB_HEAD_REF\b/i;
-  function referencesHead(value) {
-    if (value && typeof value === "object") return Object.values(value).some(referencesHead);
-    return typeof value === "string" && head.test(value.replace(/\[\s*'(\w+)'\s*\]/g, ".$1").replace(/\s*\.\s*/g, "."));
-  }
-  return referencesHead(workflow.env) || Object.values(workflow.jobs).some((job) =>
-    [job, ...(job.steps ?? [])].some((item) =>
-      [item.env, item.with, item.run, item.outputs, item.strategy?.matrix].some(referencesHead)));
+  return someScalar(workflow, (text) => head.test(text.replace(/\[\s*'(\w+)'\s*\]/g, ".$1").replace(/\s*\.\s*/g, ".")));
 }
 
 for (const { file, text, workflow } of workflows) {
@@ -150,6 +149,20 @@ test("the PR head check follows the source of a ref through inputs, environment 
     { jobs: { a: { with: { ref } } } },
   ]) assert.equal(usesPullRequestHead(workflow), true);
   assert.equal(usesPullRequestHead({ jobs: { a: { steps: [{ with: { ref: "${{ github.event.repository.default_branch }}" } }] } } }), false);
+});
+
+test("the PR head check follows refs in a job container", () => {
+  const ref = "${{ github.event.pull_request.head.sha }}";
+  assert.ok(usesPullRequestHead({ jobs: { a: { container: { env: { ref } } } } }));
+});
+
+test("a job can request a write token separately from its own permissions", () => {
+  for (const scope of ["contents", "packages"]) {
+    const job = { steps: [{ uses: "./token", with: { [`permission-${scope}`]: "write" } }, { run: "npm ci" }] };
+    assert.ok(canWrite(job, { permissions: {} }) && runsProjectCode(job));
+    job.steps[0].with[`permission-${scope}`] = "read";
+    assert.equal(canWrite(job, { permissions: {} }), false);
+  }
 });
 
 test("a trailing line of spaces does not hide a project command from the write-token check", () => {
@@ -647,19 +660,13 @@ test("the manual-run rule sees every way to name a production deploy", () => {
   assert.equal(reachesProduction(parse('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n')), false);
 });
 
-function requestsActionsWrite({ with: inputs }) {
-  return Object.entries(inputs ?? {}).some(([key, value]) => {
+function canDispatch(workflow) {
+  if (!workflow.permissions) return true;
+  return someScalar(workflow, (text, key) => {
     // An app token has its own permissions, independent of GITHUB_TOKEN.
-    if (key.toLowerCase() === "permission-actions") return value !== "read" && value !== "none";
-    return /actions["']?:\s*["']?write|write-all/i.test(`${key}: ${value}`);
+    if (key.toLowerCase() === "permission-actions") return text !== "read" && text !== "none";
+    return /actions["']?:\s*["']?write|write-all/i.test(`${key}: ${text}`);
   });
-}
-
-function canDispatch({ permissions, jobs }) {
-  const writes = (token) => token === "write-all" || token?.actions === "write";
-  if (!permissions || writes(permissions)) return true;
-  return Object.values(jobs).some((job) =>
-    writes(job.permissions) || requestsActionsWrite(job) || (job.steps ?? []).some(requestsActionsWrite));
 }
 
 test("no automatic workflow has a token that can start another workflow", () => {
@@ -679,6 +686,21 @@ for (const [grant, expected] of [["write", true], ["read", false]]) {
         assert.equal(canDispatch({ on: "push", permissions: {}, jobs: { build: job } }), expected, key);
       }
     }
+  });
+}
+
+for (const [location, grant, expected] of [
+  ["script", "write", true],
+  ["env", "write", true],
+  ["script", "read", false],
+  ["env", "read", false],
+]) {
+  test(`the token check ${expected ? "flags" : "allows"} Actions ${grant} in a step's ${location}`, () => {
+    const body = `{"permissions":{"actions": "${grant}"}}`;
+    const step = location === "script"
+      ? { run: `curl -X POST "$URL" -d '${body}'` }
+      : { env: { BODY: body }, run: 'curl -X POST "$URL" -d "$BODY"' };
+    assert.equal(canDispatch({ on: "push", permissions: {}, jobs: { build: { steps: [step] } } }), expected);
   });
 }
 
@@ -895,7 +917,7 @@ test("every job that checks out code does not keep the token unless it pushes", 
       for (const step of job.steps ?? []) {
         if (!step.uses?.startsWith("actions/checkout@")) continue;
         if (String(step.with?.["persist-credentials"]) === "true") {
-          assert.ok(canWrite(job, workflow), `${file} ${name} keeps checkout credentials but never writes`);
+          assert.ok(declaresWrite(job), `${file} ${name} must declare write access on the job to keep checkout credentials`);
         }
       }
     }
