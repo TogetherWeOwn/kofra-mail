@@ -3,41 +3,40 @@ const { spawnSync } = require("node:child_process");
 const { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
-const { test } = require("node:test");
-const { parse } = require("yaml");
+const { before, test } = require("node:test");
+const { parse, parseDocument, stringify } = require("yaml");
 const { decide } = require("./ci-changes.cjs");
 
 const dir = join(__dirname, "..", "workflows");
 const workflows = readdirSync(dir)
   .filter((f) => /\.ya?ml$/.test(f))
-  .map((f) => {
-    const source = readFileSync(join(dir, f), "utf8");
-    return { file: f, text: source.replace(/^\s*#.*\n/gm, ""), workflow: parse(source) };
+  .map((file) => {
+    const text = readFileSync(join(dir, file), "utf8");
+    return { file, text, workflow: parse(text) };
   });
 
-const { "runs-on": image } = workflows.find(({ file }) => file === "ci.yml").workflow.jobs.lint;
+const workflowFor = (file) => workflows.find((w) => w.file === file).workflow;
+const { "runs-on": image } = workflowFor("ci.yml").jobs.lint;
 
-function jobs(text) {
-  const body = text.split(/^jobs:\n/m)[1] ?? "";
-  const found = {};
-  for (const block of body.split(/^(?=  [\w-]+:\n)/m)) {
-    const name = /^  ([\w-]+):\n/.exec(block)?.[1];
-    if (name) found[name] = block;
-  }
-  return found;
+function someScalar(value, matches, key = "") {
+  if (!value || typeof value !== "object") return matches(String(value), key);
+  return Object.entries(value).some(([name, item]) => matches(name, "") || someScalar(item, matches, name));
 }
 
-const workflow = (file) => workflows.find((w) => w.file === file).text;
-// A shell other than bash can skip a script and still succeed.
-const otherShell = (text) => /^ *["']?shell["']?\s*:(?! *bash *$)/m.test(text);
-const header = (block) => block.split(/^ {4}steps:\n/m)[0];
-const steps = (block) => block.split(/^ {6}- /m).slice(1);
-const canWrite = (block) =>
-  /contents: write|write-all|create-github-app-token|packages: write/.test(block);
-const runsProjectCode = (block) =>
-  /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/.test(
-    block,
-  );
+function declaresWrite({ permissions }) {
+  return permissions === "write-all" || permissions?.contents === "write" || permissions?.packages === "write";
+}
+
+function canWrite(job, workflow) {
+  if (job.permissions == null && declaresWrite(workflow)) return true;
+  const grant = /(?:contents|packages)["']?:\s*["']?write|write-all|create-github-app-token/;
+  return someScalar(job, (text, key) => grant.test(`${key}: ${text}`));
+}
+
+function runsProjectCode(job) {
+  const command = /setup-ci-deps|setup-vp@|\b(?:vp|pnpm|npm|npx|yarn|bun|cargo|uv|pip|poetry|go|make) (?:install|i|ci|run|build|test|exec|sync|get|generate)\b/;
+  return someScalar(job, (text) => command.test(text));
+}
 
 function cutOffJobs(workflow) {
   return Object.entries(workflow.jobs).flatMap(([name, job]) => {
@@ -57,25 +56,38 @@ function skippedRunTakesSlot(workflow) {
   return group !== "" && !group.includes("github.run_id") && first.every((job) => job.if !== undefined);
 }
 
-// Outside the steps of a job the word may not appear at all, because YAML can spread one expression over several lines.
-// An escape such as "\\x73" could spell it, so that counts too.
-// Only a plain name on one line is free, because it is text for people.
+// Only a plain, single-line display name can mention secrets outside a step.
+// Keep the YAML node for that distinction, including escapes in quoted names.
 function sharedSecrets(text) {
-  const named = /secrets|\\[xu]/i;
-  const outsideSteps = (block) => block.replace(/^ {4}steps:\n(?: {6}.*\n| *\n)*/m, "").replace(/^ {4}name: \w[\w ,.()/-]*$/m, "");
+  const doc = parseDocument(text);
+  assert.deepEqual(doc.errors, []);
+  const { jobs, ...top } = doc.toJS();
+  function exposed({ name, ...fields }, path) {
+    const node = doc.getIn([...path, "name"], true);
+    const plain = node?.type === "PLAIN" && /^\w[\w ,.()/-]*$/.test(text.slice(...node.range.slice(0, 2)));
+    return /secrets|\\[xu]/i.test(JSON.stringify(plain ? fields : { name, ...fields }));
+  }
   return [
-    ...(named.test(text.split(/^jobs:\n/m)[0].replace(/^name: \w[\w ,.()/-]*$/m, "")) ? ["the workflow"] : []),
-    ...Object.entries(jobs(text))
+    ...(exposed(top, []) ? ["the workflow"] : []),
+    ...Object.entries(jobs)
       // A call of a reusable workflow passes secrets: explicitly.
-      .filter(([, block]) => !/^ {4}uses: /m.test(block) && named.test(outsideSteps(block)))
-      .map(([name]) => name),
+      .filter(([id, { steps, ...job }]) => !job.uses && exposed(job, ["jobs", id]))
+      .map(([id]) => id),
   ];
+}
+
+// A ref can reach checkout through an environment variable or a script.
+// Check the source of the value, including inputs to reusable workflows.
+function usesPullRequestHead(workflow) {
+  const head = /\bgithub\.(?:head_ref|event\.pull_request\.head\.(?:sha|ref))\b|\bGITHUB_HEAD_REF\b/i;
+  return someScalar(workflow, (text) => head.test(text.replace(/\[\s*'(\w+)'\s*\]/g, ".$1").replace(/\s*\.\s*/g, ".")));
 }
 
 for (const { file, text, workflow } of workflows) {
   test(`${file}: third-party actions are pinned to a full commit SHA`, () => {
-    for (const m of text.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)) {
-      const ref = m[1];
+    const actions = Object.values(workflow.jobs).flatMap((job) => [job, ...(job.steps ?? [])]);
+    for (const { uses: ref } of actions) {
+      if (!ref) continue;
       // ./ and $/ are actions in this repository; $/ reads them at the workflow's own commit.
       if (ref.startsWith("./") || ref.startsWith("$/") || ref.startsWith("docker://")) continue;
       assert.match(ref, /@[0-9a-f]{40}$/, `${ref} is not pinned to a commit SHA`);
@@ -83,9 +95,9 @@ for (const { file, text, workflow } of workflows) {
   });
 
   test(`${file}: permissions are declared, at the top or on every job`, () => {
-    if (/^permissions:/m.test(text)) return;
-    for (const [name, block] of Object.entries(jobs(text))) {
-      assert.match(header(block), /^ {4}permissions:/m, `${name} has no permissions block`);
+    if (workflow.permissions != null) return;
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      assert.ok(job.permissions, `${name} has no permissions block`);
     }
   });
 
@@ -94,9 +106,9 @@ for (const { file, text, workflow } of workflows) {
   });
 
   test(`${file}: no job both holds a write token and installs or runs project code`, () => {
-    for (const [name, block] of Object.entries(jobs(text))) {
-      if (/^ {4}uses: /m.test(block)) continue;
-      assert.ok(!(canWrite(block) && runsProjectCode(block)), `${name} can write and runs code`);
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      if (job.uses) continue;
+      assert.ok(!(canWrite(job, workflow) && runsProjectCode(job)), `${name} can write and runs code`);
     }
   });
 
@@ -119,16 +131,45 @@ for (const { file, text, workflow } of workflows) {
     }
   });
 
-  if (/^\s*pull_request_target:/m.test(text)) {
+  if (triggers(workflow).includes("pull_request_target")) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
-      assert.doesNotMatch(
-        text,
-        /ref:\s*\$\{\{\s*github\.event\.pull_request\.head\.(?:sha|ref)/,
-        "pull_request_target runs with secrets; checking out the PR head runs untrusted code with them",
-      );
+      assert.equal(usesPullRequestHead(workflow), false, "Keep PR head refs out of privileged workflow inputs and scripts");
     });
   }
 }
+
+test("the PR head check follows the source of a ref through inputs, environment and scripts", () => {
+  const ref = "${{ github.event.pull_request.head.sha }}";
+  const checkout = { with: { ref: "${{ env.SOURCE }}" } };
+  for (const workflow of [
+    { env: { SOURCE: ref }, jobs: { a: { steps: [checkout] } } },
+    { jobs: { a: { env: { SOURCE: ref }, steps: [checkout] } } },
+    { jobs: { a: { steps: [{ env: { SOURCE: ref }, run: 'git checkout "$SOURCE"' }] } } },
+    { jobs: { a: { steps: [{ run: "git checkout ${{ github.event.pull_request.head['ref'] }}" }] } } },
+    { jobs: { a: { with: { ref } } } },
+  ]) assert.equal(usesPullRequestHead(workflow), true);
+  assert.equal(usesPullRequestHead({ jobs: { a: { steps: [{ with: { ref: "${{ github.event.repository.default_branch }}" } }] } } }), false);
+});
+
+test("the PR head check follows refs in a job container", () => {
+  const ref = "${{ github.event.pull_request.head.sha }}";
+  assert.ok(usesPullRequestHead({ jobs: { a: { container: { env: { ref } } } } }));
+});
+
+test("a job can request a write token separately from its own permissions", () => {
+  for (const scope of ["contents", "packages"]) {
+    const job = { steps: [{ uses: "./token", with: { [`permission-${scope}`]: "write" } }, { run: "npm ci" }] };
+    assert.ok(canWrite(job, { permissions: {} }) && runsProjectCode(job));
+    job.steps[0].with[`permission-${scope}`] = "read";
+    assert.equal(canWrite(job, { permissions: {} }), false);
+  }
+});
+
+test("a trailing line of spaces does not hide a project command from the write-token check", () => {
+  const job = parse("permissions: { contents: write }\nsteps:\n  - run: |-\n      echo\n      npm ci\n        \n");
+  assert.ok(canWrite(job, {}) && runsProjectCode(job));
+  assert.equal(runsProjectCode({ steps: [{ run: "echo" }] }), false);
+});
 
 test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
@@ -163,8 +204,9 @@ test("the queue check fails only when every job can skip and runs share a workfl
 
 test("a secret for a whole workflow or job is seen in every form, in any workflow", () => {
   for (const file of ["ci.yml", "deploy-production.yml"]) {
-    const text = workflow(file);
-    const [first] = Object.entries(jobs(text)).find(([, block]) => /^ {4}steps:/m.test(block));
+    const source = workflowFor(file);
+    const [first, job] = Object.entries(source.jobs).find(([, job]) => job.steps);
+    const withJob = (replacement) => stringify({ ...source, jobs: { ...source.jobs, [first]: replacement } });
     for (const env of [
       "env:\n  TOKEN: ${{ secrets.EXAMPLE }}\n",
       "env:\n  TOKEN: >-\n    ${{\n    secrets.EXAMPLE\n    }}\n",
@@ -173,26 +215,13 @@ test("a secret for a whole workflow or job is seen in every form, in any workflo
       "env: { TOKEN: '${{ secrets.EXAMPLE }}' }\n",
       'env: { TOKEN: "${{ \\x73ecrets.EXAMPLE }}" }\n',
     ]) {
-      const inJob = env.replace(/^(?=.)/gm, "    ");
-      const inStep = env.replace(/^(?=.)/gm, "        ");
-      const step = `      - run: echo\n${inStep}`;
+      const extra = parse(env);
+      assert.deepEqual(sharedSecrets(stringify({ ...source, ...extra })), ["the workflow"], `${file}: ${env}`);
+      assert.deepEqual(sharedSecrets(withJob({ ...extra, ...job })), [first], `${file}, before the steps: ${env}`);
+      const steps = [{ run: "echo", ...extra }, ...job.steps];
+      assert.deepEqual(sharedSecrets(withJob({ ...job, steps, ...extra })), [first], `${file}, after the steps: ${env}`);
       assert.deepEqual(
-        sharedSecrets(text.replace(/^jobs:\n/m, (jobsKey) => env + jobsKey)),
-        ["the workflow"],
-        `${file}: ${env}`,
-      );
-      assert.deepEqual(
-        sharedSecrets(text.replace(/^ {4}steps:\n/m, (stepsKey) => inJob + stepsKey)),
-        [first],
-        `${file}, before the steps: ${env}`,
-      );
-      assert.deepEqual(
-        sharedSecrets(`on: push\njobs:\n  a:\n    steps:\n${step}${inJob}`),
-        ["a"],
-        `after the steps: ${env}`,
-      );
-      assert.deepEqual(
-        sharedSecrets(text.replace(/^ {4}steps:\n/m, (stepsKey) => stepsKey + step)),
+        sharedSecrets(withJob({ ...job, steps })),
         [],
         `${file}, in one step: ${env}`,
       );
@@ -210,82 +239,293 @@ test("a name may mention secrets, and an expression in it may not", () => {
   assert.deepEqual(sharedSecrets(text("secrets", "    env:\n      A: ${{\n        secrets.A }}\n")), ["a"]);
 });
 
-// The names under `on:`, in any of the forms that GitHub accepts. An inline mapping also returns its inner keys.
-function triggers(text) {
-  const [, inline, block] = /^["']?on["']?:(.*)\n((?:(?: .*)?\n)*)/m.exec(text);
-  const flow = inline.replace(/#.*/, "").trim();
-  if (flow) return `${flow}\n${block.replace(/#.*/g, "")}`.match(/\w+/g) ?? [];
-  const indent = /^ +/.exec(block)[0];
-  return [...block.matchAll(new RegExp(`^${indent}(?:- *)?["']?(\\w+)`, "gm"))].map((m) => m[1]);
+function triggers({ on }) {
+  if (typeof on === "string") return [on];
+  return Array.isArray(on) ? on : Object.keys(on);
 }
 
-// A job reaches production through the environment that holds its credentials, or by starting a workflow that does.
-// A workflow that names a production deploy counts, however it would start one. A message about it does not.
-const reachesProduction = (text) =>
-  Object.values(jobs(text)).some((block) =>
-    /production|\$\{\{/i.test(/^ {4}environment:(.*\n(?: {6}.*\n)*)/m.exec(block)?.[1] ?? ""),
-  ) || /deploy(?:-[\w-]*| )production/i.test(text.replace(/^name:.*$|^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
+const environmentName = ({ environment }) => environment?.name ?? environment ?? "";
+// An expression can name production. An expression in the environment URL cannot.
+const production = (job) => /production|\$\{\{/i.test(environmentName(job));
+const productionJobs = (entries) =>
+  entries.flatMap(({ file, workflow }) =>
+    Object.entries(workflow.jobs)
+      .filter(([, job]) => production(job))
+      .map(([name]) => ({ file, name, all: workflow.jobs })),
+  );
+
+// A workflow can also start a production deploy. A message about it does not count.
+function namesDeploy(text) {
+  return /deploy(?:-[\w-]*| )production/i.test(text.replace(/^ *#.*$|^ *echo "(?:[^"$`]|\$\{?\w)*"(?: >&2)?$/gm, ""));
+}
+
+function reachesProduction({ name, ...workflow }) {
+  return Object.values(workflow.jobs).some(production) || someScalar(workflow, namesDeploy);
+}
 
 test("only a manual run starts a workflow that can reach production", () => {
-  const reaching = workflows.filter(({ text }) => reachesProduction(text));
+  const reaching = workflows.filter(({ workflow }) => reachesProduction(workflow));
   assert.ok(reaching.some(({ file }) => file === "deploy-production.yml"), "deploy-production.yml is not recognized");
-  for (const { file, text } of reaching) {
-    assert.deepEqual(triggers(text), ["workflow_dispatch"], `${file} can reach production without a manual run`);
+  for (const { file, workflow } of reaching) {
+    assert.deepEqual(triggers(workflow), ["workflow_dispatch"], `${file} can reach production without a manual run`);
   }
 });
 
 const productionTag = "refs/tags/production-20261228-180000";
-const ownIf = (block) =>
-  (/^ {4}if:(.*\n(?: {6,}.*\n)*)/m.exec(header(block))?.[1] ?? "true").replace(/^\s*[>|]-?\s*\n/, "").replace(/\$\{\{|\}\}/g, "").trim();
-const needed = (block) => {
-  const [, inline, list] = /^ {4}needs:(.*)\n((?: {6}- .*\n)*)/m.exec(header(block)) ?? [null, "", ""];
-  return `${inline}\n${list}`.match(/[\w-]+(?=[\s,\]]|$)/g)?.filter((name) => name !== "-") ?? [];
-};
-// A condition that reads a value this test doesn't vary fails the test instead of passing unseen.
-const strict = (context, values) =>
-  new Proxy(values, {
-    get(target, key) {
-      assert.ok(key in target, `Give this test values for ${context}.${String(key)}`);
-      return target[key];
-    },
-  });
-// Whether a job can start on `ref` for some event, attempt and result of the jobs it needs. A job that needs a skipped
-// one is skipped too, unless its own condition asks for the state of the run.
-function canStart(all, name, ref, inputs = {}) {
-  const condition = ownIf(all[name]);
-  const needs = needed(all[name]);
-  const asks = /\b(?:always|cancelled|failure|success)\(\)/.test(condition);
-  if (!asks && !needs.every((need) => canStart(all, need, ref, inputs))) return false;
-  const evaluate = new Function("github", "inputs", "needs", "startsWith", "always", "cancelled", "failure", `return (${condition})`);
+const needed = (job) => [job.needs ?? []].flat();
+const statusFunctions = ["always", "cancelled", "failure", "success"];
+let actions, truthy;
+before(async () => {
+  actions = await import("@actions/expressions");
+  ({ truthy } = await import("@actions/expressions/result"));
+});
+
+function condition(job) {
+  let source = String(job.if ?? true);
+  if (source.includes("${{")) {
+    assert.ok(source.startsWith("${{") && source.endsWith("}}"), "An Actions expression must occupy the entire condition");
+    source = source.slice(3, -2);
+  }
+  const { tokens } = new actions.Lexer(source).lex();
+  const functions = statusFunctions.map((name) => ({ name, minArgs: 0, maxArgs: 0 }));
+  const expression = new actions.Parser(tokens, ["github", "inputs", "needs"], functions).parse();
+  const asks = tokens.some(({ lexeme }, i) => statusFunctions.includes(lexeme.toLowerCase()) && tokens[i + 1]?.lexeme === "(");
+  return { expression, asks };
+}
+
+// Sampling refs alone misses a condition that admits just one other branch. Require the
+// tag check on every alternative, either here or in a job that must have succeeded.
+function requires(expression, match) {
+  if (expression.group) return requires(expression.group, match);
+  if (expression.operator?.lexeme === "&&") return expression.args.some((arg) => requires(arg, match));
+  if (expression.operator?.lexeme === "||") return expression.args.every((arg) => requires(arg, match));
+  return match(expression);
+}
+
+const isRef = (arg) => arg.expr?.name?.lexeme.toLowerCase() === "github" && arg.index?.literal?.value === "ref";
+
+function isTagGuard(expression) {
+  if (expression.functionName?.lexeme.toLowerCase() !== "startswith") return false;
+  const [ref, prefix] = expression.args;
+  return isRef(ref) && prefix.literal?.value === "refs/tags/production-";
+}
+
+function isMainGuard({ operator, left, right }) {
+  if (operator?.lexeme !== "==") return false;
+  return (isRef(left) && right.literal?.value === "refs/heads/main") ||
+    (isRef(right) && left.literal?.value === "refs/heads/main");
+}
+
+const requiresSuccess = ({ asks, expression }) =>
+  !asks || requires(expression, (arg) => arg.functionName?.lexeme.toLowerCase() === "success");
+
+function requiresRef(all, name, match) {
+  const guard = condition(all[name]);
+  return requires(guard.expression, match) || (requiresSuccess(guard) && needed(all[name]).some((need) => requiresRef(all, need, match)));
+}
+
+const tagOnly = (all, name) => requiresRef(all, name, isTagGuard);
+
+// Fail on a context value the test doesn't vary instead of silently evaluating it as null.
+function strict(context, values) {
+  const dict = JSON.parse(JSON.stringify(values), actions.data.reviver);
+  const get = dict.get.bind(dict);
+  dict.get = (key) => {
+    const value = get(key);
+    assert.ok(value, `Give this test values for ${context}.${key}`);
+    return value;
+  };
+  return dict;
+}
+
+function evaluate(expression, github, inputs, results, outcomes = Object.values(results).map(({ result }) => result)) {
+  const { data, Evaluator } = actions;
+  const context = new data.Dictionary(
+    { key: "github", value: strict("github", github) },
+    { key: "inputs", value: strict("inputs", inputs) },
+    { key: "needs", value: strict("needs", results) },
+  );
+  const status = {
+    always: true,
+    success: outcomes.every((result) => result === "success"),
+    failure: outcomes.includes("failure"),
+    cancelled: outcomes.includes("cancelled"),
+  };
+  const functions = new Map(statusFunctions.map((name) =>
+    [name, { call: () => new data.BooleanData(status[name]) }]));
+  return truthy(new Evaluator(expression, context, functions).evaluate());
+}
+
+function jobResult(job, result) {
+  const outputs = {};
+  if (result !== "skipped") {
+    for (const [key, value] of Object.entries(job.outputs ?? {})) {
+      // Exercise the enabled sender-allowlist switch. Other expressions need their own fixture.
+      if (value === "${{ steps.switch.outputs.deploy }}" && job.steps?.some((step) => step.id === "switch")) {
+        outputs[key] = "true";
+      } else {
+        assert.doesNotMatch(String(value), /\$\{\{/, `Give this test a value for output ${key}`);
+        outputs[key] = String(value);
+      }
+    }
+  }
+  return { result, outputs };
+}
+
+// On a normal run, jobs that start succeed. A status function overrides the
+// implicit success() check, but still sees which prerequisites were skipped.
+function startsNormally(all, name, github, inputs) {
+  const outcomes = new Map();
+  function outcome(id) {
+    if (outcomes.has(id)) return outcomes.get(id);
+    const { expression, asks } = condition(all[id]);
+    const results = Object.fromEntries(needed(all[id]).map((need) => [need, outcome(need)]));
+    const success = Object.values(results).every(({ result }) => result === "success");
+    const starts = (asks || success) && evaluate(expression, github, inputs, results);
+    const value = jobResult(all[id], starts ? "success" : "skipped");
+    outcomes.set(id, value);
+    return value;
+  }
+  return outcome(name).result === "success";
+}
+
+// For a specific event, require the job to start on the first attempt. Otherwise
+// also probe retries and hypothetical results to catch unintended access.
+function canStart(all, name, ref, inputs = {}, event) {
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
   const known = { repository: "TogetherWeOwn/kofra-mail", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
-  const runs = ["workflow_dispatch", "schedule", "push"].flatMap((event_name) =>
-    [1, 2].flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
+  const events = event ? [event] : ["workflow_dispatch", "schedule", "push"];
+  const attempts = event ? [1] : [1, 2];
+  // Main is protected. An unprotected run can expose unintended access but cannot prove availability.
+  const protections = event && ref === "refs/heads/main" ? [true] : [true, false];
+  const runs = events.flatMap((event_name) =>
+    attempts.flatMap((run_attempt) => protections.map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
   );
-  return runs.some((github) => ["success", "failure"].some((result) =>
-    evaluate(
-      strict("github", github),
-      strict("inputs", inputs),
-      Object.fromEntries(needs.map((need) => [need, { result, outputs: { deploy: "true" } }])),
-      (value, prefix) => value.startsWith(prefix),
-      () => true,
-      () => false,
-      () => result === "failure",
-    ),
-  ));
+  // Failure-only paths cannot establish that an hourly or manual run works.
+  const starts = runs.some((github) => startsNormally(all, name, github, inputs));
+  if (event || starts) return starts;
+  const guard = condition(all[name]);
+  const needs = needed(all[name]);
+  if (requiresSuccess(guard)) {
+    if (!needs.every((need) => canStart(all, need, ref, inputs))) return false;
+    const results = Object.fromEntries(needs.map((need) => [need, jobResult(all[need], "success")]));
+    return runs.some((github) => evaluate(guard.expression, github, inputs, results));
+  }
+
+  // Status checks can admit a mix of results. Fail closed if the matrix becomes too large.
+  const states = ["success", "failure", "skipped", "cancelled"];
+  const matches = (results, outcomes) => runs.some((github) => evaluate(guard.expression, github, inputs, results, outcomes));
+  if (!needs.length) return states.some((status) => matches({}, [status]));
+  assert.ok(states.length ** needs.length <= 4096, `Too many prerequisite combinations to check for ${name}`);
+  function probe(index, results) {
+    if (index === needs.length) return matches(results);
+    const id = needs[index];
+    return states.some((state) => probe(index + 1, { ...results, [id]: jobResult(all[id], state) }));
+  }
+  return probe(0, {});
 }
-const environmentName = (block) => {
-  const [, inline, nested] = /^ {4}environment:(.*)\n((?: {6}.*\n)*)/m.exec(block) ?? [null, "", ""];
-  const value = `${inline}\n${nested}`;
-  return (/\bname["']?: *["']?(\$\{\{.*?\}\}[\w-]*|[\w-]+)/.exec(value)?.[1] ?? value).trim();
-};
-// An expression can be `production`.
-const productionJobs = (all) =>
-  all.flatMap(({ file, text }) =>
-    Object.entries(jobs(text))
-      .filter(([, block]) => /production|\$\{\{/i.test(environmentName(block)))
-      .map(([name]) => ({ file, name, all: jobs(text) })),
-  );
+
+function manualWorkflow(jobs) {
+  const text = `on: workflow_dispatch\njobs:\n${jobs}\n`;
+  return { file: "new.yml", workflow: parse(text) };
+}
+
+for (const [form, job, environment = "environment: production", indent = "  "] of [
+  ["quoted id", "'extra':"],
+  ["commented id", "extra: # manual"],
+  ["quoted key", "extra:", '"environment": production'],
+  ["job anchor", "extra: &manual"],
+  ["four spaces", "extra:", "environment: production", "    "],
+  ["alias", "extra:", "name: &target production\n    environment: *target"],
+]) {
+  test(`a manual job can reach production on main with ${form}`, () => {
+    const entry = manualWorkflow(`${indent}${job}
+${indent}  ${environment}
+${indent}  runs-on: ubuntu-24.04
+${indent}  steps: [{ run: echo }]`);
+    assert.equal(reachesProduction(entry.workflow), true);
+    const found = productionJobs([entry]);
+    assert.deepEqual(found.map(({ name }) => name), ["extra"]);
+    assert.equal(canStart(found[0].all, "extra", "refs/heads/main"), true);
+  });
+}
+
+const tagGuard = "startsWith(github.ref, 'refs/tags/production-')";
+test("a tag expression must occupy the entire condition", () => {
+  const wrapped = "${{ " + tagGuard + " }}";
+  assert.equal(tagOnly({ deploy: { if: wrapped } }, "deploy"), true);
+  for (const value of [wrapped + " ", wrapped + "\n", " " + wrapped]) {
+    assert.throws(() => tagOnly({ deploy: { if: value } }, "deploy"), /entire condition/);
+  }
+});
+
+for (const [form, condition] of [
+  ["a blank line", `>-\n      ${tagGuard}\n\n      || github.ref_name == 'main'`],
+  ["one extra space", `${tagGuard}\n     || github.ref_name == 'main'`],
+]) {
+  test(`a continuation can admit main after ${form}`, () => {
+    const entry = manualWorkflow(`  deploy:\n    environment: production\n    runs-on: ubuntu-24.04\n    if: ${condition}\n    steps: [{ run: echo }]`);
+    const [{ all }] = productionJobs([entry]);
+    assert.equal(canStart(all, "deploy", "refs/heads/main"), true);
+    assert.equal(tagOnly(all, "deploy"), false);
+  });
+}
+
+test("a required gate protects a job unless the job can run after a skip", () => {
+  for (const needs of ["gate", "['gate']", "\n      - gate"]) {
+    const { workflow: { jobs } } = manualWorkflow(`  deploy:
+    environment: production
+    "needs": ${needs}
+  gate:
+    "if": ${tagGuard}`);
+    assert.equal(tagOnly(jobs, "deploy"), true, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), false, needs);
+    assert.equal(canStart(jobs, "deploy", productionTag), true, needs);
+    jobs.deploy.if = "success() && github.event_name == 'workflow_dispatch'";
+    assert.equal(tagOnly(jobs, "deploy"), true, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), false, needs);
+    assert.equal(canStart(jobs, "deploy", productionTag), true, needs);
+    jobs.deploy.if = "success() || github.ref_name == 'main'";
+    assert.equal(tagOnly(jobs, "deploy"), false, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), true, needs);
+    jobs.deploy.if = "always() && needs.gate.result == 'skipped'";
+    assert.equal(tagOnly(jobs, "deploy"), false, needs);
+    assert.equal(canStart(jobs, "deploy", "refs/heads/main"), true, needs);
+  }
+});
+
+test("off-main probes include mixed prerequisite results", () => {
+  const jobs = {
+    prepare: {},
+    ready: {},
+    sweep: {
+      needs: ["prepare", "ready"],
+      if: "github.ref == 'refs/heads/main' || (failure() && needs.prepare.result == 'success' && needs.ready.result == 'failure')",
+    },
+  };
+  assert.equal(canStart(jobs, "sweep", "refs/heads/feature"), true);
+  assert.equal(canStart(jobs, "sweep", "refs/heads/main", {}, "schedule"), true);
+  jobs.sweep.if = "failure() && cancelled() && needs.prepare.result == 'failure' && needs.ready.result == 'cancelled'";
+  assert.equal(canStart(jobs, "sweep", "refs/heads/feature"), true);
+  assert.equal(canStart(jobs, "sweep", "refs/heads/main", {}, "schedule"), false);
+});
+
+test("a job must declare an output before a dependent job can use it", () => {
+  const jobs = { gate: {}, deploy: { needs: "gate", if: "needs.gate.outputs.deploy == 'true'" } };
+  for (const [outputs, expected] of [[{}, false], [{ deploy: "false" }, false], [{ deploy: "true" }, true]]) {
+    jobs.gate.outputs = outputs;
+    for (const event of [undefined, "workflow_dispatch"]) {
+      assert.equal(canStart(jobs, "deploy", productionTag, {}, event), expected);
+    }
+  }
+});
+
+test("the tag guard must cover every alternative, even a ref or retry outside the sample", () => {
+  for (const extra of ["github.ref_name == 'hotfix-217'", "github.run_attempt > 2"]) {
+    assert.equal(tagOnly({ deploy: { if: `${tagGuard} || ${extra}` } }, "deploy"), false);
+    assert.equal(tagOnly({ deploy: { if: `${tagGuard} && (${extra} || github.ref_protected)` } }, "deploy"), true);
+  }
+});
 
 test("a job gets a production environment only on a production- tag", () => {
   for (const [environment, count] of [
@@ -301,12 +541,11 @@ test("a job gets a production environment only on a production- tag", () => {
     [" staging", 0],
     ["\n      name: staging\n      url: ${{ steps.x.outputs.url }}", 0],
   ]) {
-    const text = `on: workflow_dispatch\njobs:\n  new:\n    environment:${environment}\n    steps:\n      - run: true\n`;
-    const found = productionJobs([{ file: "new.yml", text }]);
+    const found = productionJobs([manualWorkflow(`  new:\n    environment:${environment}\n    steps:\n      - run: true`)]);
     assert.equal(found.length, count, environment);
     for (const { all, name } of found) assert.equal(canStart(all, name, "refs/heads/main"), true, "a job without a condition passes");
   }
-  const tagOr = (more) => ({ new: `    if: startsWith(github.ref, 'refs/tags/production-') || ${more}\n    steps:\n` });
+  const tagOr = (more) => ({ new: { if: `${tagGuard} || ${more}` } });
   for (const more of ["github.run_attempt > 1", "github.event_name == 'schedule'", "github.ref_name == 'main'", "!github.ref_protected"]) {
     assert.equal(canStart(tagOr(more), "new", "refs/heads/main"), true, more);
   }
@@ -316,22 +555,113 @@ test("a job gets a production environment only on a production- tag", () => {
     "deploy-production.yml deploy",
     "sender-allowlist.yml sender-allowlist",
   ]);
-  const modes = [{ mode: "dry-run" }, { mode: "deploy" }];
   for (const { file, name, all } of found) {
-    assert.ok(modes.some((input) => canStart(all, name, productionTag, input)), `${file} ${name} refuses the tag`);
+    const modes = file === "sender-allowlist.yml" ? [{ mode: "dry-run" }, { mode: "deploy" }] : [{}];
+    for (const input of modes) {
+      assert.ok(canStart(all, name, productionTag, input, "workflow_dispatch"), `${file} ${name} refuses the tag for ${input.mode ?? "dispatch"}`);
+    }
     for (const ref of ["refs/heads/main", "refs/heads/production-x", "refs/tags/main", "refs/tags/v2026.1228.0", "refs/tags/preproduction-1", "refs/tags/production", "refs/tags/productionTest"]) {
       for (const input of modes) assert.equal(canStart(all, name, ref, input), false, `${file} ${name} gets production on ${ref}`);
     }
+    assert.ok(tagOnly(all, name), `${file} ${name} must require a production- tag`);
   }
 });
 
 test("only the test-site sweep gets the test-sites environment, every hour and on main", () => {
-  const all = workflows.flatMap(({ file, text }) => Object.entries(jobs(text)).map(([name, block]) => ({ file, name, block })));
-  assert.deepEqual(all.filter(({ block }) => /test-sites/i.test(environmentName(block))).map(({ file, name }) => `${file} ${name}`), ["test-site-sweep.yml sweep"]);
-  const { text } = workflows.find(({ file }) => file === "test-site-sweep.yml");
-  assert.deepEqual(triggers(text), ["schedule", "workflow_dispatch"]);
-  assert.equal(canStart(jobs(text), "sweep", "refs/heads/main"), true);
-  for (const ref of [productionTag, "refs/heads/feature"]) assert.equal(canStart(jobs(text), "sweep", ref), false, ref);
+  const sites = workflows.flatMap(({ file, workflow }) => Object.entries(workflow.jobs)
+    .filter(([, job]) => /test-sites/i.test(environmentName(job)))
+    .map(([name]) => `${file} ${name}`));
+  assert.deepEqual(sites, ["test-site-sweep.yml sweep"]);
+  const workflow = workflowFor("test-site-sweep.yml");
+  assert.deepEqual(triggers(workflow).slice().sort(), ["schedule", "workflow_dispatch"]);
+  assert.ok(hourlySweep(workflow), "test-site-sweep.yml must schedule one run every hour");
+  assert.ok(requiresRef(workflow.jobs, "sweep", isMainGuard), "the sweep must require main on every alternative");
+  for (const event of ["schedule", "workflow_dispatch"]) {
+    assert.equal(canStart(workflow.jobs, "sweep", "refs/heads/main", {}, event), true, event);
+  }
+  for (const ref of [productionTag, "refs/heads/feature"]) assert.equal(canStart(workflow.jobs, "sweep", ref), false, ref);
+});
+
+test("a branch or retry outside the sample cannot bypass the sweep's main guard", () => {
+  const main = "github.ref == 'refs/heads/main'";
+  for (const extra of ["github.ref_name == 'release'", "github.run_attempt > 2"]) {
+    assert.equal(requiresRef({ sweep: { if: `${main} || ${extra}` } }, "sweep", isMainGuard), false);
+    assert.equal(requiresRef({ sweep: { if: `${main} && (${extra} || github.ref_protected)` } }, "sweep", isMainGuard), true);
+  }
+});
+
+for (const [event, other] of [["schedule", "workflow_dispatch"], ["workflow_dispatch", "schedule"]]) {
+  test(`the ${event} sweep and its prerequisites must work on protected main`, () => {
+    const main = "github.ref == 'refs/heads/main'";
+    const blocked = `github.event_name == '${other}' || !github.ref_protected`;
+    const jobs = {
+      prepare: { if: blocked },
+      sweep: { needs: "prepare", if: `success() && needs.prepare.result == 'success' && ${main}` },
+    };
+    const starts = (all) => canStart(all, "sweep", "refs/heads/main", {}, event);
+    assert.equal(starts(jobs), false);
+    assert.equal(starts({ sweep: { if: `${main} && (${blocked})` } }), false);
+    jobs.prepare.if = "github.ref_protected";
+    assert.equal(starts(jobs), true);
+  });
+}
+
+test("the sweep sees each prerequisite's result on the same event", () => {
+  const main = "github.ref == 'refs/heads/main'";
+  const jobs = {
+    prepare: { if: "github.event_name == 'workflow_dispatch'" },
+    ready: {},
+    sweep: { needs: ["prepare", "ready"] },
+  };
+  const starts = (event) => canStart(jobs, "sweep", "refs/heads/main", {}, event);
+  for (const guard of ["success() && needs.prepare.result == 'success'", "success()", "always() && needs.prepare.result == 'success'", "true"]) {
+    jobs.sweep.if = `${guard} && ${main}`;
+    assert.equal(starts("schedule"), false, guard);
+    assert.equal(starts("workflow_dispatch"), true, guard);
+  }
+  jobs.sweep.if = `always() && needs.prepare.result == 'skipped' && needs.ready.result == 'success' && ${main}`;
+  assert.equal(starts("schedule"), true);
+  assert.equal(starts("workflow_dispatch"), false);
+  jobs.prepare.if = main;
+  jobs.sweep.if = `success() && needs.prepare.result == 'success' && ${main}`;
+  assert.equal(starts("schedule"), true);
+  assert.equal(starts("workflow_dispatch"), true);
+});
+
+function hourlySweep({ on }) {
+  const schedule = on.schedule;
+  if (!Array.isArray(schedule) || schedule.length !== 1) return false;
+  const [minute, hours, ...days] = String(schedule[0]?.cron).trim().split(/\s+/);
+  if (!/^[0-5]?\d$/.test(minute) || days.length !== 3 || !days.every((field) => field === "*")) return false;
+  if (hours === "*" || hours === "*/1") return true;
+  const covered = new Set();
+  for (const part of hours.split(",")) {
+    const range = /^(\d{1,2})(?:-(\d{1,2})(?:\/1)?)?$/.exec(part);
+    if (!range) return false;
+    const first = Number(range[1]);
+    const last = Number(range[2] ?? range[1]);
+    if (first > last || last > 23) return false;
+    for (let hour = first; hour <= last; hour++) covered.add(hour);
+  }
+  return covered.size === 24;
+}
+
+test("the sweep schedule accepts one fixed minute per hour", () => {
+  for (const [cron, hourly] of [
+    ["0 * * * *", true],
+    ["59 * * * *", true],
+    ["17 */1 * * *", true],
+    ["17 0-23 * * *", true],
+    ["17 0-11,12-23 * * *", true],
+    ["17 0-22 * * *", false],
+    ["17 */2 * * *", false],
+    ["17 0-23 * * 1", false],
+    ["60 * * * *", false],
+    ["17 9 * * *", false],
+    ["*/15 * * * *", false],
+  ]) assert.equal(hourlySweep(parse(`on: { schedule: [{ cron: '${cron}' }] }`)), hourly, cron);
+  assert.equal(hourlySweep(parse("on: workflow_dispatch")), false);
+  assert.equal(hourlySweep(parse("on: { schedule: [{ cron: '0 * * * *' }, { cron: '30 * * * *' }] }")), false);
 });
 
 test("the manual-run rule sees every way to name a production deploy", () => {
@@ -343,23 +673,71 @@ test("the manual-run rule sees every way to name a production deploy", () => {
     "gh api -X POST repos/o/r/actions/workflows/deploy-production.yml/dispatches",
     'echo "$(gh workflow run --ref main deploy-production.yml)"',
   ]) {
-    assert.equal(reachesProduction(`on: push\njobs:\n  a:\n    steps:\n      - run: |\n            ${command}\n`), true, command);
+    assert.equal(reachesProduction(parse(`on: push\njobs:\n  a:\n    steps:\n      - run: |\n            ${command}\n`)), true, command);
   }
-  assert.equal(reachesProduction('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n'), false);
+  assert.equal(reachesProduction(parse('on: push\njobs:\n  a:\n    steps:\n      # deploy-production.yml\n      - run: |\n          echo "Start deploy-production.yml."\n')), false);
 });
 
+function canDispatch(workflow) {
+  if (!workflow.permissions) return true;
+  return someScalar(workflow, (text, key) => {
+    // An app token has its own permissions, independent of GITHUB_TOKEN.
+    if (key.toLowerCase() === "permission-actions") return text !== "read" && text !== "none";
+    return /actions["']?:\s*["']?write|write-all/i.test(`${key}: ${text}`);
+  });
+}
+
 test("no automatic workflow has a token that can start another workflow", () => {
-  const starts = (text) => /actions["']?: *["']?write|write-all/.test(text) || !/^permissions:/m.test(text);
   // Closes issues without an answer; it needs the permission for its own saved state.
   const allowed = ["stale-needs-more-info.yml"];
-  const found = workflows.filter(({ file, text }) => starts(text) && triggers(text).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
+  const found = workflows.filter(({ file, workflow }) => canDispatch(workflow) && triggers(workflow).some((name) => name !== "workflow_dispatch") && !allowed.includes(file));
   assert.deepEqual(found.map(({ file }) => file), []);
+});
+
+for (const [grant, expected] of [["write", true], ["read", false]]) {
+  test(`the token check ${expected ? "flags" : "allows"} Actions ${grant} access in step and job inputs`, () => {
+    for (const key of ["permission-actions", "actions", "token-actions", "github_actions"]) {
+      const inputs = parse(`"${key}": '${grant}'`);
+      const app = { uses: "actions/create-github-app-token", with: inputs };
+      const call = { uses: "./.github/workflows/build.yml", with: inputs };
+      for (const job of [{ steps: [app] }, call]) {
+        assert.equal(canDispatch({ on: "push", permissions: {}, jobs: { build: job } }), expected, key);
+      }
+    }
+  });
+}
+
+for (const [location, grant, expected] of [
+  ["script", "write", true],
+  ["env", "write", true],
+  ["script", "read", false],
+  ["env", "read", false],
+]) {
+  test(`the token check ${expected ? "flags" : "allows"} Actions ${grant} in a step's ${location}`, () => {
+    const body = `{"permissions":{"actions": "${grant}"}}`;
+    const step = location === "script"
+      ? { run: `curl -X POST "$URL" -d '${body}'` }
+      : { env: { BODY: body }, run: 'curl -X POST "$URL" -d "$BODY"' };
+    assert.equal(canDispatch({ on: "push", permissions: {}, jobs: { build: { steps: [step] } } }), expected);
+  });
+}
+
+test("token permissions can also be supplied as a single input", () => {
+  for (const [inputs, expected] of [
+    [{ permissions: "contents: read\nactions: write" }, true],
+    [{ permissions: "actions: read" }, false],
+    [{ permissions: "write-all" }, true],
+    [{ "permission-actions": "${{ inputs.permission }}" }, true],
+  ]) {
+    assert.equal(canDispatch({ permissions: {}, jobs: { call: { with: inputs } } }), expected);
+  }
 });
 
 test("the manual-run rule sees an automatic trigger in every form", () => {
   for (const on of [
     "on:\n  push:\n    branches:\n      - main\n  workflow_dispatch:\n",
     "on:\n  workflow_dispatch:\n  schedule:\n    - cron: \"17 9 * * *\"\n",
+    'on:\n  workflow_dispatch:\n  "\\x70ush":\n',
     "on:\n  workflow_run: # after CI\n    workflows: [CI]\n",
     "on:\n  - workflow_dispatch\n  - push\n",
     "on: [push, workflow_dispatch]\n",
@@ -368,11 +746,10 @@ test("the manual-run rule sees an automatic trigger in every form", () => {
     "on: push\n",
     "on: { push: { branches: [main] } }\n",
   ]) {
-    assert.notDeepEqual(triggers(`name: x\n\n${on}\njobs:\n`), ["workflow_dispatch"], on);
+    assert.ok(triggers(parse(on)).some((name) => name !== "workflow_dispatch"), on);
   }
-  assert.deepEqual(triggers("on:\n  workflow_dispatch:\n    inputs:\n      push:\n        type: string\n\njobs:\n"), [
-    "workflow_dispatch",
-  ]);
+  assert.deepEqual(triggers(parse("on:\n  workflow_dispatch:\n    inputs:\n      push:\n        type: string\n")), ["workflow_dispatch"]);
+  assert.deepEqual(triggers(parse("on: { workflow_dispatch: { inputs: { push: { type: string } } } }")), ["workflow_dispatch"]);
 });
 
 test("a release stops unless its commit is the head of main with a passed Check", (t) => {
@@ -418,72 +795,78 @@ test("a release stops unless its commit is the head of main with a passed Check"
 });
 
 // The gate counts only as a step of its own that always runs and whose failure stops the job.
+const otherShell = (shell) => shell !== undefined && shell !== "bash";
 const gateStep = (step) =>
-  /^ {8}run: bash \.github\/scripts\/release-gate\.sh$/m.test(step) && !otherShell(step) && !/^(?: {8})?["']?(?:if|continue-on-error)["']?\s*:/m.test(step);
+  step.run === "bash .github/scripts/release-gate.sh" && !otherShell(step.shell) && !("if" in step || "continue-on-error" in step);
 
-function ungatedJobs(text) {
-  return Object.entries(jobs(text))
-    .filter(([, block]) => {
-      const all = steps(block);
-      const secret = all.findIndex((step) => /secrets|\\[xu]/i.test(step));
-      const gate = all.findIndex(gateStep);
-      return /^ {4}["']?continue-on-error["']?\s*:/m.test(header(block)) || otherShell(text.split(/^jobs:/m)[0]) || otherShell(header(block)) || (secret >= 0 && (gate < 0 || gate >= secret));
+function ungatedJobs(workflow) {
+  return Object.entries(workflow.jobs)
+    .filter(([, job]) => {
+      const steps = job.steps ?? [];
+      const secret = steps.findIndex((step) => /secrets|\\[xu]/i.test(JSON.stringify(step)));
+      const gate = steps.findIndex(gateStep);
+      return "continue-on-error" in job || otherShell(workflow.defaults?.run?.shell) || otherShell(job.defaults?.run?.shell) ||
+        (secret >= 0 && (gate < 0 || gate >= secret));
     })
     .map(([name]) => name);
 }
 
 test("each production job checks its commit before it reads a secret", () => {
-  const text = workflow("deploy-production.yml");
-  assert.deepEqual(ungatedJobs(text), []);
-  const run = "        run: bash .github/scripts/release-gate.sh\n";
+  const deploy = workflowFor("deploy-production.yml");
+  assert.deepEqual(ungatedJobs(deploy), []);
+  const run = "run: bash .github/scripts/release-gate.sh\n";
   for (const broken of [
     "",
-    `        if: false\n${run}`,
-    `        continue-on-error: true\n${run}`,
-    `        shell: echo {0}\n${run}`,
-    `        "continue-on-error": true\n${run}`,
-    `        'if': false\n${run}`,
-    `${run}        env:\n          TOKEN: \${{ secrets.TOKEN }}\n`,
-    `${run}        env:\n          TOKEN: \${{ secrets['TOKEN'] }}\n`,
-    `${run}        env:\n          ALL: \${{ toJSON(secrets) }}\n`,
+    `if: false\n${run}`,
+    `continue-on-error: true\n${run}`,
+    `shell: echo {0}\n${run}`,
+    `"continue-on-error": true\n${run}`,
+    `'if': false\n${run}`,
+    `${run}env:\n  TOKEN: \${{ secrets.TOKEN }}\n`,
+    `${run}env:\n  TOKEN: \${{ secrets['TOKEN'] }}\n`,
+    `${run}env:\n  ALL: \${{ toJSON(secrets) }}\n`,
   ]) {
-    assert.notDeepEqual(ungatedJobs(text.replace(run, broken)), [], broken || "the gate removed");
+    const copy = structuredClone(deploy);
+    const steps = copy.jobs.deploy.steps;
+    steps.splice(steps.findIndex(gateStep), 1, ...(broken ? [parse(broken)] : []));
+    assert.notDeepEqual(ungatedJobs(copy), [], broken || "the gate removed");
   }
-  const shell = "defaults:\n  run:\n    shell: echo {0}\n";
-  for (const broken of [text.replace(/^jobs:/m, `${shell}$&`), text.replace(/^ {4}steps:/gm, `${shell.replace(/^/gm, "    ").trimEnd()}\n$&`)]) {
-    assert.notDeepEqual(ungatedJobs(broken), [], "a shell that does not run the gate");
+  for (const jobDefault of [true, false]) {
+    const copy = structuredClone(deploy);
+    (jobDefault ? copy.jobs.deploy : copy).defaults = { run: { shell: "echo {0}" } };
+    assert.notDeepEqual(ungatedJobs(copy), [], "a shell that does not run the gate");
   }
 });
 
-// The script of a `run: |` step, as the runner gets it.
-const script = (step) => /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(step)[1].replace(/^ {10}/gm, "");
 const MIGRATIONS = "workers/mail-backend/migrations/";
 
 test("a deploy asks production before it changes anything", async (t) => {
   const { WORKERS } = await import("../../tools/production-deploy/deploy.mjs");
   const { TEMPLATE_PATHS } = await import("../../tools/production-config/generate.mjs");
-  const block = jobs(workflow("deploy-production.yml")).deploy;
-  assert.match(block, /fetch-depth: 0/, "the live commit is not in a shallow checkout");
-  const all = steps(block);
-  const check = all.findIndex((step) => step.includes("shared-check live-base"));
-  assert.ok(check > all.findIndex((step) => step.includes("release-gate.sh")), "no check follows the release gate");
-  assert.doesNotMatch(all[check], /^(?: {8})?["']?(?:if|continue-on-error|shell)["']?\s*:|\|\||set \+e/m);
-  assert.ok(all.slice(0, check).every((step) => !/CLOUDFLARE_API_TOKEN/.test(step)), "a step before the check can change production");
-  assert.ok(check < all.findIndex((step) => step.includes("cli.mjs apply")), "the check comes after the deploy");
+  const all = workflowFor("deploy-production.yml").jobs.deploy.steps;
+  const checkout = all.find((step) => step.uses?.startsWith("actions/checkout@"));
+  assert.equal(checkout.with["fetch-depth"], 0, "the live commit is not in a shallow checkout");
+  const check = all.findIndex((step) => step.run?.includes("shared-check live-base"));
+  const gate = all.findIndex(gateStep);
+  assert.ok(gate >= 0 && check > gate, "no check follows the release gate");
+  for (const key of ["if", "continue-on-error", "shell"]) assert.ok(!(key in all[check]), key);
+  assert.doesNotMatch(all[check].run, /\|\||set \+e/);
+  assert.doesNotMatch(JSON.stringify(all.slice(0, check)), /CLOUDFLARE_API_TOKEN/, "a step before the check can change production");
+  assert.ok(check < all.findIndex((step) => step.run?.includes("cli.mjs apply")), "the check comes after the deploy");
 
   // What the step really asks for: the shell runs it with a stand-in that prints its arguments.
   const repo = mkdtempSync(join(tmpdir(), "live-base-step-"));
   t.after(() => rmSync(repo, { recursive: true }));
   mkdirSync(join(repo, "scripts"));
   writeFileSync(join(repo, "scripts/shared-check"), '#!/usr/bin/env bash\nprintf "%s\\n" "$@"\n', { mode: 0o755 });
-  const done = spawnSync("bash", ["-e", "-c", script(all[check])], { cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, CLOUDFLARE_D1_DATABASE_ID: "the-database" } });
+  const done = spawnSync("bash", ["-e", "-c", all[check].run], { cwd: repo, encoding: "utf8", env: { PATH: process.env.PATH, CLOUDFLARE_D1_DATABASE_ID: "the-database" } });
   const args = done.stdout.trim().split("\n");
   const given = (flag) => args.filter((_, i) => args[i - 1] === flag).sort();
   // The deploy also uploads Workers without a database. No migration can break those.
   const bound = Object.entries(WORKERS).filter(([role]) => readFileSync(join(ROOT, TEMPLATE_PATHS[role]), "utf8").includes('"d1_databases"'));
   assert.deepEqual(given("--worker"), bound.map(([, name]) => name).sort(), "the check asks about other Workers than the deploy changes");
   assert.deepEqual(given("--d1"), [`${MIGRATIONS}=the-database`]);
-  assert.match(all[check], /CLOUDFLARE_D1_DATABASE_ID: \$\{\{ secrets\.CLOUDFLARE_D1_DATABASE_ID \}\}/);
+  assert.equal(all[check].env.CLOUDFLARE_D1_DATABASE_ID, "${{ secrets.CLOUDFLARE_D1_DATABASE_ID }}");
   assert.deepEqual(args.slice(args.indexOf("--") + 1), ["node", ".github/scripts/check-migration-safety.cjs", "{base}", MIGRATIONS]);
 });
 
@@ -506,7 +889,7 @@ test("a merged migration that production lacks can go when the later ones are re
     git("commit", "-qm", "x");
     return git("rev-parse", "HEAD");
   };
-  const ci = script(steps(jobs(workflow("ci.yml")).migrations).find((step) => step.includes("check-migration-safety.cjs")));
+  const ci = workflowFor("ci.yml").jobs.migrations.steps.find((step) => step.run?.includes("check-migration-safety.cjs")).run;
   const inCi = (base) => run("bash", ["-e", "-c", ci], { BASE_SHA: base });
   const inDeploy = (base) => run("node", [".github/scripts/check-migration-safety.cjs", base, MIGRATIONS]);
 
@@ -547,12 +930,12 @@ test("a merged migration that production lacks can go when the later ones are re
 });
 
 test("every job that checks out code does not keep the token unless it pushes", () => {
-  for (const { file, text } of workflows) {
-    for (const [name, block] of Object.entries(jobs(text))) {
-      for (const step of steps(block)) {
-        if (!/uses: actions\/checkout@/.test(step)) continue;
-        if (/persist-credentials: true/.test(step)) {
-          assert.ok(canWrite(block), `${file} ${name} keeps checkout credentials but never writes`);
+  for (const { file, workflow } of workflows) {
+    for (const [name, job] of Object.entries(workflow.jobs)) {
+      for (const step of job.steps ?? []) {
+        if (!step.uses?.startsWith("actions/checkout@")) continue;
+        if (String(step.with?.["persist-credentials"]) === "true") {
+          assert.ok(declaresWrite(job), `${file} ${name} must declare write access on the job to keep checkout credentials`);
         }
       }
     }
@@ -560,10 +943,10 @@ test("every job that checks out code does not keep the token unless it pushes", 
 });
 
 test("test-site-sweep.yml: the sweep gets its own read-only token, never the deploy token, and names it when it is missing", () => {
-  const { text, workflow } = workflows.find((w) => w.file === "test-site-sweep.yml");
+  const text = JSON.stringify(workflowFor("test-site-sweep.yml"));
   assert.deepEqual([...new Set(text.match(/secrets\.\w+/g))].sort(),
     ["secrets.CLOUDFLARE_ACCOUNT_ID", "secrets.TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN"]);
-  const copy = structuredClone(workflow);
+  const copy = structuredClone(workflowFor("test-site-sweep.yml"));
   const { run, env } = copy.jobs.sweep.steps.find(({ env }) => env?.CLOUDFLARE_API_TOKEN);
   assert.equal(env.CLOUDFLARE_API_TOKEN, "${{ secrets.TEST_SITE_SWEEP_CLOUDFLARE_API_TOKEN }}");
   assert.equal(env.CLOUDFLARE_ACCOUNT_ID, "${{ secrets.CLOUDFLARE_ACCOUNT_ID }}");
@@ -577,13 +960,13 @@ test("test-site-sweep.yml: the sweep gets its own read-only token, never the dep
 });
 
 test("ci.yml: Check needs every other job, always runs, and fails a job skipped without a reason", () => {
-  const ci = jobs(workflows.find((w) => w.file === "ci.yml").text);
+  const ci = workflowFor("ci.yml").jobs;
   const check = ci.check;
-  assert.match(header(check), /^ {4}name: Check$/m);
-  assert.match(header(check), /^ {4}if: \$\{\{ always\(\) \}\}$/m);
-  const needs = /^ {4}needs:\s*\[([^\]]*)\]/m.exec(header(check))[1].split(",").map((s) => s.trim()).filter(Boolean);
+  assert.equal(check.name, "Check");
+  assert.equal(check.if, "${{ always() }}");
+  const needs = needed(check);
   assert.deepEqual(needs.sort(), Object.keys(ci).filter((name) => name !== "check").sort());
-  const filter = /jq -e --arg event "\$EVENT" '([^']*)'/.exec(check)[1];
+  const filter = /jq -e --arg event "\$EVENT" '([^']*)'/.exec(check.steps.map((step) => step.run).join("\n"))[1];
   const passes = (results, event = "pull_request") =>
     spawnSync("jq", ["-e", "--arg", "event", event, filter], { input: JSON.stringify(results) }).status === 0;
   const all = (result, test = "true") =>
@@ -595,7 +978,7 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 });
 
 test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
-  const { name, strategy, steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.mail_browser;
+  const { name, strategy, steps } = workflowFor("ci.yml").jobs.mail_browser;
   const { shard, ...others } = strategy.matrix;
   assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
   assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
@@ -621,7 +1004,7 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
     assert.equal(status, 0, stderr);
     return stdout.split("\n").filter(Boolean);
   };
-  const { strategy, steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.test;
+  const { strategy, steps } = workflowFor("ci.yml").jobs.test;
   const step = steps.find(({ name }) => name === "Test");
   assert.equal(step.run, 'make "$TARGET"');
   assert.equal(step.env.TARGET, "${{ matrix.target }}");
@@ -641,7 +1024,7 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
 });
 
 test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
-  const { steps } = workflows.find((w) => w.file === "ci.yml").workflow.jobs.mail_browser;
+  const { steps } = workflowFor("ci.yml").jobs.mail_browser;
   const upload = steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
   assert.ok(upload, "Add an actions/upload-artifact step to mail_browser so failed runs keep Playwright traces.");
   assert.equal(upload.if, "${{ failure() }}");
