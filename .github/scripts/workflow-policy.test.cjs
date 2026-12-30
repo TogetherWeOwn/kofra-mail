@@ -396,8 +396,10 @@ function canStart(all, name, ref, inputs = {}, event) {
   const known = { repository: "TogetherWeOwn/kofra-mail", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
   const events = event ? [event] : ["workflow_dispatch", "schedule", "push"];
   const attempts = event ? [1] : [1, 2];
+  // Main is protected. An unprotected run can expose unintended access but cannot prove availability.
+  const protections = event && ref === "refs/heads/main" ? [true] : [true, false];
   const runs = events.flatMap((event_name) =>
-    attempts.flatMap((run_attempt) => [true, false].map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
+    attempts.flatMap((run_attempt) => protections.map((ref_protected) => ({ ...known, event_name, run_attempt, ref_protected }))),
   );
   // Failure-only paths cannot establish that an hourly or manual run works.
   const starts = runs.some((github) => startsNormally(all, name, github, inputs));
@@ -587,6 +589,22 @@ test("a branch or retry outside the sample cannot bypass the sweep's main guard"
     assert.equal(requiresRef({ sweep: { if: `${main} && (${extra} || github.ref_protected)` } }, "sweep", isMainGuard), true);
   }
 });
+
+for (const [event, other] of [["schedule", "workflow_dispatch"], ["workflow_dispatch", "schedule"]]) {
+  test(`the ${event} sweep and its prerequisites must work on protected main`, () => {
+    const main = "github.ref == 'refs/heads/main'";
+    const blocked = `github.event_name == '${other}' || !github.ref_protected`;
+    const jobs = {
+      prepare: { if: blocked },
+      sweep: { needs: "prepare", if: `success() && needs.prepare.result == 'success' && ${main}` },
+    };
+    const starts = (all) => canStart(all, "sweep", "refs/heads/main", {}, event);
+    assert.equal(starts(jobs), false);
+    assert.equal(starts({ sweep: { if: `${main} && (${blocked})` } }), false);
+    jobs.prepare.if = "github.ref_protected";
+    assert.equal(starts(jobs), true);
+  });
+}
 
 test("the sweep sees each prerequisite's result on the same event", () => {
   const main = "github.ref == 'refs/heads/main'";
