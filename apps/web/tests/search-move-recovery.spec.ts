@@ -192,8 +192,10 @@ for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${h
   await moveFromResults(page, 'Delete');
   await expect(moved(page, 'Delete')).toBeVisible();
   await finishFirst();
-  await expect(page.getByRole('alert')).toHaveCount(1);
+  const warning = page.getByRole('alert');
+  await expect(warning).toHaveCount(1);
   if (held === 'read') await expect(notice(page, 'Delete')).toBeVisible();
+  else await expect(warning).toHaveText('Failed to fetch');
   expect(await folders()).toEqual(['trash']);
   expect(await extraFolders()).toEqual(extra?.folders);
 });
