@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { expect, test as playwright, type Frame, type Page } from '@playwright/test';
 import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
@@ -19,15 +20,65 @@ interface Parsed { subject: string; body: string; attachments: { part: number }[
 const { parseMail }: { parseMail(raw: Uint8Array<ArrayBuffer>, key: string, mailApi: boolean): Promise<Parsed> } =
   await import(new URL('../../../workers/mail-backend/src/parse-mail.ts', import.meta.url).href);
 
+function reportFailures(errors: unknown[]) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, 'Fixture requests failed');
+}
+
 async function listen(handler: (...args: Parameters<RequestListener>) => Promise<void>) {
+  const pending = new Set<Promise<void>>();
+  const errors: unknown[] = [];
   const server = createServer((request, response) => {
-    void handler(request, response).catch((error: unknown) => {
+    const task = handler(request, response).catch((error: unknown) => {
+      errors.push(error);
+      if (response.destroyed) return;
       if (response.headersSent) response.destroy();
       else response.writeHead(500).end(String(error));
-    });
+    }).finally(() => pending.delete(task));
+    pending.add(task);
   });
   await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
-  return { port: (server.address() as AddressInfo).port, close: () => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); } };
+  async function drain() {
+    // A disconnected browser can leave a handler waiting on the worker.
+    while (pending.size) await Promise.all(pending);
+    reportFailures(errors.splice(0));
+  }
+  async function close() {
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeAllConnections();
+    await closed;
+    await drain();
+  }
+  return { port: (server.address() as AddressInfo).port, drain, close };
+}
+
+for (const outcome of ['late rejection', 'delayed success']) {
+  playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
+    const started = Promise.withResolvers<void>();
+    const disconnected = Promise.withResolvers<void>();
+    const answer = Promise.withResolvers<Response>();
+    const server = await listen(async (_, response) => {
+      response.once('close', disconnected.resolve);
+      started.resolve();
+      response.end(await (await answer.promise).text());
+    });
+    const navigation = page.goto(`http://127.0.0.1:${server.port}/`).catch(() => undefined);
+    await started.promise;
+    await page.close();
+    await navigation;
+    await disconnected.promise;
+
+    const closing = server.close();
+    const early = await Promise.race([closing.then(() => true), setImmediate(false)]);
+    if (outcome === 'late rejection') {
+      answer.reject(new Error('fixture fetch failed'));
+      await expect(closing).rejects.toThrow('fixture fetch failed');
+    } else {
+      answer.resolve(new Response('done'));
+      await closing;
+    }
+    expect(early).toBe(false);
+  });
 }
 
 async function startReader() {
@@ -37,14 +88,12 @@ async function startReader() {
   const app = await listen(async (request, response) => {
     const url = new URL(request.url ?? '/', appOrigin);
     const send = (type: string, body: string) => response.writeHead(200, { 'content-type': type, 'content-security-policy': `frame-src ${contentOrigin}; object-src 'none'` }).end(body);
-    try {
-      if (url.pathname === '/') send('text/html; charset=utf-8', '<!doctype html><html lang="en"><title>Mail</title><meta name="viewport" content="width=device-width, initial-scale=1"><main></main><script type="module" src="/reader.js"></script></html>');
-      else if (url.pathname === '/reader.js') send('text/javascript', script);
-      else if (url.pathname === '/messages') send('application/json', JSON.stringify({ origin: contentOrigin, messages: await load(Number(url.searchParams.get('from'))) }));
-      else if (url.pathname === '/body-url') {
-        send('application/json', JSON.stringify(await worker.bodyUrl(url.searchParams.get('id')!, url.searchParams.get('images') === 'true')));
-      } else response.writeHead(404).end();
-    } catch (error) { response.writeHead(500).end(String(error)); }
+    if (url.pathname === '/') send('text/html; charset=utf-8', '<!doctype html><html lang="en"><title>Mail</title><meta name="viewport" content="width=device-width, initial-scale=1"><main></main><script type="module" src="/reader.js"></script></html>');
+    else if (url.pathname === '/reader.js') send('text/javascript', script);
+    else if (url.pathname === '/messages') send('application/json', JSON.stringify({ origin: contentOrigin, messages: await load(Number(url.searchParams.get('from'))) }));
+    else if (url.pathname === '/body-url') {
+      send('application/json', JSON.stringify(await worker.bodyUrl(url.searchParams.get('id')!, url.searchParams.get('images') === 'true')));
+    } else response.writeHead(404).end();
   });
   const content = await listen(async (request, response) => {
     const answer = await worker.fetch(request.url!, request.method);
@@ -79,15 +128,23 @@ async function startReader() {
       return { id, subject: parsed.subject, text: parsed.body, textTruncated: !hasHtml, hasHtml, remoteImages, verdict: { level: item.verdict } };
     }));
   }
-  return { appOrigin, contentOrigin, mail, fetched: () => fetched, async close() { await Promise.all([app.close(), content.close(), worker.dispose()]); } };
+  async function settle(action: 'drain' | 'close') {
+    const results = await Promise.allSettled([app[action](), content[action]()]);
+    if (action === 'close') await worker.dispose();
+    reportFailures(results.filter((result) => result.status === 'rejected').map((result) => result.reason));
+  }
+  return { appOrigin, contentOrigin, mail, fetched: () => fetched, settle };
 }
 
 type Reader = Awaited<ReturnType<typeof startReader>>;
-const test = playwright.extend<object, { reader: Reader }>({
+const test = playwright.extend<{ requests: void }, { reader: Reader }>({
+  // Start before the page fixture so teardown checks this batch after the page closes.
+  requests: [async ({ reader }, use) => {
+    try { await use(); } finally { await reader.settle('drain'); }
+  }, { auto: true }],
   reader: [async ({}, use) => {
     const reader = await startReader();
-    await use(reader);
-    await reader.close();
+    try { await use(reader); } finally { await reader.settle('close'); }
   }, { scope: 'worker', timeout: 60_000 }],
 });
 // The trace recorder adds its own script to every frame, and the sandbox reports each one as blocked.
