@@ -1112,6 +1112,8 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
   ['iterator after next', 'const h = { s }; const it = [s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'multi'],
   ['partly consumed iterator', 'const h = { s }; const it = [x, s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'single'],
   ['conditional consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['partial destructuring after conditional consumption', 'const h = { s }; const it = [s, x].values();',
+    'if (s === x) Array.from(it); const [first] = it; for (const v of it) h.s = v;', 'multi'],
   ['unknown prior consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) Array.from(it); for (const v of it) h.s = v;', 'multi'],
   ['set clear through element access', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a["clear"](); a.forEach(v => { h.s = v; });', 'multi'],
   ['set callback by index', 'const h = { s }; const a = new Set([x]);', 'a["forEach"](v => { h.s = v; });', 'multi'],

@@ -930,15 +930,14 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
     const view = views.get(owner);
     if (view) {
-      // A conditional consumer may leave the iterator untouched.
-      const pending = view.pending.splice(0);
-      if (optional) uncertainCollections.add(owner);
-      for (const value of pending) {
-        if (optional) view.pending.push(value);
-        yield value;
-      }
+      // A conditional consumer may leave the iterator untouched. A partial
+      // consumer must leave the unvisited values for the next read.
+      const conditional = optional;
+      const pending = conditional ? view.pending.slice() : view.pending;
+      if (conditional) uncertainCollections.add(owner);
+      while (pending.length) yield pending.shift()!;
       for (let step = advance(view); !step.done; step = advance(view)) {
-        if (optional) view.pending.push(step.value);
+        if (conditional) view.pending.push(step.value);
         yield step.value;
       }
       return;
