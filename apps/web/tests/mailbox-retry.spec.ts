@@ -230,3 +230,54 @@ test('a second click that arrives before hashchange does not read settings twice
   await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
   expect(reads).toBe(1);
 });
+
+for (const outcome of ['success', 'failure'] as const) test(`reopening settings ignores a late ${outcome} after Back`, async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const first = Promise.withResolvers<void>();
+  const second = Promise.withResolvers<void>();
+  const releaseFirst = Promise.withResolvers<void>();
+  const releaseSecond = Promise.withResolvers<void>();
+  const firstSettled = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.route('**/api/v1/settings', async route => {
+    if (++reads !== 1) {
+      second.resolve();
+      await releaseSecond.promise;
+      return route.continue();
+    }
+    first.resolve();
+    await releaseFirst.promise;
+    try {
+      if (outcome === 'success') await route.continue();
+      else await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    } catch { /* Leaving settings can abort this request. */ }
+    finally { firstSettled.resolve(); }
+  });
+
+  async function clickSettings() {
+    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
+    await settingsLink(page).click();
+  }
+  const heading = page.getByRole('heading', { name: 'Mail settings' });
+  try {
+    await clickSettings();
+    await first.promise;
+    await page.evaluate(() => history.back());
+    await expect(page).not.toHaveURL(/#mail-settings$/);
+    await clickSettings();
+    await second.promise;
+    releaseFirst.resolve();
+    await firstSettled.promise;
+    await expect(heading).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await clickSettings();
+    releaseSecond.resolve();
+    await expect(heading).toBeFocused();
+    expect(reads).toBe(2);
+  } finally {
+    releaseFirst.resolve();
+    releaseSecond.resolve();
+  }
+});

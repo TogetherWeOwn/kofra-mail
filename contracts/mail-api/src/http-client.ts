@@ -135,6 +135,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     const signedOut = (response.type as string) === 'opaqueredirect';
     const status = signedOut ? ERROR_STATUS.unauthenticated : response.status;
     const value: unknown = signedOut ? problem('unauthenticated', { title: 'Your sign-in has ended' }) : await response.json().catch(() => undefined);
+    call.signal?.throwIfAborted();
     const current = version === generation;
     if (current && status === 401 && csrfToken === token) csrfToken = undefined;
     const { onAnswer, idempotencyKey } = call.options ?? {};
@@ -165,8 +166,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     createLabel: (json, options) => request('createLabel', { json, options }),
     renameLabel: (labelId, json) => request('renameLabel', { params: { labelId }, json }),
     deleteLabel: (labelId) => request('deleteLabel', { params: { labelId } }),
-    listIdentities: () => request('listIdentities'),
-    getSettings: () => request('getSettings'),
+    listIdentities: (signal) => request('listIdentities', { signal }),
+    getSettings: (signal) => request('getSettings', { signal }),
     updateSettings: (json) => request('updateSettings', { json }),
     listDrafts: (query) => request('listDrafts', { query }),
     getDraft: (draftId) => request('getDraft', { params: { draftId } }),

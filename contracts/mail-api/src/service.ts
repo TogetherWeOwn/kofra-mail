@@ -46,8 +46,8 @@ export interface MailService {
   renameLabel(labelId: Id, input: { name: string }): Promise<Label>;
   deleteLabel(labelId: Id): Promise<void>;
 
-  listIdentities(): Promise<{ items: Identity[] }>;
-  getSettings(): Promise<Settings>;
+  listIdentities(signal?: AbortSignal): Promise<{ items: Identity[] }>;
+  getSettings(signal?: AbortSignal): Promise<Settings>;
   updateSettings(patch: Partial<Settings>): Promise<Settings>;
 
   listDrafts(query: { cursor?: string; limit?: number }): Promise<MailboxPage<Draft>>;

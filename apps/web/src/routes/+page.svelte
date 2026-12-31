@@ -110,7 +110,7 @@
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
-  let openingSettings: number | undefined;
+  let openingSettings: AbortController | undefined;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
@@ -199,6 +199,7 @@
     if (changed) {
       access++; request++; threadRequest++; latestOpen = undefined;
       searchFailure = undefined;
+      abandonSettingsRead();
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; listMayMissChange = false; lastOpen = undefined;
@@ -550,7 +551,7 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => { abandonSettingsRead(); clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
   });
   $effect(() => {
     if (!session?.features.m3) return;
@@ -563,24 +564,32 @@
   });
   $effect(() => { undoPopover?.showPopover?.(); });
 
+  function abandonSettingsRead() {
+    openingSettings?.abort();
+    openingSettings = undefined;
+  }
   async function openSettings() {
-    if (staffInbox) return;
-    const scope = access;
-    openingSettings = scope;
+    if (staffInbox || openingSettings) return;
+    const attempt = openingSettings = new AbortController();
     try {
-      const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
-      if (scope !== access || location.hash !== '#mail-settings') return;
+      const [value, available] = await Promise.all([api.getSettings(attempt.signal), api.listIdentities(attempt.signal)]);
+      if (openingSettings !== attempt || location.hash !== '#mail-settings') return;
       settings = value; identities = available.items;
       navOpen = false;
       admin = false;
       await focusHeading();
-    } catch (cause) { if (scope === access) showError(cause); }
-    finally { if (openingSettings === scope) openingSettings = undefined; }
+    } catch (cause) { if (openingSettings === attempt && location.hash === '#mail-settings') showError(cause); }
+    finally { if (openingSettings === attempt) openingSettings = undefined; }
   }
   function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings && openingSettings !== access) void openSettings(); }
-    else if (location.hash === '#mail-admin' && canAdmin) {
+    if (location.hash === '#mail-settings' && session?.mailbox) {
+      dropWaitingOpen();
+      if (!settings) void openSettings();
+      return;
+    }
+    abandonSettingsRead();
+    if (location.hash === '#mail-admin' && canAdmin) {
       dropWaitingOpen();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
@@ -592,6 +601,7 @@
     else location.hash = '#mail-admin';
   }
   function returnToMail() {
+    abandonSettingsRead();
     settings = undefined; admin = false;
     replaceState('#mail', page.state);
     void focusHeading();
@@ -764,6 +774,7 @@
     else navCollapsed = !navCollapsed;
   }
   async function navigate(next: UiView, id?: string) {
+    abandonSettingsRead();
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++; latestOpen = undefined; heldSearch = undefined;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];

@@ -59,6 +59,22 @@ test('a session timeout permits retry without changing mutation deadlines', asyn
   await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
 });
 
+test('an abandoned settings reply cannot report a mailbox problem', async () => {
+  const request = new AbortController();
+  const refused = json({ type: 'about:blank', title: 'Forbidden', status: 403, code: 'forbidden' }, 403);
+  let deliver: (value: Response) => void = () => {};
+  const held = new Promise<Response>(resolve => { deliver = resolve; });
+  const errors: string[] = [];
+  const { fetch } = recording(() => held, () => json({ displayName: 'Current settings' }));
+  const mail = createHttpMailService({ fetch, onProblem: error => errors.push(error.code) });
+  const stale = mail.getSettings(request.signal);
+  request.abort();
+  deliver(refused);
+  await assert.rejects(stale, /AbortError/);
+  assert.deepEqual(errors, []);
+  assert.deepEqual(await mail.getSettings(), { displayName: 'Current settings' });
+});
+
 test('defaults to a same-origin session request that follows no redirect and uses no cache', async () => {
   const { fetch } = recording((request) => {
     assert.equal(request.url, 'https://mail.example.com/api/v1/session');
