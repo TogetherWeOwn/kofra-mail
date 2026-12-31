@@ -316,7 +316,12 @@
       if (replacement) await waitForReplacement();
       if ('id' in form) await api.deleteDraft(form.id, { ifMatch: form.revision });
       onStatus('Draft discarded.'); finish();
-    } catch (cause) { failure(cause); }
+    } catch (cause) {
+      if (await forgetMissingDraft(cause)) {
+        onStatus('This draft was already sent or discarded.');
+        finish();
+      } else failure(cause);
+    }
     finally { pending = false; }
   }
 </script>
