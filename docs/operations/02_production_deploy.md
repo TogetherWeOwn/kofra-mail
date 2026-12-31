@@ -61,9 +61,9 @@ Instead of a staging environment, add the `preview` label to a same-repository p
 The sender workflow deploys `mail-send` and nothing else. `mail-send` bundles code from `workers/mail-backend`, so the two releases check each other:
 
 - The sender deploy stops unless `mail-backend` serves the same commit.
-- With `MAIL_SEND_ENABLED=on`, **Deploy production** stops before it changes anything when a file that Wrangler puts into `mail-send`, or its `wrangler.jsonc`, differs between the live sender and `main`. It also stops when the live sender does not name its commit.
+- With `MAIL_SEND_ENABLED=on`, **Deploy production** checks the live sender's commit, bundled files, Wrangler template and generated configuration before changing production. A live sender released before the generated config mark was added must be released again before enabling sending.
 
-While sending is off, start **Deploy production** and then the sender workflow, both on the same tag. While sending is on and the sender's code has changed, release in this order. Due sends are held while sending is off.
+While sending is off, start **Deploy production** and then the sender workflow, both on the same tag. When starting or resuming sending with changed sender code or configuration, release in this order. Due sends are held while sending is off.
 
 1. Set `MAIL_SEND_ENABLED=off` and run **Deploy production**.
 2. Set `MAIL_SEND_ENABLED=on` and run the sender workflow in `deploy` mode.
