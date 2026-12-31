@@ -1378,6 +1378,33 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
     void ${receiver}.setAlarm(1); ${change} ${receiver}.kv.put('b', 2);
   }`];
 }
+for (const [label, order, change, expected] of [
+  ['spread before shift', 's, x', 'const [a] = it; const [v] = [...it, arr.shift()!];', 'multi'],
+  ['spread before shift keeps s', 'x, s', 'const [a] = it; const [v] = [...it, arr.shift()!];', 'single'],
+  ['assigned spread before shift', 's, x', 'let a, v; [a] = it; [v] = [...it, arr.shift()!];', 'multi'],
+  ['assigned spread before shift keeps s', 'x, s', 'let a, v; [a] = it; [v] = [...it, arr.shift()!];', 'single'],
+  ['assignment before binding default', 's, x', 'let a; [a] = it; const [v = s] = it;', 'multi'],
+  ['assignment before assignment default', 's, x', 'let a, v; [a] = it; [v = s] = it;', 'multi'],
+  ['assignment skips default', 'x, s', 'let a, v; [a] = it; [v = x] = it;', 'single'],
+  ['assignment takes default on exhaustion', 'x', 'let a, v; [a] = it; [v = s] = it;', 'single'],
+  ['conditional assignment leaves cursor uncertain', 's, x', 'let a, v; if (s !== x) [a] = it; [v = s] = it;', 'multi'],
+  ['binding after conditional assignment', 's, x', 'let a; if (s !== x) [a] = it; const [v = s] = it;', 'multi'],
+  ['spread after conditional assignment', 's, x', 'let a; if (s !== x) [a] = it; const [v] = [...it, arr.shift()!];', 'multi'],
+  ['index before later increment', 's, x', 'let i = 0; const v = pick(arr[i], i++);', 'single'],
+  ['index before later increment selects x', 'x, s', 'let i = 0; const v = pick(arr[i], i++);', 'multi'],
+  ['index after earlier increment', 'x, s', 'let i = 0; function last(n: number, store: DurableObjectStorage) { return store; } const v = last(i++, arr[i]);', 'single'],
+  ['captured index in helper', 's, x', 'let i = 0; function at(n: number, ignored: number) { return arr[n]; } const v = at(i, i++);', 'single'],
+  ['unknown index', 's, x', 'let i = s === x ? 0 : 1; const v = pick(arr[i], i++);', 'multi'],
+] as const) {
+  storageCases[`receiver evaluation order: ${label}`] = ['run', expected, `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function pick(first: DurableObjectStorage, ignored: number) { return first; }
+      const arr = [${order}], it = arr.values();
+      void s.setAlarm(1);
+      ${change}
+      v.kv.put('b', 2);
+    }`];
+}
 const followUps: typeof VERDICTS = {
   'set of stores deletion is local': ['del', 'none', `
     export function del(s: DurableObjectStorage) { const pending = new Set([s]); pending.delete(s); }`],
