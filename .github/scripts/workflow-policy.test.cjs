@@ -101,6 +101,12 @@ for (const { file, text, workflow } of workflows) {
     }
   });
 
+  test(`${file}: write permissions are scoped to individual jobs`, () => {
+    const { permissions } = workflow;
+    assert.notEqual(permissions, "write-all", "Grant only read permissions to the whole workflow");
+    assert.ok(!Object.values(permissions ?? {}).includes("write"), "Grant write permissions only in the job that needs them");
+  });
+
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
     assert.deepEqual(sharedSecrets(text), []);
   });
@@ -1030,6 +1036,7 @@ test("ci.yml: browser shards upload Playwright failure traces to distinct artifa
   assert.equal(upload.if, "${{ failure() }}");
   assert.equal(upload.with?.path, "apps/web/test-results");
   assert.equal(upload.with?.["if-no-files-found"], "ignore");
+  assert.equal(upload.with?.["retention-days"], 7, "Retain each failed shard trace for seven days");
   assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
   const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
   assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
