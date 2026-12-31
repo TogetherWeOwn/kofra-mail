@@ -45,7 +45,7 @@ function cutOffJobs(workflow, text = "") {
     // GitHub stops a job after 360 minutes by default. An expression has no value until the run, so only whole minutes are allowed.
     let limit = job["timeout-minutes"] ?? 360;
     if (name === "codex" && limit === "${{ fromJSON(inputs.timeout_minutes) }}" &&
-        require("node:crypto").createHash("sha256").update(text).digest("hex") === "27a078d2faa8548163813a7c8fa038a7181a32115ab6c51334c4e9339d49536c") {
+        require("node:crypto").createHash("sha256").update(text).digest("hex") === "ad9820480751e2f577904ee97ca8aa669cb0b64580c6f2f8070a5923d9b2ef83") {
       assert.match(job.steps[0].run, /TIMEOUT_MINUTES < 5 .* TIMEOUT_MINUTES > 300/);
       limit = 5;
     }
