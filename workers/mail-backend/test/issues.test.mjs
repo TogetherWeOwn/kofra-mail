@@ -99,6 +99,13 @@ test('corrupt stored JSON fails at decode, before any outer error handler', asyn
   })) await t.test(name, () => assert.rejects(async () => run(), failure('stored_json_invalid')));
 });
 
+test('mailbox startup replaces a storage failure with a fixed error', async () => {
+  const ctx = context(() => rows());
+  ctx.storage.getAlarm = async () => fault();
+  new Mailbox(ctx, env);
+  await assert.rejects(ctx.startup, failure('mailbox_startup_failed'));
+});
+
 test('mailbox alarm and startup never expose a damaged lifecycle row', async t => {
   const ctx = context(sql => /SELECT value FROM lifecycle/.test(sql) ? rows({ value: corrupt }) : rows());
   const box = new Mailbox(ctx, env);
