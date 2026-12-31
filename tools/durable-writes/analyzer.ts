@@ -998,7 +998,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     const collectionView = view?.body ? undefined : view;
     const iterator = array && maps.has(value) ? iterate(value, decl) : undefined;
     function nextItem(site: ts.Node) {
-      return collectionView ? readView(collectionView, value, site).value : iterator?.next().value ?? 'undefined';
+      const item = collectionView ? readView(collectionView, value, site).value : iterator?.next().value ?? 'undefined';
+      // A conditional change to the collection can shift the element or leave
+      // the iterator exhausted even when the retained collection has a value.
+      if (uncertain(collectionView?.owner ?? value)) {
+        return choice(site, new Set([item, id(site), 'undefined']));
+      }
+      return item;
     }
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
