@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import type { Page } from '@playwright/test';
+import type { Page, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 test.use({ sending: true });
@@ -22,7 +22,10 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(page.getByRole('searchbox')).toBeEnabled();
 
   await folder(page, 'All mail');
+  const unread = page.locator('#count-all');
+  const beforeOpen = await unread.innerText();
   await page.getByRole('button', { name: /^Mira Chen.*Long plain message/ }).click();
+  await expect(unread).not.toHaveText(beforeOpen);
   await page.getByRole('button', { name: 'Forward', exact: true }).click();
 
   const compose = page.getByRole('dialog', { name: 'New message' });
@@ -33,14 +36,26 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(compose.getByLabel('Message body')).not.toHaveValue(/Unique tail after the preview/);
   await noSeriousIssues(page);
 
-  // The focus check requests views only after applying the refreshed session.
-  const views = page.waitForResponse('**/api/v1/session')
-    .then(() => page.waitForRequest('**/api/v1/views?bound=1'));
+  // Marking the message read left the list stale. Focus checks views once,
+  // then refreshes the list. Hold that second response until we see it busy.
+  const refreshViews = Promise.withResolvers<Route>();
+  let views = 0;
+  await page.route('**/api/v1/views?bound=1', route => {
+    if (++views === 1) return route.continue();
+    refreshViews.resolve(route);
+  }, { times: 2 });
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
     window.dispatchEvent(new Event('focus'));
   });
-  await views;
+  const route = await refreshViews.promise;
+  const response = await route.fetch();
+  expect(response.ok()).toBe(true);
+  const content = page.locator('#mail-content');
+  await expect(content).toHaveAttribute('aria-busy', 'true');
+  await route.fulfill({ response });
+  await expect(content).toHaveAttribute('aria-busy', 'false');
+  await expect(content.locator('[role="alert"]')).toHaveCount(0);
   await expect(notice).toBeVisible();
 
   await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
