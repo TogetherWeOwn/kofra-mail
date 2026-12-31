@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { nonDeliveryNotice } from '../src/internal-handoff.ts';
 import { encodedSentCopySize } from '../src/send-mime.ts';
 import type { EmailCall } from './fixtures/send-consumer.ts';
 import { LONG_WS, type SendStateView } from './fixtures/mail-http.ts';
@@ -231,6 +232,65 @@ test('a sent copy purged while its handoff waits on an outbox outage still deliv
   assert.equal((await messages(h, 'other')).length, 1);
 }));
 
+function noticeRecipients(text: string): string[] {
+  const [headers, ...paragraphs] = text.split(/\r?\n\r?\n/);
+  // The synthetic multipart fixture wraps the notice in a single plain-text part.
+  if (/^Content-Type: multipart\//im.test(headers)) paragraphs.shift();
+  assert.ok(paragraphs.length, 'notice has a body');
+  return paragraphs.flatMap(paragraph => paragraph.split(/\r?\n/))
+    .filter(line => line.startsWith('    ')).map(line => line.slice(4));
+}
+
+for (const [name, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
+  const addresses = ['x1@example.com', 'x2@example.com'];
+  const render = (recipient: string, index: number, suffix: string) => {
+    const row = { sendId: '0'.repeat(24) + suffix, sender: 'sender@example.com', createdAt: 0 };
+    return new TextDecoder().decode(nonDeliveryNotice(row, index, recipient)).replaceAll('\r\n', eol);
+  };
+
+  test(`notice recipients match entire lines despite X1 or X2 Message-ID suffixes (${name})`, () => {
+    for (const suffix of ['X1', 'X2']) {
+      for (const [index, address] of addresses.entries()) {
+        const other = addresses[1 - index];
+        const recipients = (value: string) => noticeRecipients(render(value, index, suffix));
+        assert.deepEqual(recipients(address), [address]);
+        assert.deepEqual(recipients(other), [other]);
+        assert.deepEqual(recipients(`${address}.extra`), [`${address}.extra`]);
+        assert.deepEqual(recipients(`${address}${eol}    ${address}`), [address, address]);
+        assert.deepEqual(recipients(`${address}${eol}    ${other}`), [address, other]);
+      }
+    }
+  });
+
+  for (const extra of addresses) {
+    test(`notice recipients include a later paragraph with ${extra} (${name})`, () => {
+      const notice = render(addresses[0], 0, 'X1');
+      assert.deepEqual(noticeRecipients(`${notice}${eol}    ${extra}${eol}`), [addresses[0], extra]);
+    });
+  }
+
+  test(`notice recipients ignore folded headers and require a body separator on every call (${name})`, () => {
+    const header = ['X-Synthetic: arbitrary text', `    ${addresses[1]}`].join(eol);
+    const notice = header + eol + render(addresses[0], 0, 'X2');
+    assert.deepEqual(noticeRecipients(notice), [addresses[0]]);
+    assert.throws(() => noticeRecipients(header), /notice has a body/);
+    assert.deepEqual(noticeRecipients(notice), [addresses[0]]);
+  });
+
+  test(`notice recipients exclude a missing recipient named in a folded MIME part header (${name})`, () => {
+    for (const [index, missing] of addresses.entries()) {
+      const actual = addresses[1 - index];
+      const body = render(actual, index, 'X1').split(eol + eol).slice(1).join(eol + eol);
+      const text = [
+        'Content-Type: multipart/mixed; boundary=part', '', '--part',
+        'Content-Type: text/plain', 'Content-Description: failed delivery to',
+        `    ${missing}`, '', body, '--part--', '',
+      ].join(eol);
+      assert.deepEqual(noticeRecipients(text), [actual]);
+    }
+  });
+}
+
 test('two unroutable addresses give the sender two distinct notices, each exactly once across retries, apart from the file_sent child', () =>
   withInternal(async (h, mail, from) => {
     for (const alias of ['x1@example.com', 'x2@example.com']) await addAlias(h, alias, 'mailbox-b');
@@ -254,7 +314,7 @@ test('two unroutable addresses give the sender two distinct notices, each exactl
     const notices = copies.filter(row => row.id !== id);
     assert.deepEqual(notices.map(row => row.auth), ['internal', 'internal']);
     const texts = await Promise.all(notices.map(row => h.box<string>('member', 'rawText', row.id)));
-    assert.deepEqual(texts.map(text => ['x1@example.com', 'x2@example.com'].filter(address => text.includes(address))).sort(),
+    assert.deepEqual(texts.map(noticeRecipients).sort(),
       [['x1@example.com'], ['x2@example.com']]);
     assert.deepEqual(await messages(h, 'other'), []);
   }));
