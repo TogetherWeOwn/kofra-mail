@@ -11,9 +11,11 @@ const scratch = t => {
   t.after(() => rmSync(dir, { recursive: true }));
   return dir;
 };
-const live = (commit, { tag = commit, versions = [{ version_id: 'v1', percentage: 100 }] } = {}) => async path => path.endsWith('/deployments')
+const configHash = 'a'.repeat(64);
+const mark = { name: 'MAIL_SEND_CONFIG_SHA256', type: 'plain_text', text: configHash };
+const live = (commit, { tag = commit, versions = [{ version_id: 'v1', percentage: 100 }], marks = [mark] } = {}) => async path => path.endsWith('/deployments')
   ? { deployments: [{ versions }] }
-  : { annotations: tag ? { 'workers/tag': tag } : {}, resources: { bindings: commit ? [{ name: 'RELEASE_SHA', type: 'plain_text', text: commit }] : [] } };
+  : { annotations: tag ? { 'workers/tag': tag } : {}, resources: { bindings: commit ? [{ name: 'RELEASE_SHA', type: 'plain_text', text: commit }, ...marks] : [] } };
 
 test('the sender files are its config, its entry and the backend code that it bundles', t => {
   const files = senderFiles(scratch(t));
@@ -37,15 +39,19 @@ test('a live sender passes until one of its files changes on main', async t => {
   const first = commit('sender.ts', '1');
   commit('backend.ts', '1');
   const files = ['sender.ts'];
-  await verifySender(live(first), files, dir);
-  await verifySender(live(first, { tag: undefined }), files, dir);
+  await verifySender(live(first), files, configHash, dir);
+  await verifySender(live(first, { tag: undefined }), files, configHash, dir);
   const second = commit('sender.ts', '2');
-  await assert.rejects(verifySender(live(first), files, dir), /older than its code/);
-  await verifySender(live(second), files, dir);
+  await assert.rejects(verifySender(live(first), files, configHash, dir), /older than its code/);
+  await verifySender(live(second), files, configHash, dir);
+  await assert.rejects(verifySender(live(second), files, undefined, dir), /generated config mark is missing/);
+  for (const marks of [[], [mark, mark], [{ ...mark, type: 'secret_text' }], [{ ...mark, text: 'b'.repeat(64) }]]) {
+    await assert.rejects(verifySender(live(second, { marks }), files, configHash, dir), /does not match the generated config/);
+  }
 
-  await assert.rejects(verifySender(live('d'.repeat(40)), files, dir), /could not be compared/);
+  await assert.rejects(verifySender(live('d'.repeat(40)), files, configHash, dir), /could not be compared/);
   const half = [{ version_id: 'v1', percentage: 50 }, { version_id: 'v2', percentage: 50 }];
   for (const read of [live(undefined), live(second, { tag: first }), live(second, { versions: half }), async () => ({})]) {
-    await assert.rejects(verifySender(read, files, dir), /does not name its commit/);
+    await assert.rejects(verifySender(read, files, configHash, dir), /does not name its commit/);
   }
 });
