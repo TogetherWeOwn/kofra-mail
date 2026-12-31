@@ -927,6 +927,18 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     active.delete(view.body);
     return step;
   };
+  function readView(view: View, owner: string, site: ts.Node) {
+    // A prior conditional advance leaves more than one possible next value.
+    const step = advance(view);
+    const value = step.done ? 'undefined' : step.value;
+    const ambiguous = view.pending.length > 0;
+    const candidates = new Set([...view.pending, value]);
+    const done = step.done && ambiguous ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
+    if (optional) uncertainCollections.add(owner);
+    if (!optional) view.pending.shift();
+    if (!step.done && (optional || ambiguous)) view.pending.push(value);
+    return { value: choice(site, candidates), done };
+  }
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
     const view = views.get(owner);
     if (view) {
@@ -982,28 +994,31 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
-    const view = views.get(value);
-    const iterator = array && ((view && !view.body) || maps.has(value)) ? iterate(value, decl) : undefined;
+    const view = array ? views.get(value) : undefined;
+    const collectionView = view?.body ? undefined : view;
+    const iterator = array && maps.has(value) ? iterate(value, decl) : undefined;
+    function nextItem(site: ts.Node) {
+      return collectionView ? readView(collectionView, value, site).value : iterator?.next().value ?? 'undefined';
+    }
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
       if (!ts.isBindingElement(element)) {
-        iterator?.next();
+        nextItem(element);
         return;
       }
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
         const rest = array
-          ? arrayValue(element, iterator ? [...iterator] : items(value, element).slice(index), uncertain(value))
+          ? arrayValue(element, iterator ? [...iterator] : items(value, element).slice(collectionView ? 0 : index), uncertain(value))
           : source(element);
         if (!array) copyFields(rest, value, element, self, used);
         bind(element, rest, self, returns);
         return;
       }
       used.add(key);
-      if (iterator) {
-        const step = iterator.next();
-        bind(element, step.done ? 'undefined' : step.value, self, returns);
+      if (collectionView || iterator) {
+        bind(element, nextItem(element), self, returns);
         return;
       }
       const values = variants(value).map((v) => {
@@ -1145,17 +1160,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
     if (view && method === 'next') {
-      // A prior conditional advance leaves more than one possible next value.
-      const step = advance(view);
-      const value = step.done ? 'undefined' : step.value;
-      const ambiguous = view.pending.length > 0;
-      const candidates = new Set([...view.pending, value]);
-      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
-      if (optional) uncertainCollections.add(list);
-      if (!optional) view.pending.shift();
-      if (!step.done && (optional || ambiguous)) view.pending.push(value);
+      const { value, done } = readView(view, list, node);
       const result = source(node);
-      fields(result).set('value', choice(node, candidates));
+      fields(result).set('value', value);
       fields(result).set('done', done);
       results.set(node, result);
       return true;
