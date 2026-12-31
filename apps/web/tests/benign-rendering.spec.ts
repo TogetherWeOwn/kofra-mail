@@ -29,7 +29,7 @@ async function listen(handler: (...args: Parameters<RequestListener>) => Promise
   const pending = new Set<Promise<void>>();
   const errors: unknown[] = [];
   const server = createServer((request, response) => {
-    const task = handler(request, response).catch((error: unknown) => {
+    const task = Promise.try(handler, request, response).catch((error: unknown) => {
       errors.push(error);
       if (response.destroyed) return;
       if (response.headersSent) response.destroy();
@@ -43,14 +43,38 @@ async function listen(handler: (...args: Parameters<RequestListener>) => Promise
     while (pending.size) await Promise.all(pending);
     reportFailures(errors.splice(0));
   }
-  async function close() {
+  let closing: Promise<void> | undefined;
+  function close() {
+    if (closing) return closing;
     const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    closing = closed.then(drain);
     server.closeAllConnections();
-    await closed;
-    await drain();
+    return closing;
   }
   return { port: (server.address() as AddressInfo).port, drain, close };
 }
+
+playwright('fixture teardown succeeds repeatedly after a healthy request', async ({ request }) => {
+  const server = await listen(async (_, response) => { response.end('ok'); });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(await result.text()).toBe('ok');
+  } finally {
+    await Promise.all([server.close(), server.close()]);
+    await server.close();
+  }
+});
+
+playwright('fixture teardown reports a synchronous throw', async ({ request }) => {
+  const failure = new Error('fixture threw');
+  const server = await listen(() => { throw failure; });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(result.status()).toBe(500);
+  } finally {
+    await expect(server.close()).rejects.toBe(failure);
+  }
+});
 
 for (const outcome of ['late rejection', 'delayed success']) {
   playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
@@ -69,13 +93,17 @@ for (const outcome of ['late rejection', 'delayed success']) {
     await disconnected.promise;
 
     const closing = server.close();
+    const concurrent = server.close();
     const early = await Promise.race([closing.then(() => true), setImmediate(false)]);
     if (outcome === 'late rejection') {
-      answer.reject(new Error('fixture fetch failed'));
-      await expect(closing).rejects.toThrow('fixture fetch failed');
+      const failure = new Error('fixture fetch failed');
+      answer.reject(failure);
+      await Promise.all([closing, concurrent].map((result) => expect(result).rejects.toBe(failure)));
+      await expect(server.close()).rejects.toBe(failure);
     } else {
       answer.resolve(new Response('done'));
-      await closing;
+      await Promise.all([closing, concurrent]);
+      await server.close();
     }
     expect(early).toBe(false);
   });
