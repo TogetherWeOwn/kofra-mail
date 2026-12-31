@@ -1135,6 +1135,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       setField(owner, key, value, left);
     } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
       if (ts.isArrayLiteralExpression(left)) {
+        // Indexed assignment leaves the iterator position unresolved for later bindings.
+        for (const owner of variants(value)) {
+          if (views.has(owner)) impreciseBindings.add(owner);
+        }
         left.elements.forEach((element, i) => write(element, readField(value, String(i), element, self), self));
       } else for (const element of left.properties) {
         if (ts.isPropertyAssignment(element) || ts.isShorthandPropertyAssignment(element)) {
