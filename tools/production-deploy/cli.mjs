@@ -13,7 +13,7 @@ import { deployProduction, rollbackProduction, prepareMigrations, rollbackWithWr
 
 const root = new URL('../../', import.meta.url);
 const configDirs = { observability: 'workers/mail-observability', backend: 'workers/mail-backend',
-  content: 'workers/mail-content', web: 'apps/web' };
+  content: 'workers/mail-content', web: 'apps/web', send: 'workers/mail-send' };
 const configPath = role => fileURLToPath(new URL(`${configDirs[role]}/wrangler.production.generated.json`, root));
 const readConfig = role => JSON.parse(readFileSync(configPath(role), 'utf8'));
 const staffScopeKeys = ['MAIL_STAFF_WORKSPACE_ID', 'MAIL_STAFF_MAILBOX_ID'];
@@ -128,7 +128,7 @@ export function runtime(work, domains = {}, directoryId, {
       if (check.status === 1) throw new DeployError('Current main advanced; this run will not deploy another commit');
       if (check.status !== 0) throw new DeployError('Checkout could not be verified as current main');
     },
-    verifySender: () => verifySender(get, senderFiles(work, wrangler)),
+    verifySender: () => verifySender(get, senderFiles(work, wrangler), readConfig('send').vars?.MAIL_SEND_CONFIG_SHA256),
     async verifyRoutePreflight() {
       await verifyMappings();
       const webHost = Object.keys(domains).find(host => domains[host] === WORKERS.web);
@@ -235,6 +235,18 @@ export function runtime(work, domains = {}, directoryId, {
   return ports;
 }
 
+export async function applyProduction(work, message, { environment = process.env, read = readConfig, makePorts = runtime } = {}) {
+  const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs(environment.DEPLOY_PHASE, read);
+  const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
+  const sending = configs.backend.vars?.MAIL_SEND_ENABLED === 'on';
+  const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, environment.MAIL_STAFF_DIRECTORY);
+  const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
+  const target = productionTarget(environment.GITHUB_SHA, phase, configs);
+  await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff, sending },
+    makePorts(work, domains, directoryId, { environment, staffBatch, staffScope: staff ? configs.backend.vars : undefined,
+      accessIssuer: staff ? configs.web.vars.MAIL_ACCESS_ISSUER : undefined }));
+}
+
 if (import.meta.main) {
   try {
     const mode = process.argv[2];
@@ -247,17 +259,8 @@ if (import.meta.main) {
       else {
         if (mode === 'apply') mkdirSync(work, { mode: 0o700 });
         const message = `mail-ci-${process.env.GITHUB_RUN_ID}.${process.env.GITHUB_RUN_ATTEMPT}`;
-        if (mode === 'apply') {
-          const { phase, roles, domains, tags, configs, directoryId } = deploymentInputs();
-          const staff = configs.web.vars.MAIL_STAFF_INBOX_ENABLED === 'on';
-          const sending = configs.backend.vars?.MAIL_SEND_ENABLED === 'on';
-          const staffBatch = staffDirectoryBatch(configs.backend.vars ?? {}, process.env.MAIL_STAFF_DIRECTORY);
-          const files = Object.fromEntries(readdirSync(migrationsDir).map(name => [name, readFileSync(new URL(name, migrationsDir), 'utf8')]));
-          const target = productionTarget(process.env.GITHUB_SHA, phase, configs);
-          await deployProduction({ phase, roles, migrations: prepareMigrations(files), baseline, tags, message, target, staff, sending },
-            runtime(work, domains, directoryId, { staffBatch, staffScope: staff ? configs.backend.vars : undefined,
-              accessIssuer: staff ? configs.web.vars.MAIL_ACCESS_ISSUER : undefined }));
-        } else {
+        if (mode === 'apply') await applyProduction(work, message);
+        else {
           const ports = runtime(work);
           const state = JSON.parse(readFileSync(ports.statePath, 'utf8'));
           if (state.message !== message) throw new DeployError('Rollback state belongs to another run');
