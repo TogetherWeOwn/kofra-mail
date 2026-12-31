@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { setImmediate as nextTurn } from 'node:timers/promises';
 import { createHttpMailService, ERROR_STATUS, isMailApiError, LIMITS } from './index.ts';
 import type { DraftInput, Idempotent, Problem, Session } from './index.ts';
 
@@ -57,6 +58,42 @@ test('a session timeout permits retry without changing mutation deadlines', asyn
   assert.deepEqual(await mail.getSession(), fresh);
   replyLate(json(session));
   await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+});
+
+for (const outcome of ['success', 'failure', 'refusal', 'body']) test(`session deadline wins when fetch ignores abort (late ${outcome})`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release!: () => void;
+  const late = new Promise<void>(resolve => { release = resolve; });
+  const fresh = { ...session, csrfToken: 'fresh-token' };
+  const { fetch, requests } = recording(async () => {
+    if (outcome === 'body') {
+      const response = json({}, 401);
+      response.json = async () => { await late; return {}; };
+      return response;
+    }
+    await late;
+    if (outcome === 'failure') throw new Error('late failure');
+    return outcome === 'success' ? json(session) : json({}, 401);
+  }, () => json(fresh), () => new Response(null, { status: 204 }));
+  const onProblem = t.mock.fn();
+  const mail = createHttpMailService({ fetch, sessionTimeoutMs: 100, onProblem });
+  const result = mail.getSession().catch((error: unknown) => error);
+  await nextTurn();
+  t.mock.timers.tick(100);
+  assert.ok(requests[0].signal.aborted);
+  const atDeadline = await Promise.race([result, nextTurn('pending')]);
+  release();
+  await nextTurn();
+  assert.equal(atDeadline, requests[0].signal.reason);
+  assert.ok(atDeadline instanceof Error);
+  assert.match(atDeadline.message, /Mail session check timed out/);
+  assert.equal(onProblem.mock.callCount(), 0);
+  assert.deepEqual(await mail.getSession(), fresh);
+  t.mock.timers.runAll();
+  assert.equal(requests[1].signal.aborted, false);
+  await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+  assert.equal(requests[2].headers.get('X-CSRF-Token'), fresh.csrfToken);
+  assert.equal(requests.length, 3);
 });
 
 test('defaults to a same-origin session request that follows no redirect and uses no cache', async () => {

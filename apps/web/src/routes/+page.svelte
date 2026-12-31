@@ -53,12 +53,18 @@
     | { mailbox?: undefined; mailboxUnconfirmed?: true }
   );
   let session = $state<PageSession>();
+  const sessionReads = new AbortController();
   const api = createHttpMailService({
     sessionTimeoutMs: 10_000,
+    sessionSignal: sessionReads.signal,
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
     expectedMailbox: () => session,
-    onProblem: (failure, operation, late) => late ? void recheckMailbox(failure, operation) : handleProblem(failure, operation),
+    onProblem: (failure, operation, late) => {
+      if (!mounted) return;
+      if (late) void recheckMailbox(failure, operation);
+      else handleProblem(failure, operation);
+    },
   });
   let labels = $state<Label[]>([]);
   let views = $state<ViewList>();
@@ -244,17 +250,18 @@
           const next = await checkMailbox();
           if (next) reconcileSearch(next.state);
         } catch {}
-      } while (recoveryQueued && session?.mailboxUnconfirmed);
+      } while (mounted && recoveryQueued && session?.mailboxUnconfirmed);
     } finally {
       recoveryQueued = false;
       recoveringAccess = false;
     }
   }
   async function retryMailbox() {
+    if (recoveringAccess) return;
     error = '';
     await recoverSession();
     await tick();
-    if (document.activeElement === document.body) await focusHeading();
+    if (mounted && document.activeElement === document.body) await focusHeading();
   }
   function hasContent({ from, ...rest }: DraftEdits) {
     return from !== draft?.from || Object.values({ ...rest, lostSave: undefined, replacement: undefined, lostSend: undefined }).some((value) => value?.length);
@@ -550,7 +557,13 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => {
+      mounted = false;
+      sessionReads.abort();
+      clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear();
+      access++; request++; threadRequest++;
+      document.removeEventListener('click', followMailLink, true);
+    };
   });
   $effect(() => {
     if (!session?.features.m3) return;
@@ -758,7 +771,10 @@
       else showError(cause);
     }
   }
-  async function focusHeading() { await tick(); headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus(); }
+  async function focusHeading() {
+    await tick();
+    if (mounted) headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus();
+  }
   function toggleNav() {
     if (matchMedia('(max-width: 720px)').matches) navOpen = !navOpen;
     else navCollapsed = !navCollapsed;

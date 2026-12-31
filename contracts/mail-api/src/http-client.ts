@@ -34,10 +34,12 @@ function contextOf(session: Session | undefined): string | undefined {
 }
 
 /** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
-export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs }: {
+export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs, sessionSignal }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
   sessionTimeoutMs?: number;
+  /** Cancels session reads when their owner goes away. Never sent with a mutation. */
+  sessionSignal?: AbortSignal;
   expectedMailbox?: () => Session | undefined;
   /** `late`: a newer session check started after this mailbox-bound request was sent. That check may have read the session before the server refused the request. */
   onProblem?: (error: MailApiError, operation: Operation, late: boolean) => void;
@@ -51,14 +53,33 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
   let latestSession: Promise<Session>;
   let pending = false;
 
+  async function readSession() {
+    if (sessionTimeoutMs === undefined && !sessionSignal) return request('getSession');
+    const controller = new AbortController();
+    const signal = sessionSignal ? AbortSignal.any([controller.signal, sessionSignal]) : controller.signal;
+    signal.throwIfAborted();
+    const timeout = sessionTimeoutMs === undefined ? undefined
+      : setTimeout(() => controller.abort(new Error('Mail session check timed out')), sessionTimeoutMs);
+    // An injected fetch (or its response body) can ignore cancellation.
+    let onAbort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+    });
+    signal.addEventListener('abort', onAbort);
+    try {
+      return await Promise.race([request('getSession', { signal }), cancelled]);
+    } finally {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', onAbort);
+    }
+  }
+
   function getSession(): Promise<Session> {
     // An explicit check must start after its caller's action. An older
     // response cannot replace the identity or token of a newer check.
     const version = ++generation;
     pending = true;
-    const controller = sessionTimeoutMs === undefined ? undefined : new AbortController();
-    const timeout = controller && setTimeout(() => controller.abort(new Error('Mail session check timed out')), sessionTimeoutMs);
-    latestSession = request('getSession', { signal: controller?.signal }).finally(() => clearTimeout(timeout)).then(session => {
+    latestSession = readSession().then(session => {
       if (version !== generation) return latestSession;
       if (typeof session.csrfToken !== 'string' || !session.csrfToken) {
         csrfToken = undefined;
@@ -135,6 +156,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     const signedOut = (response.type as string) === 'opaqueredirect';
     const status = signedOut ? ERROR_STATUS.unauthenticated : response.status;
     const value: unknown = signedOut ? problem('unauthenticated', { title: 'Your sign-in has ended' }) : await response.json().catch(() => undefined);
+    // Discard a late answer before it can clear a token or trigger recovery.
+    call.signal?.throwIfAborted();
     const current = version === generation;
     if (current && status === 401 && csrfToken === token) csrfToken = undefined;
     const { onAnswer, idempotencyKey } = call.options ?? {};

@@ -1532,6 +1532,71 @@ test('Try again recovers when a mailbox confirmation never replies', async ({ pa
   } finally { release.resolve(); }
 });
 
+for (const outcome of ['success', 'failure']) test(`unmount during mailbox retry leaves no deadline or focus work (${outcome})`, async ({ page }) => {
+  // Let the held transport finish even if the client has cancelled the read.
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (input, init) => fetch(input, input === '/api/v1/session' ? { ...init, signal: undefined } : init);
+  });
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const deadlines = await page.evaluateHandle(() => {
+    const active = new Set<number>();
+    const browser: Window = window;
+    const { setTimeout, clearTimeout } = browser;
+    browser.setTimeout = (fn, delay, ...args) => {
+      const id = setTimeout(fn, delay, ...args);
+      if (delay === 10_000) active.add(id);
+      return id;
+    };
+    browser.clearTimeout = id => {
+      if (id !== undefined) active.delete(id);
+      clearTimeout(id);
+    };
+    return active;
+  });
+  await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+    status: 403,
+    json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' },
+  }));
+  const pending = Promise.withResolvers<Route>();
+  let reads = 0;
+  await page.route('**/api/v1/session', route => {
+    if (++reads === 2) return pending.resolve(route);
+    return route.abort();
+  });
+  await page.getByRole('button', { name: planRow }).click();
+  const retry = page.getByRole('button', { name: 'Try again', exact: true });
+  await retry.click();
+  const held = await pending.promise;
+  await expect(retry).toBeDisabled();
+  await retry.dispatchEvent('click');
+  expect(await deadlines.evaluate(active => active.size)).toBe(1);
+
+  // A failed SvelteKit navigation replaces the page without destroying the JS context.
+  await page.route('**/__data.json*', route => route.fulfill({ status: 500, json: { message: 'Page replaced' } }));
+  await page.locator('#mail-content').evaluate(main => {
+    const link = document.createElement('a');
+    link.href = '/';
+    main.append(link);
+    link.click();
+  });
+  await expect(page.getByRole('heading', { name: 'Page replaced' })).toBeVisible();
+  expect.soft(await deadlines.evaluate(active => active.size)).toBe(0);
+  if (outcome === 'success') await held.continue();
+  else await held.abort();
+  const response = await held.request().response();
+  expect(response?.status()).toBe(outcome === 'success' ? 200 : undefined);
+  await response?.finished();
+  await expectRequestsToStop(page);
+  expect(await deadlines.evaluate(active => active.size)).toBe(0);
+  expect(errors).toEqual([]);
+  expect(reads).toBe(2);
+});
+
 test('restores expired draft edits only for the same verified mailbox binding', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const before = await service.getSession();
