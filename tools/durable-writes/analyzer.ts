@@ -696,8 +696,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const uncertainCollections = new Set<string>();
   const maps = new Map<string, Map<string, [string, string]>>();
   const sets = new Set<string>();
-  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block; kind?: string };
+  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block };
   const views = new Map<string, View>();
+  const impreciseBindings = new Set<string>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
     if (known) return known;
@@ -927,29 +928,18 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     active.delete(view.body);
     return step;
   };
-  function readView(view: View, owner: string, site: ts.Node) {
-    // A prior conditional advance leaves more than one possible next value.
-    const step = advance(view);
-    const value = step.done ? 'undefined' : step.value;
-    const ambiguous = view.pending.length > 0;
-    const candidates = new Set([...view.pending, value]);
-    const done = step.done && ambiguous ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
-    if (optional) uncertainCollections.add(owner);
-    if (!optional) view.pending.shift();
-    if (!step.done && (optional || ambiguous)) view.pending.push(value);
-    return { value: choice(site, candidates), done };
-  }
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
     const view = views.get(owner);
     if (view) {
-      // A conditional consumer may leave the iterator untouched. A partial
-      // consumer must leave the unvisited values for the next read.
-      const conditional = optional;
-      const pending = conditional ? view.pending.slice() : view.pending;
-      if (conditional) uncertainCollections.add(owner);
-      while (pending.length) yield pending.shift()!;
+      // A conditional consumer may leave the iterator untouched.
+      const pending = view.pending.splice(0);
+      if (optional) uncertainCollections.add(owner);
+      for (const value of pending) {
+        if (optional) view.pending.push(value);
+        yield value;
+      }
       for (let step = advance(view); !step.done; step = advance(view)) {
-        if (conditional) view.pending.push(step.value);
+        if (optional) view.pending.push(step.value);
         yield step.value;
       }
       return;
@@ -994,44 +984,31 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
-    const view = array ? views.get(value) : undefined;
-    const collectionView = view?.body ? undefined : view;
-    const iterator = array && maps.has(value) ? iterate(value, decl) : undefined;
-    function nextItem(site: ts.Node) {
-      const item = collectionView ? readView(collectionView, value, site).value : iterator?.next().value ?? 'undefined';
-      // A conditional change to the collection can shift the element or leave
-      // the iterator exhausted even when the retained collection has a value.
-      const owner = collectionView?.owner ?? value;
-      if (!uncertain(owner) && !fields(value).has('*')) return item;
-      const candidates = new Set([item, 'undefined']);
-      if (fields(value).has('*')) candidates.add(id(site));
-      for (const candidate of variants(owner)) {
-        if (fields(candidate).has('*') || views.has(candidate) || !iterable(candidate)) candidates.add(id(site));
-        else for (const option of iterate(candidate, site, collectionView?.kind)) candidates.add(option);
+    const view = views.get(value);
+    if (array && ((view && !view.body) || maps.has(value))) {
+      const [element] = decl.name.elements;
+      if (!optional && !uncertain(value) && !impreciseBindings.has(value) &&
+          decl.name.elements.length === 1 && ts.isBindingElement(element) &&
+          ts.isIdentifier(element.name) && !element.initializer && !element.dotDotDotToken) {
+        const step = iterate(value, decl).next();
+        bind(element, step.done ? 'undefined' : step.value, self, returns);
+        return;
       }
-      return choice(site, candidates);
+      // A fallback binding does not establish a precise cursor for later reads.
+      if (view) impreciseBindings.add(value);
     }
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
-      if (!ts.isBindingElement(element)) {
-        nextItem(element);
-        return;
-      }
+      if (!ts.isBindingElement(element)) return;
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
-        const rest = array
-          ? arrayValue(element, iterator ? [...iterator] : items(value, element).slice(collectionView ? 0 : index), uncertain(value))
-          : source(element);
+        const rest = array ? arrayValue(element, items(value, element).slice(index), uncertain(value)) : source(element);
         if (!array) copyFields(rest, value, element, self, used);
         bind(element, rest, self, returns);
         return;
       }
       used.add(key);
-      if (collectionView || iterator) {
-        bind(element, nextItem(element), self, returns);
-        return;
-      }
       const values = variants(value).map((v) => {
         if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
         return readField(v, key, element.name, self);
@@ -1171,16 +1148,24 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
     if (view && method === 'next') {
-      const { value, done } = readView(view, list, node);
+      // A prior conditional advance leaves more than one possible next value.
+      const step = advance(view);
+      const value = step.done ? 'undefined' : step.value;
+      const ambiguous = view.pending.length > 0;
+      const candidates = new Set([...view.pending, value]);
+      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
+      if (optional) uncertainCollections.add(list);
+      if (!optional) view.pending.shift();
+      if (!step.done && (optional || ambiguous)) view.pending.push(value);
       const result = source(node);
-      fields(result).set('value', value);
+      fields(result).set('value', choice(node, candidates));
       fields(result).set('done', done);
       results.set(node, result);
       return true;
     }
     if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
       const result = source(node);
-      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [], kind: method });
+      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
       results.set(node, result);
       return true;
     }
