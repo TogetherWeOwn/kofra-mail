@@ -11,7 +11,7 @@ import { prepareMigrations, ensureDirectory, deployProduction, rollbackProductio
 import { parse } from 'yaml';
 import { workflowFixture } from './workflow-fixture.mjs';
 import { generateProductionConfigs } from '../production-config/generate.mjs';
-import { runtime } from './cli.mjs';
+import { applyProduction, runtime } from './cli.mjs';
 import { staffDirectoryBatch } from './staff-inbox.mjs';
 import { verifyMailWebDns } from './web-dns.mjs';
 
@@ -408,6 +408,34 @@ test('a DIRECTORY name collision is refused by both generation and release prefl
   assert.throws(() => deploymentInputs('s2', role => data[role]), /ambiguous DIRECTORY/);
   data.backend.d1_databases.shift();
   assert.equal(deploymentInputs('s2', role => data[role]).directoryId, before);
+});
+
+test('the apply CLI checks the sender only when the generated backend config turns sending on', async () => {
+  const configs = {
+    observability: { name: 'mail-observability', workers_dev: false, preview_urls: false },
+    backend: { name: 'mail-backend', workers_dev: false, preview_urls: false,
+      d1_databases: [{ binding: 'DIRECTORY', database_id: before }],
+      migrations: [{ tag: 'v1' }, { tag: 'send-quota-v1' }], vars: { MAIL_SEND_ENABLED: 'on' } },
+    web: { name: 'kofra-mail-web', workers_dev: false, preview_urls: false, vars: { MAIL_CONTENT_ENABLED: 'off' } },
+  };
+  const calls = [];
+  const options = {
+    environment: { DEPLOY_PHASE: 's2', GITHUB_SHA: sha },
+    read: role => configs[role],
+    makePorts: () => ({
+      assertCurrent() {},
+      snapshot: async () => ({ version: null, tag: null }),
+      verifySender() { calls.push('sender'); throw new DeployError('fixture sender config differs'); },
+      log() {},
+      save() { calls.push('save'); throw new Error('fixture reached first write'); },
+    }),
+  };
+  await assert.rejects(applyProduction('unused', message, options), /fixture sender config differs/);
+  assert.deepEqual(calls, ['sender']);
+  calls.length = 0;
+  configs.backend.vars.MAIL_SEND_ENABLED = 'off';
+  await assert.rejects(applyProduction('unused', message, options), /fixture reached first write/);
+  assert.deepEqual(calls, ['save']);
 });
 
 test('a previously activated backend with missing triggers is repaired on retry without re-uploading', async () => {
