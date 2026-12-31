@@ -19,8 +19,13 @@ interface Parsed { subject: string; body: string; attachments: { part: number }[
 const { parseMail }: { parseMail(raw: Uint8Array<ArrayBuffer>, key: string, mailApi: boolean): Promise<Parsed> } =
   await import(new URL('../../../workers/mail-backend/src/parse-mail.ts', import.meta.url).href);
 
-async function listen(handler: RequestListener) {
-  const server = createServer(handler);
+async function listen(handler: (...args: Parameters<RequestListener>) => Promise<void>) {
+  const server = createServer((request, response) => {
+    void handler(request, response).catch((error: unknown) => {
+      if (response.headersSent) response.destroy();
+      else response.writeHead(500).end(String(error));
+    });
+  });
   await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
   return { port: (server.address() as AddressInfo).port, close: () => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); } };
 }
