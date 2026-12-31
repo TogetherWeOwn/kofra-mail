@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { LIMITS } from '../../../contracts/mail-api/src/limits.ts';
+import { nonDeliveryNotice } from '../src/internal-handoff.ts';
 import { encodedSentCopySize } from '../src/send-mime.ts';
 import type { EmailCall } from './fixtures/send-consumer.ts';
 import { LONG_WS, type SendStateView } from './fixtures/mail-http.ts';
@@ -231,6 +232,27 @@ test('a sent copy purged while its handoff waits on an outbox outage still deliv
   assert.equal((await messages(h, 'other')).length, 1);
 }));
 
+function noticeRecipients(text: string): string[] {
+  const endOfHeaders = text.indexOf('\r\n\r\n');
+  assert.notEqual(endOfHeaders, -1, 'notice has a body');
+  return text.slice(endOfHeaders + 4).split('\r\n')
+    .filter(line => line.startsWith('    ')).map(line => line.slice(4));
+}
+
+test('notice recipients come from the body even when the send ID ends in X1 or X2', () => {
+  const addresses = ['x1@example.com', 'x2@example.com'];
+  for (const suffix of ['X1', 'X2']) {
+    const row = { sendId: '0'.repeat(24) + suffix, sender: 'sender@example.com', createdAt: 0 };
+    for (const [index, address] of addresses.entries()) {
+      const wrong = addresses[1 - index];
+      const render = (recipient: string) => new TextDecoder().decode(nonDeliveryNotice(row, index, recipient));
+      assert.deepEqual(noticeRecipients(render(address)), [address]);
+      assert.notDeepEqual(noticeRecipients(render(wrong)), [address]);
+      assert.notDeepEqual(noticeRecipients(render(`${address}\r\n    ${wrong}`)), [address]);
+    }
+  }
+});
+
 test('two unroutable addresses give the sender two distinct notices, each exactly once across retries, apart from the file_sent child', () =>
   withInternal(async (h, mail, from) => {
     for (const alias of ['x1@example.com', 'x2@example.com']) await addAlias(h, alias, 'mailbox-b');
@@ -254,7 +276,7 @@ test('two unroutable addresses give the sender two distinct notices, each exactl
     const notices = copies.filter(row => row.id !== id);
     assert.deepEqual(notices.map(row => row.auth), ['internal', 'internal']);
     const texts = await Promise.all(notices.map(row => h.box<string>('member', 'rawText', row.id)));
-    assert.deepEqual(texts.map(text => ['x1@example.com', 'x2@example.com'].filter(address => text.includes(address))).sort(),
+    assert.deepEqual(texts.map(noticeRecipients).sort(),
       [['x1@example.com'], ['x2@example.com']]);
     assert.deepEqual(await messages(h, 'other'), []);
   }));
