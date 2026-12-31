@@ -31,14 +31,14 @@ async function requestsToStop(page: Page) {
 
 type End = 'answered' | 'never sent' | 'reply lost';
 async function holdNext(page: Page, url: string, end: End = 'answered') {
-  const reached = Promise.withResolvers<void>();
+  const reached = Promise.withResolvers<PageRequest>();
   const release = Promise.withResolvers<void>();
   let held = false;
   // A route with a limit can let other held requests through when it expires.
   await page.route(url, async route => {
     if (held) return route.fallback();
     held = true;
-    reached.resolve();
+    reached.resolve(route.request());
     await release.promise;
     if (end === 'reply lost') expect((await route.fetch()).status()).toBe(200);
     await (end === 'answered' ? route.continue() : route.abort());
@@ -47,7 +47,7 @@ async function holdNext(page: Page, url: string, end: End = 'answered') {
 }
 
 /** Holds a move while its conversation is read again or while it is sent, and has another result refused meanwhile. */
-async function refuseNextResult(page: Page, origin: string, action: Action, held: 'read' | 'write' = 'read', end: End = 'answered') {
+async function refuseNextResult(page: Page, origin: string, action: Action, held: 'read' | 'write' = 'read', end: End = 'answered', bulk = false) {
   const service = serviceAt(origin);
   const session = await service.getSession();
   const mailbox = session.mailbox!;
@@ -56,7 +56,10 @@ async function refuseNextResult(page: Page, origin: string, action: Action, held
   const { items } = await service.listThreads({ view: 'inbox' });
   const idOf = (subject: string) => items.find(item => item.subject === subject)!.id;
   const [id, otherId] = [idOf(target), idOf(other)];
-  await service.updateThreads({ ids: [id, otherId], set: { unread: false } });
+  const extra = bulk ? (await service.listThreads({ view: 'all', q: 'from:mira@example.net' })).items
+    .find(item => item.id !== id && item.id !== otherId) : undefined;
+  if (bulk) expect(extra).toBeDefined();
+  await service.updateThreads({ ids: extra ? [id, otherId, extra.id] : [id, otherId], set: { unread: false } });
   const moves: { ids: string[]; folder: Folder }[] = [];
   page.on('request', request => {
     if (!request.url().includes('/api/v1/threads/update')) return;
@@ -70,17 +73,22 @@ async function refuseNextResult(page: Page, origin: string, action: Action, held
   await search.press('Enter');
   await expect(page.locator('button.open-mail')).toHaveCount(3);
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  await row(page, target).click();
-  await expect(page.getByRole('heading', { name: target })).toBeVisible();
+  if (extra) {
+    for (const subject of [target, extra.subject]) await page.getByRole('checkbox', { name: `Select ${subject}` }).check();
+  } else {
+    await row(page, target).click();
+    await expect(page.getByRole('heading', { name: target })).toBeVisible();
+  }
   await requestsToStop(page);
 
-  // A change elsewhere makes the move read its conversation again.
-  if (held === 'read') await service.updateThreads({ ids: [otherId], set: { starred: true } });
-  const heldPath = held === 'read' ? `/api/v1/threads/${id}?bound=1` : '/api/v1/threads/update?bound=1';
+  // A change elsewhere makes a move in an open conversation read it again.
+  if (held === 'read' && !extra) await service.updateThreads({ ids: [otherId], set: { starred: true } });
+  const heldPath = held === 'write' ? '/api/v1/threads/update?bound=1'
+    : extra ? '/api/v1/session' : `/api/v1/threads/${id}?bound=1`;
   const first = await holdNext(page, `**${heldPath}`, end);
-  await page.getByRole('button', { name: action, exact: true }).click();
-  await first.reached;
-  await page.getByRole('button', { name: 'Back to list' }).click();
+  await page.getByRole('button', { name: extra ? `${action} selected` : action, exact: true }).click();
+  const firstRequest = await first.reached;
+  if (!extra) await page.getByRole('button', { name: 'Back to list' }).click();
   await expect(row(page, other)).toBeEnabled();
   await requestsToStop(page);
   const opening = await holdNext(page, `**/api/v1/threads/${otherId}?bound=1`);
@@ -93,13 +101,14 @@ async function refuseNextResult(page: Page, origin: string, action: Action, held
   await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
 
   return {
-    id, otherId, moves, confirm: confirmation.release,
+    id, otherId, moves, extra, confirm: confirmation.release,
+    extraFolders: async () => extra && (await service.getThread(extra.id)).thread.folders,
     folders: async () => (await service.getThread(id)).thread.folders,
     giveBack: () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id }),
     assignSecond: () => service.updateMailbox(second.id, { ownerUserId: session.user.id }),
     returnSecond: () => service.updateMailbox(second.id, { ownerUserId: second.ownerUserId }),
     async finishFirst() {
-      const isFirst = (request: PageRequest) => request.url().endsWith(heldPath);
+      const isFirst = (request: PageRequest) => request === firstRequest;
       const ended = end === 'answered' ? page.waitForEvent('requestfinished', isFirst) : page.waitForEvent('requestfailed', isFirst);
       first.release();
       await ended;
@@ -173,6 +182,20 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   // The first request failed before it reached the server.
   expect(moves).toEqual([{ ids: [id], folder: 'trash' }, { ids: [id], folder: 'trash' }]);
   expect(await folders()).toEqual(['trash']);
+});
+
+for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${held === 'read' ? 'cancelled' : 'failed'} warning after retrying just one result`, oncePerLayout, async ({ page, origins }) => {
+  const { giveBack, confirm, finishFirst, folders, extraFolders } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
+  await giveBack();
+  confirm();
+  await moveFromResults(page, 'Delete');
+  await expect(moved(page, 'Delete')).toBeVisible();
+  await finishFirst();
+  await expect(page.getByRole('alert')).toHaveCount(1);
+  if (held === 'read') await expect(notice(page, 'Delete')).toBeVisible();
+  expect(await folders()).toEqual(['trash']);
+  expect(await extraFolders()).toEqual(['inbox']);
 });
 
 test('a Delete that may arrive after a newer Archive keeps its warning', oncePerLayout, async ({ page, origins }) => {
