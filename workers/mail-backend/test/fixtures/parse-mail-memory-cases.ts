@@ -141,10 +141,12 @@ const encodedForward = () => {
     `${base64Lines(new TextEncoder().encode(inner), 76)}\r\n--fwd--\r\n`;
 };
 
-function longLines(size: number, cte: string, unit = 'x', width = 1_000_000): string {
+function longLines(size: number, cte: string, unit = 'x', width = 1_000_000, groupMiddle?: (line: string) => string): string {
   const line = unit.repeat(Math.floor((size === MAX_RAW_BYTES ? width : Math.min(width, size / 4)) / unit.length));
   const room = Math.min(1024 * 1024, size / 25);
-  const body = Array.from({ length: Math.floor((size - room) / (line.length + 2)) }, () => line).join('\r\n');
+  const count = Math.floor((size - room) / (line.length + 2));
+  const middle = groupMiddle?.(line) ?? line;
+  const body = Array.from({ length: count }, (_, index) => index < 3 || index >= count - 3 ? line : middle).join('\r\n');
   return `${head}Content-Type: multipart/mixed; boundary=o\r\n\r\n--o\r\nContent-Type: application/octet-stream\r\n` +
     `Content-Disposition: attachment; filename=o.bin\r\nContent-Transfer-Encoding: ${cte}\r\n\r\n${body}\r\n--o--\r\n`;
 }
@@ -165,7 +167,12 @@ export const CASES: Record<string, (size?: number) => string> = {
   '8bit-long-lines': (size = MAX_RAW_BYTES) => longLines(size, '8bit'),
   'qp-long-lines': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable'),
   // Malformed under RFC 2045 (lines over 76 characters).
-  'qp-escape-dense-lines': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable', '=41x'),
+  'qp-escape-dense-lines': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable', '=41x', 1_000_000, line => {
+    // At the start and end, alternate escapes and literals within each window.
+    // Group the same bytes in the middle to reduce churn over the full message.
+    const pairs = Math.floor(line.length / 8);
+    return '=41=78'.repeat(pairs) + 'Ax'.repeat(pairs) + line.slice(pairs * 8);
+  }),
   'qp-single-line': (size = MAX_RAW_BYTES) => longLines(size, 'quoted-printable', 'x', size === MAX_RAW_BYTES ? 23_000_000 : Math.floor(size * 0.9)),
   'plain-text-body': (size = MAX_RAW_BYTES) => textBody(size),
   calendar: (size = MAX_RAW_BYTES) => calendar(size),
