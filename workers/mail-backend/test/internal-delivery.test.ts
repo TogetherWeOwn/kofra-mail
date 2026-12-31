@@ -233,13 +233,12 @@ test('a sent copy purged while its handoff waits on an outbox outage still deliv
 }));
 
 function noticeRecipients(text: string): string[] {
-  const [, ...paragraphs] = text.split(/\r?\n\r?\n/);
+  const [headers, ...paragraphs] = text.split(/\r?\n\r?\n/);
+  // The synthetic multipart fixture wraps the notice in a single plain-text part.
+  if (/^Content-Type: multipart\//im.test(headers)) paragraphs.shift();
   assert.ok(paragraphs.length, 'notice has a body');
-  return paragraphs.flatMap((paragraph, index) => {
-    if (paragraph !== 'Your message could not be delivered to this recipient:') return [];
-    return (paragraphs[index + 1] ?? '').split(/\r?\n/)
-      .filter(line => line.startsWith('    ')).map(line => line.slice(4));
-  });
+  return paragraphs.flatMap(paragraph => paragraph.split(/\r?\n/))
+    .filter(line => line.startsWith('    ')).map(line => line.slice(4));
 }
 
 for (const [name, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
@@ -261,6 +260,21 @@ for (const [name, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
         assert.deepEqual(recipients(`${address}${eol}    ${other}`), [address, other]);
       }
     }
+  });
+
+  for (const extra of addresses) {
+    test(`notice recipients include a later paragraph with ${extra} (${name})`, () => {
+      const notice = render(addresses[0], 0, 'X1');
+      assert.deepEqual(noticeRecipients(`${notice}${eol}    ${extra}${eol}`), [addresses[0], extra]);
+    });
+  }
+
+  test(`notice recipients ignore folded headers and require a body separator on every call (${name})`, () => {
+    const header = ['X-Synthetic: arbitrary text', `    ${addresses[1]}`].join(eol);
+    const notice = header + eol + render(addresses[0], 0, 'X2');
+    assert.deepEqual(noticeRecipients(notice), [addresses[0]]);
+    assert.throws(() => noticeRecipients(header), /notice has a body/);
+    assert.deepEqual(noticeRecipients(notice), [addresses[0]]);
   });
 
   test(`notice recipients exclude a missing recipient named in a folded MIME part header (${name})`, () => {
