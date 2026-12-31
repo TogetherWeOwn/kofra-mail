@@ -233,25 +233,49 @@ test('a sent copy purged while its handoff waits on an outbox outage still deliv
 }));
 
 function noticeRecipients(text: string): string[] {
-  const endOfHeaders = text.indexOf('\r\n\r\n');
-  assert.notEqual(endOfHeaders, -1, 'notice has a body');
-  return text.slice(endOfHeaders + 4).split('\r\n')
-    .filter(line => line.startsWith('    ')).map(line => line.slice(4));
+  const [, ...paragraphs] = text.split(/\r?\n\r?\n/);
+  assert.ok(paragraphs.length, 'notice has a body');
+  return paragraphs.flatMap((paragraph, index) => {
+    if (paragraph !== 'Your message could not be delivered to this recipient:') return [];
+    return (paragraphs[index + 1] ?? '').split(/\r?\n/)
+      .filter(line => line.startsWith('    ')).map(line => line.slice(4));
+  });
 }
 
-test('notice recipients come from the body even when the send ID ends in X1 or X2', () => {
+for (const [name, eol] of [['LF', '\n'], ['CRLF', '\r\n']]) {
   const addresses = ['x1@example.com', 'x2@example.com'];
-  for (const suffix of ['X1', 'X2']) {
+  const render = (recipient: string, index: number, suffix: string) => {
     const row = { sendId: '0'.repeat(24) + suffix, sender: 'sender@example.com', createdAt: 0 };
-    for (const [index, address] of addresses.entries()) {
-      const wrong = addresses[1 - index];
-      const render = (recipient: string) => new TextDecoder().decode(nonDeliveryNotice(row, index, recipient));
-      assert.deepEqual(noticeRecipients(render(address)), [address]);
-      assert.notDeepEqual(noticeRecipients(render(wrong)), [address]);
-      assert.notDeepEqual(noticeRecipients(render(`${address}\r\n    ${wrong}`)), [address]);
+    return new TextDecoder().decode(nonDeliveryNotice(row, index, recipient)).replaceAll('\r\n', eol);
+  };
+
+  test(`notice recipients match entire lines despite X1 or X2 Message-ID suffixes (${name})`, () => {
+    for (const suffix of ['X1', 'X2']) {
+      for (const [index, address] of addresses.entries()) {
+        const other = addresses[1 - index];
+        const recipients = (value: string) => noticeRecipients(render(value, index, suffix));
+        assert.deepEqual(recipients(address), [address]);
+        assert.deepEqual(recipients(other), [other]);
+        assert.deepEqual(recipients(`${address}.extra`), [`${address}.extra`]);
+        assert.deepEqual(recipients(`${address}${eol}    ${address}`), [address, address]);
+        assert.deepEqual(recipients(`${address}${eol}    ${other}`), [address, other]);
+      }
     }
-  }
-});
+  });
+
+  test(`notice recipients exclude a missing recipient named in a folded MIME part header (${name})`, () => {
+    for (const [index, missing] of addresses.entries()) {
+      const actual = addresses[1 - index];
+      const body = render(actual, index, 'X1').split(eol + eol).slice(1).join(eol + eol);
+      const text = [
+        'Content-Type: multipart/mixed; boundary=part', '', '--part',
+        'Content-Type: text/plain', 'Content-Description: failed delivery to',
+        `    ${missing}`, '', body, '--part--', '',
+      ].join(eol);
+      assert.deepEqual(noticeRecipients(text), [actual]);
+    }
+  });
+}
 
 test('two unroutable addresses give the sender two distinct notices, each exactly once across retries, apart from the file_sent child', () =>
   withInternal(async (h, mail, from) => {
