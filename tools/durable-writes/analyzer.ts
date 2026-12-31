@@ -985,30 +985,32 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
     const view = views.get(value);
-    if (array && ((view && !view.body) || maps.has(value))) {
-      const [element] = decl.name.elements;
-      if (!optional && !uncertain(value) && !impreciseBindings.has(value) &&
-          decl.name.elements.length === 1 && ts.isBindingElement(element) &&
-          ts.isIdentifier(element.name) && !element.initializer && !element.dotDotDotToken) {
-        const step = iterate(value, decl).next();
-        bind(element, step.done ? 'undefined' : step.value, self, returns);
-        return;
-      }
-      // A fallback binding does not establish a precise cursor for later reads.
-      if (view) impreciseBindings.add(value);
-    }
+    const valuesIterator = array && ((view && !view.body) || maps.has(value)) ? iterate(value, decl) : undefined;
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
-      if (!ts.isBindingElement(element)) return;
+      const iterator = !optional && !uncertain(value) && !impreciseBindings.has(value) ? valuesIterator : undefined;
+      // A fallback binding does not establish a precise cursor for later reads.
+      if (view && valuesIterator && !iterator) impreciseBindings.add(value);
+      if (!ts.isBindingElement(element)) {
+        iterator?.next();
+        return;
+      }
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
-        const rest = array ? arrayValue(element, items(value, element).slice(index), uncertain(value)) : source(element);
+        const rest = array
+          ? arrayValue(element, iterator ? [...iterator] : items(value, element).slice(index), uncertain(value))
+          : source(element);
         if (!array) copyFields(rest, value, element, self, used);
         bind(element, rest, self, returns);
         return;
       }
       used.add(key);
+      if (iterator) {
+        const step = iterator.next();
+        bind(element, step.done ? 'undefined' : step.value, self, returns);
+        return;
+      }
       const values = variants(value).map((v) => {
         if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
         return readField(v, key, element.name, self);
