@@ -185,7 +185,7 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
 });
 
 for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${held === 'read' ? 'cancelled' : 'failed'} warning after retrying just one result`, oncePerLayout, async ({ page, origins }) => {
-  const { giveBack, confirm, finishFirst, folders, extraFolders } = await refuseNextResult(
+  const { giveBack, confirm, finishFirst, folders, extraFolders, extra } = await refuseNextResult(
     page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
   await giveBack();
   confirm();
@@ -195,7 +195,7 @@ for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${h
   await expect(page.getByRole('alert')).toHaveCount(1);
   if (held === 'read') await expect(notice(page, 'Delete')).toBeVisible();
   expect(await folders()).toEqual(['trash']);
-  expect(await extraFolders()).toEqual(['inbox']);
+  expect(await extraFolders()).toEqual(extra?.folders);
 });
 
 test('a Delete that may arrive after a newer Archive keeps its warning', oncePerLayout, async ({ page, origins }) => {
