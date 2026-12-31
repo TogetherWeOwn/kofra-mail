@@ -172,7 +172,6 @@ test('a stale search result does not wait for an update in the previous mailbox'
   await page.goto('/');
   await expect(page.getByRole('searchbox')).toBeEnabled();
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  await page.route('**/api/v1/session', route => route.fulfill({ json: next }));
   await page.route('**/api/v1/threads/update?bound=1', async route => {
     pending.resolve();
     await release.promise;
@@ -180,6 +179,8 @@ test('a stale search result does not wait for an update in the previous mailbox'
   });
   await page.route('**/api/v1/**', async route => {
     const { pathname, searchParams } = new URL(route.request().url());
+    const state = updated ? 'updated' : 'initial';
+    if (pathname === '/api/v1/session') return route.fulfill({ json: { ...next, state } });
     const currentMailbox = route.request().headers()['x-mail-context'] === binding;
     if (pathname === `/api/v1/threads/${result.id}`) {
       if (!currentMailbox) return route.fulfill({
@@ -190,7 +191,6 @@ test('a stale search result does not wait for an update in the previous mailbox'
       return route.fulfill({ json: { ...detail, state: 'updated' } });
     }
     if (!currentMailbox) return route.fallback();
-    const state = updated ? 'updated' : 'initial';
     if (pathname === '/api/v1/threads') {
       return route.fulfill({ json: { ...list, state, nextCursor: null, items: searchParams.has('q') && !updated ? [result] : [] } });
     }
