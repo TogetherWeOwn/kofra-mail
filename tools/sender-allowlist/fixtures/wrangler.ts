@@ -17,6 +17,7 @@ assert.equal(config.vars.RELEASE_SHA, commit);
 assert.equal(config.main, generated ? 'src/entry.ts' : 'src/index.ts');
 if (generated) {
   assert.equal(config.vars.MAIL_SEND_ENABLED, 'off');
+  assert.match(config.vars.MAIL_SEND_CONFIG_SHA256, /^[a-f0-9]{64}$/);
   const services = [{ binding: 'ALERTS', service: 'velmora-alerts', entrypoint: 'MailAlerts' }];
   if (observed) {
     services.push({ binding: 'MAIL_OBSERVABILITY', service: 'mail-observability', entrypoint: 'MailObservability' });
