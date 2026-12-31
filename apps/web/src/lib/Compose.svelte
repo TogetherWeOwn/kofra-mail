@@ -314,8 +314,11 @@
     pending = true; error = '';
     try {
       if (replacement) await waitForReplacement();
-      if ('id' in form) await api.deleteDraft(form.id, { ifMatch: form.revision });
-      onStatus('Draft discarded.'); finish();
+      if ('id' in form) {
+        await api.deleteDraft(form.id, { ifMatch: form.revision });
+        onStatus('Draft closed.');
+      } else onStatus('Draft discarded.');
+      finish();
     } catch (cause) {
       if (await forgetMissingDraft(cause)) {
         onStatus('This draft was already sent or discarded.');

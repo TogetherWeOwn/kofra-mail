@@ -151,13 +151,22 @@ test.describe('real outbound compose', () => {
     await second.getByRole('button', { name: action, exact: true }).click();
     await expect(second).toBeHidden();
 
+    if (action === 'Send') {
+      // The current server returns 204 when the draft is gone. Also cover a
+      // confirmed not_found response without relying on that server behavior.
+      await page.route(/\/api\/v1\/drafts\/[^/?]+(?:\?[^#]*)?$/, route => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        return route.fulfill({ status: 404, json: { type: 'about:blank', title: 'Not found', status: 404, code: 'not_found' } });
+      });
+    }
     await compose.getByRole('button', { name: 'Discard draft', exact: true }).click();
     if (action === 'Save draft') {
       await expect(compose.getByRole('alert')).toHaveText(/This draft changed elsewhere/);
       expect(await items(page, 'drafts')).toMatchObject([{ body: 'Newer draft' }]);
     } else {
       await expect(compose).toBeHidden();
-      await expect(page.getByText('This draft was already sent or discarded.', { exact: true })).toBeVisible();
+      const message = action === 'Send' ? 'This draft was already sent or discarded.' : 'Draft closed.';
+      await expect(page.getByText(message, { exact: true })).toBeVisible();
       expect(await items(page, 'drafts')).toEqual([]);
       expect(await items(page, 'sends')).toHaveLength(action === 'Send' ? 1 : 0);
     }
