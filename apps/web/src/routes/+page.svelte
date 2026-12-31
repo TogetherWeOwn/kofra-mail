@@ -104,7 +104,7 @@
   let retainedDraft: RetainedDraft | undefined;
   type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<unknown>; newerMoves: Map<string, PendingChange> };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<SavedUpdate | undefined>; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -123,7 +123,10 @@
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
   type SavedUpdate = { scope: number; ids: string[]; change: string };
-  let pendingUpdate: Promise<SavedUpdate | undefined> | undefined;
+  let pendingUpdate: PendingChange | undefined;
+  function pendingUpdateForMailbox() {
+    return pendingUpdate?.scope === access ? pendingUpdate.ended : undefined;
+  }
   let listMayMissChange = false;
   // Notices for changes that Mail cancelled before it sent them, so no list can miss them.
   const cancelledNotices = new Set<string>();
@@ -827,7 +830,7 @@
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
       if (view === 'search' && latest.state !== (revision ?? listState)) {
-        await pendingUpdate;
+        await pendingUpdateForMailbox();
         if (ticket !== threadRequest) return;
         if (listMayMissChange) {
           invalidateSearchPages(true);
@@ -946,7 +949,7 @@
     let waited = false;
     while (shown && mutating) {
       waited = true;
-      const prior = await pendingUpdate;
+      const prior = await pendingUpdateForMailbox();
       if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
         satisfied = prior.change === requested;
       }
@@ -967,11 +970,11 @@
     const fromTrash = view === 'trash';
     mutating = true;
     let settle: (saved?: SavedUpdate) => void = () => {};
-    pendingUpdate = new Promise(resolve => { settle = resolve; });
+    const ended = new Promise<SavedUpdate | undefined>(resolve => { settle = resolve; });
     let saved: SavedUpdate | undefined;
     const listTicket = request;
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending: PendingChange = { scope, folder: change.folder, saved: false, ended: pendingUpdate, newerMoves: new Map() };
+    const pending: PendingChange = pendingUpdate = { scope, folder: change.folder, saved: false, ended, newerMoves: new Map() };
     if (change.folder) {
       // Restored access allows a newer move before this one ends.
       for (const earlier of pendingChanges) for (const id of ids) earlier.newerMoves.set(id, pending);

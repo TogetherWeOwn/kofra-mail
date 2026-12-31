@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
+import { createHttpMailService, mailboxContext, type DraftInput } from '@riaklo/mail-contract';
 import type { Browser, Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -153,6 +153,64 @@ test('clears the reader and mailbox controls when a real transfer races a focus 
   if (!(await admin.isVisible())) await page.getByRole('button', { name: 'Navigation menu' }).click();
   await admin.click();
   await expect(page.getByRole('button', { name: 'Back to mail' })).toBeVisible();
+});
+
+test('a stale search result does not wait for an update in the previous mailbox', async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const old = await service.getSession();
+  const next = { ...old, mailbox: { ...old.mailbox!, id: 'synthetic-mailbox-switch' } };
+  const binding = mailboxContext(next.user.id, next.workspace.id, next.mailbox.id);
+  const list = await service.listThreads({ view: 'inbox' });
+  const result = list.items.find(({ subject }) => subject === 'Floor plan revisions')!;
+  const detail = await service.getThread(result.id);
+  const labels = await service.listLabels();
+  const views = await service.listViews();
+  const pending = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  let updated = false;
+
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await page.route('**/api/v1/session', route => route.fulfill({ json: next }));
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    pending.resolve();
+    await release.promise;
+    await route.abort();
+  });
+  await page.route('**/api/v1/**', async route => {
+    const { pathname, searchParams } = new URL(route.request().url());
+    const currentMailbox = route.request().headers()['x-mail-context'] === binding;
+    if (pathname === `/api/v1/threads/${result.id}`) {
+      if (!currentMailbox) return route.fulfill({
+        status: 403,
+        json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' },
+      });
+      updated = true;
+      return route.fulfill({ json: { ...detail, state: 'updated' } });
+    }
+    if (!currentMailbox) return route.fallback();
+    const state = updated ? 'updated' : 'initial';
+    if (pathname === '/api/v1/threads') {
+      return route.fulfill({ json: { ...list, state, nextCursor: null, items: searchParams.has('q') && !updated ? [result] : [] } });
+    }
+    if (pathname === '/api/v1/labels') return route.fulfill({ json: { ...labels, state } });
+    if (pathname === '/api/v1/views') return route.fulfill({ json: { ...views, state } });
+    return route.fallback();
+  });
+
+  try {
+    await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+    await pending.promise;
+    await page.getByRole('button', { name: planRow }).click();
+    const search = page.getByRole('searchbox');
+    await expect(search).toBeEnabled();
+    await expect(page.getByRole('button', { name: planRow })).toHaveCount(0);
+    await search.fill('floor');
+    await search.press('Enter');
+    await page.getByRole('button', { name: planRow }).click();
+    await expect(page.getByText('No conversations match your search.')).toBeVisible();
+  } finally { release.resolve(); }
 });
 
 test('a session switch cannot refill the new Inbox from the previous mailbox', async ({ page, origins }) => {
