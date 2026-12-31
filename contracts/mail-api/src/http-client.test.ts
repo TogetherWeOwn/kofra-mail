@@ -29,6 +29,36 @@ function recording(...replies: ((request: Request) => Response | Promise<Respons
   return { requests, fetch };
 }
 
+test('a session timeout permits retry without changing mutation deadlines', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let replyLate: (response: Response) => void = () => {};
+  const late = new Promise<Response>(resolve => { replyLate = resolve; });
+  const fresh = { ...session, csrfToken: 'fresh-token' };
+  let attempts = 0;
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const attempt = ++attempts;
+    if (attempt === 1) {
+      const signal = init?.signal;
+      assert.ok(signal, 'the session read has a deadline');
+      return new Promise<Response>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        void late.then(resolve, reject);
+      });
+    }
+    if (attempt === 2) return json(fresh);
+    assert.equal(init?.signal, undefined);
+    assert.equal(new Headers(init?.headers).get('X-CSRF-Token'), fresh.csrfToken);
+    return new Response(null, { status: 204 });
+  };
+  const mail = createHttpMailService({ fetch, sessionTimeoutMs: 100 });
+  const expired = assert.rejects(mail.getSession(), /Mail session check timed out/);
+  t.mock.timers.tick(100);
+  await expired;
+  assert.deepEqual(await mail.getSession(), fresh);
+  replyLate(json(session));
+  await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+});
+
 test('defaults to a same-origin session request that follows no redirect and uses no cache', async () => {
   const { fetch } = recording((request) => {
     assert.equal(request.url, 'https://mail.example.com/api/v1/session');

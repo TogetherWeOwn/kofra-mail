@@ -54,6 +54,7 @@
   );
   let session = $state<PageSession>();
   const api = createHttpMailService({
+    sessionTimeoutMs: 10_000,
     // Navigation can outlive a session check or run while a save prepares
     // its keys. Ownership follows the access scope, independent of the view.
     expectedMailbox: () => session,

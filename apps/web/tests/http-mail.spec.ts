@@ -1490,6 +1490,48 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeDisabled();
 });
 
+test('Try again recovers when a mailbox confirmation never replies', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await expect(search).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const session = await (await page.request.get('/api/v1/session')).json();
+  await page.clock.install();
+
+  const first = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<void>();
+  let sessionReads = 0;
+  await page.route('**/api/v1/session', async route => {
+    if (++sessionReads !== 1) return route.fulfill({ json: session });
+    first.resolve();
+    await release.promise;
+    // The browser may already have cancelled this held response.
+    try { await route.fulfill({ json: { ...session, mailbox: null } }); }
+    catch { /* The timed-out request is gone. */ }
+    finally { settled.resolve(); }
+  });
+  await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+    status: 403,
+    json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' },
+  }));
+  try {
+    await page.getByRole('button', { name: planRow }).click();
+    await first.promise;
+    await expect(page.getByText('Checking your mailbox…')).toBeVisible();
+    await page.clock.fastForward(10_001);
+    const retry = page.getByRole('button', { name: 'Try again', exact: true });
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    await expect(search).toBeEnabled();
+    release.resolve();
+    await settled.promise;
+    await expect(search).toBeEnabled();
+    await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toHaveCount(0);
+    expect(sessionReads).toBe(2);
+  } finally { release.resolve(); }
+});
+
 test('restores expired draft edits only for the same verified mailbox binding', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const before = await service.getSession();

@@ -7,6 +7,7 @@ import type { Session } from './wire.ts';
 
 interface Call {
   params?: Record<string, string | number>;
+  signal?: AbortSignal;
   query?: object;
   json?: unknown;
   upload?: UploadInput;
@@ -33,9 +34,10 @@ function contextOf(session: Session | undefined): string | undefined {
 }
 
 /** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
-export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem }: {
+export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
+  sessionTimeoutMs?: number;
   expectedMailbox?: () => Session | undefined;
   /** `late`: a newer session check started after this mailbox-bound request was sent. That check may have read the session before the server refused the request. */
   onProblem?: (error: MailApiError, operation: Operation, late: boolean) => void;
@@ -54,7 +56,9 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     // response cannot replace the identity or token of a newer check.
     const version = ++generation;
     pending = true;
-    latestSession = request('getSession').then(session => {
+    const controller = sessionTimeoutMs === undefined ? undefined : new AbortController();
+    const timeout = controller && setTimeout(() => controller.abort(new Error('Mail session check timed out')), sessionTimeoutMs);
+    latestSession = request('getSession', { signal: controller?.signal }).finally(() => clearTimeout(timeout)).then(session => {
       if (version !== generation) return latestSession;
       if (typeof session.csrfToken !== 'string' || !session.csrfToken) {
         csrfToken = undefined;
@@ -121,6 +125,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     // Under the page's no-referrer policy, Firefox and Safari send `Origin: null` with these requests and the API refuses it.
     const init: RequestInit & { credentials: 'same-origin'; mode: 'same-origin'; referrerPolicy: 'same-origin' } = {
       method: route.method, headers, body,
+      ...(call.signal && { signal: call.signal }),
       credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'manual', cache: 'no-store',
     };
     const response = await fetcher(`${base}${path}${search}`, init);
