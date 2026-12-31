@@ -33,10 +33,14 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(compose.getByLabel('Message body')).not.toHaveValue(/Unique tail after the preview/);
   await noSeriousIssues(page);
 
+  // The focus check requests views only after applying the refreshed session.
+  const views = page.waitForResponse('**/api/v1/session')
+    .then(() => page.waitForRequest('**/api/v1/views?bound=1'));
   await page.evaluate(() => {
     window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
     window.dispatchEvent(new Event('focus'));
   });
+  await views;
   await expect(notice).toBeVisible();
 
   await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
