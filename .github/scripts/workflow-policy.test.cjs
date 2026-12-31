@@ -38,10 +38,17 @@ function runsProjectCode(job) {
   return someScalar(job, (text) => command.test(text));
 }
 
-function cutOffJobs(workflow) {
+// Use the smallest permitted budget for the exact upstream dispatch contract.
+// Any edit to that file needs fresh verification of the lower bound.
+function cutOffJobs(workflow, text = "") {
   return Object.entries(workflow.jobs).flatMap(([name, job]) => {
     // GitHub stops a job after 360 minutes by default. An expression has no value until the run, so only whole minutes are allowed.
-    const limit = job["timeout-minutes"] ?? 360;
+    let limit = job["timeout-minutes"] ?? 360;
+    if (name === "codex" && limit === "${{ fromJSON(inputs.timeout_minutes) }}" &&
+        require("node:crypto").createHash("sha256").update(text).digest("hex") === "ad9820480751e2f577904ee97ca8aa669cb0b64580c6f2f8070a5923d9b2ef83") {
+      assert.match(job.steps[0].run, /TIMEOUT_MINUTES < 5 .* TIMEOUT_MINUTES > 300/);
+      limit = 5;
+    }
     const parts = (job.steps ?? []).flatMap((step) => step["timeout-minutes"] ?? []);
     const odd = [limit, ...parts].filter((minutes) => !Number.isInteger(minutes) || minutes < 1);
     if (odd.length > 0) return [`${name} has the time limit ${odd.join(", ")}. Write whole minutes.`];
@@ -119,7 +126,7 @@ for (const { file, text, workflow } of workflows) {
   });
 
   test(`${file}: a job's timeout covers the time limits of its steps`, () => {
-    assert.deepEqual(cutOffJobs(workflow), [], "The last steps, such as a rollback, can be cut off. Raise the job's timeout-minutes.");
+    assert.deepEqual(cutOffJobs(workflow, text), [], "The last steps, such as a rollback, can be cut off. Raise the job's timeout-minutes.");
   });
 
   test(`${file}: a run that skips every job never takes a concurrency slot`, () => {
@@ -179,6 +186,15 @@ test("a trailing line of spaces does not hide a project command from the write-t
 
 test("ci.yml pins its runner image", () => {
   assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
+});
+
+test("the dispatch budget covers explicit steps even at the minimum and rejects drift", () => {
+  const { text, workflow } = workflows.find(({ file }) => file === "codex-agent.yml");
+  assert.deepEqual(cutOffJobs(workflow, text), []);
+  assert.ok(cutOffJobs(workflow, text + "# changed").length);
+  const extended = structuredClone(workflow);
+  extended.jobs.codex.steps.push({ "timeout-minutes": 6 });
+  assert.ok(cutOffJobs(extended, text).length);
 });
 
 test("the timeout check adds up step limits, knows GitHub's default job limit and takes only whole minutes", () => {
