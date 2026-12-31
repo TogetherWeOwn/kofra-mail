@@ -1045,10 +1045,19 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
   assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts test\/\*\.test\.mjs$/);
 });
 
-test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
-  const { steps } = workflowFor("ci.yml").jobs.mail_browser;
+function assertTraceDelivery({ strategy, steps }) {
+  assert.equal(strategy["fail-fast"], false, "Set fail-fast to false so a failing shard cannot cancel the others");
+  const browser = steps.find((step) => step.run?.includes("test:e2e"));
+  assert.ok(browser, "Run the browser tests before collecting traces");
+  assert.ok(!("continue-on-error" in browser), "Omit continue-on-error so browser failures trigger the upload");
   const upload = steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
   assert.ok(upload, "Add an actions/upload-artifact step to mail_browser so failed runs keep Playwright traces.");
+  assert.ok(steps.indexOf(upload) > steps.indexOf(browser), "Upload traces after the browser tests");
+  return upload;
+}
+
+test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
+  const upload = assertTraceDelivery(workflowFor("ci.yml").jobs.mail_browser);
   assert.equal(upload.if, "${{ failure() }}");
   assert.equal(upload.with?.path, "apps/web/test-results");
   assert.equal(upload.with?.["if-no-files-found"], "ignore");
@@ -1057,3 +1066,23 @@ test("ci.yml: browser shards upload Playwright failure traces to distinct artifa
   const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
   assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
 });
+
+for (const [change, mutate, reason] of [
+  ["missing fail-fast", ({ strategy }) => { delete strategy["fail-fast"]; }, /Set fail-fast to false/],
+  ["fail-fast enabled", ({ strategy }) => { strategy["fail-fast"] = true; }, /Set fail-fast to false/],
+  ["upload before browser tests", ({ steps }) => {
+    const upload = steps.findIndex((step) => step.uses?.startsWith("actions/upload-artifact@"));
+    const [step] = steps.splice(upload, 1);
+    const browser = steps.findIndex((step) => step.run?.includes("test:e2e"));
+    steps.splice(browser, 0, step);
+  }, /Upload traces after/],
+  ["browser failures ignored", ({ steps }) => {
+    steps.find((step) => step.run?.includes("test:e2e"))["continue-on-error"] = true;
+  }, /Omit continue-on-error/],
+]) {
+  test(`ci.yml: trace policy rejects ${change}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    mutate(job);
+    assert.throws(() => assertTraceDelivery(job), reason);
+  });
+}
