@@ -99,11 +99,16 @@ test('corrupt stored JSON fails at decode, before any outer error handler', asyn
   })) await t.test(name, () => assert.rejects(async () => run(), failure('stored_json_invalid')));
 });
 
-test('mailbox startup replaces a storage failure with a fixed error', async () => {
+test('mailbox startup replaces a storage failure with a fixed error', async t => {
   const ctx = context(() => rows());
-  ctx.storage.getAlarm = async () => fault();
+  const getAlarm = t.mock.method(ctx.storage, 'getAlarm', async () => fault());
   new Mailbox(ctx, env);
   await assert.rejects(ctx.startup, failure('mailbox_startup_failed'));
+  assert.equal(getAlarm.mock.callCount(), 1);
+
+  const healthy = context(() => rows());
+  new Mailbox(healthy, env);
+  await assert.doesNotReject(healthy.startup);
 });
 
 test('mailbox alarm and startup never expose a damaged lifecycle row', async t => {
