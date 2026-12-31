@@ -132,6 +132,46 @@ test.describe('real outbound compose', () => {
     expect(sends.items).toHaveLength(1);
   });
 
+  for (const action of ['Send', 'Discard draft', 'Save draft']) test(`Discard handles a draft after ${action} in another tab`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Discard from a second tab');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+
+    const other = await context.newPage();
+    await other.goto('/');
+    for (const tab of [page, other]) {
+      await drafts(tab);
+      await tab.getByRole('button', { name: 'Open draft Discard from a second tab' }).click();
+    }
+    const second = other.getByRole('dialog', { name: 'New message' });
+    if (action === 'Save draft') await second.getByLabel('Message body').fill('Newer draft');
+    await second.getByRole('button', { name: action, exact: true }).click();
+    await expect(second).toBeHidden();
+
+    if (action === 'Send') {
+      // The current server returns 204 when the draft is gone. Also cover a
+      // confirmed not_found response without relying on that server behavior.
+      await page.route(/\/api\/v1\/drafts\/[^/?]+(?:\?[^#]*)?$/, route => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        return route.fulfill({ status: 404, json: { type: 'about:blank', title: 'Not found', status: 404, code: 'not_found' } });
+      });
+    }
+    await compose.getByRole('button', { name: 'Discard draft', exact: true }).click();
+    if (action === 'Save draft') {
+      await expect(compose.getByRole('alert')).toHaveText(/This draft changed elsewhere/);
+      expect(await items(page, 'drafts')).toMatchObject([{ body: 'Newer draft' }]);
+    } else {
+      await expect(compose).toBeHidden();
+      const message = action === 'Send' ? 'This draft was already sent or discarded.' : 'Draft closed.';
+      await expect(page.getByText(message, { exact: true })).toBeVisible();
+      expect(await items(page, 'drafts')).toEqual([]);
+      expect(await items(page, 'sends')).toHaveLength(action === 'Send' ? 1 : 0);
+    }
+  });
+
   test('shows transient undo feedback alongside the retry action', async ({ page }) => {
     await page.goto('/');
     const send = await queue(page, 'Try undo again');
