@@ -995,6 +995,16 @@ const overloadedSave = `function save(k: string): Promise<void>; function save(k
   async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
 const storageCases: typeof VERDICTS = {};
 for (const [label, setup, change, expected, receiver = 'h.s'] of [
+  ['holder destructured from Set', 'const h = { s };', 'const [first] = new Set([h]); first.s = x;', 'multi'],
+  ['holder destructured from Map iterator', 'const h = { s };', 'const [first] = new Map([[0, h]]).values(); first.s = x;', 'multi'],
+  ['holder destructured from array iterator', 'const h = { s };', 'const [first] = [h].values(); first.s = x;', 'multi'],
+  ['copied holder destructured from iterator', 'const h = { s };', 'const [first] = [{ ...h }].values(); first.s = x;', 'single'],
+  ['destructuring consumes the next iterator value', 'const h = { s }; const values = [s].values();',
+    'h.s = x; const [first] = values; for (const value of values) h.s = value;', 'multi'],
+  ['a call captures its first argument before a later increment', 'const h = { s }; let i = 0;',
+    'function select(n: number, ignored: number) { if (n === 0) h.s = x; } select(i, i++);', 'multi'],
+  ['a later increment does not change the first argument', 'const h = { s }; let i = 0;',
+    'function select(n: number, ignored: number) { if (n === 1) h.s = x; } select(i, i++);', 'single'],
   ['sparse literal skips reset', 'const h = { s }; const a = [,];', 'h.s = x; a.forEach(() => { h.s = s; });', 'multi'],
   ['sparse literal skips change', 'const h = { s }; const a = [,];', 'a.forEach(() => { h.s = x; });', 'single'],
   ['sparse map keeps last index', 'const h = { s }; const a = [s, , x];', 'a.map(v => v).forEach((v, i) => { if (i === 2 && v) h.s = v; });', 'multi'],

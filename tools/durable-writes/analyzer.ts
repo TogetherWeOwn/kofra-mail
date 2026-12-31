@@ -983,18 +983,30 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
+    const view = views.get(value);
+    const iterator = array && ((view && !view.body) || maps.has(value)) ? iterate(value, decl) : undefined;
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
-      if (!ts.isBindingElement(element)) return;
+      if (!ts.isBindingElement(element)) {
+        iterator?.next();
+        return;
+      }
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
-        const rest = array ? arrayValue(element, items(value, element).slice(index), uncertain(value)) : source(element);
+        const rest = array
+          ? arrayValue(element, iterator ? [...iterator] : items(value, element).slice(index), uncertain(value))
+          : source(element);
         if (!array) copyFields(rest, value, element, self, used);
         bind(element, rest, self, returns);
         return;
       }
       used.add(key);
+      if (iterator) {
+        const step = iterator.next();
+        bind(element, step.done ? 'undefined' : step.value, self, returns);
+        return;
+      }
       const values = variants(value).map((v) => {
         if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
         return readField(v, key, element.name, self);
@@ -1318,8 +1330,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     return false;
   };
-  const call = (node: ts.CallExpression, self: string) => {
-    const args = node.arguments.flatMap((arg) => ts.isSpreadElement(arg) ? items(read(arg.expression, self), arg) : [read(arg, self)]);
+  const call = (node: ts.CallExpression, self: string, args: string[]) => {
     const calleeAccess = unwrapExpression(node.expression);
     const receiver = ts.isPropertyAccessExpression(calleeAccess) || ts.isElementAccessExpression(calleeAccess) ? calleeAccess.expression : undefined;
     const method = ts.isElementAccessExpression(calleeAccess) ? keyOf(calleeAccess.argumentExpression) : calledName(node);
@@ -1595,12 +1606,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (!present) skip = present === false ? 'always' : 'maybe';
       }
       const evaluate = (): Flow => {
+        const args: string[] = [];
         if (ts.isCallExpression(node)) {
-          for (const arg of node.arguments) if (run(arg) === 'throw') return 'throw';
+          const inside = !!returns || node.end <= object.getStart();
+          for (const arg of node.arguments) {
+            if (run(arg) === 'throw') return 'throw';
+            if (!inside) continue;
+            if (ts.isSpreadElement(arg)) args.push(...items(read(arg.expression, self), arg));
+            else args.push(read(arg, self));
+          }
         } else if (ts.isElementAccessExpression(node) && run(node.argumentExpression) === 'throw') return 'throw';
         if (!returns && node.end > object.getStart()) return;
         thrown.delete(node);
-        if (ts.isCallExpression(node)) call(node, self);
+        if (ts.isCallExpression(node)) call(node, self, args);
         else if (!(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
                  !ts.isDeleteExpression(node.parent)) results.set(node, read(node, self));
         if (thrown.has(node)) return 'throw';
