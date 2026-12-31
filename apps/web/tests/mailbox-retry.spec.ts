@@ -281,3 +281,30 @@ for (const outcome of ['success', 'failure'] as const) test(`reopening settings 
     releaseSecond.resolve();
   }
 });
+
+test('a failed settings load cancels its pending identities request', async ({ page }) => {
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const firstIdentities = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/settings', async route => {
+    await firstIdentities.promise;
+    await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 } });
+  }, { times: 1 });
+  await page.route('**/api/v1/identities', async route => {
+    firstIdentities.resolve();
+    await release.promise;
+    await route.abort().catch(() => { /* The browser already canceled this request. */ });
+  }, { times: 1 });
+  const cancelled = page.waitForEvent('requestfailed', { predicate: request => request.url().endsWith('/api/v1/identities') });
+
+  try {
+    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
+    await settingsLink(page).click();
+    await expect(page.getByRole('alert')).toHaveText('Settings unavailable');
+    await cancelled;
+    await settingsLink(page).click();
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+  } finally { release.resolve(); }
+});

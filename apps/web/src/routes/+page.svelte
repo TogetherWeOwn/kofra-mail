@@ -579,7 +579,7 @@
       admin = false;
       await focusHeading();
     } catch (cause) { if (openingSettings === attempt && location.hash === '#mail-settings') showError(cause); }
-    finally { if (openingSettings === attempt) openingSettings = undefined; }
+    finally { if (openingSettings === attempt) abandonSettingsRead(); }
   }
   function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
   function syncHash() {
