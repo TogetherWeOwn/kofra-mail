@@ -696,7 +696,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const uncertainCollections = new Set<string>();
   const maps = new Map<string, Map<string, [string, string]>>();
   const sets = new Set<string>();
-  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block };
+  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block; kind?: string };
   const views = new Map<string, View>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
@@ -1001,10 +1001,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const item = collectionView ? readView(collectionView, value, site).value : iterator?.next().value ?? 'undefined';
       // A conditional change to the collection can shift the element or leave
       // the iterator exhausted even when the retained collection has a value.
-      if (uncertain(collectionView?.owner ?? value)) {
-        return choice(site, new Set([item, id(site), 'undefined']));
+      const owner = collectionView?.owner ?? value;
+      if (!uncertain(owner) && !fields(value).has('*')) return item;
+      const candidates = new Set([item, 'undefined']);
+      if (fields(value).has('*')) candidates.add(id(site));
+      for (const candidate of variants(owner)) {
+        if (fields(candidate).has('*') || views.has(candidate) || !iterable(candidate)) candidates.add(id(site));
+        else for (const option of iterate(candidate, site, collectionView?.kind)) candidates.add(option);
       }
-      return item;
+      return choice(site, candidates);
     }
     const used = new Set<string>();
     decl.name.elements.forEach((element, index) => {
@@ -1175,7 +1180,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
       const result = source(node);
-      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
+      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [], kind: method });
       results.set(node, result);
       return true;
     }
