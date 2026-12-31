@@ -696,7 +696,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const uncertainCollections = new Set<string>();
   const maps = new Map<string, Map<string, [string, string]>>();
   const sets = new Set<string>();
-  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block };
+  type View = { owner: string; iterator: Generator<string>; pending: string[]; drainLimit?: number; body?: ts.Block };
   const views = new Map<string, View>();
   const impreciseBindings = new Set<string>();
   const fields = (owner: string) => {
@@ -749,6 +749,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (properties.has('*')) return id(access);
     const known = properties.get(key);
     if (known) return known;
+    if (arrays.has(owner) && /^\d+$/.test(key)) return 'undefined';
     const symbol = member(owner, key, access);
     const getter = symbol?.declarations?.find(ts.isGetAccessor);
     if (getter) return invoke(getter, [], owner, access);
@@ -930,6 +931,20 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     active.delete(view.body);
     return step;
   };
+  // A conditional step can leave the cursor in place or move it forward by one.
+  const nextValue = (owner: string, view: View, site: ts.Node) => {
+    const step = advance(view);
+    const value = step.done ? 'undefined' : step.value;
+    const ambiguous = view.pending.length > 0;
+    const candidates = new Set(view.pending.slice(0, view.drainLimit));
+    const done = step.done && ambiguous ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
+    if (optional) {
+      uncertainCollections.add(owner);
+      if (view.drainLimit !== undefined) view.drainLimit++;
+    } else view.pending.shift();
+    if (!step.done && (optional || ambiguous)) view.pending.push(value);
+    return { value: choice(site, candidates.add(value)), done };
+  };
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
     const view = views.get(owner);
     if (view) {
@@ -944,6 +959,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (optional) view.pending.push(step.value);
         yield step.value;
       }
+      // A full drain adds exhaustion as a possibility, not every intermediate cursor.
+      if (optional) view.drainLimit ??= pending.length + 1;
       return;
     }
     for (const [key, value] of entriesOf(owner, site)) {
@@ -984,8 +1001,12 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // Both binding and assignment patterns advance a live iterator one element at a time.
   const arrayPattern = (value: string, site: ts.Node) => {
     const view = views.get(value);
-    const values = (view && !view.body) || maps.has(value) ? iterate(value, site) : undefined;
+    const values = maps.has(value) ? iterate(value, site) : undefined;
     return (element: ts.Node, index: number, rest: boolean) => {
+      if (view && !view.body && !uncertainCollections.has(view.owner) && (!uncertain(value) || view.pending.length)) {
+        if (rest) return arrayValue(element, items(value, element), uncertain(value));
+        return nextValue(value, view, element).value;
+      }
       const iterator = !optional && !uncertain(value) ? values : undefined;
       if (!iterator) {
         // After a conditional pattern, either another item or the default can win.
@@ -1151,15 +1172,20 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         left.elements.forEach((element, i) => {
           const rest = ts.isSpreadElement(element);
           const fallback = ts.isBinaryExpression(element) && element.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-          const target = fallback ? element.left : rest ? element.expression : element;
+          const target = unwrapExpression(fallback ? element.left : rest ? element.expression : element);
+          // Capture the reference before advancing the iterator or running the default.
+          let assign = (assigned: string) => write(target, assigned, self, returns);
           if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
             visit(target.expression, self, returns);
+            const owner = read(target.expression, self);
             if (ts.isElementAccessExpression(target)) visit(target.argumentExpression, self, returns);
+            const key = ts.isPropertyAccessExpression(target) ? target.name.text : keyOf(target.argumentExpression);
+            assign = (assigned) => setField(owner, key, assigned, target);
           }
           const step = next(element, i, rest);
           if (ts.isOmittedExpression(element)) return;
           const item = step ?? readField(value, String(i), element, self);
-          write(target, fallback ? withDefault(item, element.right, self, returns) : item, self, returns);
+          assign(fallback ? withDefault(item, element.right, self, returns) : item);
         });
       } else for (const element of left.properties) {
         if (ts.isPropertyAssignment(element) || ts.isShorthandPropertyAssignment(element)) {
@@ -1175,17 +1201,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
     if (view && method === 'next') {
-      // A prior conditional advance leaves more than one possible next value.
-      const step = advance(view);
-      const value = step.done ? 'undefined' : step.value;
-      const ambiguous = view.pending.length > 0;
-      const candidates = new Set([...view.pending, value]);
-      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
-      if (optional) uncertainCollections.add(list);
-      if (!optional) view.pending.shift();
-      if (!step.done && (optional || ambiguous)) view.pending.push(value);
+      const { value, done } = nextValue(list, view, node);
       const result = source(node);
-      fields(result).set('value', choice(node, candidates));
+      fields(result).set('value', value);
       fields(result).set('done', done);
       results.set(node, result);
       return true;
@@ -1607,6 +1625,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
             mayBreak = flow === 'maybe';
           }
         }
+        // A loop that may break can leave the cursor anywhere in the buffered values.
+        const view = views.get(list);
+        if (mayBreak && view) view.drainLimit = undefined;
         return mayBreak ? 'maybe' : undefined;
       }
       let exit = false;
