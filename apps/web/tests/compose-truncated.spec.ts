@@ -33,6 +33,12 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(compose.getByLabel('Message body')).not.toHaveValue(/Unique tail after the preview/);
   await noSeriousIssues(page);
 
+  await page.evaluate(() => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+    window.dispatchEvent(new Event('focus'));
+  });
+  await expect(notice).toBeVisible();
+
   await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
   await expect(compose).toBeHidden();
   await folder(page, 'Drafts');
