@@ -172,15 +172,22 @@ function run(base, dirs) {
   for (const file of applied) {
     console.log(`::error file=${file}::${file} is on main, so it already ran in production. Revert this edit, rename or delete, and add a new migration instead.`);
   }
+  return scan(changed, [base], (file) => fs.readFileSync(file, "utf8"), failed);
+}
+
+function scan(changed, bases, read, failed = false) {
   for (const file of changed) {
-    for (const finding of inspect(fs.readFileSync(file, "utf8"))) {
+    for (const finding of inspect(read(file))) {
       let reason = "";
       if (finding.kind === "not-null") {
         reason = "the previous release keeps writing rows without it";
-      } else if (referencedAt(base, finding.name)) {
-        reason = `the live release (${base.slice(0, 12)}) still uses "${finding.name}"; stop using it in one release and drop it in the next`;
-      } else if (referencedAt("HEAD", finding.name)) {
-        reason = `this change still uses "${finding.name}"`;
+      } else {
+        const base = bases.find((rev) => referencedAt(rev, finding.name));
+        if (base) {
+          reason = `the live release (${base.slice(0, 12)}) still uses "${finding.name}"; stop using it in one release and drop it in the next`;
+        } else if (referencedAt("HEAD", finding.name)) {
+          reason = `this change still uses "${finding.name}"`;
+        }
       }
       if (reason) {
         failed = true;
@@ -196,6 +203,16 @@ module.exports = { parseStatements, inspect };
 
 if (require.main === module) {
   const [base, ...dirs] = process.argv.slice(2);
+  if (dirs[1] === "--live-pending") {
+    const [dir, , ...files] = dirs;
+    const bases = (base || "").split(",");
+    if (dir !== "workers/mail-backend/migrations/" || bases.some((rev) => !/^[0-9a-f]{40}$/.test(rev)) ||
+        files.some((file) => !file.startsWith(dir) || !/^\d{4}_[a-z0-9_-]+\.sql$/.test(file.slice(dir.length)))) {
+      console.error("Invalid live migration scanner input");
+      process.exit(2);
+    }
+    process.exit(scan(files, bases, (file) => execFileSync("git", ["show", `HEAD:${file}`], { encoding: "utf8" })));
+  }
   if (!/^[0-9a-f]{7,40}$/.test(base || "")) {
     console.error("usage: check-migration-safety.cjs <base-sha> [migration-dir ...]");
     process.exit(2);
