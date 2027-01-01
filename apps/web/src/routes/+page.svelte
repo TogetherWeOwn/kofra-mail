@@ -606,6 +606,11 @@
     openingSettings?.abort();
     openingSettings = undefined;
   }
+  function leavePendingSettings() {
+    abandonSettingsRead();
+    // Replace the fragment even before hashchange starts the read, and keep the router's hash in sync.
+    if (location.hash === '#mail-settings') location.replace('#mail');
+  }
   async function openSettings() {
     if (staffInbox || openingSettings) return;
     const attempt = openingSettings = new AbortController();
@@ -1232,7 +1237,7 @@
       <MailSettings value={settings} {identities} limits={session.limits} onBack={returnToMail} onSave={(patch) => api.updateSettings(patch)} />
     {:else if thread}
       {#key thread.thread.id}
-        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} {staffInbox} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
+        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} {staffInbox} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={() => { leavePendingSettings(); void closeThread(); }} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
       {/key}
     {:else if view === 'drafts'}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Drafts</h1>
@@ -1289,11 +1294,7 @@
               <input type="checkbox" class="row-check" disabled={refreshingSearch} aria-label={`Select ${row.subject}`} checked={selected.includes(row.id)} onchange={() => toggleSelect(row.id)} />
               <button class="icon star" aria-label={`${row.starred ? 'Unstar' : 'Star'} ${row.subject}`} aria-pressed={row.starred} disabled={mutating || refreshingSearch} onclick={() => update([row.id], { starred: !row.starred })}><Star size={17} fill={row.starred ? 'currentColor' : 'none'} /></button>
               <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => {
-                if (openingSettings) {
-                  abandonSettingsRead();
-                  // A fragment navigation updates the router's hash for the next Settings click.
-                  if (location.hash === '#mail-settings') location.replace('#mail');
-                }
+                leavePendingSettings();
                 updateErrors = [];
                 void open(row.id, event.currentTarget);
               }}>

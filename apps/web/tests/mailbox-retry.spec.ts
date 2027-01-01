@@ -320,6 +320,39 @@ test.describe('Settings reads', () => {
     await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
   });
 
+  test('opening a conversation in the same browser task skips the pending Settings navigation', async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    const rowId = await row.getAttribute('id');
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    const settingsHeading = page.getByRole('heading', { name: 'Mail settings' });
+    const historyLength = await page.evaluate(() => history.length);
+    let settingsReads = 0;
+    page.on('request', request => { if (request.url().endsWith('/api/v1/settings')) settingsReads++; });
+
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    const settingsHash = await settingsLink(page).evaluate((link, id) => {
+      link.click();
+      const hash = location.hash;
+      const button = document.getElementById(id!)!;
+      button.focus();
+      button.click();
+      return hash;
+    }, rowId);
+    expect(settingsHash).toBe('#mail-settings');
+    await expect.soft(heading).toBeFocused();
+    await expect.soft(settingsHeading).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+    expect(settingsReads).toBe(0);
+    expect(await page.evaluate(() => history.length)).toBe(historyLength + 1);
+
+    await clickSettings(page);
+    await expect(settingsHeading).toBeFocused();
+    await expect(page).toHaveURL(/#mail-settings$/);
+    expect(settingsReads).toBe(1);
+  });
+
   for (const outcome of ['success', 'failure'] as const) test(`an open conversation ignores a late Settings ${outcome}`, async ({ page }) => {
     await letFirstSettingsReadFinish(page);
     await ready(page);
@@ -339,6 +372,38 @@ test.describe('Settings reads', () => {
     await expect.soft(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
     await expect.soft(page.getByRole('alert')).toHaveCount(0);
     await expect(page).toHaveURL(/#mail$/);
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`Back to list ignores a late Settings ${outcome}`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    const settingsHeading = page.getByRole('heading', { name: 'Mail settings' });
+    await row.click();
+    await expect(heading).toBeFocused();
+
+    const historyLength = await page.evaluate(() => history.length);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(row).toBeFocused();
+
+    if (outcome === 'success') await stale.continue();
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(row).toBeFocused();
+    await expect.soft(settingsHeading).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+    expect(await page.evaluate(() => history.length)).toBe(historyLength + 1);
+
+    await clickSettings(page);
+    await expect(settingsHeading).toBeFocused();
+    await expect(page).toHaveURL(/#mail-settings$/);
   });
 
   for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
