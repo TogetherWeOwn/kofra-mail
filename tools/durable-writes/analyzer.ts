@@ -745,6 +745,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   };
   const closed = -1;
   const views = new Map<string, View>();
+  const closeGenerator = (view: View | undefined) => {
+    if (view?.body) setCursors(view, new Set([closed]));
+  };
   const fields = (owner: string) => {
     const known = objects.get(owner);
     if (known) return known;
@@ -1124,9 +1127,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       return choice(element, candidates);
     };
-    const close = () => {
-      if (view?.body) setCursors(view, new Set([closed]));
-    };
+    const close = () => closeGenerator(view);
     return { next, close };
   };
   const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): 'throw' | undefined => {
@@ -1783,15 +1784,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         let step = values.next();
         while (!step.done) {
           const item = step.value;
-          if (uncertain(list) || mayBreak) possibly(() => { if (pass(item)) mayBreak = true; });
-          else {
-            const flow = pass(item);
+          const maybePass: boolean = uncertain(list) || mayBreak;
+          const flow: Flow = maybePass ? possibly(() => pass(item)) : pass(item);
+          if (flow && flow !== 'maybe' && (!maybePass || view?.body)) {
+            closeGenerator(view);
             if (flow === 'break') break;
-            if (flow === 'stop' || flow === 'throw') return flow;
-            mayBreak = flow === 'maybe';
+            return maybePass ? 'maybe' : flow;
           }
+          mayBreak ||= !!flow;
           if (mayBreak) {
-            for (const cursor of view?.cursors ?? []) skipped.add(cursor);
+            // An early exit closes a generator. Collection iterators can resume here.
+            if (view && !view.body) {
+              for (const cursor of view.cursors) skipped.add(cursor);
+            }
             const path = branch(() => values.next());
             joinCursors([path.exit]);
             step = path.result;
