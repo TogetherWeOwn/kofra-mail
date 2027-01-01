@@ -651,12 +651,10 @@
       const composed = composeDraft(event, identities, preferences, (date) => shortDate.format(date));
       restoredEdits = saved?.edits;
       if (saved) forgetRetainedDraft();
-      if (composed.quotedTextTruncated) {
-        truncatedQuotes.remember(session, composed.sourceMessageId);
-        draft = composed.preview;
-      } else {
-        draft = composed.full;
+      if (event?.message.text.truncated) {
+        truncatedQuotes.remember(session, event.message.id, event.message.text.preview);
       }
+      draft = composed.quotedTextTruncated ? composed.preview : composed.full;
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (scope === access) openingCompose = false; }
   }
@@ -1264,7 +1262,7 @@
 {#if draft}
   {@const activeDraft = draft}
   <Compose bind:this={composer} initial={activeDraft} {restoredEdits}
-    quotedTextTruncated={truncatedQuotes.isQuotedTruncated(session, restoredEdits ?? activeDraft)}
+    hasTruncatedQuote={(current) => truncatedQuotes.isQuotedTruncated(session, current)}
     {identities} {api} m3={session?.features.m3 === true}
     draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
     fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}

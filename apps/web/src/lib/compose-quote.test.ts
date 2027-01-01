@@ -187,35 +187,53 @@ test('quoteMessage and messageText preserve the truncation discriminant', () => 
   assert.equal(quotedWhole.full, '\n\nOn Dec 20, Mira wrote:\n> whole');
 });
 
+test('only nonempty lines from the source preview count, with or without a quote prefix', () => {
+  const tracker = createTruncatedQuoteTracker();
+  const session = makeSession('u1', 'w1', 'mb1');
+  tracker.remember(session, 'first', 'Opening line\r\n\r\n> Nested quote\nLast line');
+  tracker.remember(session, 'second', 'Other message');
+  const matches = (body: string) => tracker.isQuotedTruncated(session, { inReplyTo: 'first', body });
+
+  assert.equal(matches('My reply\nLast line'), true);
+  assert.equal(matches('  > Opening line'), true);
+  assert.equal(matches('> > Nested quote'), true);
+  assert.equal(matches('> Other message'), false);
+  assert.equal(tracker.isQuotedTruncated(session, { forwardOf: 'second', inReplyTo: 'first', body: 'Last line' }), true);
+  assert.equal(matches('My reply\n> \n'), false);
+  assert.equal(matches('> my own words'), false);
+  assert.equal(matches('> Last line'), true);
+});
+
 test('truncated quote tracker persists across draft reopen and same-mailbox recovery, and clears across mailboxes or clear()', () => {
   const tracker = createTruncatedQuoteTracker();
   const mailboxA = makeSession('u1', 'w1', 'mb1');
   const mailboxAUnconfirmed = makeSession('u1', 'w1', undefined);
   const mailboxB = makeSession('u1', 'w1', 'mb2');
 
+  const forward = { forwardOf: 'msg_long', body: '> long' };
   tracker.observe(mailboxA, [
     { id: 'msg_short', text: 'short', textTruncated: false },
     { id: 'msg_long', text: 'long', textTruncated: true },
   ]);
 
-  assert.equal(tracker.isQuotedTruncated(mailboxA, { forwardOf: 'msg_long' }), true);
-  assert.equal(tracker.isQuotedTruncated(mailboxA, { inReplyTo: 'msg_long' }), true);
-  assert.equal(tracker.isQuotedTruncated(mailboxA, { forwardOf: 'msg_short' }), false);
-  assert.equal(tracker.isQuotedTruncated(mailboxA, {}), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, forward), true);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, { inReplyTo: 'msg_long', body: 'long' }), true);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, { forwardOf: 'msg_short', body: '> short' }), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, { body: '> long' }), false);
 
   tracker.sync(undefined);
-  assert.equal(tracker.isQuotedTruncated(undefined, { forwardOf: 'msg_long' }), false);
+  assert.equal(tracker.isQuotedTruncated(undefined, forward), false);
   tracker.sync(mailboxAUnconfirmed);
-  assert.equal(tracker.isQuotedTruncated(mailboxAUnconfirmed, { forwardOf: 'msg_long' }), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxAUnconfirmed, forward), false);
   tracker.sync(mailboxA);
-  assert.equal(tracker.isQuotedTruncated(mailboxA, { forwardOf: 'msg_long' }), true);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, forward), true);
 
   tracker.sync(mailboxB);
-  assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_long' }), false);
-  assert.equal(tracker.isQuotedTruncated(mailboxA, { forwardOf: 'msg_long' }), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxB, forward), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxA, forward), false);
 
-  tracker.remember(mailboxB, 'msg_b');
-  assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b' }), true);
+  tracker.remember(mailboxB, 'msg_b', 'long');
+  assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b', body: '> long' }), true);
   tracker.clear();
-  assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b' }), false);
+  assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b', body: '> long' }), false);
 });

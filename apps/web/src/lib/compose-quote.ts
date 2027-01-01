@@ -79,7 +79,7 @@ export function composeDraft(
 
 type MailboxScope = { userId: Id; workspaceId: Id; mailboxId: Id };
 type TrackerSession = Pick<Session, 'user' | 'workspace' | 'mailbox'>;
-type QuotedSource = Pick<Draft, 'forwardOf' | 'inReplyTo'>;
+type QuotedSource = Pick<Draft, 'forwardOf' | 'inReplyTo' | 'body'>;
 
 function mailboxScope(session: TrackerSession | undefined): MailboxScope | undefined {
   return session?.mailbox
@@ -91,43 +91,57 @@ function sameScope(a: MailboxScope | undefined, b: MailboxScope | undefined): bo
   return !!a && !!b && a.userId === b.userId && a.workspaceId === b.workspaceId && a.mailboxId === b.mailboxId;
 }
 
+// FNV-1a lets the mailbox tracker compare lines without keeping the original text.
+function lineFingerprint(line: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < line.length; i++) hash = Math.imul(hash ^ line.charCodeAt(i), 16777619);
+  return hash;
+}
+
 export function createTruncatedQuoteTracker() {
   let owner: MailboxScope | undefined;
-  const ids = new Set<Id>();
+  const previews = new Map<Id, Set<number>>();
 
   function sync(session: TrackerSession | undefined) {
     const next = mailboxScope(session);
     if (next && !sameScope(owner, next)) {
       owner = next;
-      ids.clear();
+      previews.clear();
     }
   }
 
-  function remember(session: TrackerSession | undefined, messageId: Id) {
-    const scope = mailboxScope(session);
-    if (!scope) return;
-    if (!sameScope(owner, scope)) {
-      owner = scope;
-      ids.clear();
-    }
-    ids.add(messageId);
+  function remember(session: TrackerSession | undefined, messageId: Id, preview: string) {
+    if (!session?.mailbox) return;
+    sync(session);
+    if (previews.has(messageId)) return;
+    const lines = preview.split('\n').map(line => line.trim()).filter(Boolean);
+    previews.set(messageId, new Set(lines.map(lineFingerprint)));
   }
 
   function observe(session: TrackerSession | undefined, messages: readonly Pick<Message, 'id' | 'text' | 'textTruncated'>[]) {
     for (const message of messages) {
-      if (messageText(message).truncated) remember(session, message.id);
+      const text = messageText(message);
+      if (text.truncated) remember(session, message.id, text.preview);
     }
   }
 
   function isQuotedTruncated(session: TrackerSession | undefined, draft: QuotedSource | undefined): boolean {
     if (!draft || !sameScope(owner, mailboxScope(session))) return false;
-    return (draft.forwardOf !== undefined && ids.has(draft.forwardOf))
-      || (draft.inReplyTo !== undefined && ids.has(draft.inReplyTo));
+    return [draft.forwardOf, draft.inReplyTo].some(source => {
+      const lines = source && previews.get(source);
+      if (!lines) return false;
+      // quoteMessage adds one prefix per line. A retained line can also be unprefixed.
+      return draft.body.split('\n').some(raw => {
+        const line = raw.trim();
+        return lines.has(lineFingerprint(line))
+          || (line.startsWith('>') && lines.has(lineFingerprint(line.slice(1).trimStart())));
+      });
+    });
   }
 
   function clear() {
     owner = undefined;
-    ids.clear();
+    previews.clear();
   }
 
   return { sync, remember, observe, isQuotedTruncated, clear };

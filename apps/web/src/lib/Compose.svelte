@@ -18,8 +18,8 @@
   import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailApiError, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { initial, restoredEdits, quotedTextTruncated, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
-    initial: ComposeDraft; restoredEdits?: DraftEdits; quotedTextTruncated: boolean; identities: Identity[]; api: MailService; m3: boolean;
+  let { initial, restoredEdits, hasTruncatedQuote, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
+    initial: ComposeDraft; restoredEdits?: DraftEdits; hasTruncatedQuote: (draft: ComposeDraft) => boolean; identities: Identity[]; api: MailService; m3: boolean;
     draftUploads: boolean; fileLinks?: boolean; limits?: Limits;
     onClose: () => void; onStatus: (message: string) => void;
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
@@ -35,8 +35,7 @@
   const { lostSave, replacement: earlierReplacement, lostSend, edits } = startInitial();
   let replacement = earlierReplacement;
   let form = $state<FormEdits>(edits);
-  // Reply and forward keep the source ID even after the last line quoted by quoteMessage is removed.
-  const showTruncationWarning = $derived(quotedTextTruncated && /^[ \t]*>/m.test(form.body));
+  const showTruncationWarning = $derived(hasTruncatedQuote(form));
   export function snapshotEdits(): DraftEdits {
     const saveOpen = !('id' in form) && (creating || createUnconfirmed);
     const sendOpen = sending || sendUnconfirmed;
