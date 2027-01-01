@@ -1005,7 +1005,11 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 });
 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
-const browserInvocation = /^[ \t]*(?:npm[ \t]+run(?:-script)?[ \t]+test:e2e|(?:(?:npx|npm[ \t]+exec[ \t]+--)[ \t]+)?playwright[ \t]+test)(?=[\s;&|]|$)/m;
+const npmLeadingFlag = "(?:(?:-w|--workspace|--prefix|-C)[ \\t]+\\S+|(?:--workspace|--prefix)=\\S+)[ \\t]+";
+const browserInvocation = new RegExp(
+  `^[ \\t]*(?:npm[ \\t]+(?:${npmLeadingFlag})*run(?:-script)?[ \\t]+test:e2e|(?:(?:npx|npm[ \\t]+(?:${npmLeadingFlag})*exec[ \\t]+--)[ \\t]+)?playwright[ \\t]+test)(?=[\\s;&|]|$)`,
+  "m",
+);
 const installCommand = "npm exec -- playwright install --with-deps chromium";
 
 function browserStep(steps) {
@@ -1089,6 +1093,7 @@ test("ci.yml: browser policy rejects a second shard matrix even when Check needs
 for (const [label, axis, command, uploadTraces] of [
   ["without trace upload", "shard", "npm run test:e2e --", false],
   ["with a different matrix axis", "part", "npm exec -- playwright test", true],
+  ["with workspace flag before run", "part", 'npm --workspace @riaklo/mail-web run test:e2e --', true],
 ]) {
   test(`ci.yml: browser policy rejects a differently named second 12-shard job ${label}`, () => {
     const jobs = structuredClone(workflowFor("ci.yml").jobs);
