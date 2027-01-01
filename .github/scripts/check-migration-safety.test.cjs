@@ -32,6 +32,29 @@ test("a NOT NULL column without a default is flagged", () => {
   assert.deepEqual(kinds("ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT '';"), []);
 });
 
+test("NOT NULL additions require a non-NULL default or a generated expression", () => {
+  for (const column of [
+    "bad INTEGER NOT NULL DEFAULT NULL",
+    "bad INTEGER NOT NULL DEFAULT ((NuLl))",
+    "bad INTEGER NOT NULL DEFAULT 1 DEFAULT NULL",
+    "generated INTEGER NOT NULL",
+  ]) {
+    assert.deepEqual(kinds(`ALTER TABLE sample ADD COLUMN ${column};`), ["not-null:sample"], column);
+  }
+  for (const column of [
+    "generated INTEGER NOT NULL DEFAULT 0",
+    "label TEXT DEFAULT 'NULL' NOT NULL",
+    "label TEXT NOT NULL DEFAULT null$label",
+    "score REAL NOT NULL DEFAULT.5",
+    "score INTEGER NOT NULL DEFAULT (1)",
+    "score INTEGER NOT NULL DEFAULT NULL DEFAULT 1",
+    "score INTEGER GENERATED ALWAYS AS (id + 1) VIRTUAL NOT NULL",
+    "score INTEGER AS (id + 1) NOT NULL",
+  ]) {
+    assert.deepEqual(kinds(`ALTER TABLE sample ADD ${column};`), [], column);
+  }
+});
+
 test("a table created in the same file may be dropped or renamed there", () => {
   assert.deepEqual(
     kinds("CREATE TABLE t_new (id TEXT); ALTER TABLE t_new RENAME TO t_final; DROP TABLE t_new;"),

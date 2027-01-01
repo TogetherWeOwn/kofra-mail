@@ -207,6 +207,38 @@ test("a bracket-quoted column named default still needs a real DEFAULT", t => {
   outcome(run({ serves }), 0, /Checked 1 migration file/);
 });
 
+for (const [column, suffix, safeSuffix] of [
+  ["bad", " DEFAULT NULL", " DEFAULT 0"],
+  ["generated", "", " GENERATED ALWAYS AS (0) VIRTUAL"],
+]) {
+  test(`cold workflow rejects a NOT NULL addition with ${column === "bad" ? "DEFAULT NULL" : "a column named generated"}`, t => {
+    const { commit, run } = fixture(t);
+    const create = "CREATE TABLE sample (id TEXT);";
+    const base = commit({ [initial]: create });
+    const serves = { [backend]: base, [web]: base };
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    const populated = create + "INSERT INTO sample VALUES ('existing');";
+    const databaseSql = populated + "CREATE TABLE d1_migrations (id, name);" +
+      `INSERT INTO d1_migrations VALUES (1, '${initial}');`;
+    db.exec(populated);
+
+    const add = `ALTER TABLE sample ADD COLUMN ${column} INTEGER NOT NULL`;
+    const unsafe = add + suffix + ";";
+    assert.throws(() => db.exec(unsafe), /Cannot add a NOT NULL column with default value NULL/);
+    commit({ [initial]: create, [later]: unsafe });
+    const result = run({ serves, databaseSql });
+    outcome(result, 1, /adds a NOT NULL column to sample without a DEFAULT/);
+    assert.match(result.stdout, /Not rollback-safe\.\n$/);
+
+    const safe = add + safeSuffix + ";";
+    db.exec(safe + "INSERT INTO sample (id) VALUES ('old writer');");
+    assert.deepEqual(db.prepare(`SELECT ${column} AS value FROM sample ORDER BY id`).all().map(row => row.value), [0, 0]);
+    commit({ [initial]: create, [later]: safe });
+    outcome(run({ serves, databaseSql }), 0, /Checked 1 migration file/);
+  });
+}
+
 test("the scanner checks references at each serving commit and HEAD, and deploy refuses DROP even without a reference", t => {
   const { commit, run } = fixture(t);
   const backendBase = commit({ [initial]: initialSql });

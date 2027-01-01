@@ -92,7 +92,7 @@ function inspect(sql) {
           !/^(constraint|primary|foreign|unique|check|index|default)$/i.test(bare(m[1]))) {
           findings.push({ kind: "reference", name: bare(m[1]), message: `drops column ${table}.${bare(m[1])}` });
         } else if (/^add\s+(?:column\s+)?(?!constraint\b|primary\b|foreign\b|unique\b|check\b)/i.test(part) &&
-          /\bnot\s+null\b/i.test(columnClauses(part)) && !/\bdefault\b|\bgenerated\b/i.test(columnClauses(part))) {
+          addsNotNullWithoutValue(part)) {
           findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT` });
         } else if (/^alter\s+(?:column\s+)?\S+\s+set\s+not\s+null\b/i.test(part)) {
           findings.push({ kind: "not-null", name: table, message: `sets a column of ${table} NOT NULL` });
@@ -107,9 +107,18 @@ function inspect(sql) {
   return findings;
 }
 
+function addsNotNullWithoutValue(part) {
+  const clauses = columnClauses(part).replace(/^add\s+(?:column\s+)?\S+\s*/i, "");
+  if (!/\bnot\s+null\b/i.test(clauses) || /(?:^|\s)as\s*\(/i.test(clauses)) return false;
+  // SQLite uses the last DEFAULT clause when a column has more than one.
+  const value = /^(?:.*\s)?default(?=\s|[(+.-])\s*(\S.*)/i.exec(clauses)?.[1];
+  return !value || /^(?:null(?:\s|$)|\(\s*null\s*\))/i.test(value);
+}
+
 function columnClauses(part) {
   let out = "";
   let depth = 0;
+  let groupStart;
   for (let i = 0; i < part.length; i += 1) {
     const ch = part[i];
     const endQuote = quotedEnd(part, i);
@@ -117,11 +126,17 @@ function columnClauses(part) {
       out += depth ? " " : " Q ";
       i = endQuote - 1;
     } else if (ch === "(") {
-      if (depth === 0) out += " ( ";
+      if (depth === 0) {
+        groupStart = i + 1;
+        out += " ( ";
+      }
       depth += 1;
     } else if (ch === ")") {
       depth -= 1;
-      if (depth === 0) out += " ) ";
+      if (depth === 0) {
+        if (/^[\s(]*null[\s)]*$/i.test(part.slice(groupStart, i))) out += "NULL";
+        out += " ) ";
+      }
     } else if (depth === 0) {
       out += ch;
     }
