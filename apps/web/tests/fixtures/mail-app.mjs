@@ -88,10 +88,13 @@ process.once('SIGINT', terminate);
 try {
   http = createHttpServer((req, res) => {
     void (async () => {
-      if (req.method === 'POST' && req.url === '/__fixture/deliver-second' && backend) {
+      if (req.method === 'POST' && backend &&
+        (req.url === '/__fixture/deliver-second' || req.url === '/__fixture/deliver-same-subject')) {
         try {
+          const second = req.url === '/__fixture/deliver-second';
+          const to = second ? { name: 'Jordan Member', email: 'member@example.com' } : { name: 'Alex Morgan', email: 'hello@example.com' };
           const delivered = await backend.deliver({ from: { name: 'Mira Chen', email: 'mira@example.net' },
-            to: [{ name: 'Jordan Member', email: 'member@example.com' }], subject: 'Floor plan revisions', text: 'Second mailbox.' }, 'member');
+            to: [to], subject: 'Floor plan revisions', text: second ? 'Second mailbox.' : 'A separate floor plan.' }, second ? 'member' : 'demo');
           res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(delivered));
         } catch { res.writeHead(500).end(); }
         return;
