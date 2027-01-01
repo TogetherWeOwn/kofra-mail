@@ -102,6 +102,8 @@ Errors are RFC 9457 `application/problem+json`, in the same shape as the Kofra A
 - **Not yet available:** a feature whose dependency is not live (for example `importFromDrive` before the Drive picker) answers 501 `feature_unavailable`, and `Session.features` reports it as off.
 - **No content in errors:** `detail` never contains message content, other mailboxes' addresses or secrets.
 
+The HTTP client and in-memory fake accept an optional `AbortSignal` on `getSettings` and `listIdentities`. A pre-aborted read rejects with the exact `signal.reason` before it starts. In the HTTP client, a response that arrives after cancellation is discarded before it can call `onProblem`. A new read can retry with a fresh signal or no signal.
+
 ## 7. Routes
 
 `ROUTES` in `src/routes.ts` is normative: method, path, success status, idempotency, `If-Match`, `state`, access and re-authentication per operation. All paths are under `/api/v1`.
