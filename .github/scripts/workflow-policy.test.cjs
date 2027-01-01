@@ -1224,7 +1224,7 @@ function assertTraceDelivery({ strategy, steps }) {
     const workspaceRelative = include.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
     // The artifact action treats brace expansion and extglob syntax as literal text.
     const pattern = posix.normalize(workspaceRelative).replace(/\/$/, "")
-      .replace(/[{}()]/g, "\\$&");
+      .replace(/[\\{}()]/g, "\\$&");
     if (pattern === ".") return true;
 
     // An upload can match the trace directory, one of its parents, or a path inside it.
