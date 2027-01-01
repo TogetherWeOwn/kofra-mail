@@ -3,7 +3,7 @@ import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { expect, test as playwright, type Frame, type Page } from '@playwright/test';
+import { errors, expect, test as playwright, type Frame, type Page } from '@playwright/test';
 import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { build } from 'vite';
 import { createSignedRuntime } from '../../../workers/mail-content/test/signed-runtime.ts';
@@ -54,6 +54,21 @@ async function listen(handler: (...args: Parameters<RequestListener>) => Promise
   return { port: (server.address() as AddressInfo).port, drain, close };
 }
 
+function deferFixtureResponse() {
+  const body = Promise.withResolvers<string>();
+  return {
+    resolve: body.resolve,
+    reject: body.reject,
+    async response() { return new Response(await body.promise); },
+  };
+}
+
+async function checkListenerReleased(port: number) {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => probe.listen(port, '127.0.0.1', resolve).once('error', reject));
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+}
+
 playwright('fixture teardown succeeds repeatedly after a healthy request', async ({ request }) => {
   const server = await listen(async (_, response) => { response.end('ok'); });
   try {
@@ -88,18 +103,47 @@ playwright('fixture teardown preserves a rejection that cannot be converted to t
   }
 });
 
+playwright('fixture delivers separate bodies to concurrent and repeated requests', async ({ request }) => {
+  const answer = deferFixtureResponse();
+  const bothStarted = Promise.withResolvers<void>();
+  let started = 0;
+  const server = await listen(async (_, response) => {
+    if (++started === 2) bothStarted.resolve();
+    response.end(await (await answer.response()).text());
+  });
+  const url = `http://127.0.0.1:${server.port}/`;
+  try {
+    const pending = Promise.all([request.get(url), request.get(url)]);
+    await Promise.race([bothStarted.promise, pending]);
+    answer.resolve('done');
+    const results = [...await pending, await request.get(url)];
+    for (const result of results) {
+      expect(result.status()).toBe(200);
+      expect(await result.text()).toBe('done');
+    }
+  } finally {
+    answer.resolve('done');
+    await server.close();
+  }
+});
+
 async function checkDisconnect(
   page: Pick<Page, 'goto' | 'close'>,
   outcome: 'late rejection' | 'delayed success',
   timeout?: PromiseWithResolvers<never>,
+  requestCount = 1,
 ) {
   const started = Promise.withResolvers<void>();
   const disconnected = Promise.withResolvers<void>();
-  const answer = Promise.withResolvers<Response>();
+  const answer = deferFixtureResponse();
+  let startsRemaining = requestCount;
+  let closesRemaining = requestCount;
   const server = await listen(async (_, response) => {
-    response.once('close', disconnected.resolve);
-    started.resolve();
-    response.end(await (await answer.promise).text());
+    response.once('close', () => {
+      if (--closesRemaining === 0) disconnected.resolve();
+    });
+    if (--startsRemaining === 0) started.resolve();
+    response.end(await (await answer.response()).text());
   });
   const deadline = timeout ?? Promise.withResolvers<never>();
   const timer = setTimeout(() => deadline.reject(new Error('Timed out waiting for disconnect')), 10_000);
@@ -121,18 +165,44 @@ async function checkDisconnect(
       answer.reject(failure);
       await Promise.all([closing, concurrent].map((result) => expect(result).rejects.toBe(failure)));
     } else {
-      answer.resolve(new Response('done'));
+      answer.resolve('done');
       await Promise.all([closing, concurrent]);
     }
     expect(early).toBe(false);
   } finally {
     clearTimeout(timer);
     // Release the handler before close drains it, even if the page never disconnected.
-    answer.resolve(new Response('done'));
+    answer.resolve('done');
     if (failure) await expect(server.close()).rejects.toBe(failure);
     else await server.close();
   }
 }
+
+playwright('fixture teardown preserves a navigation timeout with concurrent requests', async ({ page, request }) => {
+  let port = 0;
+  let navigation: ReturnType<Page['goto']>;
+  let secondRequest: Promise<unknown> | undefined;
+  let navigationError: unknown;
+  const result = await checkDisconnect({
+    goto(url) {
+      port = Number(new URL(url).port);
+      secondRequest = request.get(url).catch((error: unknown) => error);
+      navigation = page.goto(url, { timeout: 2_000 });
+      return navigation;
+    },
+    async close() {
+      // The helper reaches this point only after both requests are waiting for the answer.
+      await navigation.catch((error: unknown) => {
+        navigationError = error;
+        throw error;
+      });
+    },
+  }, 'delayed success', undefined, 2).catch((error: unknown) => error);
+  await secondRequest;
+  await checkListenerReleased(port);
+  expect(navigationError).toBeInstanceOf(errors.TimeoutError);
+  expect(result).toBe(navigationError);
+});
 
 for (const outcome of ['late rejection', 'delayed success'] as const) {
   playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
@@ -158,9 +228,7 @@ for (const stage of ['navigation failure', 'close rejection', 'disconnect timeou
       },
     }, 'delayed success', deadline);
     await expect(result).rejects.toBe(failure);
-    const probe = createServer();
-    await new Promise<void>((resolve, reject) => probe.listen(port, '127.0.0.1', resolve).once('error', reject));
-    await new Promise<void>((resolve) => probe.close(() => resolve()));
+    await checkListenerReleased(port);
   });
 }
 
