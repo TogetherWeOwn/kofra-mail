@@ -10,8 +10,17 @@ const destinations = { Archive: 'Archive', Delete: 'Trash' } as const;
 type Action = keyof typeof destinations;
 
 const row = (page: Page, subject: string) => page.locator('button.open-mail').filter({ hasText: subject });
-const notice = (page: Page, action: Action) => page.getByRole('alert').filter({ hasText: `The move to ${destinations[action]} was cancelled.` });
+const cancelled = (action: Action) => `The move to ${destinations[action]} was cancelled. Check your search results and try again.`;
 const moved = (page: Page, action: Action) => page.getByText(`Moved to ${destinations[action]}.`);
+
+async function expectWarnings(page: Page, ...expected: string[]) {
+  const alerts = page.getByRole('alert');
+  await expect(alerts).toHaveCount(expected.length);
+  for (let i = 0; i < expected.length; i++) await expect(alerts.nth(i)).toBeVisible();
+  // A later render can replace or duplicate the first warning. Check the whole list again after paint.
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  expect((await alerts.allInnerTexts()).sort()).toEqual(expected.sort());
+}
 
 function serviceAt(origin: string) {
   return createHttpMailService({ baseUrl: `${origin}/api/v1`, fetch: (input, init) => {
@@ -95,13 +104,15 @@ async function refuseNextResult(page: Page, origin: string, action: Action, held
   await row(page, other).click();
   await opening.reached;
   const confirmation = await holdNext(page, '**/api/v1/session');
-  await service.updateMailbox(mailbox.id, { ownerUserId: nextOwner.id });
+  const giveAway = () => service.updateMailbox(mailbox.id, { ownerUserId: nextOwner.id });
+  await giveAway();
   opening.release();
   await confirmation.reached;
   await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
 
   return {
-    id, otherId, moves, extra, confirm: confirmation.release,
+    id, otherId, moves, extra, giveAway, confirm: confirmation.release,
+    mailboxState: async () => (await service.getSession()).state,
     extraFolders: async () => extra && (await service.getThread(extra.id)).thread.folders,
     folders: async () => (await service.getThread(id)).thread.folders,
     giveBack: () => service.updateMailbox(mailbox.id, { ownerUserId: session.user.id }),
@@ -133,10 +144,9 @@ for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled b
   await expect(page.getByRole('alert')).toHaveCount(0);
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
-  await expect(notice(page, action)).toBeVisible();
+  await expectWarnings(page, cancelled(action));
   await requestsToStop(page);
-  await expect(page.getByRole('alert')).toHaveCount(1);
-  await expect(notice(page, action)).toBeVisible();
+  await expectWarnings(page, cancelled(action));
   await expect(moved(page, action)).toHaveCount(0);
   expect(moves).toEqual([]);
   await page.reload();
@@ -157,7 +167,7 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   if (order === 'after the retry finishes') await finishFirst();
   await requestsToStop(page);
   await expect(moved(page, 'Delete')).toBeVisible();
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectWarnings(page);
   expect(moves).toEqual([{ ids: [id], folder: 'trash' }]);
   await page.reload();
   await expect(row(page, other)).toBeVisible();
@@ -178,26 +188,82 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
   if (order === 'after the retry finishes') await finishFirst();
   await requestsToStop(page);
   await expect(moved(page, 'Delete')).toBeVisible();
-  await expect(page.getByRole('alert')).toHaveCount(0);
+  await expectWarnings(page);
   // The first request failed before it reached the server.
   expect(moves).toEqual([{ ids: [id], folder: 'trash' }, { ids: [id], folder: 'trash' }]);
   expect(await folders()).toEqual(['trash']);
 });
 
 for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${held === 'read' ? 'cancelled' : 'failed'} warning after retrying just one result`, oncePerLayout, async ({ page, origins }) => {
-  const { giveBack, confirm, finishFirst, folders, extraFolders, extra } = await refuseNextResult(
+  const { id, moves, giveBack, confirm, finishFirst, folders, extraFolders, extra } = await refuseNextResult(
     page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
   await giveBack();
   confirm();
   await moveFromResults(page, 'Delete');
   await expect(moved(page, 'Delete')).toBeVisible();
   await finishFirst();
-  const warning = page.getByRole('alert');
-  await expect(warning).toHaveCount(1);
-  if (held === 'read') await expect(notice(page, 'Delete')).toBeVisible();
-  else await expect(warning).toHaveText('Failed to fetch');
+  await expectWarnings(page, held === 'read' ? cancelled('Delete') : 'Failed to fetch');
+  const retry = { ids: [id], folder: 'trash' };
+  expect(moves).toEqual(held === 'read' ? [retry] : [{ ids: [id, extra!.id], folder: 'trash' }, retry]);
+  await expect(row(page, extra!.subject)).toBeVisible();
+  await expect(row(page, target)).toHaveCount(0);
   expect(await folders()).toEqual(['trash']);
   expect(await extraFolders()).toEqual(extra?.folders);
+});
+
+test('a bulk Delete retry stops when it finds another mailbox', oncePerLayout, async ({ page, origins }) => {
+  const first = await refuseNextResult(page, origins.appOrigin, 'Delete', 'read', 'answered', true);
+  await first.giveBack();
+  first.confirm();
+  await expect(page.getByRole('heading', { name: other })).toBeVisible();
+  await requestsToStop(page);
+  const retry = await holdNext(page, '**/api/v1/session');
+  await moveFromResults(page, 'Delete');
+  await retry.reached;
+  await first.giveAway();
+  await first.assignSecond();
+  const state = await first.mailboxState();
+  retry.release();
+  await expect(page.getByText('No conversations here.')).toBeVisible();
+  await first.finishFirst();
+  await expectWarnings(page);
+  await expect(moved(page, 'Delete')).toHaveCount(0);
+  expect(first.moves).toEqual([]);
+  expect(await first.mailboxState()).toBe(state);
+  await first.returnSecond();
+  await first.giveBack();
+  expect(await first.folders()).toEqual(['inbox']);
+  expect(await first.extraFolders()).toEqual(first.extra?.folders);
+});
+
+test('a bulk Delete keeps the cancellation when a retry of just one result replies late', oncePerLayout, async ({ page, origins }) => {
+  const { id, moves, giveBack, confirm, finishFirst, folders, extraFolders, extra } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete', 'read', 'answered', true);
+  await giveBack();
+  // Save the retry, but keep its reply from Mail until the original Delete is cancelled.
+  const saved = Promise.withResolvers<number>();
+  const release = Promise.withResolvers<void>();
+  await page.route('**/api/v1/threads/update?bound=1', async route => {
+    const response = await route.fetch();
+    saved.resolve(response.status());
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  confirm();
+  await moveFromResults(page, 'Delete');
+  expect(await saved.promise).toBe(200);
+  await finishFirst();
+  await expectWarnings(page, cancelled('Delete'));
+  await expect(moved(page, 'Delete')).toHaveCount(0);
+
+  release.resolve();
+  await expect(moved(page, 'Delete')).toBeVisible();
+  await expect(page.locator('button.open-mail')).toHaveCount(2);
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  await expectWarnings(page, cancelled('Delete'));
+  expect(moves).toEqual([{ ids: [id], folder: 'trash' }]);
+  expect(await folders()).toEqual(['trash']);
+  expect(await extraFolders()).toEqual(extra!.folders);
 });
 
 test('a Delete that may arrive after a newer Archive keeps its warning', oncePerLayout, async ({ page, origins }) => {
@@ -209,7 +275,7 @@ test('a Delete that may arrive after a newer Archive keeps its warning', oncePer
   expect(await folders()).toEqual(['archive']);
   await finishFirst();
   expect(await folders()).toEqual(['trash']);
-  await expect(page.getByRole('alert')).toHaveCount(1);
+  await expectWarnings(page, 'Failed to fetch');
 });
 
 for (const order of ['after', 'before'] as const) test(`a Delete that may have arrived ${order} its retry is cancelled keeps its warning`, oncePerLayout, async ({ page, origins }) => {
@@ -224,10 +290,10 @@ for (const order of ['after', 'before'] as const) test(`a Delete that may have a
   await row(page, other).click();
   if (order === 'before') await finishFirst();
   check.release();
-  await expect(notice(page, 'Delete')).toBeVisible();
+  await expect(page.getByText(cancelled('Delete'), { exact: true })).toBeVisible();
   if (order === 'after') await finishFirst();
   expect(await folders()).toEqual(['trash']);
-  await expect(page.getByRole('alert')).toHaveCount(2);
+  await expectWarnings(page, cancelled('Delete'), 'Failed to fetch');
 });
 
 test('an Archive refused because of a newer Delete stays out of its outcome', oncePerLayout, async ({ page, origins }) => {
@@ -254,8 +320,7 @@ test('a cancelled Delete is still reported after another conversation moves', on
   await page.getByRole('button', { name: 'Archive', exact: true }).click();
   await expect(moved(page, 'Archive')).toBeVisible();
   await finishFirst();
-  await expect(notice(page, 'Delete')).toBeVisible();
-  await expect(page.getByRole('alert')).toHaveCount(1);
+  await expectWarnings(page, cancelled('Delete'));
   expect(moves).toEqual([{ ids: [otherId], folder: 'archive' }]);
   expect(await folders()).toEqual(['inbox']);
 });
@@ -276,10 +341,9 @@ for (const { first, held, end, results } of [
     } });
   });
   confirm();
-  await expect(page.getByRole('alert').filter({ hasText: 'Conversation unavailable' })).toBeVisible();
+  await expect(page.getByText('Conversation unavailable', { exact: true })).toBeVisible();
   await requestsToStop(page);
-  await expect(page.getByRole('alert')).toHaveCount(2);
-  await expect(notice(page, 'Delete')).toHaveCount(results === 'stay' ? 1 : 0);
+  await expectWarnings(page, 'Conversation unavailable', results === 'stay' ? cancelled('Delete') : 'Failed to fetch');
   await expect(page.locator('button.open-mail')).toHaveCount(results === 'stay' ? 3 : 0);
   await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(results === 'stay' ? 0 : 1);
 });
