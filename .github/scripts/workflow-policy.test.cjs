@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
-const { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
+const { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join, posix } = require("node:path");
 const { before, test } = require("node:test");
@@ -1171,11 +1171,11 @@ test("change detection fails open: an unknown path or an unresolved diff runs ev
 
 const ROOT = join(__dirname, "../..");
 
-// An exported copy of the workflow tests may leave the Makefile out.
-test("ci.yml: the Test jobs run every command of make test once, with no backend shard missing or repeated", { skip: !existsSync(join(ROOT, "Makefile")) && "no Makefile in this copy" }, () => {
+test("ci.yml: the Test jobs run every command of make test once, with no backend shard missing or repeated", () => {
   const commands = (target) => {
     const { PATH, HOME } = process.env;
-    const { status, stdout, stderr } = spawnSync("make", ["-n", target], { cwd: ROOT, encoding: "utf8", env: { PATH, HOME } });
+    const { error, status, stdout, stderr } = spawnSync("make", ["-f", "Makefile", "-n", target], { cwd: ROOT, encoding: "utf8", env: { PATH, HOME } });
+    assert.ifError(error);
     assert.equal(status, 0, stderr);
     return stdout.split("\n").filter(Boolean);
   };
