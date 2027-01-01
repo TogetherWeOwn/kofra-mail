@@ -1,5 +1,5 @@
 import { createHttpMailService, type Folder } from '@riaklo/mail-contract';
-import type { Page, Request as PageRequest } from '@playwright/test';
+import type { Page, Request as PageRequest, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 // The order of requests does not depend on the colour scheme.
@@ -221,17 +221,101 @@ for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${h
   expect(await extraFolders()).toEqual(extra?.folders);
 });
 
-async function holdDeleteReply(page: Page) {
-  const saved = Promise.withResolvers<number>();
-  const release = Promise.withResolvers<void>();
-  await page.route('**/api/v1/threads/update?bound=1', async route => {
-    const response = await route.fetch();
-    saved.resolve(response.status());
-    await release.promise;
-    await route.fulfill({ response });
-  });
-  return { saved: saved.promise, release: release.resolve };
+async function holdDeleteReply(page: Page, id: string) {
+  const url = '**/api/v1/threads/update?bound=1';
+  const saved = Promise.withResolvers<number | undefined>();
+  const released = Promise.withResolvers<void>();
+  let armed = true;
+
+  function disarm() {
+    if (!armed) return;
+    armed = false;
+    page.off('request', onNavigation);
+    if (!page.isClosed()) return page.unroute(url, intercept);
+  }
+  function release() {
+    saved.resolve(undefined); // Interrupted before the server replied.
+    released.resolve(disarm());
+    page.off('close', release).off('crash', release);
+  }
+  function onNavigation(request: PageRequest) {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) release();
+  }
+  async function intercept(route: Route) {
+    const request = route.request();
+    if (!armed || request.method() !== 'POST') return route.fallback();
+    const { ids, set } = request.postDataJSON();
+    if (ids?.length !== 1 || ids[0] !== id || set?.folder !== 'trash') return route.fallback();
+    try {
+      // Remove only this handler before fetching. Later writes must not wait for this reply.
+      await disarm();
+      const response = await route.fetch();
+      saved.resolve(response.status());
+      await released.promise;
+      if (!page.isClosed()) await route.fulfill({ response });
+    } finally {
+      release();
+    }
+  }
+  await page.route(url, intercept);
+  page.on('close', release).on('crash', release).on('request', onNavigation);
+  return {
+    saved: saved.promise, released: released.promise, release,
+    [Symbol.asyncDispose]() {
+      release();
+      return released.promise;
+    },
+  };
 }
+
+test('a second Delete completes after reload before releasing the first reply', oncePerLayout, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const { items } = await service.listThreads({ view: 'inbox' });
+  const id = items.find(item => item.subject === target)!.id;
+  const otherId = items.find(item => item.subject === other)!.id;
+  async function deleteResult(subject: string) {
+    await page.getByRole('checkbox', { name: `Select ${subject}`, exact: true }).check();
+    await page.getByRole('button', { name: 'Delete selected' }).click();
+  }
+  await page.goto('/');
+  await using reply = await holdDeleteReply(page, id);
+  let released = false;
+  void reply.released.then(() => { released = true; });
+  await page.getByRole('button', { name: `Star ${other}` }).click();
+  await expect(page.getByRole('button', { name: `Unstar ${other}` })).toBeEnabled();
+  await deleteResult(target);
+  expect(await reply.saved).toBe(200);
+  await expect(moved(page, 'Delete')).toHaveCount(0);
+  await page.reload();
+  await expect(row(page, other)).toHaveId(`open-${otherId}`);
+  await expect(row(page, target)).toHaveCount(0);
+  await deleteResult(other);
+  await expect(moved(page, 'Delete')).toBeVisible();
+  expect((await service.getThread(id)).thread.folders).toEqual(['trash']);
+  expect((await service.getThread(otherId)).thread.folders).toEqual(['trash']);
+  expect(released).toBe(false);
+  reply.release();
+});
+
+test('an unused Delete hold settles on navigation, early exit and page close', oncePerLayout, async ({ page }) => {
+  await using previous = await holdDeleteReply(page, 'unused');
+  await page.goto('/');
+  expect(await previous.saved).toBeUndefined();
+  await previous.released;
+
+  const unused = await holdDeleteReply(page, 'unused');
+  await expect(async () => {
+    await using reply = unused;
+    throw new Error('interrupted before Delete');
+  }).rejects.toThrow('interrupted before Delete');
+  expect(await unused.saved).toBeUndefined();
+  await unused.released;
+
+  await using pending = await holdDeleteReply(page, 'unused');
+  await page.close();
+  expect(await pending.saved).toBeUndefined();
+  await pending.released;
+});
 
 // All Mail excludes Spam and Trash. Include both to catch a move that predates the session check.
 async function foldersById(service: ReturnType<typeof serviceAt>, mailboxId: string) {
@@ -269,7 +353,8 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   first.confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
   await requestsToStop(page);
-  const retry = saved ? await holdDeleteReply(page) : await holdNext(page, '**/api/v1/session');
+  await using reply = saved ? await holdDeleteReply(page, id) : null;
+  const retry = reply ?? await holdNext(page, '**/api/v1/session');
   await moveFromResults(page, 'Delete');
   if ('saved' in retry) expect(await retry.saved).toBe(200);
   else await retry.reached;
@@ -328,38 +413,63 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   expect(await first.extraFolders()).toEqual(extra!.folders);
 });
 
-test('a bulk Delete keeps the cancellation when a retry of just one result replies late', oncePerLayout, async ({ page, origins }) => {
+for (const held of ['read', 'write'] as const) test(
+  `a bulk Delete keeps the ${held === 'read' ? 'cancellation' : 'failure'} when a retry of just one result replies late`, oncePerLayout, async ({ page, origins }) => {
   await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
   const { id, otherId, moves, giveBack, confirm, finishFirst, folders, extraFolders, extra } = await refuseNextResult(
-    page, origins.appOrigin, 'Delete', 'read', 'answered', true);
+    page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
   const remaining = { [other]: otherId, 'Long plain message': extra!.id };
   const original = { [target]: id, ...remaining };
   await giveBack();
-  // Save the retry, but keep its reply from Mail until the original Delete is cancelled.
-  const reply = await holdDeleteReply(page);
+  // Save the retry, but keep its reply from Mail until the original Delete ends.
+  await using reply = await holdDeleteReply(page, id);
   confirm();
   await moveFromResults(page, 'Delete', original);
   expect(await reply.saved).toBe(200);
   await expectResults(page, original);
   await finishFirst();
-  await expectWarnings(page, cancelled('Delete'));
+  // A failed write waits for the retry to settle before reporting its warning.
+  if (held === 'read') await expectWarnings(page, cancelled('Delete'));
+  else await expectWarnings(page);
   await expect(moved(page, 'Delete')).toHaveCount(0);
   await expectResults(page, original);
 
+  // Keep the first mismatch even if another render restores the warning before the next assertion.
+  const warning = held === 'read' ? cancelled('Delete') : 'Failed to fetch';
+  const stopWatching = await page.evaluateHandle(({ expected, visible }) => {
+    let mismatch: string[] | undefined;
+    function check() {
+      const warnings = Array.from(document.querySelectorAll<HTMLElement>('[role="alert"]'), alert =>
+        alert.checkVisibility({ visibilityProperty: true }) ? alert.innerText : '<hidden>');
+      // A failure appears only once the retry finishes. A cancellation is already visible.
+      if (!visible && warnings.length === 0) return;
+      visible = true;
+      if (warnings.length !== 1 || warnings[0] !== expected) mismatch ??= warnings;
+    }
+    const observer = new MutationObserver(check);
+    observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    check();
+    return () => {
+      observer.disconnect();
+      return mismatch;
+    };
+  }, { expected: warning, visible: held === 'read' });
   await page.clock.pauseAt(new Date('2030-01-01T00:01:00Z'));
   reply.release();
   await expect(moved(page, 'Delete')).toBeVisible();
   await expect(page.locator('button.open-mail')).toHaveCount(2);
   await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  // The retry's refresh must not dismiss the cancellation for the other result on a timer.
+  // The retry's refresh must not dismiss the warning for the other result on a timer.
   const alerts = page.getByRole('alert');
-  expect(await alerts.allInnerTexts()).toEqual([cancelled('Delete')]);
+  expect(await alerts.allInnerTexts()).toEqual([warning]);
   await page.clock.runFor(1_000);
-  expect(await alerts.allInnerTexts()).toEqual([cancelled('Delete')]);
+  expect(await alerts.allInnerTexts()).toEqual([warning]);
   await page.clock.resume();
-  await expectWarnings(page, cancelled('Delete'));
+  await expectWarnings(page, warning);
+  expect(await stopWatching.evaluate(stop => stop())).toBeUndefined();
   await expectResults(page, remaining);
-  expect(moves).toEqual([{ ids: [id], folder: 'trash' }]);
+  const retry = { ids: [id], folder: 'trash' };
+  expect(moves).toEqual(held === 'read' ? [retry] : [{ ids: [id, extra!.id], folder: 'trash' }, retry]);
   expect(await folders()).toEqual(['trash']);
   expect(await extraFolders()).toEqual(extra!.folders);
 });
