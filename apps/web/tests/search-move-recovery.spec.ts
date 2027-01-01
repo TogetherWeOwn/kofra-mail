@@ -44,10 +44,16 @@ async function watchWarning(page: Page, expected: string) {
     }
     const observer = new MutationObserver(check);
     observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
+    // Stylesheet and animation changes can hide a warning without a DOM mutation.
+    let frame = requestAnimationFrame(function checkFrame() {
+      check();
+      frame = requestAnimationFrame(checkFrame);
+    });
     check();
     (window as WarningPage).stopWatchingWarning = () => {
       check();
       observer.disconnect();
+      cancelAnimationFrame(frame);
       return mismatch;
     };
   }, expected);
@@ -62,17 +68,7 @@ function serviceAt(origin: string) {
   } });
 }
 
-async function requestsToStop(page: Page) {
-  let last = performance.now();
-  const requested = () => { last = performance.now(); };
-  page.on('request', requested);
-  await expect.poll(() => performance.now() - last, { timeout: 8_000 }).toBeGreaterThan(1_000);
-  page.off('request', requested);
-}
-
-type WaitForMail = (held?: PageRequest) => Promise<void>;
-
-function trackMailRequests(page: Page): WaitForMail {
+function trackMailRequests(page: Page) {
   const pending = new Set<PageRequest>();
   let requestEvents = 0;
   page.on('request', request => {
@@ -83,7 +79,7 @@ function trackMailRequests(page: Page): WaitForMail {
   const finished = (request: PageRequest) => { if (pending.delete(request)) requestEvents++; };
   page.on('requestfinished', finished).on('requestfailed', finished);
 
-  return async held => {
+  return async (...held: (PageRequest | undefined)[]) => {
     await expect.poll(async () => {
       // Give Mail a render to handle completed replies and start any follow-up reads.
       const beforePaint = requestEvents;
@@ -93,7 +89,7 @@ function trackMailRequests(page: Page): WaitForMail {
       });
       return {
         ready: ready && beforePaint === requestEvents,
-        pending: [...pending].filter(request => request !== held).map(request => request.url()),
+        pending: [...pending].filter(request => !held.includes(request)).map(request => request.url()),
       };
     }, { timeout: 8_000 }).toEqual({ ready: true, pending: [] });
   };
@@ -151,11 +147,39 @@ for (const end of ['answered', 'never sent'] as const) test(`mail readiness wait
     await finished;
   }
 });
+test('mail readiness excludes only the held request when two checks share a URL', oncePerLayout, async ({ page }) => {
+  const waitForMail = trackMailRequests(page);
+  await page.route('**/__mail-readiness', route => route.fulfill({
+    contentType: 'text/html', body: '<!doctype html><main id="mail-content" aria-busy="false"></main>',
+  }));
+  await page.goto('/__mail-readiness');
+  const startCheck = () => page.evaluate(() => { void fetch('/api/v1/session').catch(() => {}); });
+  const held = await holdNext(page, '**/api/v1/session', 'never sent');
+  await startCheck();
+  const first = await held.reached;
+  const next = await holdNext(page, '**/api/v1/session', 'never sent');
+  await startCheck();
+  const second = await next.reached;
+  let completed = false;
+  const ended = page.waitForEvent('requestfailed', request => request === second)
+    .then(() => { completed = true; });
+  const release = delay(3_000, undefined, { ref: false }).then(() => next.release());
+  try {
+    await waitForMail(first);
+    expect(completed).toBe(true);
+  } finally {
+    held.release();
+    next.release();
+    await ended;
+    await release;
+  }
+});
+
 /** Holds a move while its conversation is read again or while it is sent, and has another result refused meanwhile. */
 async function refuseNextResult(
   page: Page, origin: string, action: Action, held: 'read' | 'write' = 'read', end: End = 'answered', bulk = false,
-  waitForMail: WaitForMail = () => requestsToStop(page),
 ) {
+  const waitForMail = trackMailRequests(page);
   const service = serviceAt(origin);
   const session = await service.getSession();
   const mailbox = session.mailbox!;
@@ -208,11 +232,16 @@ async function refuseNextResult(
   const giveAway = () => service.updateMailbox(mailbox.id, { ownerUserId: nextOwner.id });
   await giveAway();
   opening.release();
-  await confirmation.reached;
+  const confirmationRequest = await confirmation.reached;
   await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
+  let confirming = false;
 
   return {
-    id, otherId, moves, extra, results, service, mailbox, second, giveAway, waitForOtherMail, confirm: confirmation.release,
+    id, otherId, moves, extra, results, service, mailbox, second, giveAway, waitForMail, waitForOtherMail,
+    confirm() {
+      confirming = true;
+      confirmation.release();
+    },
     mailboxState: async () => (await service.getSession()).state,
     extraFolders: async () => extra && (await service.getThread(extra.id)).thread.folders,
     folders: async () => (await service.getThread(id)).thread.folders,
@@ -224,7 +253,7 @@ async function refuseNextResult(
       const ended = end === 'answered' ? page.waitForEvent('requestfinished', isFirst) : page.waitForEvent('requestfailed', isFirst);
       first.release();
       await ended;
-      await waitForMail(held);
+      await waitForMail(held, confirming ? undefined : confirmationRequest);
     },
   };
 }
@@ -239,10 +268,10 @@ async function expectResults(page: Page, subjectsById: Record<string, string>) {
 }
 
 async function moveFromResults(
-  page: Page, action: Action, id: string, subjectsById?: Record<string, string>, waitForMail = () => requestsToStop(page),
+  page: Page, action: Action, id: string, waitForOtherMail: () => Promise<void>, subjectsById?: Record<string, string>,
 ) {
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
-  await waitForMail();
+  await waitForOtherMail();
   await page.getByRole('button', { name: 'Back to list' }).click();
   if (subjectsById) await expectResults(page, subjectsById);
   await checkboxFor(page, id).check();
@@ -250,7 +279,7 @@ async function moveFromResults(
 }
 
 for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled before Mail confirms the same mailbox again is reported once`, oncePerLayout, async ({ page, origins }) => {
-  const { moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, action);
+  const { moves, folders, giveBack, confirm, finishFirst, waitForMail } = await refuseNextResult(page, origins.appOrigin, action);
   await giveBack();
   await finishFirst();
   await expect(page.getByRole('heading', { name: 'Mailbox not confirmed' })).toBeVisible();
@@ -258,7 +287,7 @@ for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled b
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
   await expectWarnings(page, cancelled(action));
-  await requestsToStop(page);
+  await waitForMail();
   await expectWarnings(page, cancelled(action));
   await expect(moved(page, action)).toHaveCount(0);
   expect(moves).toEqual([]);
@@ -268,17 +297,17 @@ for (const action of ['Archive', 'Delete'] as const) test(`${action} cancelled b
 });
 
 for (const order of ['after the retry finishes', 'while the retry is sent'] as const) test(`a retried Delete is the only outcome when the first one is cancelled ${order}`, oncePerLayout, async ({ page, origins }) => {
-  const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { id, moves, folders, giveBack, confirm, finishFirst, waitForMail, waitForOtherMail } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await giveBack();
   const write = await holdNext(page, '**/api/v1/threads/update?bound=1');
   confirm();
-  await moveFromResults(page, 'Delete', id);
-  await write.reached;
-  if (order === 'while the retry is sent') await finishFirst();
+  await moveFromResults(page, 'Delete', id, waitForOtherMail);
+  const retryRequest = await write.reached;
+  if (order === 'while the retry is sent') await finishFirst(retryRequest);
   write.release();
   await expect(moved(page, 'Delete')).toBeVisible();
   if (order === 'after the retry finishes') await finishFirst();
-  await requestsToStop(page);
+  await waitForMail();
   await expect(moved(page, 'Delete')).toBeVisible();
   await expectWarnings(page);
   expect(moves).toEqual([{ ids: [id], folder: 'trash' }]);
@@ -289,17 +318,18 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
 });
 
 for (const order of ['after the retry finishes', 'while the retry is sent'] as const) test(`a retried Delete is the only outcome when the first one fails ${order}`, oncePerLayout, async ({ page, origins }) => {
-  const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write', 'never sent');
+  const { id, moves, folders, giveBack, confirm, finishFirst, waitForMail, waitForOtherMail } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete', 'write', 'never sent');
   await giveBack();
   const write = await holdNext(page, '**/api/v1/threads/update?bound=1');
   confirm();
-  await moveFromResults(page, 'Delete', id);
-  await write.reached;
-  if (order === 'while the retry is sent') await finishFirst();
+  await moveFromResults(page, 'Delete', id, waitForOtherMail);
+  const retryRequest = await write.reached;
+  if (order === 'while the retry is sent') await finishFirst(retryRequest);
   write.release();
   await expect(moved(page, 'Delete')).toBeVisible();
   if (order === 'after the retry finishes') await finishFirst();
-  await requestsToStop(page);
+  await waitForMail();
   await expect(moved(page, 'Delete')).toBeVisible();
   await expectWarnings(page);
   // The first request failed before it reached the server.
@@ -308,11 +338,11 @@ for (const order of ['after the retry finishes', 'while the retry is sent'] as c
 });
 
 for (const held of ['read', 'write'] as const) test(`a bulk Delete keeps the ${held === 'read' ? 'cancelled' : 'failed'} warning after retrying just one result`, oncePerLayout, async ({ page, origins }) => {
-  const { id, moves, giveBack, confirm, finishFirst, folders, extraFolders, extra, results } = await refuseNextResult(
+  const { id, moves, giveBack, confirm, finishFirst, folders, extraFolders, extra, results, waitForOtherMail } = await refuseNextResult(
     page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
   await giveBack();
   confirm();
-  await moveFromResults(page, 'Delete', id, results);
+  await moveFromResults(page, 'Delete', id, waitForOtherMail, results);
   await expect(moved(page, 'Delete')).toBeVisible();
   await finishFirst();
   await expectWarnings(page, held === 'read' ? cancelled('Delete') : 'Failed to fetch');
@@ -389,9 +419,8 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   outcome === 'cancelled' ? 'a bulk Delete retry stops when it finds another mailbox' : `a saved bulk Delete retry replies ${outcome}`,
   oncePerLayout, async ({ page, origins }) => {
   const saved = outcome !== 'cancelled';
-  const waitForMail = trackMailRequests(page);
-  const first = await refuseNextResult(page, origins.appOrigin, 'Delete', 'read', 'answered', true, waitForMail);
-  const { service, mailbox, second, id, otherId, extra } = first;
+  const first = await refuseNextResult(page, origins.appOrigin, 'Delete', 'read', 'answered', true);
+  const { service, mailbox, second, id, otherId, extra, waitForMail } = first;
   // Give the second mailbox a same-subject conversation outside Inbox before retrying.
   await first.assignSecond();
   const delivery = await page.request.post('/__fixture/deliver-second');
@@ -412,7 +441,7 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   await first.waitForOtherMail();
   await using reply = saved ? await holdDeleteReply(page, id) : null;
   const retry = reply ?? await holdNext(page, '**/api/v1/session');
-  await moveFromResults(page, 'Delete', id, first.results, first.waitForOtherMail);
+  await moveFromResults(page, 'Delete', id, first.waitForOtherMail, first.results);
   if ('saved' in retry) expect(await retry.saved).toBe(200);
   else await retry.reached;
   const expected = { ...original, [id]: [saved ? 'trash' : 'inbox'] };
@@ -511,13 +540,42 @@ for (const phase of ['before', 'during'] as const) test(
   expect(await stopWatching()).toEqual([]);
 });
 
+test('warning observation records a 214 ms CSS-only interruption', oncePerLayout, async ({ page }) => {
+  const warning = cancelled('Delete');
+  const stopWatching = await watchWarning(page, warning);
+  await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+  await page.route('**/__warning-observation', route => route.fulfill({
+    contentType: 'text/html', body: '<!doctype html><style></style><section></section>',
+  }));
+  await page.goto('/__warning-observation');
+  await page.clock.pauseAt(new Date('2030-01-01T00:01:00Z'));
+  const alert = page.getByRole('alert');
+  await page.evaluate(warning => {
+    const element = document.createElement('p');
+    element.setAttribute('role', 'alert');
+    element.textContent = warning;
+    document.querySelector('section')!.append(element);
+  }, warning);
+  await alert.evaluate(() => {
+    const sheet = document.styleSheets[0];
+    const rule = sheet.insertRule('section { opacity: 0 }');
+    setTimeout(() => sheet.deleteRule(rule), 214);
+  });
+  const isVisible = () => alert.evaluate(element => element.checkVisibility({ checkOpacity: true }));
+  await page.clock.runFor(213);
+  expect(await isVisible()).toBe(false);
+  await page.clock.runFor(1);
+  expect(await isVisible()).toBe(true);
+  expect(await stopWatching()).toEqual(['<hidden>']);
+});
+
 const warningInterruptions = [undefined, 'alert opacity', 'parent opacity', 'removal'] as const;
 for (const held of ['read', 'write'] as const) for (const interruption of warningInterruptions) test(
   `a bulk Delete keeps the ${held === 'read' ? 'cancellation' : 'failure'} when a retry of just one result replies late${interruption ? ` (${interruption} control)` : ''}`, oncePerLayout, async ({ page, origins }) => {
   const warning = held === 'read' ? cancelled('Delete') : 'Failed to fetch';
   const stopWatching = await watchWarning(page, warning);
   await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
-  const { id, otherId, moves, giveBack, confirm, finishFirst, service, mailbox, extra, results } = await refuseNextResult(
+  const { id, otherId, moves, giveBack, confirm, finishFirst, service, mailbox, extra, results, waitForOtherMail } = await refuseNextResult(
     page, origins.appOrigin, 'Delete', held, held === 'read' ? 'answered' : 'never sent', true);
   const original = results!;
   const remaining = { ...original };
@@ -528,12 +586,12 @@ for (const held of ['read', 'write'] as const) for (const interruption of warnin
   // Save the retry, but keep its reply from Mail until the original Delete ends.
   await using reply = await holdDeleteReply(page, id);
   confirm();
-  await moveFromResults(page, 'Delete', id, original);
+  await moveFromResults(page, 'Delete', id, waitForOtherMail, original);
   const retry = { ids: [id], folder: 'trash' };
   await expect.poll(() => moves.at(-1)).toEqual(retry);
   expect(await reply.saved).toBe(200);
   await expectResults(page, original);
-  await finishFirst();
+  await finishFirst(reply.request);
   // A failed write waits for the retry to settle before reporting its warning.
   if (held === 'read') await expectWarnings(page, warning);
   else await expectWarnings(page);
@@ -577,10 +635,11 @@ for (const held of ['read', 'write'] as const) for (const interruption of warnin
 });
 
 test('a Delete that may arrive after a newer Archive keeps its warning', oncePerLayout, async ({ page, origins }) => {
-  const { id, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write', 'reply lost');
+  const { id, folders, giveBack, confirm, finishFirst, waitForOtherMail } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete', 'write', 'reply lost');
   await giveBack();
   confirm();
-  await moveFromResults(page, 'Archive', id);
+  await moveFromResults(page, 'Archive', id, waitForOtherMail);
   await expect(moved(page, 'Archive')).toBeVisible();
   expect(await folders()).toEqual(['archive']);
   await finishFirst();
@@ -589,16 +648,17 @@ test('a Delete that may arrive after a newer Archive keeps its warning', oncePer
 });
 
 for (const order of ['after', 'before'] as const) test(`a Delete that may have arrived ${order} its retry is cancelled keeps its warning`, oncePerLayout, async ({ page, origins }) => {
-  const { id, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', 'write', 'reply lost');
+  const { id, folders, giveBack, confirm, finishFirst, waitForOtherMail } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete', 'write', 'reply lost');
   await giveBack();
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
-  await requestsToStop(page);
+  await waitForOtherMail();
   const check = await holdNext(page, '**/api/v1/session');
-  await moveFromResults(page, 'Delete', id);
-  await check.reached;
+  await moveFromResults(page, 'Delete', id, waitForOtherMail);
+  const retryRequest = await check.reached;
   await row(page, other).click();
-  if (order === 'before') await finishFirst();
+  if (order === 'before') await finishFirst(retryRequest);
   check.release();
   await expect(page.getByText(cancelled('Delete'), { exact: true })).toBeVisible();
   if (order === 'after') await finishFirst();
@@ -607,10 +667,11 @@ for (const order of ['after', 'before'] as const) test(`a Delete that may have a
 });
 
 test('an Archive refused because of a newer Delete stays out of its outcome', oncePerLayout, async ({ page, origins }) => {
-  const { id, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Archive', 'write');
+  const { id, moves, folders, giveBack, confirm, finishFirst, waitForOtherMail } = await refuseNextResult(
+    page, origins.appOrigin, 'Archive', 'write');
   await giveBack();
   confirm();
-  await moveFromResults(page, 'Delete', id);
+  await moveFromResults(page, 'Delete', id, waitForOtherMail);
   await expect(moved(page, 'Delete')).toBeVisible();
   const refused = page.waitForResponse(response => response.url().includes('/api/v1/threads/update') && response.status() === 412);
   await finishFirst();
@@ -622,11 +683,11 @@ test('an Archive refused because of a newer Delete stays out of its outcome', on
 });
 
 test('a cancelled Delete is still reported after another conversation moves', oncePerLayout, async ({ page, origins }) => {
-  const { otherId, moves, folders, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { otherId, moves, folders, giveBack, confirm, finishFirst, waitForOtherMail } = await refuseNextResult(page, origins.appOrigin, 'Delete');
   await giveBack();
   confirm();
   await expect(page.getByRole('heading', { name: other })).toBeVisible();
-  await requestsToStop(page);
+  await waitForOtherMail();
   await page.getByRole('button', { name: 'Archive', exact: true }).click();
   await expect(moved(page, 'Archive')).toBeVisible();
   await finishFirst();
@@ -639,7 +700,7 @@ for (const { first, held, end, results } of [
   { first: 'is cancelled', held: 'read', end: 'answered', results: 'stay' },
   { first: 'loses its reply', held: 'write', end: 'reply lost', results: 'are cleared' },
 ] as const) test(`the search results ${results} when a result fails to load after access returns and a Delete ${first}`, oncePerLayout, async ({ page, origins }) => {
-  const { otherId, giveBack, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete', held, end);
+  const { otherId, giveBack, confirm, finishFirst, waitForMail } = await refuseNextResult(page, origins.appOrigin, 'Delete', held, end);
   await giveBack();
   await finishFirst();
   let failed = false;
@@ -652,14 +713,15 @@ for (const { first, held, end, results } of [
   });
   confirm();
   await expect(page.getByText('Conversation unavailable', { exact: true })).toBeVisible();
-  await requestsToStop(page);
+  await waitForMail();
   await expectWarnings(page, 'Conversation unavailable', results === 'stay' ? cancelled('Delete') : 'Failed to fetch');
   await expect(page.locator('button.open-mail')).toHaveCount(results === 'stay' ? 3 : 0);
   await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(results === 'stay' ? 0 : 1);
 });
 
 for (const order of ['before', 'after'] as const) test(`a move cancelled ${order} Mail finds another mailbox is never reported there`, oncePerLayout, async ({ page, origins }) => {
-  const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishFirst } = await refuseNextResult(page, origins.appOrigin, 'Delete');
+  const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishFirst, waitForMail } = await refuseNextResult(
+    page, origins.appOrigin, 'Delete');
   await page.evaluate(() => {
     const seen: string[] = [];
     Object.assign(window, { seenAlerts: seen });
@@ -672,7 +734,7 @@ for (const order of ['before', 'after'] as const) test(`a move cancelled ${order
   confirm();
   await expect(page.getByText('No conversations here.')).toBeVisible();
   if (order === 'after') await finishFirst();
-  await requestsToStop(page);
+  await waitForMail();
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
   await expect(page.getByRole('searchbox')).toHaveValue('');
   expect(await page.evaluate(() => (window as unknown as { seenAlerts: string[] }).seenAlerts)).toEqual([]);

@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
+import { createHttpMailService, type DraftInput, type ViewList } from '@riaklo/mail-contract';
 import type { Browser, Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -1488,6 +1488,425 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   await expect(editor).toBeHidden();
   await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeDisabled();
+});
+
+const sessionTimeout = 'Mail session check timed out';
+
+const focusCheck = (page: Page) => page.evaluate(() => { window.dispatchEvent(new Event('focus')); });
+
+async function timeOutSessionCheck(page: Page, expectedAlert = sessionTimeout, trigger = focusCheck) {
+  const check = hold(request => request.url().endsWith('/api/v1/session'));
+  await page.route('**/api/v1/session', check.handle, { times: 1 });
+  const aborted = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/v1/session'));
+  try {
+    await trigger(page);
+    await check.reached;
+    await page.clock.fastForward(10_500);
+  } finally { check.release(); }
+  await aborted;
+  await expect(page.getByRole('alert')).toHaveText(expectedAlert);
+}
+
+for (const { name, repeat, beforeRetry, duringRetry } of [
+  { name: 'clean retry' },
+  { name: 'another deadline', repeat: true },
+  { name: 'read error before another deadline', repeat: true, beforeRetry: 'Could not open conversation' },
+  // The same wording can belong to a newer operation.
+  { name: 'read error during retry', duringRetry: sessionTimeout },
+]) test(`Inbox focus check after a timeout: ${name}`, async ({ page }) => {
+  // A changed count proves the page applied the fresh views response.
+  await page.route('**/api/v1/views?bound=1', async route => {
+    const views: ViewList = await (await route.fetch()).json();
+    views.items.find(item => item.view === 'inbox')!.unreadThreads = 99;
+    await route.fulfill({ json: views });
+  }, { times: 1 });
+  await page.goto('/');
+  await expect(page.locator('#count-inbox')).toHaveText('99 unread');
+  await page.clock.install();
+  await timeOutSessionCheck(page);
+  const alert = page.getByRole('alert');
+  async function failOpen(title: string) {
+    await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+      status: 503, json: { ...unavailable.json, title },
+    }));
+    const failed = page.waitForResponse('**/api/v1/threads/*?*');
+    await page.getByRole('button', { name: planRow }).click();
+    expect((await failed).status()).toBe(503);
+    await expect(alert).toHaveText(title);
+  }
+  if (beforeRetry) await failOpen(beforeRetry);
+  if (repeat) await timeOutSessionCheck(page, beforeRetry);
+
+  const views = hold(request => request.url().endsWith('/api/v1/views?bound=1'));
+  await page.route('**/api/v1/views?bound=1', views.handle);
+  const session = page.waitForResponse('**/api/v1/session');
+  const counts = page.waitForResponse('**/api/v1/views?bound=1');
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect((await session).status()).toBe(200);
+    await views.reached;
+    await expect(alert).toHaveText(beforeRetry ?? sessionTimeout);
+    if (duringRetry) await failOpen(duringRetry);
+  } finally { views.release(); }
+  expect((await counts).status()).toBe(200);
+  await expect(page.locator('#count-inbox')).toHaveText('2 unread');
+  const operationError = duringRetry ?? beforeRetry;
+  if (operationError) await expect(alert).toHaveText(operationError);
+  else await expect(alert).toHaveCount(0);
+});
+
+test.describe('session timeout announcements', () => {
+  test.use({ sending: true });
+
+  test('announces consecutive focus deadlines once and keeps polling quiet', async ({ page }) => {
+    await page.goto('/');
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+    await page.clock.install();
+    const failSends = (route: Route) => route.fulfill(unavailable);
+    await page.route('**/api/v1/sends', failSends);
+    await openView(page, 'Sent');
+    await expect(page.getByRole('heading', { name: 'Sent', exact: true })).toBeFocused();
+    await expect(page.getByText('Could not load send activity. Refresh to try again.')).toBeVisible();
+    const search = page.getByRole('searchbox');
+    await search.focus();
+    await expect(search).toBeFocused();
+
+    const announcements = await page.locator('#mail-content').evaluateHandle(main => {
+      const messages: string[] = [];
+      new MutationObserver(records => {
+        const alerts = new Set<Element>();
+        for (const { target, addedNodes } of records) {
+          const element = target instanceof Element ? target : target.parentElement;
+          const alert = element?.closest('[role="alert"]');
+          if (alert) alerts.add(alert);
+          for (const node of addedNodes) {
+            if (node instanceof Element && node.matches('[role="alert"]')) alerts.add(node);
+          }
+        }
+        for (const alert of alerts) {
+          if (main.contains(alert) && alert.textContent) messages.push(alert.textContent);
+        }
+      }).observe(main, { childList: true, characterData: true, subtree: true });
+      return messages;
+    });
+    const alert = page.getByRole('alert');
+    const recorded = () => announcements.jsonValue();
+
+    await timeOutSessionCheck(page);
+    expect(await recorded()).toEqual([sessionTimeout]);
+
+    await timeOutSessionCheck(page);
+    expect.soft(await recorded(), 'the second focus deadline changes the live alert once')
+      .toEqual([sessionTimeout, sessionTimeout]);
+    const afterFocus = await recorded();
+
+    for (let poll = 0; poll < 2; poll++) {
+      await timeOutSessionCheck(page, sessionTimeout, page => page.clock.fastForward(5_000));
+      expect(await recorded()).toEqual(afterFocus);
+      await expect(alert).toHaveCount(1);
+      await expect(search).toBeFocused();
+    }
+
+    await page.unroute('**/api/v1/sends', failSends);
+    await focusCheck(page);
+    await expect(alert).toHaveCount(0);
+    await expect(page.getByText('Could not load send activity. Refresh to try again.')).toHaveCount(0);
+    await expect(search).toBeFocused();
+    expect(await recorded()).toEqual(afterFocus);
+  });
+});
+
+test('a completed search focuses the results heading', async ({ page }) => {
+  await searchMira(page);
+  await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+});
+
+for (const outcome of ['success', 'error', 'cancellation', 'return to search']) test(`a current search respects a focus change (${outcome})`, async ({ page }) => {
+  await page.goto('/');
+  const mail = page.getByRole('main');
+  await expect(mail).toHaveAttribute('aria-busy', 'false');
+  if (outcome === 'cancellation') await page.clock.install();
+
+  // Hold the final mailbox confirmation so the search has results ready to apply.
+  const pending = Promise.withResolvers<Route>();
+  const release = Promise.withResolvers<void>();
+  let reads = 0;
+  await page.route('**/api/v1/session', async route => {
+    if (++reads !== 2) return route.continue();
+    pending.resolve(route);
+    await release.promise;
+    if (outcome === 'error') await route.fulfill(unavailable);
+    else await route.continue();
+  });
+  const search = page.getByRole('searchbox', { name: 'Search mail' });
+  const from = mail.getByRole('button', { name: 'From', exact: true });
+  const row = mail.getByRole('button', { name: planRow });
+  try {
+    await search.fill('floor');
+    await page.keyboard.press('Enter');
+    const held = await pending.promise;
+    await expect(search).toBeFocused();
+    await expect(row).toHaveCount(0);
+    await from.focus();
+    await expect(from).toBeFocused();
+    if (outcome === 'return to search') {
+      await page.keyboard.press('Enter');
+      await expect(search).toBeFocused();
+    }
+
+    if (outcome === 'cancellation') {
+      const cancelled = page.waitForEvent('requestfailed', request => request === held.request());
+      await page.clock.fastForward(10_001);
+      expect((await cancelled).failure()?.errorText).toBe('net::ERR_ABORTED');
+      await expect(mail.getByRole('alert')).toHaveText(sessionTimeout);
+    } else {
+      release.resolve();
+      const reply = await held.request().response();
+      expect(reply?.status()).toBe(outcome === 'error' ? 503 : 200);
+      if (outcome === 'error') await expect(mail.getByRole('alert')).toHaveText('Unavailable');
+      else await expect(row).toBeVisible();
+    }
+    await expect(mail).toHaveAttribute('aria-busy', 'false');
+    await expect.soft(outcome === 'return to search' ? search : from).toBeFocused({ timeout: 1_000 });
+    if (outcome !== 'return to search') await page.keyboard.press('Enter');
+    await page.keyboard.type('mira');
+    await expect(search).toHaveValue('floor from:mira', { timeout: 1_000 });
+  } finally { release.resolve(); }
+});
+
+test('rapid Enter keeps focus with the newest search when the earlier one finishes last', async ({ page }) => {
+  await page.goto('/');
+  const mail = page.getByRole('main');
+  await expect(mail).toHaveAttribute('aria-busy', 'false');
+  const matches = (request: Request) => new URL(request.url()).searchParams.get('q') === 'floor';
+  const first = hold(matches, { saveFirst: true });
+  await page.route('**/api/v1/threads?**', first.handle);
+
+  const search = page.getByRole('searchbox', { name: 'Search mail' });
+  const heading = mail.getByRole('heading', { name: 'Search results' });
+  const schedule = mail.getByRole('button', { name: /^Mira Chen.*Project schedule/ });
+  await search.fill('floor');
+  await page.keyboard.press('Enter');
+  try {
+    await first.reached;
+    await search.fill('subject:schedule');
+    await page.keyboard.press('Enter');
+    await expect(schedule).toBeVisible();
+    await expect(heading).toBeFocused();
+    await search.focus();
+    const late = page.waitForResponse(response => matches(response.request()));
+    first.release();
+    await (await late).finished();
+    await expectRequestsToStop(page);
+    await page.keyboard.type(' next');
+    await expect(search).toHaveValue('subject:schedule next');
+    await expect(schedule).toBeVisible();
+    await expect(mail.getByRole('button', { name: planRow })).toHaveCount(0);
+  } finally { first.release(); }
+});
+
+async function holdSearchConfirmation(page: Page, outcome: 'late reply' | 'timeout' | 'failure') {
+  await page.goto('/');
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (outcome === 'timeout') await page.clock.install();
+
+  // Allow the initial check and hold the confirmation after the results arrive.
+  const pending = Promise.withResolvers<Route>();
+  let reads = 0;
+  await page.route('**/api/v1/session', route => ++reads === 2 ? pending.resolve(route) : route.continue());
+  const search = page.getByRole('searchbox', { name: 'Search mail' });
+  await search.fill('floor');
+  await search.press('Enter');
+  return pending.promise;
+}
+
+async function settleSearch(page: Page, held: Route, outcome: 'late reply' | 'timeout') {
+  if (outcome === 'timeout') {
+    const cancelled = page.waitForEvent('requestfailed', request => request === held.request());
+    await page.clock.fastForward(10_001);
+    await cancelled;
+  } else {
+    await held.continue();
+    const response = await held.request().response();
+    expect(response?.status()).toBe(200);
+    await response?.finished();
+  }
+  await expectRequestsToStop(page);
+}
+
+test.describe('search confirmation after hash navigation', () => {
+  for (const place of ['Mail settings', 'Mail admin']) for (const outcome of ['late reply', 'timeout'] as const) {
+    test(`${place} keeps focus after ${outcome}`, async ({ page }) => {
+      const held = await holdSearchConfirmation(page, outcome);
+      const settings = place === 'Mail settings';
+      if (settings) {
+        await page.getByRole('button', { name: 'Account menu' }).click();
+        await page.getByRole('link', { name: place }).click();
+      } else await openView(page, place);
+      await expect(page.getByRole('heading', { name: settings ? place : 'Domains', exact: true })).toBeFocused();
+      const field = settings ? page.getByLabel('Signature') : page.getByRole('searchbox');
+      await field.fill('Dear Alex');
+      await page.keyboard.press('Shift+Control+ArrowLeft');
+      await settleSearch(page, held, outcome);
+      await page.keyboard.type('Sam');
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await expect(field).toBeFocused();
+      await expect(field).toHaveValue('Dear Sam');
+
+      await page.getByRole('button', { name: 'Back to mail' }).click();
+      await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+      if (outcome === 'timeout') await page.getByRole('button', { name: 'Refresh mail' }).click();
+      await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    });
+  }
+});
+
+test('returning from settings before a failed confirmation leaves the new edit alone', async ({ page }) => {
+  const held = await holdSearchConfirmation(page, 'failure');
+  await page.getByRole('button', { name: 'Account menu' }).click();
+  await page.getByRole('link', { name: 'Mail settings' }).click();
+  await expect(page.getByLabel('Signature')).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+  const search = page.getByRole('searchbox');
+  await search.fill('next');
+  await held.fulfill(unavailable);
+  await expect(page.getByText('Refresh mail to try the search again.')).toBeVisible();
+  await expect(page.getByRole('alert')).toHaveCount(0);
+  await page.keyboard.type(' query');
+  await expect(search).toHaveValue('next query');
+  await search.press('Enter');
+  await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+  await expect(page.getByText('No conversations match your search.')).toBeVisible();
+});
+
+test('the current search still reports a confirmation timeout and focuses results', async ({ page }) => {
+  const held = await holdSearchConfirmation(page, 'timeout');
+  await settleSearch(page, held, 'timeout');
+  await expect(page.getByRole('alert')).toHaveText(sessionTimeout);
+  await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+});
+
+for (const outcome of ['late reply', 'timeout'] as const) test(`an obsolete search leaves focus in Search mail after returning to Inbox (${outcome})`, async ({ page }) => {
+  const held = await holdSearchConfirmation(page, outcome);
+  const search = page.getByRole('searchbox', { name: 'Search mail' });
+  await openView(page, 'Inbox');
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
+  await search.fill('next');
+  await expect(search).toBeFocused();
+
+  await settleSearch(page, held, outcome);
+  // Send keys to the active element without refocusing the search box.
+  await page.keyboard.type(' query');
+  await expect.soft(search).toBeFocused();
+  await expect(search).toHaveValue('next query');
+});
+
+test('Try again recovers when a mailbox confirmation never replies', async ({ page }) => {
+  await page.goto('/');
+  const search = page.getByRole('searchbox');
+  await expect(search).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const session = await (await page.request.get('/api/v1/session')).json();
+  await page.clock.install();
+
+  const first = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const settled = Promise.withResolvers<void>();
+  let sessionReads = 0;
+  await page.route('**/api/v1/session', async route => {
+    if (++sessionReads !== 1) return route.fulfill({ json: session });
+    first.resolve();
+    await release.promise;
+    // The browser may already have cancelled this held response.
+    try { await route.fulfill({ json: { ...session, mailbox: null } }); }
+    catch { /* The timed-out request is gone. */ }
+    finally { settled.resolve(); }
+  });
+  await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+    status: 403,
+    json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' },
+  }));
+  try {
+    await page.getByRole('button', { name: planRow }).click();
+    await first.promise;
+    await expect(page.getByText('Checking your mailbox…')).toBeVisible();
+    await page.clock.fastForward(10_001);
+    const retry = page.getByRole('button', { name: 'Try again', exact: true });
+    await expect(retry).toBeEnabled();
+    await retry.click();
+    await expect(search).toBeEnabled();
+    release.resolve();
+    await settled.promise;
+    await expect(search).toBeEnabled();
+    await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toHaveCount(0);
+    expect(sessionReads).toBe(2);
+  } finally { release.resolve(); }
+});
+
+for (const outcome of ['success', 'failure']) test(`unmount during mailbox retry leaves no deadline or focus work (${outcome})`, async ({ page }) => {
+  // Let the held transport finish even if the client has cancelled the read.
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (input, init) => fetch(input, input === '/api/v1/session' ? { ...init, signal: undefined } : init);
+  });
+  await page.goto('/');
+  await expect(page.getByRole('searchbox')).toBeEnabled();
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  const errors: string[] = [];
+  page.on('pageerror', error => errors.push(error.message));
+  const deadlines = await page.evaluateHandle(() => {
+    const active = new Set<number>();
+    const browser: Window = window;
+    const { setTimeout, clearTimeout } = browser;
+    browser.setTimeout = (fn, delay, ...args) => {
+      const id = setTimeout(fn, delay, ...args);
+      if (delay === 10_000) active.add(id);
+      return id;
+    };
+    browser.clearTimeout = id => {
+      if (id !== undefined) active.delete(id);
+      clearTimeout(id);
+    };
+    return active;
+  });
+  await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+    status: 403,
+    json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' },
+  }));
+  const pending = Promise.withResolvers<Route>();
+  let reads = 0;
+  await page.route('**/api/v1/session', route => {
+    if (++reads === 2) return pending.resolve(route);
+    return route.abort();
+  });
+  await page.getByRole('button', { name: planRow }).click();
+  const retry = page.getByRole('button', { name: 'Try again', exact: true });
+  await retry.click();
+  const held = await pending.promise;
+  await expect(retry).toBeDisabled();
+  await retry.dispatchEvent('click');
+  expect(await deadlines.evaluate(active => active.size)).toBe(1);
+
+  // A failed SvelteKit navigation replaces the page without destroying the JS context.
+  await page.route('**/__data.json*', route => route.fulfill({ status: 500, json: { message: 'Page replaced' } }));
+  await page.locator('#mail-content').evaluate(main => {
+    const link = document.createElement('a');
+    link.href = '/';
+    main.append(link);
+    link.click();
+  });
+  await expect(page.getByRole('heading', { name: 'Page replaced' })).toBeVisible();
+  expect.soft(await deadlines.evaluate(active => active.size)).toBe(0);
+  if (outcome === 'success') await held.continue();
+  else await held.abort();
+  const response = await held.request().response();
+  expect(response?.status()).toBe(outcome === 'success' ? 200 : undefined);
+  await response?.finished();
+  await expectRequestsToStop(page);
+  expect(await deadlines.evaluate(active => active.size)).toBe(0);
+  expect(errors).toEqual([]);
+  expect(reads).toBe(2);
 });
 
 test('restores expired draft edits only for the same verified mailbox binding', async ({ page, origins }) => {
