@@ -54,6 +54,7 @@
   );
   let session = $state<PageSession>();
   const sessionReads = new AbortController();
+  const updateAccessRefusals = new WeakSet<MailApiError>();
   const api = createHttpMailService({
     sessionTimeoutMs: 10_000,
     sessionSignal: sessionReads.signal,
@@ -62,6 +63,8 @@
     expectedMailbox: () => session,
     onProblem: (failure, operation, late) => {
       if (!mounted) return;
+      // Remember the exact refusal that starts mailbox recovery.
+      if (operation === 'updateThreads' && session?.mailbox && isMailApiError(failure, 'forbidden')) updateAccessRefusals.add(failure);
       if (late) void recheckMailbox(failure, operation);
       else handleProblem(failure, operation);
     },
@@ -300,7 +303,7 @@
     const unsaved = unsavedDraft();
     const held = clickToHold();
     const mailbox = { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id,
-      scope: access, navigation, errors: held ? [...updateErrors] : [] };
+      scope: access, navigation, errors: [...updateErrors] };
     applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
     heldMailbox = mailbox;
     heldSearch = held;
@@ -1094,6 +1097,7 @@
         await Promise.all([refresh(true), thread && ids.includes(thread.thread.id) ? refreshOpenThread() : undefined]);
       }
     } catch (cause) {
+      if (isMailApiError(cause) && updateAccessRefusals.has(cause)) return;
       const moved = isMailApiError(cause, 'revision_mismatch');
       const message = moved ? (partlyInTrash && !fromTrash ? conversationPartlyInTrash : conversationMoved) : change.starred === undefined ? errorMessage(cause) : starUnconfirmed;
       if (pending.scope === access) listMayMissChange ||= change.starred !== undefined || change.folder !== undefined;

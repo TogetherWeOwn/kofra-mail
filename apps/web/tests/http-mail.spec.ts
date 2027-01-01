@@ -1294,6 +1294,38 @@ for (const navigate of [false, true]) test(`a failed Inbox star during mailbox r
   } finally { star.release(); }
 });
 
+test('a lost Inbox star reply still warns after a second recovery of the same mailbox', async ({ page, origins }) => {
+  const { service, plan } = await openInbox(page, origins.appOrigin);
+  const star = await loseReply(page, 'starred');
+  try {
+    await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+    await star.saved;
+    await hideInboxDuringStar(page, plan);
+    const lost = page.waitForEvent('requestfailed', request => changeIn(request)?.starred === true);
+    star.release();
+    await lost;
+    await expectRequestsToStop(page);
+    await expect(starWarning(page)).toHaveCount(0);
+
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(starWarning(page)).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions', exact: true })).toBeVisible();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+
+    await page.route('**/api/v1/views?bound=1', async route => {
+      await page.route('**/api/v1/session', check => check.fulfill(sessionFailure), { times: 1 });
+      await route.fulfill({ status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } });
+    }, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+    await expect(starWarning(page)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByRole('button', { name: 'Unstar Floor plan revisions', exact: true })).toBeVisible();
+    await expect(starWarning(page)).toBeVisible();
+    expect((await service.getThread(plan)).thread.starred).toBe(true);
+  } finally { star.release(); }
+});
+
 for (const row of [1, 2]) for (const target of ['the same', 'another']) for (const reply of ['while the star is pending', 'after the star warning']) test(`one click opens ${target} result from loaded page ${row + 1} when a star reply is lost (clicked ${reply})`, async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   await searchMiraPageByPage(page);
