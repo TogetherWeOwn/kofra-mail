@@ -2021,7 +2021,39 @@ test('#294 iteration conversions and generator close match native JavaScript', (
 const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`);
 const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
   `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
+const arrayCallbackCompletionCases = ['Array.from', 'forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].flatMap((method) => {
+  const run = (input: string, callback: string) => {
+    const call = method === 'Array.from' ? `Array.from(${input}, ${callback})` : `(${input}).${method}(${callback})`;
+    return `let alias = s; try { ${call}; } catch {} alias.kv.put('b', 2);`;
+  };
+  const input = 'flag ? [0, 1] : [0, 1]';
+  const callback = (fail: string, throwingStore = 'x', normalStore = 's') =>
+    `(_, i) => { if (${fail}) { alias = ${throwingStore}; throw 1; } alias = ${normalStore}; return ${method === 'every'}; }`;
+  return [
+    [`${method} stops after a callback throws`, run(input, callback('i === 0')), 'multi', ['s:alarm,x:b'], []],
+    [`${method} preserves the effects of a conditional callback throw`, run(input, callback('i === 0 && other')),
+      'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+    [`${method} continues on the path that avoids a conditional callback throw`, run(input, callback('i === 0 && other', 's', 'x')),
+      'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+    [`${method} skips a throwing callback on empty arrays`, run('flag ? [] : []', callback('i === 0')), 'single', ['s:alarm,s:b'], []],
+    [`${method} can throw after assigning the alarm store`, run(input, callback('i === 0', 's')),
+      'single', ['s:alarm,s:b'], []],
+    [`${method} continues after a successful callback`,
+      run(input, `(_, i) => { alias = i === 0 ? x : s; return ${method === 'every'}; }`), 'single', ['s:alarm,s:b'], []],
+  ] as const;
+});
+const sliceWithOpaqueTail = (first: string, bounds = '') =>
+  `const tail: DurableObjectStorage[] = Reflect.get({ a: [x, x] }, 'a'); const a = [${first}, ...tail]; const b = a.slice(${bounds}); (Array.isArray(b) ? b[0] : a[0])?.kv.put('b', 2);`;
 const receiverReachabilityCases = [
+  ...arrayCallbackCompletionCases,
+  ['Array.from continues after a callback returns a rejected promise',
+    "let alias = s; const promises = Array.from([0, 1], async (_, i) => { if (i === 0) { alias = x; throw 1; } alias = s; }); alias.kv.put('b', 2); for (const promise of promises) void promise.catch(() => {});",
+    'single', ['s:alarm,s:b'], []],
+  ['slice keeps the alarm store before an opaque tail', sliceWithOpaqueTail('s'), 'single', ['s:alarm,s:b'], []],
+  ['slice keeps a distinct store before an opaque tail', sliceWithOpaqueTail('x'), 'multi', ['s:alarm,x:b'], []],
+  ['slice can reach a distinct store in an opaque tail', sliceWithOpaqueTail('s', '1'), 'multi', ['s:alarm,x:b'], []],
+  ['slice can start inside a guaranteed prefix', sliceWithOpaqueTail('x, s', '1, 2'), 'single', ['s:alarm,s:b'], []],
+  ['an empty slice skips the write before an opaque tail', sliceWithOpaqueTail('x', '0, 0'), 'single', ['s:alarm'], []],
   ['Map lookup can run a default after a conditional deletion',
     "let alias = s; const m = new Map([[0, 1]]); if (flag) m.delete(0); const [v = (alias = x)] = [m.get(0)]; alias.kv.put('b', 2);",
     'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
