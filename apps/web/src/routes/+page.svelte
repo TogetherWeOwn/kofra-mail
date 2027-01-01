@@ -1117,7 +1117,7 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={(event) => { forgetRetainedDraft(); truncatedQuotes.clear(event); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
 <TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={mounted ? toggleNav : undefined} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
