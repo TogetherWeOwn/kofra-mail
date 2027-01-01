@@ -1705,6 +1705,26 @@ const followUps: typeof VERDICTS = {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
 const iteratorReviewCases = [
+  ['an array spread drains the iterator before a later element writes',
+    "const it = [s].values(); let v = s; void [...it, ([v = x] = it, v.kv.put('b', 2))];", 'multi'],
+  ['an array spread lets a later element default to the alarm store',
+    "const it = [x].values(); let v = s; void [...it, ([v = s] = it, v.kv.put('b', 2))];", 'single'],
+  ['a short-circuited array spread leaves the value for the later write',
+    "const it = [s].values(); let v = s; void (false && [...it]); [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['a throwing assignment default skips a later store change',
+    "function fail() { throw Error('stop'); } try { let ignored; [ignored = fail(), h.store] = [undefined, x]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a present assignment value skips the throwing default and permits the store change',
+    "function fail() { throw Error('stop'); } try { let ignored; [ignored = fail(), h.store] = [s, x]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['exclusive iterator branches both consume the first value',
+    "const it = [x, s].values(); if (flag) it.next(); else Array.from(it); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['exclusive iterator branches also consume the first value with the drain first',
+    "const it = [x, s].values(); if (flag) { Array.from(it); } else { it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['the exclusive next branch can still expose a distinct second value',
+    "const it = [s, x].values(); if (flag) it.next(); else Array.from(it); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['an iterator branch can leave the first value untouched',
+    "const it = [x, s].values(); if (flag) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['the drained iterator branch can use a distinct default',
+    "const it = [s, s].values(); if (flag) it.next(); else Array.from(it); const [v = x] = it; v.kv.put('b', 2);", 'multi'],
   ['generator binding uses the yielded store',
     "function* values() { yield s; } const [v = x] = values(); v.kv.put('b', 2);", 'single'],
   ['generator assignment starts the body',
@@ -1751,13 +1771,12 @@ const iteratorReviewCases = [
 
 test('#294 array pattern fixtures match native JavaScript', () => {
   for (const [name, body, expected] of iteratorReviewCases) {
-    const run = new Function('s', 'x', 'h', 'flag', body);
+    const run = new Function('s', 'x', 'h', 'flag', `void s.setAlarm(1); ${body}`);
     let multipleStores = false;
     for (const flag of [false, true]) {
       const stores = new Set<string>();
-      const s = { kv: { put: () => stores.add('s') } };
+      const s = { setAlarm: () => stores.add('s'), kv: { put: () => stores.add('s') } };
       const x = { kv: { put: () => stores.add('x') } };
-      stores.add('s');
       run(s, x, { store: s }, flag);
       multipleStores ||= stores.size > 1;
     }
@@ -1793,8 +1812,8 @@ for (const [name, body, expected] of [
 ] as const) {
   issue294[name] = ['run', expected, `
     export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean) {
-      const h = { store: s };
       void s.setAlarm(1);
+      const h = { store: s };
       ${body}
     }`];
 }

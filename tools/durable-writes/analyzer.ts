@@ -1023,6 +1023,34 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     return { values, offsets: [...offsets] };
   };
+  // A standalone next() and a standalone drain both eliminate the entry cursor.
+  const consumedInBranch = (branch: ts.Statement, self: string) => {
+    if (ts.isBlock(branch) && branch.statements.length === 1) branch = branch.statements[0];
+    if (!ts.isExpressionStatement(branch)) return;
+    const call = unwrapExpression(branch.expression);
+    if (!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isPropertyAccessExpression(call.expression)) return;
+    const { expression: receiver, name } = call.expression;
+    if (!ts.isIdentifier(receiver)) return;
+    if (name.text === 'next' && !call.arguments.length) {
+      const owner = read(receiver, self);
+      if (!fields(owner).has('next') && !fields(owner).has('*')) return { owner, drain: false };
+    }
+    if (name.text !== 'from' || receiver.text !== 'Array' || call.arguments.length !== 1 ||
+        !ts.isIdentifier(call.arguments[0]) || !declarationOf(receiver, checker)?.getSourceFile().hasNoDefaultLib) return;
+    const array = fields(read(receiver, self));
+    if (!array.has('from') && !array.has('*')) return { owner: read(call.arguments[0], self), drain: true };
+  };
+  const exclusiveIterator = (yes: ts.Statement, no: ts.Statement, self: string) => {
+    const a = consumedInBranch(yes, self);
+    const b = consumedInBranch(no, self);
+    if (!a || !b || a.owner !== b.owner || a.drain === b.drain || uncertain(a.owner)) return;
+    const view = views.get(a.owner);
+    const origin = sources.get(a.owner);
+    // Buffered values must remain valid after the join. A literal used directly
+    // as the receiver of values() has no backing array alias to mutate them.
+    if (view?.kind === 'values' && origin && ts.isCallExpression(origin) &&
+        ts.isPropertyAccessExpression(origin.expression) && ts.isArrayLiteralExpression(origin.expression.expression)) return view;
+  };
   const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
   const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
     uncertainCollections.has(views.get(value)?.owner ?? '');
@@ -1623,9 +1651,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const test = truth(condition, self);
       if (test === true || (!returns && contains(yes, object))) return run(yes);
       if (test === false || (!returns && no && contains(no, object))) return no && run(no);
+      const joined = !optional && ts.isIfStatement(node) && node.elseStatement && (returns || node.end <= evaluationEnd)
+        ? exclusiveIterator(node.thenStatement, node.elseStatement, self) : undefined;
       let exit = false;
       possibly(() => { if (run(yes)) exit = true; });
       if (no) possibly(() => { if (run(no)) exit = true; });
+      if (joined && !exit && !incomplete && joined.drainLimit !== undefined) {
+        joined.pending.shift();
+        joined.drainLimit = 1;
+      }
       return exit ? 'maybe' : undefined;
     }
     if (ts.isTryStatement(node)) {
@@ -1844,13 +1878,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let maySkip = false;
       for (const element of node.elements) {
         if (run(element) === 'throw') return 'throw';
-        if (!inside) continue;
-        if (ts.isOmittedExpression(element)) values.length++;
-        else if (ts.isSpreadElement(element)) {
+        if (!returns && element.end > evaluationEnd) break;
+        if (ts.isSpreadElement(element)) {
           const input = read(element.expression, self);
-          values.push(...items(input, element));
+          for (const value of iterate(input, element)) if (inside) values.push(value);
           maySkip ||= uncertain(input);
-        } else values.push(read(element, self));
+        } else if (inside) {
+          if (ts.isOmittedExpression(element)) values.length++;
+          else values.push(read(element, self));
+        }
       }
       if (inside) arrayValue(node, values, maySkip);
       return;
