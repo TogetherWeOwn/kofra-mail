@@ -278,7 +278,7 @@ test.describe('Settings reads', () => {
     await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
   });
 
-  for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
+  async function letFirstSettingsReadFinish(page: Page) {
     // Let the first transport and its response body finish even after cancellation.
     await page.addInitScript(() => {
       const fetch = window.fetch;
@@ -296,6 +296,53 @@ test.describe('Settings reads', () => {
         return response;
       };
     });
+  }
+
+  test('opening a conversation cancels both Settings reads on successive attempts', async ({ page }) => {
+    await ready(page);
+    const canceled = canceledReads(page);
+    const row = page.getByRole('button', { name: planRow });
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+      await clickSettings(page);
+      await expect(page).toHaveURL(/#mail-settings$/);
+      await Promise.all([settings.arrived, identities.arrived]);
+      await row.press('Enter');
+      await expect(heading).toBeFocused();
+      await expect.poll(() => canceled.length).toBe(attempt * reads.length);
+      await expect(page).toHaveURL(/#mail$/);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await page.getByRole('button', { name: 'Back to list' }).click();
+      await expect(row).toBeFocused();
+    }
+    await clickSettings(page);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`an open conversation ignores a late Settings ${outcome}`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    await page.getByRole('button', { name: planRow }).press('Enter');
+    await expect(heading).toBeFocused();
+
+    if (outcome === 'success') await stale.continue();
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(heading).toBeFocused();
+    await expect.soft(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
     await ready(page);
     const identities = page.waitForResponse(endpoint('identities'));
     const first = await holdRead(page, 'settings');
