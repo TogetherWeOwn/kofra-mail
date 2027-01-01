@@ -213,6 +213,34 @@ test('a stale search result does not wait for an update in the previous mailbox'
   } finally { release.resolve(); }
 });
 
+test('a pending star stays retired when the original mailbox returns after a switch', async ({ page, origins }) => {
+  const { service, plan } = await openInbox(page, origins.appOrigin);
+  const row = page.getByRole('button', { name: planRow });
+  const star = await failChange(page, 'starred', route => route.abort());
+  await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+  await star.sent;
+  try {
+    const restore = await switchMailbox(service);
+    try {
+      await row.click();
+      await expect(page.getByText('No conversations here.')).toBeVisible();
+    } finally { await restore(); }
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await expect(row).toBeVisible();
+    const search = page.getByRole('searchbox');
+    await search.fill('floor');
+    await search.press('Enter');
+    await expect(page.getByRole('heading', { name: 'Search results' })).toBeVisible();
+    await expect(row).toBeVisible();
+    await service.updateThreads({ ids: [plan], set: { folder: 'trash' } });
+    await row.click();
+    await expect(page.getByText('No conversations match your search.')).toBeVisible();
+  } finally { star.release(); }
+  await expectRequestsToStop(page);
+  await expect(starWarning(page)).toHaveCount(0);
+  expect((await service.getThread(plan)).thread).toMatchObject({ folders: ['trash'], starred: false });
+});
+
 test('a session switch cannot refill the new Inbox from the previous mailbox', async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   const session = await service.getSession();
@@ -1131,6 +1159,63 @@ async function expectRequestsToStop(page: Page) {
   await expect.poll(() => performance.now() - last, { timeout: 8_000 }).toBeGreaterThan(1_000);
   page.off('request', requested);
 }
+
+for (const held of [false, true]) test(`a stale result waits for a star across mailbox recovery ${held ? 'with' : 'without'} a held search`, async ({ page, origins }) => {
+  const service = serviceAt(origins.appOrigin);
+  const [{ id }] = (await service.listThreads({ view: 'all', q: 'floor' })).items;
+  const row = page.getByRole('button', { name: planRow });
+  const search = page.getByRole('searchbox');
+  if (held) await searchMira(page);
+  else await page.goto('/');
+  const saved = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  const star = await failChange(page, 'starred', async route => {
+    expect((await route.fetch()).ok()).toBe(true);
+    saved.resolve();
+    await reply.promise;
+    await route.abort('connectionreset');
+  });
+  await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+  await star.sent;
+  const detail = `**/api/v1/threads/${id}?bound=1`;
+  try {
+    for (let i = 0; i < (held ? 1 : 2); i++) {
+      await page.route(detail, async route => {
+        await page.route('**/api/v1/session', check => check.fulfill(sessionFailure), { times: 1 });
+        await route.fulfill({ status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } });
+      }, { times: 1 });
+      await row.click();
+      await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+      await expect(search).toBeDisabled();
+      if (!held) {
+        await page.getByRole('button', { name: 'Try again' }).click();
+        await expect(row).toBeVisible();
+      }
+    }
+
+    // Save between listing the results and reading the conversation, but lose the reply later.
+    await page.route(detail, async route => {
+      star.release();
+      await saved.promise;
+      await route.continue();
+    }, { times: 1 });
+    const read = page.waitForResponse(response => isConversationRead(response.request()));
+    const checked = read.then(() => page.waitForResponse('**/api/v1/session'));
+    if (held) await page.getByRole('button', { name: 'Try again' }).click();
+    else {
+      await search.fill('floor');
+      await search.press('Enter');
+      await row.click();
+    }
+    await (await checked).finished();
+    await expectRequestsToStop(page);
+    expect(await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).isVisible()).toBe(true);
+    reply.resolve();
+    await expect(starWarning(page)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+    expect((await service.listThreads({ view: 'starred' })).items.map(item => item.id)).toEqual([id]);
+  } finally { star.release(); reply.resolve(); }
+});
 
 for (const row of [1, 2]) for (const target of ['the same', 'another']) for (const reply of ['while the star is pending', 'after the star warning']) test(`one click opens ${target} result from loaded page ${row + 1} when a star reply is lost (clicked ${reply})`, async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);

@@ -102,7 +102,8 @@
   let restoredEdits = $state.raw<DraftEdits>();
   type RetainedDraft = { userId: string; workspaceId: string; mailboxId: string; edits: DraftEdits };
   let retainedDraft: RetainedDraft | undefined;
-  type HeldSearch = { userId: string; workspaceId: string; mailboxId: string; query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[]; changes: PendingChange[] };
+  let heldMailbox: { userId: string; workspaceId: string; mailboxId: string; scope: number } | undefined;
+  type HeldSearch = { query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[] };
   let heldSearch: HeldSearch | undefined;
   type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<SavedUpdate | undefined>; newerMoves: Map<string, PendingChange> };
   const pendingChanges = new Set<PendingChange>();
@@ -170,7 +171,7 @@
   }
   function reportUpdate(change: PendingChange, message: string, cancelled = false) {
     if (change.scope === access) (cancelled ? showCancelled : showUpdateError)(message);
-    else if (heldSearch?.changes.includes(change) && !heldSearch.errors.includes(message)) {
+    else if (heldSearch && change.scope === heldMailbox?.scope && !heldSearch.errors.includes(message)) {
       if (cancelled) cancelledNotices.add(message); else cancelledNotices.delete(message);
       heldSearch.errors.push(message);
     }
@@ -183,10 +184,8 @@
   function changesInScope() { return [...pendingChanges].filter(({ scope }) => scope === access); }
   function clickToHold(): HeldSearch | undefined {
     if (view !== 'search' || settings || admin || !session?.mailbox || !latestOpen || thread?.thread.id === latestOpen.id) return;
-    const changes = changesInScope();
-    if (!latestOpen.waiting && !listMayMissChange && !updateErrors.length && !changes.length) return;
-    return { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id,
-      query, pages: loadedPages, id: latestOpen.id, button: latestOpen.button, errors: [...updateErrors], changes };
+    if (!latestOpen.waiting && !listMayMissChange && !updateErrors.length && !changesInScope().length) return;
+    return { query, pages: loadedPages, id: latestOpen.id, button: latestOpen.button, errors: [...updateErrors] };
   }
   function forgetRetainedDraft() { retainedDraft = undefined; }
   async function restoreRetainedDraft() {
@@ -210,12 +209,17 @@
       clearErrors(); status = ''; newLabel = ''; labelError = '';
       labelAction.clear(); savingToDrive.clear(); driveKeys.clear(); labelDialog?.close();
     }
-    const held = matchingMailbox(heldSearch, next);
+    // An update can outlive a mailbox check even when there is no search click to restore.
+    const restored = matchingMailbox(heldMailbox, next);
+    heldMailbox = undefined;
+    if (restored) {
+      for (const change of pendingChanges) if (change.scope === restored.scope) change.scope = access;
+    }
+    const held = restored && heldSearch;
     heldSearch = undefined;
     if (held) {
       view = 'search'; query = searchText = held.query; loadedPages = held.pages; updateErrors = held.errors;
       latestOpen = { id: held.id, button: held.button, ticket: threadRequest, waiting: true };
-      for (const change of held.changes) change.scope = access;
     }
     session = next;
     if (next?.workspace.role !== 'admin') admin = false;
@@ -271,8 +275,10 @@
   function hideUnconfirmedMailbox(queue = false) {
     if (!session?.mailbox) return;
     const unsaved = unsavedDraft();
+    const mailbox = { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, scope: access };
     const held = clickToHold();
     applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
+    heldMailbox = mailbox;
     heldSearch = held;
     // applySession forgot them because the unconfirmed session has no
     // mailbox. The next session read decides whether they come back.
@@ -552,7 +558,12 @@
       void navigate('inbox');
     };
     document.addEventListener('click', followMailLink, true);
-    return () => { clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear(); access++; request++; threadRequest++; document.removeEventListener('click', followMailLink, true); };
+    return () => {
+      clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear();
+      heldMailbox = undefined; heldSearch = undefined;
+      access++; request++; threadRequest++;
+      document.removeEventListener('click', followMailLink, true);
+    };
   });
   $effect(() => {
     if (!session?.features.m3) return;
@@ -950,6 +961,7 @@
     while (shown && mutating) {
       waited = true;
       const prior = await pendingUpdateForMailbox();
+      if (scope !== access) return;
       if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
         satisfied = prior.change === requested;
       }
