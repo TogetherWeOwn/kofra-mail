@@ -679,14 +679,48 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   let frame = '';
   let evaluationEnd = object.end;
   let optional = false;
-  const optionalCursors: Map<View, number>[] = [];
-  const possibly = <T>(action: () => T): T => {
+  // Cursor writes are local to a branch until its reachable exits are joined.
+  const cursorBranches: Map<View, Set<number>>[] = [];
+  const setCursors = (view: View, cursors: Set<number>) => {
+    const entry = cursorBranches.at(-1);
+    if (entry && !entry.has(view)) entry.set(view, view.cursors);
+    view.cursors = cursors;
+  };
+  const branch = <T>(action: () => T) => {
     const outer = optional;
     optional = true;
-    optionalCursors.push(new Map());
+    const entry = new Map<View, Set<number>>();
+    cursorBranches.push(entry);
     const result = action();
-    optionalCursors.pop();
+    cursorBranches.pop();
     optional = outer;
+    const exit = new Map<View, Set<number>>();
+    for (const [view, cursors] of entry) {
+      exit.set(view, view.cursors);
+      view.cursors = cursors;
+    }
+    return { result, exit };
+  };
+  const joinCursors = (exits: Map<View, Set<number>>[]) => {
+    const joined = new Map<View, { cursors: Set<number>; changed: number }>();
+    for (const exit of exits) {
+      for (const [view, cursors] of exit) {
+        const state = joined.get(view) ?? { cursors: new Set<number>(), changed: 0 };
+        for (const cursor of cursors) state.cursors.add(cursor);
+        state.changed++;
+        joined.set(view, state);
+      }
+    }
+    for (const [view, { cursors, changed }] of joined) {
+      if (changed < exits.length) {
+        for (const cursor of view.cursors) cursors.add(cursor);
+      }
+      setCursors(view, cursors);
+    }
+  };
+  const possibly = <T>(action: () => T): T => {
+    const { result, exit } = branch(action);
+    joinCursors([exit, new Map()]);
     return result;
   };
   const id = (node: ts.Node) => `${frame}@${node.getStart()}:${node.end}`;
@@ -706,9 +740,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const maps = new Map<string, Map<string, [string, string]>>();
   const sets = new Set<string>();
   type View = {
-    owner: string; iterator: Generator<string>; pending: string[]; position: number;
-    drainLimit?: number; body?: ts.Block; kind?: string; liveCursorLimit?: number;
+    owner: string; iterator: Generator<string>; buffer: string[]; cursors: Set<number>;
+    exhausted?: boolean; body?: ts.Block; kind?: string;
   };
+  const closed = -1;
   const views = new Map<string, View>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
@@ -721,6 +756,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // Save the value produced at evaluation time. Reading an expression again must
   // neither repeat a side effect nor substitute a later value for the original.
   const results = new Map<ts.Expression, string>();
+  const variableSpreadLength = new Set<ts.CallExpression>();
   type Access = { owner: string; key: string };
   const accesses = new Map<ts.Expression, Access>();
   const skipped = new Map<ts.Expression, 'always' | 'maybe'>();
@@ -932,81 +968,64 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if (!callback && cursor + 1 === limit) limit = lengthOf(owner);
     }
   }
-  // Delegating to a recursive generator cannot establish a definite reset.
-  const advance = (view: View): IteratorResult<string> => {
-    if (!view.body) {
-      const step = view.iterator.next();
-      if (!step.done) view.position++;
-      return step;
+  // Collection cursors read live array entries. Generators and Map/Set streams
+  // share a lazy buffer so one branch can advance without erasing sibling cursors.
+  const readCursor = (view: View, cursor: number, site: ts.Node, maybe: boolean): string | undefined => {
+    if (cursor === closed) return;
+    if (arrays.has(view.owner)) {
+      if (cursor >= lengthOf(view.owner)) return;
+      if (--remainingSteps < 0) { incomplete = true; return; }
+      return entryValue(`number:${cursor}`, fields(view.owner).get(String(cursor)) ?? 'undefined', site, view.kind);
     }
-    if (active.has(view.body)) {
-      incomplete = true;
-      return { done: true, value: undefined };
+    if (cursor < view.buffer.length) return view.buffer[cursor];
+    if (view.exhausted) return;
+    if (view.body && (active.has(view.body) || --remainingSteps < 0)) { incomplete = true; return; }
+    if (view.body) active.add(view.body);
+    const step = maybe && view.body ? possibly(() => view.iterator.next()) : view.iterator.next();
+    if (view.body) active.delete(view.body);
+    if (step.done) {
+      view.exhausted = true;
+      return;
     }
-    active.add(view.body);
-    const step = view.liveCursorLimit === undefined ? view.iterator.next() : possibly(() => view.iterator.next());
-    active.delete(view.body);
-    return step;
+    view.buffer.push(step.value);
+    return step.value;
   };
-  const branchEntryLimit = (view: View) => {
-    const limit = Math.min(view.liveCursorLimit ?? Infinity, view.drainLimit ?? view.pending.length + 1);
-    // Remember the live cursor candidates before the first step in each active branch.
-    for (const cursors of optionalCursors) {
-      if (!cursors.has(view)) cursors.set(view, limit);
+  const stepView = (view: View, site: ts.Node) => {
+    const cursors = new Set<number>();
+    const values = new Set<string>();
+    for (const cursor of view.cursors) {
+      if (view.cursors.size > 1 && --remainingSteps < 0) { incomplete = true; break; }
+      const value = readCursor(view, cursor, site, view.cursors.size > 1);
+      cursors.add(value === undefined ? closed : cursor + 1);
+      if (value !== undefined) values.add(value);
     }
-    return optionalCursors.at(-1)?.get(view) ?? limit;
+    setCursors(view, cursors);
+    return { values, done: cursors.has(closed) };
   };
-  // A conditional step can leave the cursor in place or move it forward by one.
-  const nextValue = (owner: string, view: View, site: ts.Node) => {
-    if (optional) branchEntryLimit(view);
-    const liveLimit = view.liveCursorLimit;
-    // A branch that closed the generator cannot contribute its following yield.
-    const step: IteratorResult<string> = liveLimit !== undefined && view.pending.length >= liveLimit
-      ? { done: true, value: undefined } : advance(view);
-    const value = step.done ? 'undefined' : step.value;
-    const ambiguous = view.pending.length > 0;
-    const candidates = new Set(view.pending.slice(0, Math.min(liveLimit ?? Infinity, view.drainLimit ?? Infinity)));
-    if (liveLimit !== undefined) candidates.add('undefined');
-    const done = (step.done && ambiguous) || (!step.done && liveLimit !== undefined)
-      ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
-    if (optional) {
-      markUncertain(owner);
-      if (view.drainLimit !== undefined) view.drainLimit++;
-      if (liveLimit !== undefined) view.liveCursorLimit = liveLimit + 1;
-    } else view.pending.shift();
-    if (!step.done && (optional || ambiguous)) view.pending.push(value);
-    return { value: choice(site, candidates.add(value)), done };
+  const nextValue = (view: View, site: ts.Node) => {
+    const { values, done } = stepView(view, site);
+    const status = done && values.size ? choice(site, new Set(['true', 'false'])) : String(done);
+    if (done) values.add('undefined');
+    return { value: choice(site, values), done: status };
+  };
+  const entryValue = (key: string, value: string, site: ts.Node, kind?: string) => {
+    if (kind === 'entries') {
+      const pair = `${id(site)}:entry:${++invocation}`;
+      replaceItems(pair, [key, value]);
+      return pair;
+    }
+    return kind === 'keys' ? key : value;
   };
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
     const view = views.get(owner);
     if (view) {
-      // A conditional consumer may leave the iterator untouched.
-      const branchLimit = branchEntryLimit(view);
-      if (optional) markUncertain(owner);
-      let retained = 0;
-      while (retained < view.pending.length) {
-        const value = view.pending[retained];
-        if (optional) retained++;
-        else view.pending.splice(retained, 1);
-        yield value;
-      }
-      for (let step = advance(view); !step.done; step = advance(view)) {
-        if (optional) view.pending.push(step.value);
-        yield step.value;
-      }
-      // A full drain leaves the branch-entry cursors or exhaustion.
-      if (optional) {
-        markUncertain(owner);
-        view.drainLimit = branchLimit;
+      for (let step = stepView(view, site); step.values.size; step = stepView(view, site)) {
+        yield choice(site, step.values);
       }
       return;
     }
     for (const [key, value] of entriesOf(owner, site)) {
-      if (kind === 'entries') {
-        const pair = `${id(site)}:entry:${++invocation}`;
-        replaceItems(pair, [key, value]);
-        yield pair;
-      } else yield kind === 'keys' ? key : value;
+      yield entryValue(key, value, site, kind);
     }
   }
   const items = (value: string, site: ts.Node) => [...iterate(value, site)];
@@ -1014,61 +1033,46 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     uncertainCollections.get(variant) ?? Infinity,
     alternatives.has(owner) ? arrays.get(variant) ?? 0 : Infinity,
   ), Infinity);
-  const spreadArguments = (value: string, site: ts.Node) => {
-    const view = views.get(value);
-    const pending = view?.pending.length ?? 0;
-    const limit = Math.min(view?.drainLimit ?? Infinity, view?.liveCursorLimit ?? Infinity);
-    const stable = view?.body ? Infinity : stablePrefix(view?.owner ?? value);
-    const position = view?.position ?? 0;
-    const values = items(value, site);
-    const offsets = new Set([0]);
-    let prefix = 0;
-    if (stable !== Infinity) {
-      // Conditional mutations can shorten or rearrange the tail after the known prefix.
-      if (!pending && limit === Infinity) prefix = Math.min(values.length, Math.max(0, stable - position));
+  const spreadSequences = (owner: string, site: ts.Node) => {
+    const view = views.get(owner);
+    const spread = (values: string[], stable: number, position: number) => {
+      const prefix = Math.min(values.length, Math.max(0, stable - position));
       if (prefix < values.length) {
-        const tail = choice(site, new Set(values.slice(prefix)));
-        values.fill(tail, prefix);
-        for (let i = 1; i <= values.length - prefix; i++) offsets.add(i);
+        values.fill(choice(site, new Set(values.slice(prefix))), prefix);
       }
-    } else if (view) {
-      // Each live cursor contributes a suffix. A drained or closed branch contributes no arguments.
-      for (let i = 1; i <= pending && i < limit; i++) offsets.add(i);
-      if (limit !== Infinity) offsets.add(values.length);
+      return { values, prefix, offsets: Array.from({ length: values.length - prefix + 1 }, (_, i) => i) };
+    };
+    if (!view) return [spread(items(owner, site), stablePrefix(owner), 0)];
+    const stable = view.body ? Infinity : stablePrefix(view.owner);
+    const starts = view.cursors;
+    const sequences = [];
+    for (const start of starts) {
+      const values: string[] = [];
+      for (let cursor = start; ; cursor++) {
+        if (starts.size > 1 && --remainingSteps < 0) { incomplete = true; break; }
+        const value = readCursor(view, cursor, site, starts.has(closed));
+        if (value === undefined) break;
+        values.push(value);
+      }
+      sequences.push(spread(values, stable, start));
     }
-    return { values, offsets: [...offsets], prefix };
+    setCursors(view, new Set([closed]));
+    return sequences;
   };
-  // A standalone next() and a standalone drain both eliminate the entry cursor.
-  const consumedInBranch = (branch: ts.Statement, self: string) => {
-    if (ts.isBlock(branch) && branch.statements.length === 1) branch = branch.statements[0];
-    if (!ts.isExpressionStatement(branch)) return;
-    const call = unwrapExpression(branch.expression);
-    if (!ts.isCallExpression(call) || ts.isOptionalChain(call) || !ts.isPropertyAccessExpression(call.expression)) return;
-    const { expression: receiver, name } = call.expression;
-    if (!ts.isIdentifier(receiver)) return;
-    if (name.text === 'next' && !call.arguments.length) {
-      const owner = read(receiver, self);
-      if (!fields(owner).has('next') && !fields(owner).has('*')) return { owner, drain: false };
+  const spreadArguments = (value: string, site: ts.Node) => {
+    const owners = variants(value);
+    if (!owners.some((owner) => views.has(owner)) || owners.length === 1 || !owners.every((owner) => iterable(owner))) {
+      return spreadSequences(value, site);
     }
-    if (name.text !== 'from' || receiver.text !== 'Array' || call.arguments.length !== 1 ||
-        !ts.isIdentifier(call.arguments[0]) || !declarationOf(receiver, checker)?.getSourceFile().hasNoDefaultLib) return;
-    const array = fields(read(receiver, self));
-    if (!array.has('from') && !array.has('*')) return { owner: read(call.arguments[0], self), drain: true };
-  };
-  const exclusiveIterator = (yes: ts.Statement, no: ts.Statement, self: string) => {
-    const a = consumedInBranch(yes, self);
-    const b = consumedInBranch(no, self);
-    if (!a || !b || a.owner !== b.owner || a.drain === b.drain || uncertain(a.owner)) return;
-    const view = views.get(a.owner);
-    const origin = sources.get(a.owner);
-    // Buffered values must remain valid after the join. A literal used directly
-    // as the receiver of values() has no backing array alias to mutate them.
-    if (view?.kind === 'values' && origin && ts.isCallExpression(origin) &&
-        ts.isPropertyAccessExpression(origin.expression) && ts.isArrayLiteralExpression(origin.expression.expression)) return view;
+    remainingSteps -= owners.length;
+    if (remainingSteps < 0) { incomplete = true; return []; }
+    const paths = owners.map((owner) => branch(() => spreadSequences(owner, site)));
+    joinCursors(paths.map(({ exit }) => exit));
+    return paths.flatMap(({ result }) => result);
   };
   const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
   const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
-    uncertainCollections.has(views.get(value)?.owner ?? '');
+    uncertainCollections.has(views.get(value)?.owner ?? '') || (views.get(value)?.cursors.size ?? 0) > 1;
   const replaceItems = (key: string, values: string[]) => {
     arrays.set(key, values.length);
     const properties = fields(key);
@@ -1099,14 +1103,16 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     const values = maps.has(value) ? iterate(value, site) : undefined;
     const next = (element: ts.Node, index: number, rest: boolean) => {
       if (rest) {
+        const maySkip = uncertain(value);
         const remaining = view ? items(value, element) : values ? [...values] : items(value, element).slice(index);
-        return arrayValue(element, remaining, uncertain(value));
+        return arrayValue(element, remaining, maySkip);
       }
       if (!view && !values) return;
       const owner = view?.owner ?? value;
-      const position = view?.position ?? index;
-      const first = Math.max(0, position - (view?.pending.length ?? 0));
-      const step = view && nextValue(value, view, element);
+      const positions = view ? [...view.cursors].filter((cursor) => cursor !== closed) : [index];
+      const position = Math.max(...positions);
+      const first = Math.min(...positions);
+      const step = view && nextValue(view, element);
       const item = step?.value ?? values?.next().value ?? 'undefined';
       if (view?.body || step?.done === 'true') return item;
       if (position < stablePrefix(owner)) return item;
@@ -1119,15 +1125,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       return choice(element, candidates);
     };
     const close = () => {
-      if (!view?.body) return;
-      if (optional) {
-        view.liveCursorLimit = branchEntryLimit(view);
-        markUncertain(value);
-      } else {
-        view.iterator.return(undefined);
-        view.pending.length = 0;
-        view.liveCursorLimit = undefined;
-      }
+      if (view?.body) setCursors(view, new Set([closed]));
     };
     return { next, close };
   };
@@ -1182,7 +1180,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const invoke = (fn: ts.SignatureDeclaration, args: string[], self: string, site: ts.Node, target = ''): string => {
     if (!('body' in fn) || !fn.body || active.has(fn)) return id(site);
     active.add(fn);
-    const spread = ts.isCallExpression(site) && site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self)));
+    const spread = ts.isCallExpression(site) && (variableSpreadLength.has(site) ||
+      site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self))));
     const caller = frame;
     const outer = scopes;
     const callerOptional = optional;
@@ -1200,7 +1199,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     else if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
       const result = id(site);
       const iterator = resume(fn.body, self, frame, scopes);
-      views.set(result, { owner: result, iterator, pending: [], position: 0, body: fn.body });
+      views.set(result, { owner: result, iterator, buffer: [], cursors: new Set([0]), body: fn.body });
       returns.add(result);
     } else {
       const flow = visit(fn.body, self, returns);
@@ -1341,8 +1340,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const mapKey = (key: string) => JSON.stringify(primitive(key)) ?? key;
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
-    if (view && method === 'next') {
-      const { value, done } = nextValue(list, view, node);
+    if (view && (method === 'next' || (view.body && method === 'return' && !fields(list).has(method)))) {
+      if (method === 'return') setCursors(view, new Set([closed]));
+      const { value, done } = method === 'next' ? nextValue(view, node) : { value: args[0] ?? 'undefined', done: 'true' };
       const result = source(node);
       fields(result).set('value', value);
       fields(result).set('done', done);
@@ -1351,7 +1351,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
       const result = source(node);
-      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [], position: 0, kind: method });
+      views.set(result, { owner: list, iterator: iterate(list, node, method), buffer: [], cursors: new Set([0]), kind: method });
       results.set(node, result);
       return true;
     }
@@ -1569,14 +1569,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && iterable(args[0])) {
       const callback = sources.get(args[1]);
       if (!args[1] || (callback && ts.isFunctionLike(callback))) {
+        const maySkip = uncertain(args[0]);
         const values: string[] = [];
         for (const item of iterate(args[0], node)) {
           const pass = () => values.push(callback && ts.isFunctionLike(callback) ?
             invoke(callback, [item, `number:${values.length}`], callbackReceiver(callback, self, args[2]), node, args[1]) : item);
-          if (uncertain(args[0])) possibly(pass);
+          if (maySkip || uncertain(args[0])) possibly(pass);
           else pass();
         }
-        results.set(node, arrayValue(node, values, uncertain(args[0])));
+        results.set(node, arrayValue(node, values, maySkip || uncertain(args[0])));
         return;
       }
     }
@@ -1662,16 +1663,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const test = truth(condition, self);
       if (test === true || (!returns && contains(yes, object))) return run(yes);
       if (test === false || (!returns && no && contains(no, object))) return no && run(no);
-      // An enclosing optional branch can skip both consumers and keep the entry cursor.
-      const joined = !optional && ts.isIfStatement(node) && node.elseStatement && (returns || node.end <= evaluationEnd)
-        ? exclusiveIterator(node.thenStatement, node.elseStatement, self) : undefined;
-      let exit = false;
-      possibly(() => { if (run(yes)) exit = true; });
-      if (no) possibly(() => { if (run(no)) exit = true; });
-      if (joined && !exit && !incomplete && joined.drainLimit !== undefined) {
-        joined.pending.shift();
-        joined.drainLimit = 1;
-      }
+      const yesPath = branch(() => run(yes));
+      const noPath = branch(() => no && run(no));
+      joinCursors([yesPath.exit, noPath.exit]);
+      const exit = yesPath.result || noPath.result;
       return exit ? 'maybe' : undefined;
     }
     if (ts.isTryStatement(node)) {
@@ -1782,6 +1777,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       };
       if (ts.isForOfStatement(node) && iterable(list)) {
         let mayBreak = false;
+        const view = views.get(list);
+        const skipped = new Set<number>();
         const values = iterate(list, node);
         let step = values.next();
         while (!step.done) {
@@ -1793,13 +1790,14 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
             if (flow === 'stop' || flow === 'throw') return flow;
             mayBreak = flow === 'maybe';
           }
-          // A later step may be skipped if this pass can leave the loop.
-          if (mayBreak) possibly(() => { step = values.next(); });
-          else step = values.next();
+          if (mayBreak) {
+            for (const cursor of view?.cursors ?? []) skipped.add(cursor);
+            const path = branch(() => values.next());
+            joinCursors([path.exit]);
+            step = path.result;
+          } else step = values.next();
         }
-        // A loop that may break can leave the cursor anywhere in the buffered values.
-        const view = views.get(list);
-        if (mayBreak && view) view.drainLimit = undefined;
+        if (view && skipped.size) setCursors(view, new Set([...view.cursors, ...skipped]));
         return mayBreak ? 'maybe' : undefined;
       }
       let exit = false;
@@ -1840,20 +1838,23 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           for (const arg of node.arguments) {
             if (run(arg) === 'throw') return 'throw';
             if (!returns && arg.end > evaluationEnd) return;
-            const { values, offsets, prefix } = ts.isSpreadElement(arg)
+            const sequences = ts.isSpreadElement(arg)
               ? spreadArguments(read(arg.expression, self), arg)
-              : { values: [read(arg, self)], offsets: [0], prefix: 0 };
-            const ambiguous = lengths.size > 1 || offsets.length > 1;
+              : [{ values: [read(arg, self)], offsets: [0], prefix: 0 }];
+            if (incomplete) return;
             const nextLengths = new Set<number>();
-            for (const length of lengths) {
-              for (const offset of offsets) {
-                if (ambiguous) {
-                  remainingSteps -= Math.max(1, values.length - offset);
-                  if (remainingSteps < 0) { incomplete = true; return; }
-                }
-                nextLengths.add(length + values.length - offset);
-                for (let i = 0; i < values.length - offset; i++) {
-                  (slots[length + i] ??= new Set()).add(values[i < prefix ? i : i + offset]);
+            for (const { values, offsets, prefix } of sequences) {
+              const ambiguous = lengths.size > 1 || sequences.length > 1 || offsets.length > 1;
+              for (const length of lengths) {
+                for (const offset of offsets) {
+                  if (ambiguous) {
+                    remainingSteps -= Math.max(1, values.length - offset);
+                    if (remainingSteps < 0) { incomplete = true; return; }
+                  }
+                  nextLengths.add(length + values.length - offset);
+                  for (let i = 0; i < values.length - offset; i++) {
+                    (slots[length + i] ??= new Set()).add(values[i < prefix ? i : i + offset]);
+                  }
                 }
               }
             }
@@ -1862,6 +1863,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           if (!returns && node.end > evaluationEnd) return;
           const minLength = Math.min(...lengths);
           const args = slots.map((values, i) => choice(node, i < minLength ? values : values.add('undefined')));
+          if (lengths.size > 1) variableSpreadLength.add(node);
+          else variableSpreadLength.delete(node);
           thrown.delete(node);
           call(node, self, args, target, access);
           if (thrown.has(node)) return 'throw';
