@@ -505,7 +505,7 @@ test.describe('Settings reads', () => {
     await expect(page).toHaveURL(/#mail-settings$/);
 
     await page.getByRole('button', { name: 'Reply', exact: true }).click();
-    await expect(page.getByRole('dialog', { name: 'Compose' })).toBeVisible();
+    await expect(page.getByRole('dialog', { name: 'New message' })).toBeVisible();
     await expect(page).toHaveURL(/#mail$/);
     await expect(settingsFailure).toHaveCount(0);
   });
