@@ -55,6 +55,26 @@ test("DEFAULT and NOT NULL are read from the column, not from quoted text or CHE
   assert.deepEqual(kinds('ALTER TABLE t ADD COLUMN "a,b" TEXT NOT NULL;'), ["not-null:t"]);
 });
 
+test("SQLite bracket identifiers do not supply column constraints or SQL delimiters", () => {
+  const cases = [
+    ["[default] INTEGER NOT NULL", ["not-null:directory"]],
+    ["[generated] INTEGER NOT NULL", ["not-null:directory"]],
+    ["[not null] INTEGER", []],
+    ["[a;--,/*(] INTEGER NOT NULL", ["not-null:directory"]],
+    ["[default] INTEGER NOT NULL DEFAULT 0", []],
+    ['"default" INTEGER NOT NULL', ["not-null:directory"]],
+    ["`default` INTEGER NOT NULL", ["not-null:directory"]],
+    ["'default' INTEGER NOT NULL", ["not-null:directory"]],
+    ["c TEXT NOT /* DEFAULT */ NULL -- DEFAULT 'x'\n", ["not-null:directory"]],
+    ["c TEXT NOT NULL CHECK (c <> 'it''s DEFAULT; --')", ["not-null:directory"]],
+    ["c TEXT NOT NULL DEFAULT 'it''s DEFAULT; --'", []],
+  ];
+  assert.deepEqual(
+    cases.map(([column]) => kinds(`ALTER TABLE directory ADD COLUMN ${column};`)),
+    cases.map(([, expected]) => expected),
+  );
+});
+
 test("a table created after its drop is a rebuild of a live table, not exempt", () => {
   assert.deepEqual(kinds("DROP TABLE live; CREATE TABLE live (k TEXT);"), ["reference:live"]);
   assert.deepEqual(kinds("CREATE TABLE fresh (k TEXT); DROP TABLE fresh;"), []);

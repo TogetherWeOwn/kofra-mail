@@ -188,6 +188,25 @@ test("existing scanner findings stop the workflow and preserve the verdict", t =
   assert.match(done.stdout, /Not rollback-safe\.\n$/);
 });
 
+test("a bracket-quoted column named default still needs a real DEFAULT", t => {
+  const { commit, run } = fixture(t);
+  const base = commit({ [initial]: initialSql });
+  const serves = { [backend]: base, [web]: base };
+  const database = new DatabaseSync(":memory:");
+  t.after(() => database.close());
+  database.exec(initialSql + "INSERT INTO directory VALUES ('existing');");
+  const add = "ALTER TABLE directory ADD COLUMN [default] INTEGER NOT NULL";
+  assert.throws(() => database.exec(add), /Cannot add a NOT NULL column with default value NULL/);
+  const safe = add + " DEFAULT 0;";
+  database.exec(safe + "INSERT INTO directory (id) VALUES ('old writer');");
+  assert.deepEqual(database.prepare("SELECT [default] FROM directory ORDER BY id").all().map(row => row.default), [0, 0]);
+
+  commit({ [initial]: initialSql, [later]: add + ";" });
+  outcome(run({ serves }), 1, /without a DEFAULT/);
+  commit({ [initial]: initialSql, [later]: safe });
+  outcome(run({ serves }), 0, /Checked 1 migration file/);
+});
+
 test("the scanner checks references at each serving commit and HEAD, and deploy refuses DROP even without a reference", t => {
   const { commit, run } = fixture(t);
   const backendBase = commit({ [initial]: initialSql });
@@ -282,6 +301,43 @@ test("implicit CREATE fails closed when an earlier migration may shadow the targ
   commit({ [initial]: permanentTable, [later]: pendingTable, [next]: guardedIndex });
   outcome(run({ serves: { [backend]: base, [web]: base }, schema: [{ name: "pending_table", type: "table" }] }),
     2, /cannot resolve the schema for CREATE INDEX/);
+});
+
+test("explicitly guarded temp names depend on session continuity across migrations", t => {
+  const { cwd, commit, run } = fixture(t);
+  const base = commit({ [initial]: initialSql });
+  const serves = { [backend]: base, [web]: base };
+  const databasePath = join(cwd, "sessions.sqlite");
+  const shared = new DatabaseSync(databasePath);
+  t.after(() => shared.close());
+  shared.exec(initialSql);
+  const first = "CREATE TEMP TABLE pending_table (original INTEGER);";
+  const guarded = "CREATE TABLE IF NOT EXISTS temp.[PENDING_TABLE] (replacement INTEGER);";
+
+  shared.exec(first);
+  shared.exec(guarded);
+  assert.equal(shared.prepare("PRAGMA temp.table_info(pending_table)").get().name, "original");
+  const fresh = new DatabaseSync(databasePath);
+  t.after(() => fresh.close());
+  assert.equal(fresh.prepare("PRAGMA temp.table_info(pending_table)").get(), undefined);
+  fresh.exec(guarded);
+  assert.equal(fresh.prepare("PRAGMA temp.table_info(pending_table)").get().name, "replacement");
+
+  commit({ [initial]: initialSql, [later]: first + guarded });
+  outcome(run({ serves }), 1, /CREATE IF NOT EXISTS collides/);
+  commit({ [initial]: initialSql, [later]: first, [next]: guarded });
+  outcome(run({ serves }), 2, /cannot verify CREATE IF NOT EXISTS.*temp schema.*session continuity/i);
+});
+
+test("guarded permanent names keep their collision checks across migrations", t => {
+  const { commit, run } = fixture(t);
+  const base = commit({ [initial]: initialSql });
+  const serves = { [backend]: base, [web]: base };
+  const guarded = "CREATE TABLE IF NOT EXISTS main.[PENDING_TABLE] (replacement INTEGER);";
+  commit({ [initial]: initialSql, [later]: permanentTable, [next]: guarded });
+  outcome(run({ serves }), 1, /CREATE IF NOT EXISTS collides/);
+  commit({ [initial]: initialSql, [later]: pendingTable, [next]: guarded });
+  outcome(run({ serves }), 0, /Checked 2 migration file/);
 });
 
 test("merged pending files can be removed and renumbered before production applies them", t => {

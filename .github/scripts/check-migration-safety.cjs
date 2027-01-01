@@ -4,6 +4,20 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
+function quotedEnd(text, start) {
+  const quote = text[start];
+  if (quote === "[") {
+    const end = text.indexOf("]", start + 1);
+    return end === -1 ? text.length : end + 1;
+  }
+  if (quote !== "'" && quote !== '"' && quote !== "`") return undefined;
+  let end = start + 1;
+  while (end < text.length && !(text[end] === quote && text[end + 1] !== quote)) {
+    end += text[end] === quote ? 2 : 1;
+  }
+  return Math.min(end + 1, text.length);
+}
+
 function parseStatements(sql) {
   const statements = [];
   let text = "";
@@ -17,6 +31,7 @@ function parseStatements(sql) {
   };
   while (i < sql.length) {
     const two = sql.slice(i, i + 2);
+    const endQuote = quotedEnd(sql, i);
     if (two === "--") {
       const end = sql.indexOf("\n", i);
       const comment = sql.slice(i + 2, end === -1 ? sql.length : end);
@@ -26,12 +41,9 @@ function parseStatements(sql) {
       const end = sql.indexOf("*/", i + 2);
       i = end === -1 ? sql.length : end + 2;
       text += " ";
-    } else if (sql[i] === "'" || sql[i] === '"' || sql[i] === "`") {
-      const quote = sql[i];
-      let j = i + 1;
-      while (j < sql.length && !(sql[j] === quote && sql[j + 1] !== quote)) j += sql[j] === quote ? 2 : 1;
-      text += sql.slice(i, j + 1);
-      i = j + 1;
+    } else if (endQuote !== undefined) {
+      text += sql.slice(i, endQuote);
+      i = endQuote;
     } else if (sql[i] === ";") {
       finish();
       i += 1;
@@ -100,11 +112,10 @@ function columnClauses(part) {
   let depth = 0;
   for (let i = 0; i < part.length; i += 1) {
     const ch = part[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      let j = i + 1;
-      while (j < part.length && !(part[j] === ch && part[j + 1] !== ch)) j += part[j] === ch ? 2 : 1;
+    const endQuote = quotedEnd(part, i);
+    if (endQuote !== undefined) {
       out += depth ? " " : " Q ";
-      i = j;
+      i = endQuote - 1;
     } else if (ch === "(") {
       if (depth === 0) out += " ( ";
       depth += 1;
@@ -123,10 +134,9 @@ function splitTopLevel(text) {
   let depth = 0;
   let start = 0;
   for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "'" || text[i] === '"' || text[i] === "`") {
-      const quote = text[i];
-      i += 1;
-      while (i < text.length && !(text[i] === quote && text[i + 1] !== quote)) i += text[i] === quote ? 2 : 1;
+    const endQuote = quotedEnd(text, i);
+    if (endQuote !== undefined) {
+      i = endQuote - 1;
     } else if (text[i] === "(") depth += 1;
     else if (text[i] === ")") depth -= 1;
     else if (text[i] === "," && depth === 0) {

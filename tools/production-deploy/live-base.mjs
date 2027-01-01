@@ -261,7 +261,7 @@ const objectKey = (schema, type, name) => JSON.stringify([schema, type === 'trig
 async function checkCollisions(api, pending, files) {
   if (!pending.length) return;
   const keys = (await api.schema()).map(({ name, type }) => objectKey('main', type, name));
-  const occupied = new Set(keys);
+  const occupied = new Map(keys.map(key => [key, null]));
   if (occupied.size !== keys.length) throw new Unavailable('D1 schema: duplicate object name');
   const virtualSchemas = new Set();
   const tempRelations = new Map();
@@ -282,12 +282,18 @@ async function checkCollisions(api, pending, files) {
         }
       }
       const key = objectKey(schema, type, name);
-      if (guarded && occupied.has(key)) throw new Finding(`${file}: CREATE IF NOT EXISTS collides with an existing schema object`);
+      if (guarded && occupied.has(key)) {
+        const previous = occupied.get(key);
+        if (schema === 'temp' && previous !== file) {
+          throw new Unavailable(`${file}: cannot verify CREATE IF NOT EXISTS in the temp schema because SQLite session continuity with ${previous} is unknown`);
+        }
+        throw new Finding(`${file}: CREATE IF NOT EXISTS collides with an existing schema object`);
+      }
       // Virtual table modules can create additional objects with names absent from the SQL.
       if (guarded && virtualSchemas.has(schema)) {
         throw new Unavailable(`${file}: cannot verify CREATE IF NOT EXISTS after a pending virtual table`);
       }
-      occupied.add(key);
+      occupied.set(key, file);
       if (schema === 'temp' && (type === 'table' || type === 'view')) tempRelations.set(asciiLower(name), file);
       if (virtual) virtualSchemas.add(schema);
     }
