@@ -88,36 +88,79 @@ playwright('fixture teardown preserves a rejection that cannot be converted to t
   }
 });
 
-for (const outcome of ['late rejection', 'delayed success']) {
-  playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
-    const started = Promise.withResolvers<void>();
-    const disconnected = Promise.withResolvers<void>();
-    const answer = Promise.withResolvers<Response>();
-    const server = await listen(async (_, response) => {
-      response.once('close', disconnected.resolve);
-      started.resolve();
-      response.end(await (await answer.promise).text());
-    });
-    const navigation = page.goto(`http://127.0.0.1:${server.port}/`).catch(() => undefined);
-    await started.promise;
-    await page.close();
-    await navigation;
-    await disconnected.promise;
+async function checkDisconnect(
+  page: Pick<Page, 'goto' | 'close'>,
+  outcome: 'late rejection' | 'delayed success',
+  timeout?: PromiseWithResolvers<never>,
+) {
+  const started = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<void>();
+  const answer = Promise.withResolvers<Response>();
+  const server = await listen(async (_, response) => {
+    response.once('close', disconnected.resolve);
+    started.resolve();
+    response.end(await (await answer.promise).text());
+  });
+  const deadline = timeout ?? Promise.withResolvers<never>();
+  const timer = setTimeout(() => deadline.reject(new Error('Timed out waiting for disconnect')), 10_000);
+  const wait = (...events: Promise<unknown>[]) => Promise.race([...events, deadline.promise]);
+  let failure: Error | undefined;
+  try {
+    const navigation = page.goto(`http://127.0.0.1:${server.port}/`);
+    // Surface navigation failures before the request starts. Closing the page then interrupts goto.
+    await wait(started.promise, navigation);
+    await wait(page.close());
+    await wait(disconnected.promise);
+    await wait(expect(navigation).rejects.toThrow());
 
     const closing = server.close();
     const concurrent = server.close();
     const early = await Promise.race([closing.then(() => true), setImmediate(false)]);
     if (outcome === 'late rejection') {
-      const failure = new Error('fixture fetch failed');
+      failure = new Error('fixture fetch failed');
       answer.reject(failure);
       await Promise.all([closing, concurrent].map((result) => expect(result).rejects.toBe(failure)));
-      await expect(server.close()).rejects.toBe(failure);
     } else {
       answer.resolve(new Response('done'));
       await Promise.all([closing, concurrent]);
-      await server.close();
     }
     expect(early).toBe(false);
+  } finally {
+    clearTimeout(timer);
+    // Release the handler before close drains it, even if the page never disconnected.
+    answer.resolve(new Response('done'));
+    if (failure) await expect(server.close()).rejects.toBe(failure);
+    else await server.close();
+  }
+}
+
+for (const outcome of ['late rejection', 'delayed success'] as const) {
+  playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
+    await checkDisconnect(page, outcome);
+  });
+}
+
+for (const stage of ['navigation failure', 'close rejection', 'disconnect timeout']) {
+  playwright(`fixture teardown releases the listener after ${stage}`, async ({ page }) => {
+    const failure = new Error(stage);
+    const deadline = Promise.withResolvers<never>();
+    let port = 0;
+    const result = checkDisconnect({
+      async goto(url) {
+        port = Number(new URL(url).port);
+        if (stage === 'navigation failure') throw failure;
+        return page.goto(url);
+      },
+      async close() {
+        if (stage === 'close rejection') throw failure;
+        // Leave the connection open and expire the deadline on the next turn.
+        globalThis.setImmediate(() => deadline.reject(failure));
+      },
+    }, 'delayed success', deadline);
+    await expect(result).rejects.toBe(failure);
+    const probe = createServer();
+    await new Promise<void>((resolve, reject) => probe.listen(port, '127.0.0.1', resolve).once('error', reject));
+    await new Promise<void>((resolve) => probe.close(() => resolve()));
   });
 }
 
