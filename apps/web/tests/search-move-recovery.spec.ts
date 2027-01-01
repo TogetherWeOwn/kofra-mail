@@ -30,30 +30,37 @@ async function expectWarnings(page: Page, ...expected: string[]) {
 type WarningPage = typeof window & { stopWatchingWarning: () => string[] | undefined };
 
 async function watchWarning(page: Page, expected: string) {
-  await page.addInitScript(expected => {
+  // Register before the clock's context scripts so the sampling follows real paints.
+  await page.context().addInitScript(expected => {
     if (window !== window.top) return;
+    const requestFrame = window.requestAnimationFrame.bind(window);
+    const cancelFrame = window.cancelAnimationFrame.bind(window);
+    let frame: number | undefined;
     let seen = false;
     let mismatch: string[] | undefined;
+    function checkFrame() {
+      check();
+      frame = requestFrame(checkFrame);
+    }
     function check() {
       const warnings = Array.from(document.querySelectorAll<HTMLElement>('[role="alert"]'), alert =>
         alert.checkVisibility({ checkOpacity: true, visibilityProperty: true }) ? alert.innerText : '<hidden>');
       // The cancellation and failure can first render at different points in the retry.
-      if (!seen && warnings.length === 0) return;
-      seen = true;
+      if (!seen) {
+        if (warnings.length === 0) return;
+        seen = true;
+        // Stylesheet and animation changes can hide a warning without a DOM mutation.
+        frame = requestFrame(checkFrame);
+      }
       if (warnings.length !== 1 || warnings[0] !== expected) mismatch ??= warnings;
     }
     const observer = new MutationObserver(check);
     observer.observe(document, { subtree: true, childList: true, characterData: true, attributes: true });
-    // Stylesheet and animation changes can hide a warning without a DOM mutation.
-    let frame = requestAnimationFrame(function checkFrame() {
-      check();
-      frame = requestAnimationFrame(checkFrame);
-    });
     check();
     (window as WarningPage).stopWatchingWarning = () => {
       check();
       observer.disconnect();
-      cancelAnimationFrame(frame);
+      if (frame !== undefined) cancelFrame(frame);
       return mismatch;
     };
   }, expected);
@@ -415,7 +422,7 @@ async function foldersById(service: ReturnType<typeof serviceAt>, mailboxId: str
   return folders;
 }
 
-for (const outcome of ['cancelled', 'in the second mailbox', 'after switching back'] as const) test(
+for (const outcome of ['cancelled', 'in the second mailbox', 'after switching back', 'in the second mailbox (role control)'] as const) test(
   outcome === 'cancelled' ? 'a bulk Delete retry stops when it finds another mailbox' : `a saved bulk Delete retry replies ${outcome}`,
   oncePerLayout, async ({ page, origins }) => {
   const saved = outcome !== 'cancelled';
@@ -472,8 +479,26 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
     await expectWarnings(page);
     await expect(moved(page, 'Delete')).toHaveCount(0);
   }
-  if (outcome === 'in the second mailbox') await releaseReply();
+  const roleControl = outcome === 'in the second mailbox (role control)';
+  if (outcome === 'in the second mailbox' || roleControl) await releaseReply();
   expect(await first.mailboxState()).toBe(state);
+  const transientWarning = cancelled('Delete');
+  if (roleControl) {
+    const notice = await page.evaluateHandle(text => {
+      const notice = document.createElement('p');
+      notice.textContent = text;
+      document.body.append(notice);
+      return notice;
+    }, transientWarning);
+    await notice.evaluate(async notice => {
+      notice.setAttribute('role', 'alert');
+      await new Promise(resolve => setTimeout(resolve, 214));
+      notice.removeAttribute('role');
+    });
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await notice.evaluate(notice => notice.remove());
+    await notice.dispose();
+  }
 
   // Revisit both mailboxes after switching back to catch any replay on focus.
   const focus = () => page.evaluate(() => window.dispatchEvent(new Event('focus')));
@@ -502,7 +527,7 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   expect(first.moves).toEqual(saved ? [{ ids: [id], folder: 'trash' }] : []);
   expect(await first.folders()).toEqual([saved ? 'trash' : 'inbox']);
   expect(await first.extraFolders()).toEqual(extra!.folders);
-  expect(await alerts.read()).toEqual([]);
+  expect(await alerts.read()).toEqual(roleControl ? [transientWarning] : []);
 });
 
 for (const phase of ['before', 'during'] as const) test(
@@ -545,12 +570,10 @@ for (const phase of ['before', 'during'] as const) test(
 test('warning observation records a 214 ms CSS-only interruption', oncePerLayout, async ({ page }) => {
   const warning = cancelled('Delete');
   const stopWatching = await watchWarning(page, warning);
-  await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
   await page.route('**/__warning-observation', route => route.fulfill({
     contentType: 'text/html', body: '<!doctype html><style></style><section></section>',
   }));
   await page.goto('/__warning-observation');
-  await page.clock.pauseAt(new Date('2030-01-01T00:01:00Z'));
   const alert = page.getByRole('alert');
   await page.evaluate(warning => {
     const element = document.createElement('p');
@@ -558,17 +581,45 @@ test('warning observation records a 214 ms CSS-only interruption', oncePerLayout
     element.textContent = warning;
     document.querySelector('section')!.append(element);
   }, warning);
-  await alert.evaluate(() => {
+  const visibility = await alert.evaluate(async element => {
+    const isVisible = () => element.checkVisibility({ checkOpacity: true });
     const sheet = document.styleSheets[0];
     const rule = sheet.insertRule('section { opacity: 0 }');
-    setTimeout(() => sheet.deleteRule(rule), 214);
+    const during = isVisible();
+    await new Promise(resolve => setTimeout(resolve, 214));
+    sheet.deleteRule(rule);
+    return [during, isVisible()];
   });
-  const isVisible = () => alert.evaluate(element => element.checkVisibility({ checkOpacity: true }));
-  await page.clock.runFor(213);
-  expect(await isVisible()).toBe(false);
-  await page.clock.runFor(1);
-  expect(await isVisible()).toBe(true);
+  expect(visibility).toEqual([false, true]);
   expect(await stopWatching()).toEqual(['<hidden>']);
+});
+
+for (const opacity of [0, 1]) test(
+  `warning observation checks a CSS animation at opacity ${opacity} while the clock is paused`, oncePerLayout, async ({ page }) => {
+  const warning = cancelled('Delete');
+  const stopWatching = await watchWarning(page, warning);
+  await page.clock.install({ time: new Date('2030-01-01T00:00:00Z') });
+  await page.route('**/__warning-observation', route => route.fulfill({
+    contentType: 'text/html',
+    body: `<!doctype html><style></style><section><p role="alert">${warning}</p></section>`,
+  }));
+  await page.goto('/__warning-observation');
+  await page.clock.pauseAt(new Date('2030-01-01T00:01:00Z'));
+  const samples = await page.locator('section').evaluate(async (section, opacity) => {
+    const readOpacity = () => Number(getComputedStyle(section).opacity);
+    const before = readOpacity();
+    const sheet = document.styleSheets[0];
+    sheet.insertRule(`@keyframes warning-opacity { from, to { opacity: ${opacity} } }`);
+    const started = new Promise<number>(resolve =>
+      section.addEventListener('animationstart', () => resolve(readOpacity()), { once: true }));
+    sheet.insertRule('section { animation: warning-opacity 214ms }');
+    const finished = section.getAnimations()[0].finished;
+    const during = await started;
+    await finished;
+    return [before, during, readOpacity()];
+  }, opacity);
+  expect(samples).toEqual([1, opacity, 1]);
+  expect(await stopWatching()).toEqual(opacity === 0 ? ['<hidden>'] : undefined);
 });
 
 const warningInterruptions = [undefined, 'alert opacity', 'parent opacity', 'removal'] as const;
@@ -725,9 +776,11 @@ async function watchAlerts(page: Page) {
   const observation = await page.evaluateHandle(() => {
     const seen: (string | null)[] = [];
     const observer = new MutationObserver(() => {
-      for (const alert of document.querySelectorAll('[role="alert"]')) seen.push(alert.textContent);
+      if (seen.length) return;
+      const alert = document.querySelector('[role="alert"]');
+      if (alert) seen.push(alert.textContent);
     });
-    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true, attributeFilter: ['role'] });
     return { observer, seen };
   });
   return {
