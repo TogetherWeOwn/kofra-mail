@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { join, posix } = require("node:path");
 const { before, test } = require("node:test");
 const { parse, parseDocument, stringify } = require("yaml");
 const { decide } = require("./ci-changes.cjs");
@@ -999,15 +999,23 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
 });
 
+const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
+const installCommand = "npm exec -- playwright install --with-deps chromium";
+
+function browserStep(steps) {
+  const browser = steps.find((step) => step.run === browserCommand);
+  assert.ok(browser, "Run the browser tests with the sharded mail-web command");
+  assert.deepEqual(browser.env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+  return browser;
+}
+
 test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
   const { name, strategy, steps } = workflowFor("ci.yml").jobs.mail_browser;
   const { shard, ...others } = strategy.matrix;
   assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
   assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
   assert.equal(name, "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})");
-  const { run, env } = steps.find((step) => step.run?.includes("test:e2e"));
-  assert.match(run, / --shard="\$SHARD\/\$SHARDS"$/);
-  assert.deepEqual(env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+  browserStep(steps);
 });
 
 test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
@@ -1047,8 +1055,9 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
 
 function assertTraceDelivery({ strategy, steps }) {
   assert.equal(strategy["fail-fast"], false, "Set fail-fast to false so a failing shard cannot cancel the others");
-  const browser = steps.find((step) => step.run?.includes("test:e2e"));
-  assert.ok(browser, "Run the browser tests before collecting traces");
+  const browser = browserStep(steps);
+  const install = steps.findIndex((step) => step.run === installCommand);
+  assert.ok(install >= 0 && install < steps.indexOf(browser), "Install Chromium before running the browser tests");
   // The shard has started and setup succeeded. Only the upload should need a failure.
   assert.ok(evaluate(condition(browser).expression, {}, {}, {}, ["success"]), "Run the browser tests after successful setup");
   assert.ok(
@@ -1056,9 +1065,15 @@ function assertTraceDelivery({ strategy, steps }) {
     "Omit continue-on-error or set it to false so browser failures trigger the upload",
   );
   const tracePath = "apps/web/test-results";
+  const traceDir = `${tracePath}/`;
+  function overlapsTraces(line) {
+    // Compare whole path components so siblings such as test-results-report stay separate.
+    const path = posix.normalize(`${line.trim()}/`);
+    return path.startsWith(traceDir) || traceDir.startsWith(path);
+  }
   const uploads = steps.filter((step) =>
     step.uses?.startsWith("actions/upload-artifact@") &&
-    String(step.with?.path ?? "").split("\n").some((line) => line.trim() === tracePath)
+    String(step.with?.path ?? "").split("\n").some(overlapsTraces)
   );
   assert.equal(uploads.length, 1, "Keep exactly one trace upload in mail_browser");
   const [upload] = uploads;
@@ -1066,7 +1081,7 @@ function assertTraceDelivery({ strategy, steps }) {
   const days = upload.with?.["retention-days"];
   assert.ok(days === 7 || days === "7", "Retain each failed shard trace for seven days");
   assert.equal(upload.if, "${{ failure() }}");
-  assert.equal(upload.with?.path, tracePath);
+  assert.equal(upload.with?.path, tracePath, "Upload exactly the Playwright results directory");
   assert.equal(upload.with?.["if-no-files-found"], "ignore");
   assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
   return upload;
@@ -1078,9 +1093,37 @@ test("ci.yml: browser shards upload Playwright failure traces to distinct artifa
   assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
 });
 
+test("ci.yml: trace policy ignores a diagnostic echo before the real browser run", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job.steps.unshift({ if: false, run: `echo ${browserCommand}` });
+  assertTraceDelivery(job);
+});
+
+for (const [change, mutate, reason] of [
+  ["only a diagnostic echo", (step) => { step.run = `echo ${browserCommand}`; }, /Run the browser tests/],
+  ["only an installation", (step) => { step.run = "npm install test:e2e"; }, /Run the browser tests/],
+  ["the wrong workspace", (step) => { step.run = browserCommand.replace("mail-web", "mail-core"); }, /Run the browser tests/],
+  ["an unsharded run", (step) => { step.run = "npm run test:e2e -w @riaklo/mail-web"; }, /Run the browser tests/],
+  ["a fixed shard", (step) => { step.env.SHARD = "1"; }, /SHARD/],
+  ["a missing shard count", (step) => { delete step.env.SHARDS; }, /SHARDS/],
+  ["missing Chromium installation", (_, steps) => {
+    steps.find((step) => step.run === installCommand).run = `echo ${installCommand}`;
+  }, /Install Chromium/],
+  ["execution before install", (browser, steps) => {
+    steps.splice(steps.indexOf(browser), 1);
+    steps.splice(steps.findIndex((step) => step.run === installCommand), 0, browser);
+  }, /Install Chromium/],
+]) {
+  test(`ci.yml: trace policy rejects ${change}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    mutate(browserStep(job.steps), job.steps);
+    assert.throws(() => assertTraceDelivery(job), reason);
+  });
+}
+
 test("ci.yml: the browser step may omit continue-on-error or set it to literal false", () => {
   const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
-  const browser = job.steps.find((step) => step.run?.includes("test:e2e"));
+  const browser = browserStep(job.steps);
   delete browser["continue-on-error"];
   assertTraceDelivery(job);
   browser["continue-on-error"] = parse("false");
@@ -1091,9 +1134,8 @@ test("ci.yml: the browser step may omit continue-on-error or set it to literal f
   }
 });
 
-test("ci.yml: trace retention accepts only seven days as a number or canonical string", () => {
-  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
-  const inputs = job.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")).with;
+function assertTraceRetention(job) {
+  const inputs = assertTraceDelivery(job).with;
   for (const value of ["7", "'7'"]) {
     inputs["retention-days"] = parse(value);
     assertTraceDelivery(job);
@@ -1104,7 +1146,22 @@ test("ci.yml: trace retention accepts only seven days as a number or canonical s
   }
   delete inputs["retention-days"];
   assert.throws(() => assertTraceDelivery(job), /Retain each failed shard trace/);
+}
+
+test("ci.yml: trace retention accepts only seven days as a number or canonical string", () => {
+  assertTraceRetention(structuredClone(workflowFor("ci.yml").jobs.mail_browser));
 });
+
+for (const [position, offset] of [["before", 0], ["after", 1]]) {
+  test(`ci.yml: trace retention ignores a test report ${position} the trace upload`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const trace = assertTraceDelivery(job);
+    const report = { uses: trace.uses, with: { name: "report", path: "apps/web/playwright-report", "retention-days": 30 } };
+    job.steps.splice(job.steps.indexOf(trace) + offset, 0, report);
+    assertTraceRetention(job);
+    assert.equal(report.with["retention-days"], 30);
+  });
+}
 
 for (const [guard, runs] of [
   ["true", true],
@@ -1117,7 +1174,7 @@ for (const [guard, runs] of [
 ]) {
   test(`ci.yml: trace policy ${runs ? "accepts" : "rejects"} browser if: ${guard}`, () => {
     const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
-    const browser = job.steps.find((step) => step.run?.includes("test:e2e"));
+    const browser = browserStep(job.steps);
     browser.if = parse(`if: ${guard}`).if;
     if (runs) assertTraceDelivery(job);
     else assert.throws(() => assertTraceDelivery(job), /Run the browser tests/);
@@ -1133,25 +1190,36 @@ test("ci.yml: trace policy ignores an unrelated skipped step", () => {
 for (const [position, offset, path] of [
   ["before the allowed upload", 0, "apps/web/test-results"],
   ["after the allowed upload", 1, "apps/web/test-results"],
-  ["among multiple paths", 1, "logs\n  apps/web/test-results  \nreports"],
+  ["among multiple paths", 1, "|\n  logs\n    apps/web/test-results  \n  reports"],
+  ["with a trailing slash", 0, "apps/web/test-results/"],
+  ["with a relative prefix", 1, "./apps/web/test-results"],
+  ["with a recursive glob", 0, "apps/web/test-results/**"],
+  ["of a nested trace", 1, "apps/web/test-results/example/trace.zip"],
+  ["of the parent directory", 0, "apps/web"],
+  ["with a glob among multiple paths", 1, "|\n  logs\n  ./apps/web/test-results/**\n  reports"],
 ]) {
   test(`ci.yml: trace policy rejects a second 30-day trace upload ${position}`, () => {
     const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
     const trace = assertTraceDelivery(job);
-    const extra = { ...trace.with, name: `extra-${trace.with.name}`, path, "retention-days": 30 };
+    const extra = { ...trace.with, name: `extra-${trace.with.name}`, path: parse(path), "retention-days": 30 };
     job.steps.splice(job.steps.indexOf(trace) + offset, 0, { ...trace, with: extra });
     assert.throws(() => assertTraceDelivery(job), /exactly one trace upload/);
   });
 }
 
-test("ci.yml: trace policy allows unrelated logs before the seven-day trace upload", () => {
+test("ci.yml: trace policy allows unrelated logs and reports on either side of the trace upload", () => {
   const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
   const trace = assertTraceDelivery(job);
-  job.steps.unshift({ uses: trace.uses, with: { name: "logs", path: "logs\nreports", "retention-days": 30 } });
+  job.steps.unshift({ uses: trace.uses, with: { name: "logs", path: parse("|\n  logs\n  reports"), "retention-days": 30 } });
+  const reports = parse("|\n  apps/web/playwright-report/**\n  apps/web/test-results-report\n  apps/web/test\n");
+  job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
   assert.equal(assertTraceDelivery(job), trace);
 });
 
 for (const [change, mutate, reason] of [
+  ["a glob replacing the required trace directory", (job) => {
+    assertTraceDelivery(job).with.path = parse("apps/web/test-results/**");
+  }, /Upload exactly the Playwright results directory/],
   ["30-day trace retention", (job) => {
     assertTraceDelivery(job).with["retention-days"] = 30;
   }, /Retain each failed shard trace for seven days/],
@@ -1161,11 +1229,11 @@ for (const [change, mutate, reason] of [
     const { steps } = job;
     const trace = assertTraceDelivery(job);
     steps.splice(steps.indexOf(trace), 1);
-    const browser = steps.findIndex((step) => step.run?.includes("test:e2e"));
+    const browser = steps.indexOf(browserStep(steps));
     steps.splice(browser, 0, trace);
   }, /Upload traces after/],
   ["browser failures ignored", ({ steps }) => {
-    steps.find((step) => step.run?.includes("test:e2e"))["continue-on-error"] = true;
+    browserStep(steps)["continue-on-error"] = true;
   }, /Omit continue-on-error/],
 ]) {
   test(`ci.yml: trace policy rejects ${change}`, () => {
