@@ -184,8 +184,17 @@ test("a trailing line of spaces does not hide a project command from the write-t
   assert.equal(runsProjectCode({ steps: [{ run: "echo" }] }), false);
 });
 
+function assertPinnedRunnerImage(runner) {
+  assert.match(runner, /^(?!.*-latest(?:-|$))[a-z][a-z\d-]*-\d+(?:\.\d+)*(?:-[a-z\d]+)*$/i,
+    "Name a versioned runner image, such as ubuntu-24.04.");
+}
+
 test("ci.yml pins its runner image", () => {
-  assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
+  assertPinnedRunnerImage(image);
+});
+
+test("ci.yml rejects an expression-selected runner image", () => {
+  assert.throws(() => assertPinnedRunnerImage("${{ 'ubuntu-latest' }}"), /Name a versioned runner image/);
 });
 
 test("the dispatch budget covers explicit steps even at the minimum and rejects drift", () => {
@@ -1006,11 +1015,15 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
 const npmLeadingFlag = "(?:(?:-w|--workspace|--prefix|-C)[ \\t]+\\S+|(?:--workspace|--prefix)=\\S+)[ \\t]+";
+const shellAssignment = String.raw`[A-Za-z_]\w*=(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t'"])*[ \t]+`;
 const browserInvocation = new RegExp(
-  `^[ \\t]*(?:npm[ \\t]+(?:${npmLeadingFlag})*run(?:-script)?[ \\t]+test:e2e|(?:(?:npx|npm[ \\t]+(?:${npmLeadingFlag})*exec[ \\t]+--)[ \\t]+)?playwright[ \\t]+test)(?=[\\s;&|]|$)`,
-  "m",
+  `^[ \\t]*(?:${shellAssignment})*(?:env[ \\t]+(?:${shellAssignment})*)?` +
+  `(?:npm[ \\t]+(?:${npmLeadingFlag})*run(?:-script)?[ \\t]+test:e2e|(?:(?:npx|npm[ \\t]+(?:${npmLeadingFlag})*exec[ \\t]+--)[ \\t]+)?playwright[ \\t]+test)(?=\\s|$)`,
 );
+// Match command segments while keeping quoted or escaped separators and comments intact.
+const shellCommand = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<![^\s;&|])#[^\n]*|[^'";&|\\\n])+/g;
 const installCommand = "npm exec -- playwright install --with-deps chromium";
+const tracePath = "apps/web/test-results";
 
 function browserStep(steps) {
   const browser = steps.find((step) => step.run === browserCommand);
@@ -1050,7 +1063,8 @@ function hasBrowserGuard(job) {
 
 function assertBrowserJob(jobs) {
   const browserJobs = Object.entries(jobs).flatMap(([id, { steps }]) =>
-    (steps ?? []).filter(({ run }) => browserInvocation.test(run ?? "")).map(() => id));
+    (steps ?? []).flatMap(({ run }) => (run?.match(shellCommand) ?? [])
+      .filter((command) => browserInvocation.test(command.replace(/\\\r?\n/g, ""))).map(() => id)));
   assert.deepEqual(browserJobs, ["mail_browser"], "Run the sharded browser command exactly once, in mail_browser");
   const job = jobs.mail_browser;
   assert.deepEqual(needed(job), ["changes"], "mail_browser must depend only on changes");
@@ -1094,6 +1108,8 @@ for (const [label, axis, command, uploadTraces] of [
   ["without trace upload", "shard", "npm run test:e2e --", false],
   ["with a different matrix axis", "part", "npm exec -- playwright test", true],
   ["with workspace flag before run", "part", 'npm --workspace @riaklo/mail-web run test:e2e --', true],
+  ["with a chained command", "shard", "cd apps/web && \\\n  npm run test:e2e --", false],
+  ["with an environment assignment", "shard", "env CI=true npm run test:e2e --", false],
 ]) {
   test(`ci.yml: browser policy rejects a differently named second 12-shard job ${label}`, () => {
     const jobs = structuredClone(workflowFor("ci.yml").jobs);
@@ -1124,7 +1140,7 @@ test("ci.yml: browser policy accepts a resized matrix, equivalent guard syntax, 
   browser.needs = ["changes"];
   browser.if = "('false' != needs['changes'].outputs.test) && (!cancelled())";
   browser.strategy.matrix.shard = [2, 1];
-  jobs.diagnostics = { steps: [{ run: `echo ${browserCommand}` }] };
+  jobs.diagnostics = { steps: [{ run: 'echo "Shell command; npm run test:e2e"\n# example && npx playwright test' }] };
   jobs.reusable = { uses: "./.github/workflows/diagnostics.yml" };
   jobs.check.needs.push("diagnostics", "reusable");
   assertBrowserJob(jobs);
@@ -1203,11 +1219,23 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
   assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts test\/\*\.test\.mjs$/);
 });
 
-function assertTraceDelivery({ strategy, steps }) {
+function assertBrowserRunContext(step, defaults) {
+  const shell = step.shell ?? defaults.shell;
+  assert.ok(shell === undefined || shell === "bash" || shell === "sh", "Use bash or sh for the Chromium install and browser tests");
+  const directory = step["working-directory"] ?? defaults["working-directory"] ?? ".";
+  const relative = directory.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
+  assert.equal(posix.normalize(relative).replace(/\/$/, ""), ".", "Run the Chromium install and browser tests from the workspace root");
+}
+
+function assertTraceDelivery(job, workflow = {}) {
+  const { strategy, steps } = job;
   assert.equal(strategy["fail-fast"], false, "Set fail-fast to false so a failing shard cannot cancel the others");
   const browser = browserStep(steps);
   const install = steps.findIndex((step) => step.run === installCommand);
   assert.ok(install >= 0 && install < steps.indexOf(browser), "Install Chromium before running the browser tests");
+  const defaults = { ...workflow.defaults?.run, ...job.defaults?.run };
+  assertBrowserRunContext(steps[install], defaults);
+  assertBrowserRunContext(browser, defaults);
   // Evaluate the step guards once the shard has started and setup has succeeded.
   const runsAfterSetup = (step) => evaluate(condition(step).expression, {}, {}, {}, ["success"]);
   assert.ok(runsAfterSetup(steps[install]), "Run the Chromium install after successful setup");
@@ -1216,7 +1244,10 @@ function assertTraceDelivery({ strategy, steps }) {
     !("continue-on-error" in browser) || browser["continue-on-error"] === false,
     "Omit continue-on-error or set it to false so browser failures trigger the upload",
   );
-  const tracePath = "apps/web/test-results";
+  assert.ok(
+    !("continue-on-error" in job) || job["continue-on-error"] === false,
+    "Omit job continue-on-error or set it to false so Check sees failed browser shards",
+  );
   const traceParts = tracePath.split("/");
   const tracePrefixes = traceParts.map((_, i) => traceParts.slice(0, i + 1).join("/"));
   function overlapsTraces(line) {
@@ -1253,11 +1284,85 @@ function assertTraceDelivery({ strategy, steps }) {
   return upload;
 }
 
+function assertPlaywrightTraces(text) {
+  const ts = require("typescript");
+  const source = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest);
+  const call = source.statements.find(ts.isExportAssignment)?.expression;
+  assert.ok(call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) &&
+    call.expression.text === "defineConfig" && call.arguments.length === 1,
+    "Set trace options in the exported Playwright defineConfig call");
+
+  const property = (object, key) => {
+    assert.ok(ts.isObjectLiteralExpression(object), "Use object literals for Playwright config, projects and use options");
+    const node = object.properties.findLast(({ name }) => name?.text === key ||
+      (name && ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) && name.expression.text === key));
+    if (!node) return;
+    assert.ok(ts.isPropertyAssignment(node), `Give Playwright ${key} an explicit value`);
+    return node.initializer;
+  };
+  const [config] = call.arguments;
+  const projects = property(config, "projects");
+  assert.ok(!projects || ts.isArrayLiteralExpression(projects), "List Playwright projects in an array");
+  for (const entry of [config, ...(projects?.elements ?? [])]) {
+    const use = property(entry, "use");
+    const trace = use && property(use, "trace");
+    if (entry === config || trace) {
+      assert.ok(trace && ts.isStringLiteralLike(trace) && trace.text === "retain-on-failure",
+        "Set Playwright trace to 'retain-on-failure' for every shard");
+    }
+    const output = property(entry, "outputDir");
+    assert.ok(!output || (ts.isStringLiteralLike(output) &&
+      posix.normalize(output.text).replace(/\/$/, "") === posix.basename(tracePath)),
+      `Write Playwright results to ${tracePath} so CI can upload the traces`);
+  }
+}
+
 test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
-  assertTraceDelivery(workflowFor("ci.yml").jobs.mail_browser);
-  const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
-  assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
+  const ci = workflowFor("ci.yml");
+  assertTraceDelivery(ci.jobs.mail_browser, ci);
+  const config = readFileSync(join(ROOT, "apps", "web", "playwright.config.ts"), "utf8");
+  assertPlaywrightTraces(config);
 });
+
+test("ci.yml: Playwright must enable failure traces in the exported config", () => {
+  for (const config of [
+    "{ /* trace: 'retain-on-failure' */ use: { trace: 'off' } }",
+    "{ use: { trace: 'retain-on-failure' }, projects: [{ use: { trace: 'off' } }] }",
+  ]) {
+    assert.throws(() => assertPlaywrightTraces(`export default defineConfig(${config});`), /Set Playwright trace/);
+  }
+});
+
+test("ci.yml: Playwright writes traces where the workflow uploads them", () => {
+  const use = "use: { trace: 'retain-on-failure' }";
+  for (const output of ["outputDir: './other-results'", "projects: [{ outputDir: './other-results' }]"]) {
+    assert.throws(() => assertPlaywrightTraces(`export default defineConfig({ ${use}, ${output} });`), /Write Playwright results/);
+  }
+  assertPlaywrightTraces(`export default defineConfig({ ${use}, outputDir: './test-results/' });`);
+});
+
+for (const [key, bad, good, reason] of [
+  ["shell", "echo {0}", "bash", /Use bash or sh/],
+  ["working-directory", "workers/mail-backend", "${{ github.workspace }}", /from the workspace root/],
+]) {
+  test(`ci.yml: trace policy rejects a browser ${key} override that changes execution`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const browser = browserStep(job.steps);
+    const install = job.steps.find((step) => step.run === installCommand);
+    for (const step of [install, browser]) {
+      step[key] = bad;
+      assert.throws(() => assertTraceDelivery(job), reason);
+      delete step[key];
+    }
+    const defaults = { run: { [key]: bad } };
+    assert.throws(() => assertTraceDelivery(job, { defaults }), reason);
+    job.defaults = defaults;
+    assert.throws(() => assertTraceDelivery(job), reason);
+    browser[key] = good;
+    install[key] = good;
+    assertTraceDelivery(job);
+  });
+}
 
 test("ci.yml: trace policy ignores a diagnostic echo before the real browser run", () => {
   const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
@@ -1289,6 +1394,7 @@ for (const [change, mutate, reason] of [
 
 test("ci.yml: the browser step may omit continue-on-error or set it to literal false", () => {
   const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job["continue-on-error"] = false;
   const browser = browserStep(job.steps);
   delete browser["continue-on-error"];
   assertTraceDelivery(job);
@@ -1441,6 +1547,9 @@ for (const [change, mutate, reason] of [
   ["browser failures ignored", ({ steps }) => {
     browserStep(steps)["continue-on-error"] = true;
   }, /Omit continue-on-error/],
+  ["shard failures ignored by Check", (job) => {
+    job["continue-on-error"] = true;
+  }, /Omit job continue-on-error/],
 ]) {
   test(`ci.yml: trace policy rejects ${change}`, () => {
     const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
