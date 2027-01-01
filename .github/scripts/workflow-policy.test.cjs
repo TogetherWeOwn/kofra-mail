@@ -1495,10 +1495,10 @@ function assertPlaywrightTraces(text) {
         if (symbol === binding) {
           let reference = node;
           while (ts.isParenthesizedExpression(reference.parent)) reference = reference.parent;
-          const isConfigSpread = ts.isSpreadAssignment(reference.parent) &&
+          const isSpreadRead = ts.isSpreadAssignment(reference.parent) &&
             reference.parent.expression === reference &&
-            reference.pos >= call.pos && reference.end <= call.end;
-          if (isConfigSpread) return false;
+            (!hasNestedReference || (reference.pos >= call.pos && reference.end <= call.end));
+          if (isSpreadRead) return false;
           if (inHoisted || hasNestedReference || node.pos < identifier.pos) return true;
         }
       }
@@ -1628,6 +1628,15 @@ test("ci.yml: Playwright accepts a spread before a later mutation of a copied se
     const options = { trace: 'retain-on-failure' };
     export default defineConfig({ use: { ...options } });
     options.trace = 'off';
+  `);
+});
+
+test("ci.yml: Playwright accepts a flat shallow copy mutated independently before spreading", () => {
+  assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
   `);
 });
 
