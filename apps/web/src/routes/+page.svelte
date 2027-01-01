@@ -579,11 +579,15 @@
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
       if (!(event.target instanceof Element)) return;
-      // A link to the current hash fires no hashchange, so a failed settings
-      // read would leave the link dead.
-      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings) {
-        clearErrors();
-        syncHash();
+      if (event.target.closest('a[href="#mail-settings"]')) {
+        // After a shallow navigation, SvelteKit can still compare against the previous hash.
+        event.preventDefault();
+        if (location.hash !== '#mail-settings') location.hash = '#mail-settings';
+        else if (!settings) {
+          // A retry at the same hash will not fire hashchange.
+          clearErrors();
+          syncHash();
+        }
         return;
       }
       if (!event.target.closest('a[href="#mail"]')) return;
@@ -1184,7 +1188,7 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={() => checkForChanges(true)} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={() => checkForChanges(true)} onpagehide={(event) => { forgetRetainedDraft(); truncatedQuotes.clear(event); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:document onfocusincapture={() => { focusChanges++; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
