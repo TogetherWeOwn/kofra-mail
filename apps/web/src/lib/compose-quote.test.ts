@@ -219,3 +219,27 @@ test('truncated quote tracker persists across draft reopen and same-mailbox reco
   tracker.clear();
   assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b' }), false);
 });
+
+test('a cached page hide keeps the truncation warning for the reopened draft', () => {
+  const tracker = createTruncatedQuoteTracker();
+  const session = makeSession('u1', 'w1', 'mb1');
+  const draft = { forwardOf: 'msg_long' };
+  tracker.remember(session, 'msg_long');
+
+  tracker.clear({ persisted: true });
+  tracker.sync(session);
+
+  assert.equal(tracker.isQuotedTruncated(session, draft), true);
+});
+
+test('an uncached page hide clears the truncation warning', () => {
+  const tracker = createTruncatedQuoteTracker();
+  const session = makeSession('u1', 'w1', 'mb1');
+  const draft = { inReplyTo: 'msg_long' };
+  tracker.remember(session, 'msg_long');
+
+  tracker.clear({ persisted: false });
+  tracker.sync(session);
+
+  assert.equal(tracker.isQuotedTruncated(session, draft), false);
+});
