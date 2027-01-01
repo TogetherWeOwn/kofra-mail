@@ -169,3 +169,65 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(notice).toHaveCount(0);
   await compose.getByRole('button', { name: 'Discard draft' }).click();
 });
+
+for (const edit of ['punctuation', 'partial line', 'coincidence']) {
+  test(`truncated quote identity survives navigation: ${edit}`, async ({ page }) => {
+    const { compose, body, notice, send } = await openLongQuote(page, 'Reply');
+    const line = '> Preview of long plain message';
+    const original = await body.inputValue();
+    const end = original.indexOf(line) + line.length;
+    await expect(notice).toBeVisible();
+
+    async function select(start: number, stop: number) {
+      await body.evaluate((field: HTMLTextAreaElement, range) => {
+        field.focus();
+        field.setSelectionRange(range.start, range.stop);
+      }, { start, stop });
+    }
+
+    const keep = edit !== 'coincidence';
+    let expected: string;
+    if (keep) {
+      expected = edit === 'punctuation' ? original.slice(0, end) + '!' : original.slice(0, end - 'message'.length);
+      await select(end, original.length);
+      await body.press('Delete');
+      await select(edit === 'punctuation' ? end : end - 'message'.length, end);
+      await body.press(edit === 'punctuation' ? '!' : 'Backspace');
+    } else {
+      // The reply itself contains an identical line outside the generated quote.
+      await select(0, 0);
+      expected = 'My reply\n' + line + '\n';
+      await page.keyboard.insertText(expected);
+      await select(expected.length, (await body.inputValue()).length);
+      await body.press('Delete');
+    }
+    async function check() {
+      await expect(body).toHaveValue(expected);
+      await expect(notice).toHaveCount(keep ? 1 : 0);
+      if (keep) await expect(send).toHaveAccessibleDescription(/cut off/i);
+      else await expect(send).not.toHaveAccessibleDescription(/cut off/i);
+    }
+    await check();
+    await body.press('ControlOrMeta+z');
+    await expect(notice).toBeVisible();
+    await body.press('ControlOrMeta+Shift+z');
+    await check();
+    await restoreAndRefresh(page);
+    await check();
+    for (let i = 0; i < 2; i++) {
+      await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await expect(compose).toBeHidden();
+      await folder(page, 'Inbox');
+      await folder(page, 'Drafts');
+      await page.getByRole('button', { name: 'Open draft Re: Long plain message' }).click();
+      await check();
+    }
+    if (keep) {
+      // Even the shared initial "P" was selected and replaced.
+      await select(expected.indexOf('Preview'), expected.length);
+      await page.keyboard.insertText('Please reply');
+      await expect(notice).toHaveCount(0);
+      await expect(send).not.toHaveAccessibleDescription(/cut off/i);
+    }
+  });
+}

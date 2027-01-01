@@ -1262,7 +1262,8 @@
 {#if draft}
   {@const activeDraft = draft}
   <Compose bind:this={composer} initial={activeDraft} {restoredEdits}
-    hasTruncatedQuote={(current) => truncatedQuotes.isQuotedTruncated(session, current)}
+    openQuote={(current) => truncatedQuotes.open(session, current)}
+    saveQuote={(current, ranges) => truncatedQuotes.save(session, current, ranges)}
     {identities} {api} m3={session?.features.m3 === true}
     draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
     fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}

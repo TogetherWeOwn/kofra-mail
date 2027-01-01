@@ -3,6 +3,7 @@ import { test } from 'node:test';
 import type { Identity, Message, Session, Settings } from '@riaklo/mail-contract';
 import {
   composeDraft,
+  createQuoteHistory,
   createTruncatedQuoteTracker,
   messageText,
   quoteMessage,
@@ -236,4 +237,38 @@ test('truncated quote tracker persists across draft reopen and same-mailbox reco
   assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b', body: '> long' }), true);
   tracker.clear();
   assert.equal(tracker.isQuotedTruncated(mailboxB, { forwardOf: 'msg_b', body: '> long' }), false);
+});
+
+test('inserting identical text next to a quote does not move its identity onto the copy', () => {
+  const history = createQuoteHistory();
+  const both = history.edit([[0, 4]], 'same', 'samesame', 4);
+  assert.deepEqual(both, [[4, 8]]);
+  const removed = history.edit(both, 'samesame', 'same', 4);
+  assert.deepEqual(removed, []);
+  assert.deepEqual(history.edit(removed, 'same', 'samesame', 4, 'historyUndo'), both);
+  assert.deepEqual(history.edit(both, 'samesame', 'same', 0, 'historyUndo'), [[0, 4]]);
+  assert.deepEqual(history.edit([[0, 4]], 'same', 'samesame', 4, 'historyRedo'), both);
+  assert.deepEqual(history.edit(both, 'samesame', 'same', 4, 'historyRedo'), []);
+});
+
+test('only original fragments count after editing inside a quote', () => {
+  const history = createQuoteHistory();
+  const split = history.edit([[2, 6]], '> abcd', '> ab!cd', 5);
+  const partial = history.edit(split, '> ab!cd', '> !cd', 2);
+  assert.deepEqual(partial, [[3, 5]]);
+  assert.deepEqual(history.edit(partial, '> !cd', '> !', 3), []);
+});
+
+test('saved quote positions are specific to the mailbox, draft and revision', () => {
+  const tracker = createTruncatedQuoteTracker();
+  const session = makeSession('u1', 'w1', 'mb1');
+  tracker.remember(session, 'source', 'same');
+  const draft = { id: 'draft', revision: 'r1', inReplyTo: 'source', body: 'same' };
+  tracker.save(session, draft, []);
+  assert.deepEqual(tracker.open(session, draft), []);
+  assert.deepEqual(tracker.open(session, { ...draft, revision: 'r2' }), [[0, 4]]);
+  assert.deepEqual(tracker.open(session, { ...draft, id: 'other' }), [[0, 4]]);
+  tracker.sync(makeSession('u1', 'w1', 'mb2'));
+  tracker.remember(session, 'source', 'same');
+  assert.deepEqual(tracker.open(session, draft), [[0, 4]]);
 });

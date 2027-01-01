@@ -1,9 +1,10 @@
 <script module lang="ts">
   import type { Draft, DraftAttachment, DraftAttachmentRef, DraftInput } from '@riaklo/mail-contract';
   import type { MailAttempt } from './mail-action';
+  import { createQuoteHistory, type QuoteRange } from './compose-quote';
   export type ComposeDraft = Draft | (Omit<DraftInput, 'attachments'> & { attachments: DraftAttachment[] });
   /** The whole form, so edits kept across a session expiry carry every draft field. */
-  export type DraftEdits = FormEdits & { lostSave?: MailAttempt; replacement?: Promise<Draft>; lostSend?: LostSend };
+  export type DraftEdits = FormEdits & { quoteRanges?: QuoteRange[]; lostSave?: MailAttempt; replacement?: Promise<Draft>; lostSend?: LostSend };
   type FormEdits = ComposeDraft & { toText: string; ccText: string; bccText: string };
   /** A send whose reply never arrived. The server may have accepted it, so only the same key may repeat it. */
   type LostSend = { savedInput: string | undefined; attempt: MailAttempt | undefined; refused: Promise<boolean> | undefined };
@@ -18,8 +19,8 @@
   import { attachmentBudget, isMailApiError, LIMITS, type AddressInput, type Identity, type Limits, type MailApiError, type MailService, type Send } from '@riaklo/mail-contract';
   import { mailAction } from './mail-action';
 
-  let { initial, restoredEdits, hasTruncatedQuote, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
-    initial: ComposeDraft; restoredEdits?: DraftEdits; hasTruncatedQuote: (draft: ComposeDraft) => boolean; identities: Identity[]; api: MailService; m3: boolean;
+  let { initial, restoredEdits, openQuote, saveQuote, identities, api, m3, draftUploads, fileLinks = false, limits = LIMITS, onClose, onStatus, onSent, sendNotices }: {
+    initial: ComposeDraft; restoredEdits?: DraftEdits; openQuote: (draft: ComposeDraft) => QuoteRange[]; saveQuote: (draft: Draft, ranges: QuoteRange[]) => void; identities: Identity[]; api: MailService; m3: boolean;
     draftUploads: boolean; fileLinks?: boolean; limits?: Limits;
     onClose: () => void; onStatus: (message: string) => void;
     onSent: (send: Send, subject: string, keyboard: boolean) => void; sendNotices: Snippet;
@@ -29,18 +30,34 @@
     return { ...value, toText: addressText(value.to), ccText: addressText(value.cc), bccText: addressText(value.bcc), attachments: [...value.attachments] };
   }
   function startInitial() {
-    const { lostSave, replacement, lostSend, ...edits }: DraftEdits = restoredEdits ?? start(initial);
-    return { lostSave, replacement, lostSend, edits };
+    const { lostSave, replacement, lostSend, quoteRanges, ...edits }: DraftEdits = restoredEdits ?? start(initial);
+    return { lostSave, replacement, lostSend, edits, ranges: quoteRanges ?? openQuote(edits) };
   }
-  const { lostSave, replacement: earlierReplacement, lostSend, edits } = startInitial();
+  const { lostSave, replacement: earlierReplacement, lostSend, edits, ranges } = startInitial();
   let replacement = earlierReplacement;
   let form = $state<FormEdits>(edits);
-  const showTruncationWarning = $derived(hasTruncatedQuote(form));
+  let quoteRanges = $state.raw(ranges);
+  const showTruncationWarning = $derived(quoteRanges.length > 0);
+  const quoteHistory = createQuoteHistory();
+  let selectionStart: number | undefined;
+  function beforeEdit(field: HTMLTextAreaElement) {
+    // A replacement may start with the same letters as the selected quote.
+    // Whole-body rewrites (including prefix stripping) need the text diff.
+    selectionStart = field.selectionStart || field.selectionEnd < field.value.length ? field.selectionStart : undefined;
+  }
+  function editBody(event: Event & { currentTarget: HTMLTextAreaElement }) {
+    const { value, selectionStart: caret } = event.currentTarget;
+    const type = event instanceof InputEvent ? event.inputType : undefined;
+    quoteRanges = quoteHistory.edit(quoteRanges, form.body, value, caret, type, selectionStart);
+    selectionStart = undefined;
+    form.body = value;
+  }
   export function snapshotEdits(): DraftEdits {
     const saveOpen = !('id' in form) && (creating || createUnconfirmed);
     const sendOpen = sending || sendUnconfirmed;
     return {
       ...$state.snapshot(form),
+      quoteRanges,
       replacement,
       ...(saveOpen && { lostSave: create.current() }),
       ...(sendOpen && { lostSend: { savedInput, attempt: submission.current(), refused: sendRefused } }),
@@ -220,6 +237,7 @@
       try { saved = await replacement; }
       finally { replacement = undefined; }
     } else saved = await createDraft(body);
+    saveQuote(saved, quoteRanges);
     acceptSave(saved, fingerprint);
     return saved;
   }
@@ -303,6 +321,8 @@
     pending = true;
     try {
       form = start(await api.getDraft(form.id));
+      quoteRanges = openQuote(form);
+      quoteHistory.clear();
       savedInput = undefined;
       sendUnconfirmed = recovered = false;
       ccVisible = !!form.ccText || !!form.bccText;
@@ -342,7 +362,8 @@
       {/if}
       <label class="compose-field">Subject<input disabled={pending} bind:value={form.subject} /></label>
     </div>
-    <textarea aria-label="Message body" class="compose-body" disabled={pending} bind:value={form.body}></textarea>
+    <textarea aria-label="Message body" class="compose-body" disabled={pending}
+      onbeforeinput={(event) => beforeEdit(event.currentTarget)} oninput={editBody} value={form.body}></textarea>
     {#if form.attachments.some(file => file.kind === 'file_link')}
       <p class="notice" role="status">Files that do not fit are shared as download links.</p>
     {/if}
