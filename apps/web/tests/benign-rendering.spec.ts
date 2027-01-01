@@ -33,7 +33,7 @@ async function listen(handler: (...args: Parameters<RequestListener>) => Promise
       errors.push(error);
       if (response.destroyed) return;
       if (response.headersSent) response.destroy();
-      else response.writeHead(500).end(String(error));
+      else response.writeHead(500).end('Fixture request failed');
     }).finally(() => pending.delete(task));
     pending.add(task);
   });
@@ -71,6 +71,18 @@ playwright('fixture teardown reports a synchronous throw', async ({ request }) =
   try {
     const result = await request.get(`http://127.0.0.1:${server.port}/`);
     expect(result.status()).toBe(500);
+  } finally {
+    await expect(server.close()).rejects.toBe(failure);
+  }
+});
+
+playwright('fixture teardown preserves a rejection that cannot be converted to text', async ({ request }) => {
+  const failure: unknown = Object.create(null);
+  const server = await listen(async () => { throw failure; });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(result.status()).toBe(500);
+    expect(await result.text()).toBe('Fixture request failed');
   } finally {
     await expect(server.close()).rejects.toBe(failure);
   }
