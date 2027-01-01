@@ -5,6 +5,7 @@ const { execFileSync, spawnSync } = require("node:child_process");
 const { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
+const { DatabaseSync } = require("node:sqlite");
 const { test } = require("node:test");
 const { parse } = require("yaml");
 
@@ -230,6 +231,57 @@ test("guarded CREATE handles a BOM before CREATE and within a SQLite identifier"
     outcome(run({ serves, databaseSql }), 1, /CREATE IF NOT EXISTS collides/);
     outcome(run({ serves, databaseSql: ledger }), 0, /Checked 1 migration file/);
   }
+});
+
+const pendingTable = "CREATE TEMP TABLE pending_table(a, b);";
+const permanentTable = "CREATE TABLE pending_table(a, b);";
+const tempIndex = "CREATE INDEX temp.pending_index ON pending_table(a);";
+const mainIndex = "CREATE INDEX main.pending_index ON pending_table(a);";
+const guardedIndex = "CREATE INDEX IF NOT EXISTS pending_index ON pending_table(b);";
+const tempTrigger = "CREATE TRIGGER temp.pending_trigger AFTER UPDATE OF a ON pending_table BEGIN SELECT 1; END;";
+const mainTrigger = "CREATE TRIGGER main.pending_trigger AFTER INSERT ON pending_table BEGIN SELECT 1; END;";
+const guardedTrigger = target => `CREATE TRIGGER IF NOT EXISTS pending_trigger AFTER INSERT ON ${target} BEGIN SELECT 2; END;`;
+
+for (const [label, live, setup, guarded, schema, skipped] of [
+  ["index on a temp table collides in temp", "", pendingTable + tempIndex, guardedIndex, "temp", true],
+  ["implicit unique index occupies the temp namespace", "", pendingTable +
+    'CREATE UNIQUE INDEX pending_index ON "PENDING_TABLE"(a);', guardedIndex, "temp", true],
+  ["index on a temp table can share a main index name", permanentTable + mainIndex, pendingTable, guardedIndex, "temp", false],
+  ["index on a permanent table collides in main", permanentTable + mainIndex, "", guardedIndex, "main", true],
+  ["trigger on a temp table collides in temp", "", pendingTable + tempTrigger, guardedTrigger("pending_table"), "temp", true],
+  ["trigger on an unqualified temp table can share a main trigger name", permanentTable + mainTrigger,
+    pendingTable, guardedTrigger("pending_table"), "temp", false],
+  ["trigger on a qualified temp table can share a main trigger name", permanentTable + mainTrigger,
+    pendingTable, guardedTrigger("temp.pending_table"), "temp", false],
+  ["trigger on a qualified main table collides in main", permanentTable + mainTrigger,
+    pendingTable, guardedTrigger("main.pending_table"), "main", true],
+  ["trigger on a permanent table collides in main", permanentTable + mainTrigger,
+    "", guardedTrigger("pending_table"), "main", true],
+]) {
+  test(label, t => {
+    const databaseSql = `CREATE TABLE d1_migrations (id, name); INSERT INTO d1_migrations VALUES (1, '${initial}');` + live;
+    const database = new DatabaseSync(":memory:");
+    t.after(() => database.close());
+    database.exec(databaseSql + setup + guarded);
+    const row = database.prepare(`SELECT sql FROM ${schema}.sqlite_schema WHERE name IN ('pending_index', 'pending_trigger')`).get();
+    assert.ok(row);
+    assert.equal(/\(b\)$|SELECT 2; END$/.test(row.sql), !skipped, row.sql);
+
+    const { commit, run } = fixture(t);
+    const base = commit({ [initial]: initialSql });
+    commit({ [initial]: initialSql, [later]: setup + guarded });
+    const done = run({ serves: { [backend]: base, [web]: base }, databaseSql });
+    if (skipped) outcome(done, 1, /CREATE IF NOT EXISTS collides/);
+    else outcome(done, 0, /Checked 1 migration file/);
+  });
+}
+
+test("implicit CREATE fails closed when an earlier migration may shadow the target", t => {
+  const { commit, run } = fixture(t);
+  const base = commit({ [initial]: permanentTable });
+  commit({ [initial]: permanentTable, [later]: pendingTable, [next]: guardedIndex });
+  outcome(run({ serves: { [backend]: base, [web]: base }, schema: [{ name: "pending_table", type: "table" }] }),
+    2, /cannot resolve the schema for CREATE INDEX/);
 });
 
 test("merged pending files can be removed and renumbered before production applies them", t => {

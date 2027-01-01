@@ -228,10 +228,30 @@ function* creates(sql) {
       return ['"', "'", '`'].includes(quote) ? token.slice(1, -1).replaceAll(quote + quote, quote) : token;
     };
     const qualified = tokens[j + 1] === '.';
-    const name = identifier(tokens[j + (qualified ? 2 : 0)]);
-    const schema = qualified ? asciiLower(identifier(tokens[j])) : ['TEMP', 'TEMPORARY'].includes(modifier) ? 'temp' : 'main';
-    if (!['main', 'temp'].includes(schema)) throw new Finding('Unexpected CREATE schema in a pending migration');
-    yield { schema, name, type, guarded, virtual: modifier === 'VIRTUAL' };
+    const nameAt = j + (qualified ? 2 : 0);
+    const name = identifier(tokens[nameAt]);
+    let schema = 'main';
+    let target;
+    if (qualified) {
+      schema = asciiLower(identifier(tokens[j]));
+    } else if (['TEMP', 'TEMPORARY'].includes(modifier)) {
+      schema = 'temp';
+    } else if (type === 'index' || type === 'trigger') {
+      // An unqualified index or trigger takes its schema from the ON target.
+      // Only triggers allow a qualified target.
+      let on = nameAt + 1;
+      if (type === 'trigger') {
+        while (tokens[on] && tokens[on] !== ';' && tokens[on].toUpperCase() !== 'ON') on++;
+      }
+      if (tokens[on]?.toUpperCase() !== 'ON' || (type === 'index' && tokens[on + 2] !== '(')) {
+        throw new Unavailable(`Cannot resolve the target for CREATE ${type.toUpperCase()}`);
+      }
+      const targetQualified = tokens[on + 2] === '.';
+      schema = targetQualified ? asciiLower(identifier(tokens[on + 1])) : undefined;
+      target = asciiLower(identifier(tokens[on + (targetQualified ? 3 : 1)]));
+    }
+    if (schema !== undefined && !['main', 'temp'].includes(schema)) throw new Finding('Unexpected CREATE schema in a pending migration');
+    yield { schema, target, name, type, guarded, virtual: modifier === 'VIRTUAL' };
   }
 }
 
@@ -244,8 +264,23 @@ async function checkCollisions(api, pending, files) {
   const occupied = new Set(keys);
   if (occupied.size !== keys.length) throw new Unavailable('D1 schema: duplicate object name');
   const virtualSchemas = new Set();
+  const tempRelations = new Map();
   for (const file of pending) {
-    for (const { schema, type, name, guarded, virtual } of creates(files[file])) {
+    for (const create of creates(files[file])) {
+      const { target, type, name, guarded, virtual } = create;
+      let { schema } = create;
+      if (schema === undefined) {
+        const tempFile = tempRelations.get(target);
+        if (tempFile === file) {
+          schema = 'temp';
+        } else {
+          // Migration files are submitted separately, and virtual tables can create shadow tables.
+          if (tempFile || virtualSchemas.has('temp')) {
+            throw new Unavailable(`${file}: cannot resolve the schema for CREATE ${type.toUpperCase()}`);
+          }
+          schema = 'main';
+        }
+      }
       const key = objectKey(schema, type, name);
       if (guarded && occupied.has(key)) throw new Finding(`${file}: CREATE IF NOT EXISTS collides with an existing schema object`);
       // Virtual table modules can create additional objects with names absent from the SQL.
@@ -253,6 +288,7 @@ async function checkCollisions(api, pending, files) {
         throw new Unavailable(`${file}: cannot verify CREATE IF NOT EXISTS after a pending virtual table`);
       }
       occupied.add(key);
+      if (schema === 'temp' && (type === 'table' || type === 'view')) tempRelations.set(asciiLower(name), file);
       if (virtual) virtualSchemas.add(schema);
     }
   }
