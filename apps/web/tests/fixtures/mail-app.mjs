@@ -88,6 +88,14 @@ process.once('SIGINT', terminate);
 try {
   http = createHttpServer((req, res) => {
     void (async () => {
+      if (req.method === 'POST' && req.url === '/__fixture/deliver-second' && backend) {
+        try {
+          const delivered = await backend.deliver({ from: { name: 'Mira Chen', email: 'mira@example.net' },
+            to: [{ name: 'Jordan Member', email: 'member@example.com' }], subject: 'Floor plan revisions', text: 'Second mailbox.' }, 'member');
+          res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify(delivered));
+        } catch { res.writeHead(500).end(); }
+        return;
+      }
       if (req.method === 'POST' && req.url === '/__fixture/sign-in-new-admin' && process.argv.includes('--draft-uploads') && backend) {
         try {
           await backend.signInNewAdmin();
