@@ -239,6 +239,37 @@ for (const [column, suffix, safeSuffix] of [
   });
 }
 
+test("the cold workflow rejects generated NOT NULL columns that can break legacy inserts", t => {
+  const { commit, run } = fixture(t);
+  const create = "CREATE TABLE mailboxes (id TEXT PRIMARY KEY);";
+  const base = commit({ [initial]: create });
+  const serves = { [backend]: base, [web]: base };
+  const populated = create + "INSERT INTO mailboxes VALUES ('existing');";
+  const databaseSql = populated + "CREATE TABLE d1_migrations (id, name);" +
+    `INSERT INTO d1_migrations VALUES (1, '${initial}');`;
+  const insert = "INSERT INTO mailboxes (id) VALUES ('legacy');";
+  for (const [prefix, expression, safe] of [
+    ["", "CASE WHEN id = 'legacy' THEN NULL ELSE 0 END", false],
+    ["GENERATED ALWAYS ", "CASE WHEN id = 'legacy' THEN NULL ELSE 0 END", false],
+    ["", "0", true],
+  ]) {
+    const sql = `ALTER TABLE mailboxes ADD COLUMN extra INTEGER ${prefix}AS (${expression}) VIRTUAL NOT NULL;`;
+    const db = new DatabaseSync(":memory:");
+    t.after(() => db.close());
+    db.exec(populated + sql);
+    if (safe) {
+      db.exec(insert);
+      assert.equal(db.prepare("SELECT extra FROM mailboxes WHERE id = 'legacy'").get().extra, 0);
+    } else {
+      assert.throws(() => db.exec(insert), /NOT NULL constraint failed: mailboxes.extra/);
+    }
+
+    commit({ [initial]: create, [later]: sql });
+    const result = run({ serves, databaseSql });
+    outcome(result, safe ? 0 : 1, safe ? /Checked 1 migration file/ : /adds a NOT NULL column to mailboxes/);
+  }
+});
+
 test("the scanner checks references at each serving commit and HEAD, and deploy refuses DROP even without a reference", t => {
   const { commit, run } = fixture(t);
   const backendBase = commit({ [initial]: initialSql });

@@ -93,7 +93,7 @@ function inspect(sql) {
           findings.push({ kind: "reference", name: bare(m[1]), message: `drops column ${table}.${bare(m[1])}` });
         } else if (/^add\s+(?:column\s+)?(?!constraint\b|primary\b|foreign\b|unique\b|check\b)/i.test(part) &&
           addsNotNullWithoutValue(part)) {
-          findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT` });
+          findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT or virtual generated expression known to be rollback-safe` });
         } else if (/^alter\s+(?:column\s+)?\S+\s+set\s+not\s+null\b/i.test(part)) {
           findings.push({ kind: "not-null", name: table, message: `sets a column of ${table} NOT NULL` });
         }
@@ -107,15 +107,26 @@ function inspect(sql) {
   return findings;
 }
 
+const NUMBER = String.raw`[+-]?\s*(?:0x[0-9a-f]+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)`;
+// Keep this to literals. Even bare TRUE and FALSE can resolve to columns in generated expressions.
+const NON_NULL_GROUP = new RegExp(String.raw`^\s*(?:\(\s*)*(?:${NUMBER}|'(?:[^']|'')*'|x'(?:[0-9a-f]{2})*')(?:\s*\))*\s*$`, "i");
+const NON_NULL_DEFAULT = new RegExp(String.raw`^(?:${NUMBER}|\( Q \)|(?!(?:null|current_date|current_time|current_timestamp)(?![\w$]))[a-z_][\w$]*)(?=\s|$)`, "i");
+
 function addsNotNullWithoutValue(part) {
   const clauses = columnClauses(part).replace(/^add\s+(?:column\s+)?\S+\s*/i, "");
-  if (!/\bnot\s+null\b/i.test(clauses) || /(?:^|\s)as\s*\(/i.test(clauses)) return false;
+  if (!/(?:^|\s)not\s+null(?=\s|$)/i.test(clauses)) return false;
+
+  const generated = /(?:^|\s)as\s*(\([^)]*\))(?:\s+(stored)(?=\s|$))?/i.exec(clauses);
+  if (generated) return generated[1] !== "( Q )" || generated[2] !== undefined;
+
   // SQLite uses the last DEFAULT clause when a column has more than one.
-  const value = /^(?:.*\s)?default(?=\s|[(+.-])\s*(\S.*)/i.exec(clauses)?.[1];
-  return !value || /^(?:null(?:\s|$)|\(\s*null\s*\))/i.test(value);
+  const defaults = clauses.replace(/(?:^|\s)on\s+(?:delete|update)\s+set\s+default(?=\s|$)/gi, " ");
+  const value = /^(?:.*\s)?default(?=\s|[(+.-])\s*(.*)/i.exec(defaults)?.[1];
+  return value === undefined || !NON_NULL_DEFAULT.test(value);
 }
 
 function columnClauses(part) {
+  // Q marks quoted top-level tokens and the contents of recognized literal groups.
   let out = "";
   let depth = 0;
   let groupStart;
@@ -123,7 +134,7 @@ function columnClauses(part) {
     const ch = part[i];
     const endQuote = quotedEnd(part, i);
     if (endQuote !== undefined) {
-      out += depth ? " " : " Q ";
+      if (depth === 0) out += " Q ";
       i = endQuote - 1;
     } else if (ch === "(") {
       if (depth === 0) {
@@ -134,14 +145,14 @@ function columnClauses(part) {
     } else if (ch === ")") {
       depth -= 1;
       if (depth === 0) {
-        if (/^[\s(]*null[\s)]*$/i.test(part.slice(groupStart, i))) out += "NULL";
+        if (NON_NULL_GROUP.test(part.slice(groupStart, i))) out += "Q";
         out += " ) ";
       }
     } else if (depth === 0) {
       out += ch;
     }
   }
-  return out.replace(/\bcheck\s*\(\s*\)/gi, " ");
+  return out;
 }
 
 function splitTopLevel(text) {

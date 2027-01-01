@@ -32,12 +32,22 @@ test("a NOT NULL column without a default is flagged", () => {
   assert.deepEqual(kinds("ALTER TABLE t ADD COLUMN c TEXT NOT NULL DEFAULT '';"), []);
 });
 
-test("NOT NULL additions require a non-NULL default or a generated expression", () => {
+test("NOT NULL additions require a recognized non-NULL default or virtual generated literal", () => {
   for (const column of [
     "bad INTEGER NOT NULL DEFAULT NULL",
     "bad INTEGER NOT NULL DEFAULT ((NuLl))",
+    "bad INTEGER NOT NULL DEFAULT (NULL COLLATE binary)",
+    "bad INTEGER NOT NULL DEFAULT (1 / 0)",
+    "bad INTEGER NOT NULL DEFAULT CURRENT_TIMESTAMP",
+    "bad INTEGER NOT NULL DEFAULT CURRENT_DATE",
+    "bad INTEGER NOT NULL DEFAULT (CURRENT_TIME)",
     "bad INTEGER NOT NULL DEFAULT 1 DEFAULT NULL",
+    "bad INTEGER REFERENCES parent(id) ON DELETE SET DEFAULT NOT NULL",
     "generated INTEGER NOT NULL",
+    "score INTEGER GENERATED ALWAYS AS (id + 1) VIRTUAL NOT NULL",
+    "score INTEGER AS (id + 1) NOT NULL",
+    "score INTEGER AS (TRUE) VIRTUAL NOT NULL",
+    "score INTEGER AS (0) STORED NOT NULL",
   ]) {
     assert.deepEqual(kinds(`ALTER TABLE sample ADD COLUMN ${column};`), ["not-null:sample"], column);
   }
@@ -47,9 +57,12 @@ test("NOT NULL additions require a non-NULL default or a generated expression", 
     "label TEXT NOT NULL DEFAULT null$label",
     "score REAL NOT NULL DEFAULT.5",
     "score INTEGER NOT NULL DEFAULT (1)",
+    "score INTEGER REFERENCES parent(id) ON DELETE SET DEFAULT NOT NULL DEFAULT 0",
+    "score INTEGER NOT NULL DEFAULT 0 REFERENCES parent(id) ON DELETE SET DEFAULT",
     "score INTEGER NOT NULL DEFAULT NULL DEFAULT 1",
-    "score INTEGER GENERATED ALWAYS AS (id + 1) VIRTUAL NOT NULL",
-    "score INTEGER AS (id + 1) NOT NULL",
+    "score INTEGER GENERATED ALWAYS AS (0) VIRTUAL NOT NULL",
+    "score INTEGER NOT NULL AS ((-1))",
+    "label TEXT AS ('not null; DEFAULT') VIRTUAL NOT NULL",
   ]) {
     assert.deepEqual(kinds(`ALTER TABLE sample ADD ${column};`), [], column);
   }
@@ -69,6 +82,13 @@ test("a rollback-safe comment accepts the next statement only", () => {
   );
   assert.deepEqual(kinds("-- comment mentioning DROP TABLE x;\nSELECT 1;"), []);
   assert.deepEqual(kinds("INSERT INTO t VALUES ('drop table x; here');"), []);
+  assert.deepEqual(kinds(`
+    -- rollback-safe: callers always provide a usable id
+    ALTER TABLE t ADD COLUMN a AS (id) NOT NULL;
+    ALTER TABLE t ADD COLUMN b AS (id);
+    ALTER TABLE t ADD COLUMN c DEFAULT CURRENT_TIMESTAMP;
+    ALTER TABLE t ADD COLUMN d AS (id) NOT NULL;
+  `), ["not-null:t"]);
 });
 
 test("DEFAULT and NOT NULL are read from the column, not from quoted text or CHECK expressions", () => {
