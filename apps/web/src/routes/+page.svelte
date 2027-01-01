@@ -22,7 +22,7 @@
   import Tag from '@lucide/svelte/icons/tag';
   import Trash2 from '@lucide/svelte/icons/trash';
   import { onMount, tick } from 'svelte';
-  import { ROUTES, createHttpMailService, isMailApiError, type AdminMailbox, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
+  import { ROUTES, createHttpMailService, isMailApiError, MailSessionTimeoutError, type AdminMailbox, type Conversation, type Draft, type Identity, type Label, type MailApiError, type MailboxPage, type MessageAttachment, type Operation, type Send as MailSend, type Session, type Settings, type ThreadChange, type ThreadQuery, type ThreadSummary, type View, type ViewList } from '@riaklo/mail-contract';
   import Compose, { type ComposeDraft, type DraftEdits } from '#lib/Compose.svelte';
   import MailSettings from '#lib/MailSettings.svelte';
   import MailAdmin from '#lib/MailAdmin.svelte';
@@ -81,7 +81,7 @@
   let searchText = $state('');
   let query = $state('');
   let status = $state('');
-  let error = $state<{ message: string; fromCheck?: boolean }>();
+  let error = $state.raw<{ message: string; fromCheck?: 'timeout' | 'other' }>();
   let checkAlertRevision = $state(0);
   let updateErrors = $state<string[]>([]);
   let selected = $state<string[]>([]);
@@ -165,6 +165,16 @@
   const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
   function showError(cause: unknown) { error = { message: errorMessage(cause) }; }
   function clearErrors() { error = undefined; updateErrors = []; }
+  const composeApi = {
+    ...api,
+    async sendDraft(...args: Parameters<typeof api.sendDraft>) {
+      // The acknowledgement retires only the timeout visible when this attempt started.
+      const timeout = error?.fromCheck === 'timeout' ? error : undefined;
+      const send = await api.sendDraft(...args);
+      if (timeout && error === timeout) error = undefined;
+      return send;
+    },
+  };
   function showUpdateError(message: string) {
     cancelledNotices.delete(message);
     if (!updateErrors.includes(message)) updateErrors.push(message);
@@ -364,14 +374,14 @@
       }
     }
   }
-  function listFailed(cause: unknown, page: 'refresh' | 'more', owner: number, rebuilding = false) {
+  function listFailed(cause: unknown, page: 'refresh' | 'more', owner: number, rebuilding = false, preserveWarning = false) {
     if (view === 'search') {
       // A failed refresh can still have outstanding reads. Retire the entire
       // attempt before exposing any actions or starting one fresh read.
       if (page === 'refresh' || cause === searchChanged) invalidateSearchPages(latestOpen?.waiting);
       if (cause === searchChanged) {
         searchFailure = 'refresh';
-        if (!rebuilding) return refresh(false, 'rebuild', owner);
+        if (!rebuilding) return refresh(false, 'rebuild', owner, preserveWarning);
         return;
       }
       if (isMailApiError(cause, 'mailbox_restoring')) {
@@ -382,11 +392,11 @@
     }
     if (owner === navigation) showError(cause);
   }
-  async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto', owner = navigation): Promise<void> {
+  async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto', owner = navigation, preserveWarning = false): Promise<void> {
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
     if (mode === 'manual' && !latestOpen?.waiting) clearErrors();
-    if (view === 'search' && owner === navigation) error = undefined;
+    if (view === 'search' && owner === navigation && !preserveWarning) error = undefined;
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
@@ -429,7 +439,7 @@
         latestOpen = undefined;
         if (rows.some(row => row.id === target.id)) void open(target.id, target.button);
       }
-    } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh', owner, mode === 'rebuild'); }
+    } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh', owner, mode === 'rebuild', preserveWarning); }
     finally { if (ticket === request) busy = false; }
   }
   async function refreshSends(ticket: number) {
@@ -544,8 +554,8 @@
       // A background check must never replace an operation's warning.
       if (ticket !== request || (error && !error.fromCheck)) return;
       const message = errorMessage(cause);
-      if (error?.message !== message) error = { message, fromCheck: true };
-      else if (announceRepeat) checkAlertRevision++;
+      if (error?.message === message && announceRepeat) checkAlertRevision++;
+      error = { message, fromCheck: cause instanceof MailSessionTimeoutError ? 'timeout' : 'other' };
     } finally { checkingForChanges = false; }
   }
   onMount(() => {
@@ -1305,10 +1315,10 @@
   {@const activeDraft = draft}
   <Compose bind:this={composer} initial={activeDraft} {restoredEdits}
     quotedTextTruncated={truncatedQuotes.isQuotedTruncated(session, restoredEdits ?? activeDraft)}
-    {identities} {api} m3={session?.features.m3 === true}
+    {identities} api={composeApi} m3={session?.features.m3 === true}
     draftUploads={session?.features.draftUploads ?? Boolean(session?.features.m3 || session?.features.fileLinks)}
     fileLinks={session?.features.fileLinks === true} limits={session?.limits} sendNotices={composeNotices}
-    onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(); } }}
+    onClose={() => { if (draft === activeDraft) { draft = undefined; restoredEdits = undefined; void refresh(false, 'auto', navigation, true); } }}
     onStatus={(message) => { if (draft === activeDraft) status = message; }}
     onSent={(send, subject, keyboard) => { if (draft === activeDraft) sent(send, subject, keyboard); }} />
 {:else if queued.length || undoFeedback}

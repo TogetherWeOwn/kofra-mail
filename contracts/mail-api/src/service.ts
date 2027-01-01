@@ -5,7 +5,10 @@ import type {
   ThreadSummary, ThreadUpdate, Upload, ViewList,
 } from './wire.ts';
 
-/** `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry. */
+/**
+ * `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry.
+ * The in-memory implementation accepts these options and ignores the HTTP lifecycle callbacks.
+ */
 export interface Idempotent {
   idempotencyKey: string;
   /** HTTP client only: called immediately before fetch, after any required session check. */

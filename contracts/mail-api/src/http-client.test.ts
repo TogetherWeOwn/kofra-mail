@@ -276,6 +276,36 @@ test('lazily obtains CSRF for mutations and sends the JSON, path and conditional
   assert.equal(await mail.deleteDraft(id, { ifMatch: draft.revision }), undefined);
 });
 
+test('sendDraft calls onDispatch immediately before fetch once its session check succeeds', async () => {
+  const events: string[] = [];
+  const sessionRefusal = problem('unauthenticated');
+  const sendRefusal = problem('invalid_recipients');
+  const { fetch } = recording(
+    () => {
+      events.push('session refused');
+      return json(sessionRefusal, sessionRefusal.status);
+    },
+    () => {
+      events.push('session accepted');
+      return json(session);
+    },
+    request => {
+      assert.equal(new URL(request.url).pathname, '/api/v1/drafts/draft-1/send');
+      events.push('send fetched');
+      return json(sendRefusal, sendRefusal.status);
+    },
+  );
+  const mail = createHttpMailService({ fetch });
+  const options = {
+    idempotencyKey: 'send', ifMatch: draft.revision,
+    onDispatch: () => { events.push('dispatched'); },
+  };
+  await assert.rejects(mail.sendDraft(draft.id, options), { code: 'unauthenticated' });
+  assert.deepEqual(events, ['session refused']);
+  await assert.rejects(mail.sendDraft(draft.id, options), { code: 'invalid_recipients' });
+  assert.deepEqual(events, ['session refused', 'session accepted', 'dispatched', 'send fetched']);
+});
+
 test('uses fresh CSRF after an explicit session read and never replays a rejected write', async () => {
   const denied = {
     type: 'urn:kofra-mail:problem:csrf_failed', title: 'CSRF failed', status: 403, code: 'csrf_failed',

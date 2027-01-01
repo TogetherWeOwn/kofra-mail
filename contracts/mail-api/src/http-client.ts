@@ -34,6 +34,13 @@ function contextOf(session: Session | undefined): string | undefined {
   return session?.mailbox && mailboxContext(session.user.id, session.workspace.id, session.mailbox.id);
 }
 
+export class MailSessionTimeoutError extends Error {
+  constructor() {
+    super('Mail session check timed out');
+    this.name = 'MailSessionTimeoutError';
+  }
+}
+
 /**
  * Same-origin browser adapter. The local HTTP harness injects `fetch`.
  * Server problems reject with a `MailApiError` carrying a catalogue code.
@@ -50,7 +57,7 @@ function contextOf(session: Session | undefined): string | undefined {
 export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs, sessionSignal }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
-  /** Per-read deadline in milliseconds. Expiry rejects with `Error('Mail session check timed out')`. */
+  /** Per-read deadline in milliseconds. Expiry rejects with a `MailSessionTimeoutError`. */
   sessionTimeoutMs?: number;
   /** Cancels session reads with the exact `sessionSignal.reason` value, which can be any type. */
   sessionSignal?: AbortSignal;
@@ -73,7 +80,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     const signal = sessionSignal ? AbortSignal.any([controller.signal, sessionSignal]) : controller.signal;
     signal.throwIfAborted();
     const timeout = sessionTimeoutMs === undefined ? undefined
-      : setTimeout(() => controller.abort(new Error('Mail session check timed out')), sessionTimeoutMs);
+      : setTimeout(() => controller.abort(new MailSessionTimeoutError()), sessionTimeoutMs);
     // An injected fetch (or its response body) can ignore cancellation.
     let onAbort!: () => void;
     const cancelled = new Promise<never>((_, reject) => {
