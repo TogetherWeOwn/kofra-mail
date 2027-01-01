@@ -975,6 +975,37 @@ test('authorizeDispatch holds the work lane from its directory statement to the 
   assert.deepEqual(await abandon, { status: 'ok' });
 }));
 
+test('authorizeDispatch schedules the journal flush timer before returning ok', () => withSend(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'auth-journal-timer');
+  const a = await attempt(h, id, { stop: 'mark' });
+  await h.advance(minute);
+  const confirmed = await h.quota<QuotaAnswer>('confirm', scope(id), a.claim.fence, [0]);
+  assert.equal(confirmed.status, 'ok');
+  const now = await h.sends.now();
+  const before = (await h.timers()).find(t => t.kind === 'journal_flush');
+  assert.ok(!before || before.due_at > now + 45 * second, `expected no journal_flush due within 45s after idle flush, got ${before ? before.due_at - now : 'none'}`);
+  assert.deepEqual(
+    await h.sendRpc<AuthorizeAnswer>('authorizeDispatch', id, a.claim.fence, [0], confirmed.status === 'ok' ? confirmed.dayEnd : 0),
+    { status: 'ok', remainingMs: 10 * second },
+  );
+  const after = (await h.timers()).find(t => t.kind === 'journal_flush');
+  assert.ok(after, 'authorizeDispatch sets journal_flush');
+  assert.ok(after.due_at <= now + 45 * second, `expected journal_flush due within 45s, got ${after.due_at - now}ms`);
+}));
+
+test('authorizeDispatch commits authorized before releasing the mailbox work lane', () => withSend(async (h, mail, from) => {
+  const id = await queued(h, mail, from, 'auth-lane-commit');
+  const a = await attempt(h, id, { stop: 'mark' });
+  const confirmed = await h.quota<QuotaAnswer>('confirm', scope(id), a.claim.fence, [0]);
+  assert.equal(confirmed.status, 'ok');
+  const { answer, authorizedBeforeRelease } = await h.authorizeObserved(
+    id, a.claim.fence, [0], confirmed.status === 'ok' ? confirmed.dayEnd : 0,
+  );
+  assert.deepEqual(answer, { status: 'ok', remainingMs: 10 * second });
+  assert.equal(authorizedBeforeRelease, true, 'authorized must be written before the mailbox work lane releases');
+  assert.equal((await h.sendState(id)).fences[0].authorized, 1);
+}));
+
 test('stored results are settled only when none remain: a full page of try-later rows does not let a claim reclaim before the 17th row\'s acceptance', () => withSend(async (h, mail, from) => {
   const id = await queued(h, mail, from, 'page-full');
   const a = await attempt(h, id, { stop: 'authorize' });
