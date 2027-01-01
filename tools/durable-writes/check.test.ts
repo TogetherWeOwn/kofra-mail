@@ -2044,8 +2044,94 @@ const arrayCallbackCompletionCases = ['Array.from', 'forEach', 'map', 'flatMap',
 });
 const sliceWithOpaqueTail = (first: string, bounds = '') =>
   `const tail: DurableObjectStorage[] = Reflect.get({ a: [x, x] }, 'a'); const a = [${first}, ...tail]; const b = a.slice(${bounds}); (Array.isArray(b) ? b[0] : a[0])?.kv.put('b', 2);`;
+const overriddenNextCases = [
+  ['binding', 'const [v] = it;'],
+  ['assignment', 'let v; [v] = it;'],
+  ['spread', 'void [...it];'],
+  ['argument spread', 'function consume(...values: number[]) {} consume(...it);'],
+  ['Array.from', 'Array.from(it);'],
+  ['for-of', 'for (const v of it) {}'],
+  ['Set', 'new Set(it);'],
+  ['explicit next', 'it.next();'],
+] as const;
+const nextInTry = (consume: string, override = 'it.next = () => { throw 1; };', caught = 'x') =>
+  `let alias = s; const it = [1].values(); ${override} try { ${consume} } catch { alias = ${caught}; } alias.kv.put('b', 2);`;
+const opaqueNumbers = "const a: number[] = Reflect.get({ a: [1] }, 'a');";
+const opaqueStores = (items: string, prefix = '') =>
+  `const stores: DurableObjectStorage[] = Reflect.get({ a: [${items}] }, 'a'); const arr = [${prefix}...stores];`;
+const uncertainArrayCases = [
+  ...['find(() => true)', 'shift()', 'reduce(() => 1, 0)', 'reduceRight(() => 1, 0)'].flatMap((operation) => [
+    [`${operation} can return a truthy value from an opaque tail`,
+      `${opaqueNumbers} if ([...a].${operation}) x.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+    [`${operation} can guard a write on the alarm store`,
+      `${opaqueNumbers} if ([...a].${operation}) s.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+    [`${operation} yields a falsy result on an empty array`,
+      `if (([] as number[]).${operation}) x.kv.put('b', 2);`, 'single', ['s:alarm'], []],
+  ] as const),
+  ...(['reduce', 'reduceRight'] as const).flatMap((method) => {
+    const first = method === 'reduce' ? 0 : 1;
+    return [
+      [`${method} stops after the first callback throws`,
+        `let alias = s; try { [0, 1].${method}((_, i) => { if (i === ${first}) { alias = x; throw 1; } alias = s; return 0; }, 0); } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${method} can skip the reset after an opaque callback throws`,
+        `${opaqueNumbers} let alias = x; try { [...a].${method}(() => { throw 1; }, 0); alias = s; } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${method} without an initializer throws on empty input`,
+        `let alias = x; try { ([] as number[]).${method}(() => 1); alias = s; } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+    ] as const;
+  }),
+  ['reduceRight can throw in the opaque tail before reaching the known prefix',
+    `${opaqueNumbers} let alias = s; try { [0, ...a].reduceRight((_, v) => { if (v === 1) { alias = x; throw 1; } alias = s; return 0; }, 0); } catch {} alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['find can return a distinct store from an opaque tail',
+    "const stores: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); [...stores].find(() => true)?.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['find skips all opaque items when the predicate is false',
+    `${opaqueStores('x')} arr.find(() => false)?.kv.put('b', 2);`, 'single', ['s:alarm'], []],
+  ['find stops at a guaranteed match before the opaque tail',
+    `${opaqueStores('x', 's, ')} arr.find(() => true)?.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift puts the alarm store before an opaque tail',
+    `${opaqueStores('x')} arr.unshift(s); (arr[0] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift still puts the alarm store first when the opaque tail is empty',
+    `${opaqueStores('')} arr.unshift(s); (arr[0] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift preserves argument order before the opaque tail',
+    `${opaqueStores('x')} arr.unshift(x, s); (arr[1] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift moves the opaque tail after the inserted store',
+    `${opaqueStores('x')} arr.unshift(s); arr[1]?.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+  ['shift returns the first known store and preserves the next known store',
+    `${opaqueStores('x', 's, s, ')} arr.shift()?.kv.put('b', 2); (arr[0] ?? x).kv.put('c', 3);`,
+    'single', ['s:alarm,s:b,s:c'], []],
+  ['shift can reach a distinct store after removing the known prefix',
+    `${opaqueStores('x', 's, ')} arr.shift(); arr[0]?.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+  ['a conditional shift can move the opaque tail to the first position',
+    `${opaqueStores('x', 's, ')} if (flag) arr.shift(); (arr[0] ?? s).kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a skipped unshift leaves the first known store intact',
+    `${opaqueStores('x', 's, ')} if (false) arr.unshift(x); (arr[0] ?? x).kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+] as const;
 const receiverReachabilityCases = [
   ...arrayCallbackCompletionCases,
+  ...overriddenNextCases.flatMap(([label, consume]) => [
+    [`${label} can throw through an overridden next`, nextInTry(consume), 'multi', ['s:alarm,x:b'], []],
+    [`${label} can throw and keep the alarm store`, nextInTry(consume, undefined, 's'), 'single', ['s:alarm,s:b'], []],
+    [`${label} uses the nonthrowing built-in next`, nextInTry(consume, ''), 'single', ['s:alarm,s:b'], []],
+  ] as const),
+  ['a skipped binding does not call the overridden next', nextInTry('if (false) { const [v] = it; }'),
+    'single', ['s:alarm,s:b'], []],
+  ['an empty binding does not call the overridden next', nextInTry('const [] = it;'),
+    'single', ['s:alarm,s:b'], []],
+  ['explicit next can call a nonthrowing override', nextInTry('it.next();', 'it.next = () => ({ done: true, value: undefined });'),
+    'single', ['s:alarm,s:b'], []],
+  ['a throwing next can skip the later array element',
+    "let alias = x; const it = [1].values(); it.next = () => { throw 1; }; try { void [...it, (alias = s)]; } catch {} alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a throwing next can skip the call after argument spread',
+    "let alias = x; const it = [1].values(); it.next = () => { throw 1; }; function reset(...args: number[]) { alias = s; } try { reset(...it); } catch {} alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ...uncertainArrayCases,
   ['Array.from continues after a callback returns a rejected promise',
     "let alias = s; const promises = Array.from([0, 1], async (_, i) => { if (i === 0) { alias = x; throw 1; } alias = s; }); alias.kv.put('b', 2); for (const promise of promises) void promise.catch(() => {});",
     'single', ['s:alarm,s:b'], []],
