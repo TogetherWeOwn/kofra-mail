@@ -161,21 +161,42 @@ test('a session timeout permits retry without changing mutation deadlines', asyn
   await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
 });
 
-test('an abandoned settings reply cannot report a mailbox problem', async t => {
-  const controller = new AbortController();
-  const held = Promise.withResolvers<Response>();
-  const refused = problem('forbidden');
-  const onProblem = t.mock.fn();
-  const { fetch, requests } = recording(() => held.promise, () => json({ displayName: 'Current settings' }));
-  const mail = createHttpMailService({ fetch, onProblem });
-  const stale = mail.getSettings(controller.signal);
-  controller.abort();
-  held.resolve(json(refused, refused.status));
-  await assert.rejects(stale, { name: 'AbortError' });
-  assert.equal(requests[0].signal.aborted, true);
-  assert.equal(onProblem.mock.callCount(), 0);
-  assert.deepEqual(await mail.getSettings(), { displayName: 'Current settings' });
-});
+for (const [operation, current] of [
+  ['getSettings', { displayName: 'Current settings' }],
+  ['listIdentities', { items: [] }],
+] as const) {
+  test(`HTTP skips a pre-cancelled ${operation} and allows a retry`, async t => {
+    const reason = { message: 'left Settings' };
+    const onProblem = t.mock.fn();
+    const { fetch, requests } = recording(() => json(current));
+    const mail = createHttpMailService({ fetch, onProblem });
+
+    await assert.rejects(mail[operation](AbortSignal.abort(reason)), error => error === reason);
+    assert.equal(requests.length, 0);
+    assert.deepEqual(await mail[operation](new AbortController().signal), current);
+    assert.equal(requests.length, 1);
+    assert.equal(onProblem.mock.callCount(), 0);
+  });
+
+  test(`a late ${operation} failure after abort cannot trigger onProblem`, async t => {
+    const controller = new AbortController();
+    const reason = { message: 'left Settings' };
+    let replyLate!: (response: Response) => void;
+    const held = new Promise<Response>(resolve => { replyLate = resolve; });
+    const refused = problem('forbidden');
+    const onProblem = t.mock.fn();
+    const { fetch, requests } = recording(() => held, () => json(current));
+    const mail = createHttpMailService({ fetch, onProblem });
+    const stale = assert.rejects(mail[operation](controller.signal), error => error === reason);
+
+    controller.abort(reason);
+    assert.equal(requests[0].signal.aborted, true);
+    assert.deepEqual(await mail[operation](new AbortController().signal), current);
+    replyLate(json(refused, refused.status));
+    await stale;
+    assert.equal(onProblem.mock.callCount(), 0);
+  });
+}
 
 for (const outcome of ['success', 'failure', 'refusal', 'body']) test(`session deadline wins when fetch ignores abort (late ${outcome})`, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });

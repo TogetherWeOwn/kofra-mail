@@ -1086,6 +1086,11 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
       get(target, op: Operation) {
         if (!Object.hasOwn(ROUTES, op)) return undefined;
         return async (...input: unknown[]) => {
+          if (op === 'getSettings' || op === 'listIdentities') {
+            // The caller's signal stays outside the simulated request boundary.
+            const signal = input.shift() as AbortSignal | undefined;
+            signal?.throwIfAborted();
+          }
           const route = ROUTES[op];
           if (route.access === 'admin') {
             if (!admin) fail('forbidden');
