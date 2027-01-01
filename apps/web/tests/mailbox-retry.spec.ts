@@ -1,5 +1,5 @@
 import { createHttpMailService } from '@riaklo/mail-contract';
-import type { Page, Request } from '@playwright/test';
+import type { Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 function serviceAt(origin: string) {
@@ -229,4 +229,351 @@ test('a second click that arrives before hashchange does not read settings twice
   });
   await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
   expect(reads).toBe(1);
+});
+
+test.describe('Settings reads', () => {
+  const reads = ['settings', 'identities'] as const;
+  const endpoint = (read: typeof reads[number]) => `**/api/v1/${read}`;
+
+  async function ready(page: Page) {
+    await page.goto('/');
+    await expect(page.getByRole('searchbox')).toBeEnabled();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  }
+
+  async function clickSettings(page: Page) {
+    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
+    await settingsLink(page).click();
+  }
+
+  async function holdRead(page: Page, read: typeof reads[number]) {
+    const pending = Promise.withResolvers<Route>();
+    await page.route(endpoint(read), route => { pending.resolve(route); }, { times: 1 });
+    return { arrived: pending.promise };
+  }
+
+  function canceledReads(page: Page) {
+    const canceled: string[] = [];
+    page.on('requestfailed', request => {
+      const read = reads.find(read => request.url().endsWith(`/api/v1/${read}`));
+      if (read && request.failure()?.errorText === 'net::ERR_ABORTED') canceled.push(read);
+    });
+    return canceled;
+  }
+
+  test('Back cancels both reads on successive reopen attempts', async ({ page }) => {
+    await ready(page);
+    const canceled = canceledReads(page);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+      await clickSettings(page);
+      await Promise.all([settings.arrived, identities.arrived]);
+      await page.evaluate(() => history.back());
+      await expect(page).not.toHaveURL(/#mail-settings$/);
+      await expect.poll(() => canceled.length).toBe(attempt * reads.length);
+      await expect(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+    }
+    await clickSettings(page);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+  });
+
+  async function letFirstSettingsReadFinish(page: Page) {
+    // Let the first transport and its response body finish even after cancellation.
+    await page.addInitScript(() => {
+      const fetch = window.fetch;
+      let first = true;
+      window.fetch = async (input, init) => {
+        if (input !== '/api/v1/settings' || !first) return fetch(input, init);
+        first = false;
+        init?.signal?.addEventListener('abort', () => { document.documentElement.dataset.lateSettingsRead = 'aborted'; }, { once: true });
+        const response = await fetch(input, { ...init, signal: undefined });
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const value = await json();
+          setTimeout(() => { document.documentElement.dataset.lateSettingsRead = 'finished'; }, 0);
+          return value;
+        };
+        return response;
+      };
+    });
+  }
+
+  test('opening a conversation cancels both Settings reads on successive attempts', async ({ page }) => {
+    await ready(page);
+    const canceled = canceledReads(page);
+    const row = page.getByRole('button', { name: planRow });
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+      await clickSettings(page);
+      await expect(page).toHaveURL(/#mail-settings$/);
+      await Promise.all([settings.arrived, identities.arrived]);
+      await row.press('Enter');
+      await expect(heading).toBeFocused();
+      await expect.poll(() => canceled.length).toBe(attempt * reads.length);
+      await expect(page).toHaveURL(/#mail$/);
+      await expect(page.getByRole('alert')).toHaveCount(0);
+      await page.getByRole('button', { name: 'Back to list' }).click();
+      await expect(row).toBeFocused();
+    }
+    await clickSettings(page);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+  });
+
+  test('opening a conversation in the same browser task skips the pending Settings navigation', async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    const rowId = await row.getAttribute('id');
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    const settingsHeading = page.getByRole('heading', { name: 'Mail settings' });
+    const historyLength = await page.evaluate(() => history.length);
+    let settingsReads = 0;
+    page.on('request', request => { if (request.url().endsWith('/api/v1/settings')) settingsReads++; });
+
+    await page.getByRole('button', { name: 'Account menu' }).click();
+    const settingsHash = await settingsLink(page).evaluate((link, id) => {
+      if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected the Mail settings link');
+      link.click();
+      const hash = location.hash;
+      const button = document.getElementById(id!)!;
+      button.focus();
+      button.click();
+      return hash;
+    }, rowId);
+    expect(settingsHash).toBe('#mail-settings');
+    await expect.soft(heading).toBeFocused();
+    await expect.soft(settingsHeading).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+    expect(settingsReads).toBe(0);
+    expect(await page.evaluate(() => history.length)).toBe(historyLength + 1);
+
+    await clickSettings(page);
+    await expect(settingsHeading).toBeFocused();
+    await expect(page).toHaveURL(/#mail-settings$/);
+    expect(settingsReads).toBe(1);
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`an open conversation ignores a late Settings ${outcome}`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    await page.getByRole('button', { name: planRow }).press('Enter');
+    await expect(heading).toBeFocused();
+
+    if (outcome === 'success') await stale.continue();
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(heading).toBeFocused();
+    await expect.soft(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+  });
+
+  test('Compose abandons a pending Settings read and ignores its late success', async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Compose', exact: true }).click();
+    const compose = page.getByRole('dialog', { name: 'New message' });
+    const subject = compose.getByLabel('Subject');
+    await subject.fill('Still composing');
+    const html = page.locator('html');
+    await expect.soft(html).toHaveAttribute('data-late-settings-read', 'aborted');
+
+    await stale.continue();
+    await expect(html).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(page.getByRole('heading', { name: 'Mail settings', includeHidden: true })).toHaveCount(0);
+    await expect.soft(page).toHaveURL(/#mail$/);
+    await expect(compose).toBeVisible();
+    await expect(subject).toBeFocused();
+    await expect(subject).toHaveValue('Still composing');
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`Back to list ignores a late Settings ${outcome}`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    const heading = page.getByRole('heading', { name: 'Floor plan revisions' });
+    const settingsHeading = page.getByRole('heading', { name: 'Mail settings' });
+    await row.click();
+    await expect(heading).toBeFocused();
+
+    const historyLength = await page.evaluate(() => history.length);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(row).toBeFocused();
+
+    if (outcome === 'success') await stale.continue();
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(row).toBeFocused();
+    await expect.soft(settingsHeading).toHaveCount(0);
+    await expect.soft(page.getByRole('alert')).toHaveCount(0);
+    await expect(page).toHaveURL(/#mail$/);
+    expect(await page.evaluate(() => history.length)).toBe(historyLength + 1);
+
+    await clickSettings(page);
+    await expect(settingsHeading).toBeFocused();
+    await expect(page).toHaveURL(/#mail-settings$/);
+  });
+
+  for (const withWarnings of [false, true]) test(`Back to list clears a displayed Settings failure${withWarnings ? ' and preserves mail warnings' : ''}`, async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    await row.click();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeFocused();
+
+    const settingsFailure = page.getByRole('alert').filter({ hasText: 'Settings unavailable' });
+    const mailboxWarning = page.getByRole('alert').filter({ hasText: 'Internal error' });
+    const updateWarning = page.getByRole('alert').filter({ hasText: 'Archive unavailable' });
+    if (withWarnings) {
+      await page.route('**/api/v1/threads/update?bound=1', route => changeIn(route.request())?.folder === 'archive'
+        ? route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Archive unavailable', status: 500 } })
+        : route.fallback());
+      await page.getByRole('button', { name: 'Archive', exact: true }).click();
+      await expect(updateWarning).toBeVisible();
+      const { reading, failRead } = await failNextSessionRead(page);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await reading;
+      failRead();
+      await expect(mailboxWarning).toBeVisible();
+    }
+
+    await page.route(endpoint('settings'), route => route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 }
+    }), { times: 1 });
+    const failed = page.waitForResponse(endpoint('settings'));
+    await clickSettings(page);
+    expect((await failed).status()).toBe(500);
+    await expect(settingsFailure).toBeVisible();
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(row).toBeFocused();
+    await expect(page).toHaveURL(/#mail$/);
+    await expect.soft(settingsFailure).toHaveCount(0);
+    if (withWarnings) {
+      await expect.soft(mailboxWarning).toBeVisible();
+      await expect.soft(updateWarning).toBeVisible();
+    }
+
+    const reopened = Promise.all(reads.map(read => page.waitForResponse(endpoint(read))));
+    await clickSettings(page);
+    expect((await reopened).map(response => response.status())).toEqual([200, 200]);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+    await expect.soft(settingsFailure).toHaveCount(0);
+    if (withWarnings) {
+      await expect.soft(mailboxWarning).toBeVisible();
+      await expect.soft(updateWarning).toBeVisible();
+    }
+  });
+
+  test('Reply clears a displayed Settings failure and resets the Settings hash', async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    await row.click();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeFocused();
+
+    const settingsFailure = page.getByRole('alert').filter({ hasText: 'Settings unavailable' });
+    await page.route(endpoint('settings'), route => route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 }
+    }), { times: 1 });
+    const failed = page.waitForResponse(endpoint('settings'));
+    await clickSettings(page);
+    expect((await failed).status()).toBe(500);
+    await expect(settingsFailure).toBeVisible();
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'New message' })).toBeVisible();
+    await expect(page).toHaveURL(/#mail$/);
+    await expect(settingsFailure).toHaveCount(0);
+  });
+
+  for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const first = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([first.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+    await page.evaluate(() => history.back());
+    await expect(page).not.toHaveURL(/#mail-settings$/);
+
+    const second = await holdRead(page, 'settings');
+    let reopenReads = 0;
+    page.on('request', request => { if (request.url().endsWith('/api/v1/settings')) reopenReads++; });
+    await clickSettings(page);
+    await expect.poll(() => reopenReads).toBe(1);
+    const current = await second.arrived;
+    if (outcome === 'success') await stale.fulfill({ json: { displayName: 'Stale settings' } });
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    const heading = page.getByRole('heading', { name: 'Mail settings' });
+    await expect(heading).toHaveCount(0);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await clickSettings(page);
+    await current.continue();
+    await expect(heading).toBeFocused();
+    expect(reopenReads).toBe(1);
+  });
+
+  for (const failed of reads) test(`failure of ${failed} cancels the other read and permits retry`, async ({ page }) => {
+    await ready(page);
+    const other = failed === 'settings' ? 'identities' : 'settings';
+    const canceled = canceledReads(page);
+    const [failure, sibling] = await Promise.all([holdRead(page, failed), holdRead(page, other)]);
+    await clickSettings(page);
+    const [route] = await Promise.all([failure.arrived, sibling.arrived]);
+    await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: `${failed} unavailable`, status: 500 } });
+    await expect(page.getByRole('alert')).toHaveText(`${failed} unavailable`);
+    await expect.poll(() => canceled).toEqual([other]);
+    await clickSettings(page);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('unmount cancels both pending reads in the same document', async ({ page }) => {
+    await ready(page);
+    const documentElement = await page.locator('html').elementHandle();
+    const canceled = canceledReads(page);
+    const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+    await clickSettings(page);
+    await Promise.all([settings.arrived, identities.arrived]);
+
+    // A failed SvelteKit navigation replaces the page in the existing JS context.
+    await page.route('**/__data.json*', route => route.fulfill({ status: 500, json: { message: 'Page replaced' } }));
+    await page.locator('#mail-content').evaluate(main => {
+      // Remove the hash without firing hashchange so the reads are still pending at unmount.
+      history.replaceState(history.state, '', '/');
+      const link = document.createElement('a');
+      link.href = '/';
+      main.append(link);
+      link.click();
+    });
+    await expect(page.getByRole('heading', { name: 'Page replaced' })).toBeVisible();
+    expect(await documentElement!.evaluate(element => element === document.documentElement)).toBe(true);
+    await expect.poll(() => [...canceled].sort()).toEqual(['identities', 'settings']);
+  });
 });

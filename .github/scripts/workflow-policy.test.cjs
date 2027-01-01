@@ -2,7 +2,7 @@ const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
 const { cpSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } = require("node:fs");
 const { tmpdir } = require("node:os");
-const { join } = require("node:path");
+const { join, posix } = require("node:path");
 const { before, test } = require("node:test");
 const { parse, parseDocument, stringify } = require("yaml");
 const { decide } = require("./ci-changes.cjs");
@@ -108,6 +108,12 @@ for (const { file, text, workflow } of workflows) {
     }
   });
 
+  test(`${file}: write permissions are scoped to individual jobs`, () => {
+    const { permissions } = workflow;
+    assert.notEqual(permissions, "write-all", "Grant only read permissions to the whole workflow");
+    assert.ok(!Object.values(permissions ?? {}).includes("write"), "Grant write permissions only in the job that needs them");
+  });
+
   test(`${file}: secrets reach steps, never the whole workflow or job`, () => {
     assert.deepEqual(sharedSecrets(text), []);
   });
@@ -178,8 +184,17 @@ test("a trailing line of spaces does not hide a project command from the write-t
   assert.equal(runsProjectCode({ steps: [{ run: "echo" }] }), false);
 });
 
+function assertPinnedRunnerImage(runner) {
+  assert.match(runner, /^(?!.*-latest(?:-|$))[a-z][a-z\d-]*-\d+(?:\.\d+)*(?:-[a-z\d]+)*$/i,
+    "Name a versioned runner image, such as ubuntu-24.04.");
+}
+
 test("ci.yml pins its runner image", () => {
-  assert.doesNotMatch(image, /-latest$/, "GitHub moves -latest to a new image without a commit here. Name a version, such as ubuntu-24.04.");
+  assertPinnedRunnerImage(image);
+});
+
+test("ci.yml rejects an expression-selected runner image", () => {
+  assert.throws(() => assertPinnedRunnerImage("${{ 'ubuntu-latest' }}"), /Name a versioned runner image/);
 });
 
 test("the dispatch budget covers explicit steps even at the minimum and rejects drift", () => {
@@ -991,17 +1006,343 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success"), rust_content: { result: "cancelled" } }), false);
   assert.equal(passes({ ...all("success"), rust_content: { result: "skipped" } }), false);
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
+  // Check sees reported job results. The browser job may skip when changes explicitly says tests are unnecessary.
+  for (const result of ["failure", "cancelled", "skipped"]) {
+    assert.equal(passes({ ...all("success"), mail_browser: { result } }), false, result);
+  }
+  assert.equal(passes({ ...all("success", "false"), mail_browser: { result: "skipped" } }), true);
 });
 
-test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
-  const { name, strategy, steps } = workflowFor("ci.yml").jobs.mail_browser;
-  const { shard, ...others } = strategy.matrix;
+const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
+const shellAssignment = /^[A-Za-z_]\w*=/;
+// Tokenize literal shell words without expanding or executing workflow text.
+const shellToken = /(?<comment>#[^\r\n]*)|(?<redirect>\d*(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?)|(?<separator>[;&|()\r\n])|(?<word>(?:\$'(?:\\[\s\S]|[^'\\])*'|\$"(?:\\[\s\S]|[^"\\])*"|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|[^ \t\r\n'"\\;&|()<>])+)/g;
+const installCommand = "npm exec -- playwright install --with-deps chromium";
+const tracePath = "apps/web/test-results";
+
+function unquoteAnsiC(text) {
+  const decoded = text.replace(
+    /\\([abefnrtvE\\'"?]|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c[\s\S])/g,
+    (_, esc) => {
+      const map = {
+        a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n",
+        r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+      };
+      if (esc in map) return map[esc];
+      if (esc[0] === "x" || esc[0] === "u" || esc[0] === "U") return String.fromCodePoint(parseInt(esc.slice(1), 16));
+      if (esc[0] === "c") return String.fromCharCode(esc.charCodeAt(1) & 0x1f);
+      return String.fromCharCode(parseInt(esc, 8) & 0xff);
+    },
+  );
+  const nul = decoded.indexOf("\0");
+  return nul === -1 ? decoded : decoded.slice(0, nul);
+}
+
+function unquoteShellWord(word) {
+  return word.replace(
+    /\$'((?:\\[\s\S]|[^'\\])*)'|\$"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\(\r?\n|[\s\S])/g,
+    (_, ansi, locale, single, double, escaped) => {
+      if (ansi !== undefined) return unquoteAnsiC(ansi);
+      const dbl = locale ?? double;
+      if (dbl !== undefined) return dbl.replace(/\\(\r?\n|[$`"\\])/g, (_, char) => char.replace(/\r?\n/, ""));
+      if (single !== undefined) return single;
+      return escaped.replace(/\r?\n/, "");
+    },
+  );
+}
+
+function* shellCommands(run) {
+  const tokens = new RegExp(shellToken);
+  const heredocs = [];
+  let words = [];
+  let redirect;
+  for (let token; (token = tokens.exec(run)); ) {
+    const { separator, redirect: operator, word } = token.groups;
+    if (separator) {
+      yield words;
+      words = [];
+      redirect = undefined;
+      if (separator === "\n") {
+        // Heredoc bodies start on the next line, in redirection order.
+        for (const { delimiter, stripTabs } of heredocs) {
+          while (tokens.lastIndex < run.length) {
+            const start = tokens.lastIndex;
+            const newline = run.indexOf("\n", start);
+            const end = newline === -1 ? run.length : newline;
+            tokens.lastIndex = newline === -1 ? end : end + 1;
+            const line = run.slice(start, end).replace(/\r$/, "");
+            if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+          }
+        }
+        heredocs.length = 0;
+      }
+    } else if (operator) {
+      redirect = operator;
+    } else if (word && !/^(?:\\\r?\n)+$/.test(word)) {
+      if (redirect && /^\d*<<-?$/.test(redirect)) {
+        heredocs.push({ delimiter: unquoteShellWord(word), stripTabs: redirect.endsWith("-") });
+      } else if (!redirect && (words.length || !shellAssignment.test(word))) {
+        words.push(unquoteShellWord(word));
+      }
+      redirect = undefined;
+    }
+  }
+  yield words;
+}
+
+function isBrowserInvocation(words) {
+  let i = 0;
+  if (words[i] === "command") {
+    i++;
+    if (words[i] === "-p") i++;
+    if (words[i] === "--") i++;
+  }
+  if (words[i] === "env") {
+    i++;
+    while (shellAssignment.test(words[i] ?? "")) i++;
+  }
+  if (words[i] === "npm") {
+    i++;
+    while (i < words.length) {
+      if (["-w", "--workspace", "--prefix", "-C", "--loglevel"].includes(words[i])) i += 2;
+      else if (/^--(?:workspace|prefix|loglevel)=/.test(words[i]) ||
+        ["-s", "--silent", "-q", "--quiet"].includes(words[i])) i++;
+      else break;
+    }
+    if (["run", "run-script"].includes(words[i])) return words[i + 1] === "test:e2e";
+    if (words[i] !== "exec" || words[i + 1] !== "--") return false;
+    i += 2;
+  } else if (words[i] === "npx") {
+    i++;
+  }
+  return words[i] === "playwright" && words[i + 1] === "test";
+}
+
+function browserStep(steps) {
+  const browser = steps.find((step) => step.run === browserCommand);
+  assert.ok(browser, "Run the browser tests with the sharded mail-web command");
+  assert.deepEqual(browser.env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+  return browser;
+}
+
+const ungroup = (node) => node.group ? ungroup(node.group) : node;
+const stringValue = (node) => {
+  const value = ungroup(node).literal?.value;
+  return typeof value === "string" ? value.toLowerCase() : undefined;
+};
+
+function isTestOutput(node) {
+  for (const key of ["test", "outputs", "changes"]) {
+    const { expr, index } = ungroup(node);
+    if (!index || stringValue(index) !== key) return false;
+    node = expr;
+  }
+  return ungroup(node).name?.lexeme.toLowerCase() === "needs";
+}
+
+function hasBrowserGuard(job) {
+  if (typeof job.if !== "string") return false;
+  const guard = ungroup(condition({ if: job.if.trim() }).expression);
+  if (guard.operator?.lexeme !== "&&" || guard.args.length !== 2) return false;
+  const [left, right] = guard.args.map(ungroup);
+  const notCancelled = (node) =>
+    node.operator?.lexeme === "!" && ungroup(node.expr).functionName?.lexeme.toLowerCase() === "cancelled";
+  const testsNeeded = (node) => node.operator?.lexeme === "!=" && (
+    (isTestOutput(node.left) && stringValue(node.right) === "false") ||
+    (isTestOutput(node.right) && stringValue(node.left) === "false")
+  );
+  return (notCancelled(left) && testsNeeded(right)) || (notCancelled(right) && testsNeeded(left));
+}
+
+function assertBrowserJob(jobs) {
+  const browserJobs = Object.entries(jobs).flatMap(([id, { steps }]) =>
+    (steps ?? []).flatMap(({ run }) => [...shellCommands(run ?? "")]
+      .filter(isBrowserInvocation).map(() => id)));
+  assert.deepEqual(browserJobs, ["mail_browser"], "Run the sharded browser command exactly once, in mail_browser");
+  const job = jobs.mail_browser;
+  assert.deepEqual(needed(job), ["changes"], "mail_browser must depend only on changes");
+  // Match the two predicates directly so an extra event, ref, or retry rule cannot change when shards start.
+  assert.ok(hasBrowserGuard(job), "Run mail_browser when not cancelled and needs.changes.outputs.test != 'false'");
+
+  const { name, strategy, steps } = job;
+  const { shard, ...others } = strategy?.matrix ?? {};
   assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
+  assert.ok(Array.isArray(shard) && shard.length > 0, "List at least one browser shard");
   assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
   assert.equal(name, "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})");
-  const { run, env } = steps.find((step) => step.run?.includes("test:e2e"));
-  assert.match(run, / --shard="\$SHARD\/\$SHARDS"$/);
-  assert.deepEqual(env, { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" });
+  browserStep(steps);
+}
+
+test("ci.yml: the browser job runs every browser test once when tests are needed", () => {
+  assertBrowserJob(workflowFor("ci.yml").jobs);
+});
+
+function browserJobsFixture() {
+  return {
+    mail_browser: {
+      name: "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})",
+      needs: "changes",
+      if: "${{ !cancelled() && needs.changes.outputs.test != 'false' }}",
+      strategy: { matrix: { shard: Array.from({ length: 12 }, (_, i) => i + 1) } },
+      steps: [{ run: browserCommand, env: { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" } }],
+    },
+    check: { needs: ["changes", "mail_browser"] },
+  };
+}
+
+test("ci.yml: browser policy rejects a second shard matrix even when Check needs it", () => {
+  const jobs = browserJobsFixture();
+  jobs.mail_browser_copy = structuredClone(jobs.mail_browser);
+  jobs.check.needs.push("mail_browser_copy");
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
+
+test("ci.yml: browser policy rejects a duplicate command with adjacent redirection", () => {
+  const jobs = browserJobsFixture();
+  jobs.mail_browser_copy = structuredClone(jobs.mail_browser);
+  jobs.mail_browser_copy.steps[0].run = `npm run 'test:e2e'>/dev/null -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"`;
+  jobs.check.needs.push("mail_browser_copy");
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
+
+for (const command of [
+  "npm run test:'e2e'>/dev/null",
+  'npm run "test:"e2e 2>&1',
+  'npm run 2>/dev/null test:e\\2e',
+]) {
+  test(`ci.yml: browser policy rejects the duplicate command ${command}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.extra_coverage = { steps: [{ run: command }] };
+    assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+  });
+}
+
+for (const command of [
+  "npm --silent run test:e2e",
+  "command npm run test:e2e",
+  "(npm run test:e2e)",
+]) {
+  test(`ci.yml: browser policy rejects the wrapped duplicate ${command}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.extra_coverage = { steps: [{ run: command }] };
+    assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+  });
+}
+
+for (const [label, run] of [
+  ["a single-quoted delimiter", "cat <<'EOF'\nnpm run test:e2e\nEOF"],
+  ["multiple delimiters and tab stripping", `cat <<"FIRST" <<-'SECOND'
+npm run test:e2e
+FIRST
+\tnpm run test:e2e
+\tSECOND`],
+]) {
+  test(`ci.yml: browser policy ignores a heredoc body with ${label}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.diagnostics = { steps: [{ run }] };
+    assertBrowserJob(jobs);
+  });
+}
+
+test("ci.yml: browser policy checks commands after a quoted heredoc", () => {
+  const jobs = browserJobsFixture();
+  jobs.extra_coverage = { steps: [{ run: "cat <<'EOF'\nBrowser diagnostics\nEOF\nnpm run test:e2e" }] };
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
+
+for (const [label, axis, command, uploadTraces] of [
+  ["without trace upload", "shard", "npm run test:e2e --", false],
+  ["with a different matrix axis", "part", "npm exec -- playwright test", true],
+  ["with workspace flag before run", "part", 'npm --workspace @riaklo/mail-web run test:e2e --', true],
+  ["with a chained command", "shard", "cd apps/web && \\\n  npm run test:e2e --", false],
+  ["with an environment assignment", "shard", "env CI=true npm run test:e2e --", false],
+  ["with a single-quoted npm script", "shard", "npm run 'test:e2e' -w @riaklo/mail-web --", false],
+  ["with a double-quoted npm script", "shard", 'npm run "test:e2e" -w @riaklo/mail-web --', false],
+]) {
+  test(`ci.yml: browser policy rejects a differently named second 12-shard job ${label}`, () => {
+    const jobs = structuredClone(workflowFor("ci.yml").jobs);
+    const extra = structuredClone(jobs.mail_browser);
+    const browser = browserStep(extra.steps);
+    const trace = assertTraceDelivery(extra);
+    extra.name = "Additional Playwright coverage";
+    if (axis !== "shard") {
+      extra.strategy.matrix = { include: extra.strategy.matrix.shard.map((shard) => ({ [axis]: shard })) };
+    }
+    browser.run = `${command} --shard="\${{ matrix.${axis} }}/12"`;
+    delete browser.env;
+    if (uploadTraces) {
+      browser["working-directory"] = "apps/web";
+      trace.with.name = `extra-playwright-traces-\${{ matrix.${axis} }}`;
+    } else {
+      extra.steps.splice(extra.steps.indexOf(trace), 1);
+    }
+    jobs.extra_coverage = extra;
+    jobs.check.needs.push("extra_coverage");
+    assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+  });
+}
+
+test("ci.yml: browser policy accepts a resized matrix, equivalent guard syntax, and unrelated jobs", () => {
+  const jobs = browserJobsFixture();
+  const browser = jobs.mail_browser;
+  browser.needs = ["changes"];
+  browser.if = "('false' != needs['changes'].outputs.test) && (!cancelled())";
+  browser.strategy.matrix.shard = [2, 1];
+  jobs.diagnostics = { steps: [{ run: 'echo "Shell command; npm run test:e2e"\n# example && npx playwright test' }] };
+  jobs.reusable = { uses: "./.github/workflows/diagnostics.yml" };
+  jobs.check.needs.push("diagnostics", "reusable");
+  assertBrowserJob(jobs);
+
+  const { expression } = condition(browser);
+  const runs = (test, result = "success") =>
+    evaluate(expression, {}, {}, { changes: { result, outputs: { test } } });
+  assert.equal(runs("true"), true);
+  assert.equal(runs(""), true);
+  assert.equal(runs("false"), false);
+  assert.equal(runs("true", "cancelled"), false);
+  browser.if = parse("|\n  ${{ " + browser.if + " }}\n");
+  assertBrowserJob(jobs);
+});
+
+test("ci.yml: browser policy ignores quoted npm script names in diagnostics and other scripts", () => {
+  const jobs = browserJobsFixture();
+  jobs.diagnostics = { steps: [
+    { run: `echo npm run 'test:e2e' && npm run "test:e2e:report"` },
+    { run: `npm run 'test:e2e':report>/dev/null` },
+    { run: `npm run test:'e2e:report'>/dev/null` },
+    { run: `npm run test:'e2e>/dev/null'` },
+    { run: `echo >'npm' run test:'e2e'` },
+  ] };
+  jobs.check.needs.push("diagnostics");
+  assertBrowserJob(jobs);
+});
+
+for (const [label, guard] of [
+  ["an omitted guard", undefined],
+  ["a disabled job", false],
+  ["a false expression", "${{ false }}"],
+  ["an unconditional run", "${{ !cancelled() }}"],
+  ["an unguarded cancellation", "${{ needs.changes.outputs.test != 'false' }}"],
+  ["a boolean output comparison", "${{ !cancelled() && needs.changes.outputs.test != false }}"],
+  ["an opt-in gate", "${{ !cancelled() && needs.changes.outputs.test == 'true' }}"],
+  ["a retry restriction", "${{ !cancelled() && needs.changes.outputs.test != 'false' && github.run_attempt == 1 }}"],
+  ["an alternate event", "${{ (!cancelled() && needs.changes.outputs.test != 'false') || github.event_name == 'push' }}"],
+]) {
+  test(`ci.yml: browser policy rejects ${label}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.mail_browser.if = guard;
+    assert.throws(() => assertBrowserJob(jobs), /Run mail_browser when not cancelled/);
+  });
+}
+
+test("ci.yml: browser policy requires changes as the sole dependency and at least one shard", () => {
+  const jobs = browserJobsFixture();
+  const browser = jobs.mail_browser;
+  browser.needs = ["changes", "lint"];
+  assert.throws(() => assertBrowserJob(jobs), /depend only on changes/);
+  browser.needs = "changes";
+  browser.strategy.matrix.shard = [];
+  assert.throws(() => assertBrowserJob(jobs), /List at least one browser shard/);
 });
 
 test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
@@ -1039,14 +1380,608 @@ test("ci.yml: the Test jobs run every command of make test once, with no backend
   assert.match(scripts.test, / \$\{TEST_SHARD:\+--test-shard=\$TEST_SHARD\} test\/\*\.test\.ts test\/\*\.test\.mjs$/);
 });
 
-test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
-  const { steps } = workflowFor("ci.yml").jobs.mail_browser;
-  const upload = steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
-  assert.ok(upload, "Add an actions/upload-artifact step to mail_browser so failed runs keep Playwright traces.");
+function assertBrowserRunContext(step, defaults) {
+  const shell = step.shell ?? defaults.shell;
+  assert.ok(shell === undefined || shell === "bash" || shell === "sh", "Use bash or sh for the Chromium install and browser tests");
+  const directory = step["working-directory"] ?? defaults["working-directory"] ?? ".";
+  const relative = directory.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
+  assert.equal(posix.normalize(relative).replace(/\/$/, ""), ".", "Run the Chromium install and browser tests from the workspace root");
+}
+
+function assertTraceDelivery(job, workflow = {}) {
+  const { strategy, steps } = job;
+  assert.equal(strategy["fail-fast"], false, "Set fail-fast to false so a failing shard cannot cancel the others");
+  const browser = browserStep(steps);
+  const install = steps.findIndex((step) => step.run === installCommand);
+  assert.ok(install >= 0 && install < steps.indexOf(browser), "Install Chromium before running the browser tests");
+  const defaults = { ...workflow.defaults?.run, ...job.defaults?.run };
+  assertBrowserRunContext(steps[install], defaults);
+  assertBrowserRunContext(browser, defaults);
+  // Evaluate the step guards once the shard has started and setup has succeeded.
+  const runsAfterSetup = (step) => evaluate(condition(step).expression, {}, {}, {}, ["success"]);
+  assert.ok(runsAfterSetup(steps[install]), "Run the Chromium install after successful setup");
+  assert.ok(runsAfterSetup(browser), "Run the browser tests after successful setup");
+  assert.ok(
+    !("continue-on-error" in browser) || browser["continue-on-error"] === false,
+    "Omit continue-on-error or set it to false so browser failures trigger the upload",
+  );
+  assert.ok(
+    !("continue-on-error" in job) || job["continue-on-error"] === false,
+    "Omit job continue-on-error or set it to false so Check sees failed browser shards",
+  );
+  const traceParts = tracePath.split("/");
+  const tracePrefixes = traceParts.map((_, i) => traceParts.slice(0, i + 1).join("/"));
+  function overlapsTraces(line) {
+    const input = line.trim().replaceAll("\\", "/");
+    const negation = input.match(/^!*/)[0];
+    const include = input.slice(negation.length);
+    if (!include || include.startsWith("#") || negation.length % 2 !== 0) return false;
+
+    // Compare paths rooted at GitHub's workspace with the relative trace directory.
+    const workspaceRelative = include.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
+    // The artifact action treats brace expansion and extglob syntax as literal text.
+    const pattern = posix.normalize(workspaceRelative).replace(/\/$/, "")
+      .replace(/[\\{}()]/g, "\\$&");
+    if (pattern === ".") return true;
+
+    // An upload can match the trace directory, one of its parents, or a path inside it.
+    const parts = pattern.split("/");
+    return tracePrefixes.some((prefix) => posix.matchesGlob(prefix, pattern)) ||
+      parts.some((_, i) => i > 0 && posix.matchesGlob(tracePath, parts.slice(0, i).join("/")));
+  }
+  const uploads = steps.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@") &&
+    String(step.with?.path ?? "").split("\n").some(overlapsTraces)
+  );
+  assert.equal(uploads.length, 1, "Keep exactly one trace upload in mail_browser");
+  const [upload] = uploads;
+  assert.ok(steps.indexOf(upload) > steps.indexOf(browser), "Upload traces after the browser tests");
+  const days = upload.with?.["retention-days"];
+  assert.ok(days === 7 || days === "7", "Retain each failed shard trace for seven days");
   assert.equal(upload.if, "${{ failure() }}");
-  assert.equal(upload.with?.path, "apps/web/test-results");
+  assert.equal(upload.with?.path, tracePath, "Upload exactly the Playwright results directory");
   assert.equal(upload.with?.["if-no-files-found"], "ignore");
   assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
-  const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
-  assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
+  return upload;
+}
+
+function assertPlaywrightTraces(text) {
+  const ts = require("typescript");
+  const source = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true);
+  const call = source.statements.find(ts.isExportAssignment)?.expression;
+  assert.ok(call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) &&
+    call.expression.text === "defineConfig" && call.arguments.length === 1,
+    "Set trace options in the exported Playwright defineConfig call");
+
+  const constants = source.statements
+    .filter((node) => ts.isVariableStatement(node) && (node.declarationList.flags & ts.NodeFlags.Const))
+    .flatMap((node) => [...node.declarationList.declarations]);
+  const deviceImports = source.statements.flatMap((node) => {
+    if (!ts.isImportDeclaration(node) || node.moduleSpecifier.text !== "@playwright/test") return [];
+    const bindings = node.importClause?.namedBindings;
+    return bindings && ts.isNamedImports(bindings)
+      ? bindings.elements.filter(({ name, propertyName }) => (propertyName ?? name).text === "devices")
+      : [];
+  });
+
+  const compilerOptions = { noLib: true, noResolve: true };
+  const host = ts.createCompilerHost(compilerOptions);
+  host.getSourceFile = (name) => name === source.fileName ? source : undefined;
+  const checker = ts.createProgram([source.fileName], compilerOptions, host).getTypeChecker();
+  const constDeclaration = (identifier) => {
+    const symbol = ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier
+      ? checker.getShorthandAssignmentValueSymbol(identifier.parent)
+      : checker.getSymbolAtLocation(identifier);
+    const declaration = symbol?.valueDeclaration;
+    if (constants.includes(declaration) && declaration.end <= identifier.pos) return declaration;
+  };
+  const unparenthesize = (expression) => {
+    while (expression && ts.isParenthesizedExpression(expression)) expression = expression.expression;
+    return expression;
+  };
+  const isStaticPrimitive = (expression, seen = new Set()) => {
+    expression = unparenthesize(expression);
+    if (!expression) return false;
+    if (
+      ts.isLiteralExpression(expression) ||
+      expression.kind === ts.SyntaxKind.TrueKeyword ||
+      expression.kind === ts.SyntaxKind.FalseKeyword ||
+      expression.kind === ts.SyntaxKind.NullKeyword
+    ) return true;
+    if (ts.isIdentifier(expression)) {
+      if (expression.text === "undefined" && !checker.getSymbolAtLocation(expression)) return true;
+      const declaration = constDeclaration(expression);
+      if (!declaration || seen.has(declaration)) return false;
+      seen.add(declaration);
+      return isStaticPrimitive(declaration.initializer, seen);
+    }
+    if (
+      ts.isPrefixUnaryExpression(expression) &&
+      [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(expression.operator)
+    ) return isStaticPrimitive(expression.operand, seen);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return staticString(expression) !== undefined;
+    }
+    return false;
+  };
+
+  function spreadInitializer(identifier) {
+    const declaration = constDeclaration(identifier);
+    if (!declaration) return;
+    const binding = checker.getSymbolAtLocation(identifier);
+    const initializer = unparenthesize(declaration.initializer);
+    const hasNestedReference = !initializer || !ts.isObjectLiteralExpression(initializer) ||
+      initializer.properties.some((prop) => {
+        if (ts.isPropertyAssignment(prop)) return !isStaticPrimitive(prop.initializer);
+        if (ts.isShorthandPropertyAssignment(prop)) return !isStaticPrimitive(prop.name);
+        return true;
+      });
+    function mayModify(node, hoisted = false) {
+      const inHoisted = hoisted || ts.isFunctionDeclaration(node);
+      if (node !== declaration.name && ts.isIdentifier(node) && node.text === identifier.text) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (symbol === binding) {
+          let reference = node;
+          while (ts.isParenthesizedExpression(reference.parent)) reference = reference.parent;
+          const isSpreadRead = ts.isSpreadAssignment(reference.parent) &&
+            reference.parent.expression === reference &&
+            (!hasNestedReference || (reference.pos >= call.pos && reference.end <= call.end));
+          if (isSpreadRead) return false;
+          if (inHoisted || hasNestedReference || node.pos < identifier.pos) return true;
+        }
+      }
+      return Boolean(ts.forEachChild(node, (child) => mayModify(child, inHoisted)));
+    }
+    assert.ok(!mayModify(source), `Playwright spread constant ${identifier.text} may be modified before spreading`);
+    return initializer;
+  }
+
+  function staticString(expression) {
+    expression = unparenthesize(expression);
+    if (!expression) return;
+    if (ts.isStringLiteralLike(expression)) return expression.text;
+    if (ts.isIdentifier(expression)) return staticString(constDeclaration(expression)?.initializer);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = staticString(expression.left);
+      const right = staticString(expression.right);
+      if (left !== undefined && right !== undefined) return left + right;
+    }
+  }
+
+  const property = (object, key) => {
+    assert.ok(ts.isObjectLiteralExpression(object), "Use object literals for Playwright config, projects and use options");
+    // The last property wins, including properties supplied by a spread.
+    for (let i = object.properties.length - 1; i >= 0; i--) {
+      const node = object.properties[i];
+      if (ts.isSpreadAssignment(node)) {
+        const expression = unparenthesize(node.expression);
+        // Playwright's built-in device descriptors do not set trace options.
+        if (key === "trace" && ts.isElementAccessExpression(expression) &&
+          ts.isStringLiteralLike(expression.argumentExpression) && ts.isIdentifier(expression.expression) &&
+          deviceImports.some(({ name }) => name.text === expression.expression.text)) continue;
+
+        const spread = ts.isIdentifier(expression) ? spreadInitializer(expression) : expression;
+        assert.ok(spread && ts.isObjectLiteralExpression(spread),
+          `Use an object literal or an earlier const object for spreads that may set Playwright ${key}`);
+        const value = property(spread, key);
+        if (value) return value;
+      } else {
+        const { name } = node;
+        let propertyName = name?.text;
+        if (name && ts.isComputedPropertyName(name)) {
+          propertyName = staticString(name.expression);
+          assert.notEqual(propertyName, undefined, "Use statically known Playwright property names");
+        }
+        if (propertyName === key) {
+          assert.ok(ts.isPropertyAssignment(node), `Give Playwright ${key} an explicit value`);
+          return node.initializer;
+        }
+      }
+    }
+  };
+  const [config] = call.arguments;
+  const projects = property(config, "projects");
+  assert.ok(!projects || ts.isArrayLiteralExpression(projects), "List Playwright projects in an array");
+  for (const entry of [config, ...(projects?.elements ?? [])]) {
+    const use = property(entry, "use");
+    const trace = use && property(use, "trace");
+    if (entry === config || trace) {
+      assert.ok(trace && ts.isStringLiteralLike(trace) && trace.text === "retain-on-failure",
+        "Set Playwright trace to 'retain-on-failure' for every shard");
+    }
+    const output = property(entry, "outputDir");
+    assert.ok(!output || (ts.isStringLiteralLike(output) &&
+      posix.normalize(output.text).replace(/\/$/, "") === posix.basename(tracePath)),
+      `Write Playwright results to ${tracePath} so CI can upload the traces`);
+  }
+}
+
+test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
+  const ci = workflowFor("ci.yml");
+  assertTraceDelivery(ci.jobs.mail_browser, ci);
+  const config = readFileSync(join(ROOT, "apps", "web", "playwright.config.ts"), "utf8");
+  assertPlaywrightTraces(config);
 });
+
+test("ci.yml: Playwright must enable failure traces in the exported config", () => {
+  for (const config of [
+    "{ /* trace: 'retain-on-failure' */ use: { trace: 'off' } }",
+    "{ use: { trace: 'retain-on-failure' }, projects: [{ use: { trace: 'off' } }] }",
+  ]) {
+    assert.throws(() => assertPlaywrightTraces(`export default defineConfig(${config});`), /Set Playwright trace/);
+  }
+});
+
+test("ci.yml: Playwright writes traces where the workflow uploads them", () => {
+  const use = "use: { trace: 'retain-on-failure' }";
+  for (const output of ["outputDir: './other-results'", "projects: [{ outputDir: './other-results' }]"]) {
+    assert.throws(() => assertPlaywrightTraces(`export default defineConfig({ ${use}, ${output} });`), /Write Playwright results/);
+  }
+  assertPlaywrightTraces(`export default defineConfig({ ${use}, outputDir: './test-results/' });`);
+});
+
+for (const [label, setup, config, reason] of [
+  ["global trace", "", "{ use: { trace: 'retain-on-failure', ...{ trace: 'off' } } }", /Set Playwright trace/],
+  ["global trace via a computed key", "", "{ use: { trace: 'retain-on-failure', ...{ ['tr' + 'ace']: 'off' } } }", /Set Playwright trace/],
+  ["global trace via a constant in a computed key", "const suffix = 'ace';", "{ use: { trace: 'retain-on-failure', ...{ ['tr' + suffix]: 'off' } } }", /Set Playwright trace/],
+  ["project trace", "const options = { trace: 'off' };", "{ use: { trace: 'retain-on-failure' }, projects: [{ ...{ use: { ...options } } }] }", /Set Playwright trace/],
+  ["global outputDir", "const options = { outputDir: './other-results' };", "{ use: { trace: 'retain-on-failure' }, outputDir: './test-results', ...options }", /Write Playwright results/],
+  ["global outputDir via a computed key", "", "{ use: { trace: 'retain-on-failure' }, outputDir: './test-results', ...{ ['output' + 'Dir']: './other-results' } }", /Write Playwright results/],
+  ["global outputDir via a constant in a computed key", "const key = 'outputDir';", "{ use: { trace: 'retain-on-failure' }, outputDir: './test-results', ...{ [key]: './other-results' } }", /Write Playwright results/],
+  ["an unknown computed key", "const key = getKey();", "{ use: { trace: 'retain-on-failure', ...{ [key]: 'off' } } }", /statically known Playwright property names/],
+  ["global trace in a parenthesized spread", "", "{ use: { trace: 'retain-on-failure', ...({ trace: 'off' }) } }", /Set Playwright trace/],
+  ["project outputDir", "", "{ use: { trace: 'retain-on-failure' }, projects: [{ ...{ outputDir: './other-results' } }] }", /Write Playwright results/],
+]) {
+  test(`ci.yml: Playwright rejects spreads that override ${label}`, () => {
+    assert.throws(() => assertPlaywrightTraces(`${setup} export default defineConfig(${config});`), reason);
+  });
+}
+
+for (const [label, initializer, mutation, config] of [
+  ["trace", "{ trace: 'retain-on-failure' }", "options.trace = 'off'", "{ use: { ...options } }"],
+  ["outputDir", "{ outputDir: './test-results' }", "options.outputDir = './other-results'", "{ use: { trace: 'retain-on-failure' }, ...options }"],
+  ["a computed key", "{ trace: 'retain-on-failure' }", "options['trace'] = 'off'", "{ use: { ...(options) } }"],
+]) {
+  test(`ci.yml: Playwright rejects a mutated spread setting ${label}`, () => {
+    assert.throws(() => assertPlaywrightTraces(`
+      const options = ${initializer};
+      ${mutation};
+      export default defineConfig(${config});
+    `), /modified before spreading/);
+  });
+}
+
+test("ci.yml: Playwright accepts a spread before a later mutation of a copied setting", () => {
+  assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    export default defineConfig({ use: { ...options } });
+    options.trace = 'off';
+  `);
+});
+
+test("ci.yml: Playwright accepts a flat shallow copy mutated independently before spreading", () => {
+  assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
+  `);
+  assertPlaywrightTraces(`
+    const color = 'dark';
+    const options = { trace: 'retain-on-failure', colorScheme: color };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
+  `);
+  assertPlaywrightTraces(`
+    const colorScheme = 'dark';
+    const options = { trace: 'retain-on-failure', colorScheme };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
+  `);
+});
+
+test("ci.yml: Playwright rejects hoisted function and shallow-copy nested mutations of spread constants", () => {
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    setTrace();
+    export default defineConfig({ use: { ...options } });
+    function setTrace() { options.trace = 'off'; }
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { use: { trace: 'retain-on-failure' } };
+    const copy = { ...options };
+    copy.use.trace = 'off';
+    export default defineConfig({ ...options });
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
+    const nested = { trace: 'retain-on-failure' };
+    const options = { use: nested };
+    const copy = { ...options };
+    copy.use.trace = 'off';
+    export default defineConfig({ ...options });
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { use: { trace: 'retain-on-failure' } };
+    export default defineConfig({ ...options });
+    options.use.trace = 'off';
+  `), /modified before spreading/);
+});
+
+test("ci.yml: heredoc scanner closes ANSI-C quoted delimiters before later browser runs", () => {
+  const cmds = [...shellCommands("cat <<$'EOF'\nhello\nEOF\nnpm run test:e2e\n")];
+  assert.ok(cmds.some(isBrowserInvocation), "expected browser run after <<$'EOF' heredoc to be detected");
+  const nulCmds = [...shellCommands("cat <<$'EOF\\0ignored'\nhello\nEOF\nnpm run test:e2e\n")];
+  assert.ok(nulCmds.some(isBrowserInvocation), "expected browser run after NUL-truncated <<$'EOF\\0ignored' heredoc to be detected");
+  const tailCmds = [...shellCommands("cat <<$'EOF\\x00ignored'TAIL\nhello\nEOFTAIL\nnpm run test:e2e\n")];
+  assert.ok(tailCmds.some(isBrowserInvocation), "expected browser run after <<$'EOF\\x00ignored'TAIL heredoc to be detected");
+});
+
+test("ci.yml: Playwright accepts spreads that preserve trace settings and the results directory", () => {
+  assertPlaywrightTraces(`
+    const layout = { name: 'desktop' };
+    const options = { trace: 'off', colorScheme: 'dark' };
+    export default defineConfig({
+      use: { ...options, trace: 'retain-on-failure' },
+      ...{ outputDir: './test-results/' },
+      projects: [{ use: { ...{ colorScheme: 'light' } }, ...layout }],
+    });
+  `);
+});
+
+test("ci.yml: Playwright accepts computed keys that restore trace settings and the results directory", () => {
+  assertPlaywrightTraces(`
+    export default defineConfig({
+      use: { trace: 'off', ...{ [('t' + 'r') + 'ace']: 'retain-on-failure' } },
+      outputDir: './other-results',
+      ...{ ['output' + 'Dir']: './test-results/' },
+    });
+  `);
+});
+
+test("ci.yml: Playwright accepts constant computed keys that restore trace settings and the results directory", () => {
+  assertPlaywrightTraces(`
+    const suffix = 'ace';
+    const key = ('output' + 'Dir');
+    export default defineConfig({
+      use: { trace: 'off', ...{ ['tr' + suffix]: 'retain-on-failure' } },
+      outputDir: './other-results',
+      ...{ [key]: './test-results/' },
+    });
+  `);
+});
+
+test("ci.yml: Playwright accepts parenthesized spreads that preserve trace settings and the results directory", () => {
+  assertPlaywrightTraces(`
+    export default defineConfig({
+      use: { trace: 'retain-on-failure', ...({ colorScheme: 'dark' }) },
+      outputDir: './test-results/',
+    });
+  `);
+  assertPlaywrightTraces(`
+    const output = ({ outputDir: './test-results/' });
+    export default defineConfig({
+      use: { trace: 'retain-on-failure' },
+      ...(output),
+    });
+  `);
+});
+
+for (const [key, bad, good, reason] of [
+  ["shell", "echo {0}", "bash", /Use bash or sh/],
+  ["working-directory", "workers/mail-backend", "${{ github.workspace }}", /from the workspace root/],
+]) {
+  test(`ci.yml: trace policy rejects a browser ${key} override that changes execution`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const browser = browserStep(job.steps);
+    const install = job.steps.find((step) => step.run === installCommand);
+    for (const step of [install, browser]) {
+      step[key] = bad;
+      assert.throws(() => assertTraceDelivery(job), reason);
+      delete step[key];
+    }
+    const defaults = { run: { [key]: bad } };
+    assert.throws(() => assertTraceDelivery(job, { defaults }), reason);
+    job.defaults = defaults;
+    assert.throws(() => assertTraceDelivery(job), reason);
+    browser[key] = good;
+    install[key] = good;
+    assertTraceDelivery(job);
+  });
+}
+
+test("ci.yml: trace policy ignores a diagnostic echo before the real browser run", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job.steps.unshift({ if: false, run: `echo ${browserCommand}` });
+  assertTraceDelivery(job);
+});
+
+for (const [change, mutate, reason] of [
+  ["only a diagnostic echo", (step) => { step.run = `echo ${browserCommand}`; }, /Run the browser tests/],
+  ["only an installation", (step) => { step.run = "npm install test:e2e"; }, /Run the browser tests/],
+  ["the wrong workspace", (step) => { step.run = browserCommand.replace("mail-web", "mail-core"); }, /Run the browser tests/],
+  ["an unsharded run", (step) => { step.run = "npm run test:e2e -w @riaklo/mail-web"; }, /Run the browser tests/],
+  ["a fixed shard", (step) => { step.env.SHARD = "1"; }, /SHARD/],
+  ["a missing shard count", (step) => { delete step.env.SHARDS; }, /SHARDS/],
+  ["missing Chromium installation", (_, steps) => {
+    steps.find((step) => step.run === installCommand).run = `echo ${installCommand}`;
+  }, /Install Chromium/],
+  ["execution before install", (browser, steps) => {
+    steps.splice(steps.indexOf(browser), 1);
+    steps.splice(steps.findIndex((step) => step.run === installCommand), 0, browser);
+  }, /Install Chromium/],
+]) {
+  test(`ci.yml: trace policy rejects ${change}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    mutate(browserStep(job.steps), job.steps);
+    assert.throws(() => assertTraceDelivery(job), reason);
+  });
+}
+
+test("ci.yml: the browser step may omit continue-on-error or set it to literal false", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job["continue-on-error"] = false;
+  const browser = browserStep(job.steps);
+  delete browser["continue-on-error"];
+  assertTraceDelivery(job);
+  browser["continue-on-error"] = parse("false");
+  assertTraceDelivery(job);
+  for (const value of ["'false'", "null", "0", "${{ false }}", "${{ matrix.shard == 1 }}"]) {
+    browser["continue-on-error"] = parse(value);
+    assert.throws(() => assertTraceDelivery(job), /Omit continue-on-error/, value);
+  }
+});
+
+function assertTraceRetention(job) {
+  const inputs = assertTraceDelivery(job).with;
+  for (const value of ["7", "'7'"]) {
+    inputs["retention-days"] = parse(value);
+    assertTraceDelivery(job);
+  }
+  for (const value of ["6", "'8'", "'07'", "'7.0'", "' 7 '", "'7 days'", "[7]", "${{ matrix.shard == 1 && 7 || 8 }}"]) {
+    inputs["retention-days"] = parse(value);
+    assert.throws(() => assertTraceDelivery(job), /Retain each failed shard trace/, value);
+  }
+  delete inputs["retention-days"];
+  assert.throws(() => assertTraceDelivery(job), /Retain each failed shard trace/);
+}
+
+test("ci.yml: trace retention accepts only seven days as a number or canonical string", () => {
+  assertTraceRetention(structuredClone(workflowFor("ci.yml").jobs.mail_browser));
+});
+
+for (const [position, offset] of [["before", 0], ["after", 1]]) {
+  test(`ci.yml: trace retention ignores a test report ${position} the trace upload`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const trace = assertTraceDelivery(job);
+    const path = parse(`|
+  apps/web/playwright-report
+  ./apps/w?b/playwright-report/**
+  apps/*/test-results-report
+  apps/web/test-[p]*/**
+  apps/web/test-{results,reports}/**
+  apps/web/test-@(results|reports)/**
+  !apps/web/test-*/**
+  # apps/web/test-*/**`);
+    const report = { uses: trace.uses, with: { name: "report", path, "retention-days": 30 } };
+    job.steps.splice(job.steps.indexOf(trace) + offset, 0, report);
+    assertTraceRetention(job);
+    assert.equal(report.with["retention-days"], 30);
+  });
+}
+
+for (const [name, command, reason] of [
+  ["Chromium install", installCommand, /Run the Chromium install/],
+  ["browser", browserCommand, /Run the browser tests/],
+]) {
+  for (const [guard, runs] of [
+    ["true", true],
+    ["success()", true],
+    ["${{ !cancelled() && !failure() }}", true],
+    ["always()", true],
+    ["false", false],
+    ["${{ false }}", false],
+    ["cancelled()", false],
+    ["${{ failure() }}", false],
+  ]) {
+    test(`ci.yml: trace policy ${runs ? "accepts" : "rejects"} ${name} if: ${guard}`, () => {
+      const { text } = workflows.find(({ file }) => file === "ci.yml");
+      const workflow = parseDocument(text);
+      const path = ["jobs", "mail_browser", "steps"];
+      const index = workflow.getIn(path, true).items.findIndex((step) => step.get("run") === command);
+      assert.notEqual(index, -1, `Find the ${name} command in ci.yml`);
+      workflow.setIn([...path, index, "if"], parse(guard));
+      const job = parse(String(workflow)).jobs.mail_browser;
+      if (runs) assertTraceDelivery(job);
+      else assert.throws(() => assertTraceDelivery(job), reason);
+    });
+  }
+}
+
+test("ci.yml: trace policy ignores an unrelated skipped step", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job.steps.unshift({ if: false, run: "echo skipped" });
+  assertTraceDelivery(job);
+});
+
+for (const [position, offset, path] of [
+  ["before the allowed upload", 0, "apps/web/test-results"],
+  ["after the allowed upload", 1, "apps/web/test-results"],
+  ["among multiple paths", 1, "|\n  logs\n    apps/web/test-results  \n  reports"],
+  ["with a trailing slash", 0, "apps/web/test-results/"],
+  ["with a relative prefix", 1, "./apps/web/test-results"],
+  ["with a recursive glob", 0, "apps/web/test-results/**"],
+  ["with a wildcard trace directory before the allowed upload", 0, "apps/web/test-*/**"],
+  ["with a wildcard trace directory after the allowed upload", 1, "apps/web/test-*/**"],
+  ["with a GitHub workspace-prefixed trace directory", 0, "${{ github.workspace }}/apps/web/test-results"],
+  ["with a GitHub workspace-prefixed trace glob among multiple paths", 1, "|\n  logs\n  ${{ github.workspace }}/apps/web/test-*/**\n  reports"],
+  ["with backslashes in a nested trace path", 0, String.raw`apps\web\test-results\example\trace.zip`],
+  ["with mixed separators in a workspace-prefixed trace glob", 1, "${{ github.workspace }}\\apps/web\\test-*\\**"],
+  ["with a single-character wildcard", 0, "./apps/web/test-?esults/"],
+  ["with a character class in a parent directory", 1, "apps/w[b-e]b/"],
+  ["with a leading globstar and a nested trace", 1, "'**/test-results/**/trace.zip'"],
+  ["with a globstar matching no directories", 0, "apps/**/web/test-*/trace.zip"],
+  ["with a wildcard among multiple paths", 1, "|\n  logs\n    ./apps/web/test-*/**  \n  reports"],
+  ["with two leading negations", 0, "'!!apps/web/test-*/**'"],
+  ["of the workspace directory", 1, "./"],
+  ["of a nested trace", 1, "apps/web/test-results/example/trace.zip"],
+  ["of the parent directory", 0, "apps/web"],
+  ["with a glob among multiple paths", 1, "|\n  logs\n  ./apps/web/test-results/**\n  reports"],
+]) {
+  test(`ci.yml: trace policy rejects a second 30-day trace upload ${position}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const trace = assertTraceDelivery(job);
+    const extra = { ...trace.with, name: `extra-${trace.with.name}`, path: parse(path), "retention-days": 30 };
+    job.steps.splice(job.steps.indexOf(trace) + offset, 0, { ...trace, with: extra });
+    assert.throws(() => assertTraceDelivery(job), /exactly one trace upload/);
+  });
+}
+
+test("ci.yml: trace policy allows unrelated logs and reports on either side of the trace upload", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const trace = assertTraceDelivery(job);
+  job.steps.unshift({ uses: trace.uses, with: { name: "logs", path: parse("|\n  logs\n  reports"), "retention-days": 30 } });
+  const reports = parse("|\n  apps/web/playwright-report/**\n  apps/web/test-results-report\n  apps/web/test\n");
+  job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
+  assert.equal(assertTraceDelivery(job), trace);
+});
+
+test("ci.yml: trace policy allows unrelated uploads with GitHub workspace prefixes", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const trace = assertTraceDelivery(job);
+  const reports = parse("|\n  ${{ github.workspace }}/apps/web/playwright-report/**\n  ${{github.workspace}}/apps/web/test-results-report\n  ${{ github.workspace }}\\apps/web\\playwright-report\\**");
+  job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
+  assert.equal(assertTraceDelivery(job), trace);
+});
+
+for (const [change, mutate, reason] of [
+  ["a glob replacing the required trace directory", (job) => {
+    assertTraceDelivery(job).with.path = parse("apps/web/test-results/**");
+  }, /Upload exactly the Playwright results directory/],
+  ["30-day trace retention", (job) => {
+    assertTraceDelivery(job).with["retention-days"] = 30;
+  }, /Retain each failed shard trace for seven days/],
+  ["missing fail-fast", ({ strategy }) => { delete strategy["fail-fast"]; }, /Set fail-fast to false/],
+  ["fail-fast enabled", ({ strategy }) => { strategy["fail-fast"] = true; }, /Set fail-fast to false/],
+  ["upload before browser tests", (job) => {
+    const { steps } = job;
+    const trace = assertTraceDelivery(job);
+    steps.splice(steps.indexOf(trace), 1);
+    const browser = steps.indexOf(browserStep(steps));
+    steps.splice(browser, 0, trace);
+  }, /Upload traces after/],
+  ["browser failures ignored", ({ steps }) => {
+    browserStep(steps)["continue-on-error"] = true;
+  }, /Omit continue-on-error/],
+  ["shard failures ignored by Check", (job) => {
+    job["continue-on-error"] = true;
+  }, /Omit job continue-on-error/],
+]) {
+  test(`ci.yml: trace policy rejects ${change}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    mutate(job);
+    assert.throws(() => assertTraceDelivery(job), reason);
+  });
+}

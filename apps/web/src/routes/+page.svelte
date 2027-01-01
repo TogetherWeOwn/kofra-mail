@@ -106,6 +106,7 @@
   let undoPopover = $state<HTMLElement>();
   const sendTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let settings = $state<Settings>();
+  let settingsError = $state<string>();
   let admin = $state(false);
   let draft = $state.raw<ComposeDraft>();
   let restoredEdits = $state.raw<DraftEdits>();
@@ -119,7 +120,7 @@
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
   let openingCompose = false;
-  let openingSettings: number | undefined;
+  let openingSettings: AbortController | undefined;
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
@@ -218,6 +219,7 @@
     if (changed) {
       access++; request++; threadRequest++; latestOpen = undefined;
       searchFailure = undefined;
+      abandonSettingsRead();
       thread = undefined; draft = undefined; restoredEdits = undefined; settings = undefined; admin = false;
       rows = []; drafts = []; selected = []; labels = []; identities = []; views = undefined;
       cursor = null; loadedPages = 1; listState = undefined; listMayMissChange = false; lastOpen = undefined;
@@ -587,7 +589,6 @@
         if (location.hash !== '#mail-settings') location.hash = '#mail-settings';
         else if (!settings) {
           // A retry at the same hash will not fire hashchange.
-          clearErrors();
           syncHash();
         }
         return;
@@ -601,6 +602,7 @@
     return () => {
       mounted = false;
       sessionReads.abort();
+      abandonSettingsRead();
       clearSendActivity(); forgetRetainedDraft(); truncatedQuotes.clear();
       heldMailbox = undefined; heldSearch = undefined;
       access++; request++; threadRequest++;
@@ -618,19 +620,32 @@
   });
   $effect(() => { undoPopover?.showPopover?.(); });
 
+  function finishSettingsRead() {
+    openingSettings?.abort();
+    openingSettings = undefined;
+  }
+  function abandonSettingsRead() {
+    finishSettingsRead();
+    settingsError = undefined;
+  }
+  function leavePendingSettings() {
+    abandonSettingsRead();
+    // Replace the fragment even before hashchange starts the read, and keep the router's hash in sync.
+    if (location.hash === '#mail-settings') location.replace('#mail');
+  }
   async function openSettings() {
-    if (staffInbox) return;
-    const scope = access;
-    openingSettings = scope;
+    if (staffInbox || openingSettings) return;
+    settingsError = undefined;
+    const attempt = openingSettings = new AbortController();
     try {
-      const [value, available] = await Promise.all([api.getSettings(), api.listIdentities()]);
-      if (scope !== access || location.hash !== '#mail-settings') return;
+      const [value, available] = await Promise.all([api.getSettings(attempt.signal), api.listIdentities(attempt.signal)]);
+      if (openingSettings !== attempt || location.hash !== '#mail-settings') return;
       settings = value; identities = available.items;
       navOpen = false;
       admin = false;
       await focusHeading();
-    } catch (cause) { if (scope === access) showError(cause); }
-    finally { if (openingSettings === scope) openingSettings = undefined; }
+    } catch (cause) { if (openingSettings === attempt && location.hash === '#mail-settings') settingsError = errorMessage(cause); }
+    finally { if (openingSettings === attempt) finishSettingsRead(); }
   }
   function enterMailPanel() {
     // Keep the list for Back to mail, but retire its focus and warning ownership.
@@ -638,8 +653,13 @@
     if (latestOpen?.waiting) latestOpen = undefined;
   }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { enterMailPanel(); if (!settings && openingSettings !== access) void openSettings(); }
-    else if (location.hash === '#mail-admin' && canAdmin) {
+    if (location.hash === '#mail-settings' && session?.mailbox) {
+      enterMailPanel();
+      if (!settings) void openSettings();
+      return;
+    }
+    abandonSettingsRead();
+    if (location.hash === '#mail-admin' && canAdmin) {
       enterMailPanel();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
@@ -651,6 +671,7 @@
     else location.hash = '#mail-admin';
   }
   function returnToMail() {
+    abandonSettingsRead();
     settings = undefined; admin = false;
     replaceState('#mail', page.state);
     void focusHeading();
@@ -667,6 +688,7 @@
   }
   async function compose(event?: { mode: ComposeMode; message: QuotableMessage }, draftId?: string) {
     if (openingCompose || draft || !canUseMail || staffInbox) return;
+    if (!settings) leavePendingSettings();
     clearErrors(); undoFeedback = ''; navOpen = false;
     openingCompose = true;
     const scope = access;
@@ -828,6 +850,7 @@
     else navCollapsed = !navCollapsed;
   }
   async function navigate(next: UiView, id?: string) {
+    abandonSettingsRead();
     // A search can retry several list requests under one navigation ticket.
     const ticket = ++navigation;
     // Returning to the original control counts as a focus change too.
@@ -1203,7 +1226,7 @@
 </TopBar>
 <div class="frame" class:nav-collapsed={navCollapsed}>
   {#if navOpen}<button class="backdrop" aria-label="Close mail navigation" onclick={() => navOpen = false}></button>{/if}
-  {#if !staffInbox}<button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => compose()}><Pencil size={19} /> Compose</button>{/if}
+  {#if !staffInbox}<button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => { void compose(); }}><Pencil size={19} /> Compose</button>{/if}
   <nav id="mail-nav" class:mobile-open={navOpen} aria-label="Mail navigation">
     <ul>
       {#each availableLinks as item (item.key)}
@@ -1223,6 +1246,7 @@
     {#if error}
       {#key checkAlertRevision}<p role="alert" class="notice warning">{error.message}</p>{/key}
     {/if}
+    {#if settingsError}<p role="alert" class="notice warning">{settingsError}</p>{/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />
@@ -1242,7 +1266,7 @@
       <MailSettings value={settings} {identities} limits={session.limits} onBack={returnToMail} onSave={(patch) => api.updateSettings(patch)} />
     {:else if thread}
       {#key thread.thread.id}
-        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} {staffInbox} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={closeThread} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
+        <ThreadView conversation={thread} view={currentFilter().view} {labels} {api} {staffInbox} contentOrigin={session.features.htmlContent ? data.contentOrigin : undefined} drive={session.features.drive} m3={session.features.m3 === true} onBack={() => { leavePendingSettings(); void closeThread(); }} onUpdate={(change) => { if (thread) void update([thread.thread.id], change); }} onDownload={download} onSaveToDrive={saveToDrive} onCompose={(mode, message) => compose({ mode, message })} />
       {/key}
     {:else if view === 'drafts'}
       <h1 class="list-heading" tabindex="-1" data-view-heading>Drafts</h1>
@@ -1298,7 +1322,11 @@
             <li class="mail-row" class:unread={row.unread} class:chosen={selected.includes(row.id)}>
               <input type="checkbox" class="row-check" disabled={refreshingSearch} aria-label={`Select ${row.subject}`} checked={selected.includes(row.id)} onchange={() => toggleSelect(row.id)} />
               <button class="icon star" aria-label={`${row.starred ? 'Unstar' : 'Star'} ${row.subject}`} aria-pressed={row.starred} disabled={mutating || refreshingSearch} onclick={() => update([row.id], { starred: !row.starred })}><Star size={17} fill={row.starred ? 'currentColor' : 'none'} /></button>
-              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => { updateErrors = []; void open(row.id, event.currentTarget); }}>
+              <button class="open-mail" disabled={refreshingSearch} id={`open-${row.id}`} aria-describedby={[row.unread ? 'unread-conversation' : '', row.hasAttachments ? 'has-attachments' : ''].filter(Boolean).join(' ') || undefined} onclick={(event) => {
+                leavePendingSettings();
+                updateErrors = [];
+                void open(row.id, event.currentTarget);
+              }}>
                 <span class={`avatar row-avatar color-${index % 4}`} aria-hidden="true">{initials(row.from.name)}</span>
                 <span class="sender">{row.from.name || row.from.email}{#if row.count > 1} <small>{row.count}</small>{/if}</span>
                 <span class="snippet">{#each labels.filter((label) => row.labelIds.includes(label.id)) as label (label.id)}<span class="label-chip"><Tag size={11} />{label.name}</span>{/each}<span class="subject">{row.subject}</span><span class="preview"><span class="desktop"> – </span>{row.snippet}</span></span>
