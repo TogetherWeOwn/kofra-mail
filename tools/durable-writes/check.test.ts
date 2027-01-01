@@ -1971,6 +1971,61 @@ test('#294 iterator fixtures match native JavaScript', () => {
   }
 });
 
+const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`);
+const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
+  `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
+const receiverReachabilityCases = [
+  ['a repeated guard cannot reach the write after returning',
+    "const it = [s, x].values(); if (flag) { it.next(); return; } if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
+  ['an independent guard can reach a distinct iterator receiver',
+    "const it = [x, s].values(); if (flag) { it.next(); return; } if (other) { const [v = s] = it; v.kv.put('b', 2); }",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a stable receiver alias still needs reachability after a guarded return',
+    "const alias = x; const it = [s].values(); if (flag) { it.next(); return; } if (flag) alias.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a present binding value skips a write through the reassigned store',
+    "const [v = h.store.kv.put('b', 2)] = (h.store = x, [1]); s.kv.put('c', 3);",
+    'single', ['s:alarm,s:c'], []],
+  ['an empty binding source executes a write through the reassigned store',
+    "const [v = h.store.kv.put('b', 2)] = (h.store = x, []); s.kv.put('c', 3);",
+    'multi', ['s:alarm,x:b,s:c'], []],
+  ['an opaque spread can supply undefined before a known array entry',
+    "const items = Reflect.get({ items: [undefined] }, 'items'); const [v = x.kv.put('b', 2)] = [...items, 1];",
+    'multi', ['s:alarm,x:b'], []],
+  ['an escaped iterator can advance before the binding default',
+    "const it = [1].values(); Reflect.apply(it.next, it, []); const [v = x.kv.put('b', 2)] = it;",
+    'multi', ['s:alarm,x:b'], []],
+  ['incomplete traversal cannot prove that a later binding default was skipped',
+    "const items = [1]; items.length = 10_001; Array.from(items.values()); const [v = x.kv.put('b', 2)] = flag ? [1] : [];",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['unrelated iterator branches preserve a stable receiver alias',
+    `const alias = s; ${unrelatedIterators} alias.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], independentIteratorFlags],
+  ['unrelated iterator branches cannot hide a reassigned receiver alias',
+    `let alias = s; ${unrelatedIterators} if (flag) alias = x; alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], independentIteratorFlags],
+  ['a stable alias chain still distinguishes a different parameter',
+    `const original = x; const alias = original; ${unrelatedIterators} alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], independentIteratorFlags],
+] as const;
+
+test('#294 receiver reachability and aliases match native JavaScript', () => {
+  for (const [name, body, , expected, extra] of receiverReachabilityCases) {
+    const flags = ['flag', 'other', ...extra];
+    const run = new Function('s', 'x', 'h', ...flags, `void s.setAlarm(1); ${body}`);
+    const traces = new Set<string>();
+    for (let mask = 0; mask < 2 ** flags.length; mask++) {
+      const trace: string[] = [];
+      const s = { setAlarm: () => trace.push('s:alarm'), kv: { put: (key: string) => trace.push(`s:${key}`) } };
+      const x = { kv: { put: (key: string) => trace.push(`x:${key}`) } };
+      run(s, x, { store: s }, ...flags.map((_, i) => Boolean(mask & (1 << i))));
+      traces.add(trace.join(','));
+    }
+    assert.deepEqual([...traces].sort(), [...expected].sort(), name);
+  }
+});
+
 const issue294: typeof VERDICTS = {};
 for (const [name, body, expected, extra = []] of [
   ['write in an assignment default uses the reassigned store',
@@ -1996,6 +2051,7 @@ for (const [name, body, expected, extra = []] of [
   ['conditional drain before argument spread may shift a following argument',
     "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it, x).kv.put('b', 2);", 'multi'],
   ...iteratorReviewCases,
+  ...receiverReachabilityCases.map(([name, body, expected, , extra]) => [name, body, expected, extra] as const),
 ] as const) {
   issue294[name] = ['run', expected, `
     export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean, other: boolean${extra.map((flag) => `, ${flag}: boolean`).join('')}) {

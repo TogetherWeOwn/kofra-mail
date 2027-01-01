@@ -675,47 +675,75 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
   return region;
 }
 
-/** Resolve every link of the receiver at the point of use. Aliases share an object's fields,
- * but replacing a field does not change references already taken from it. */
-function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
-  const receiver = unwrapExpression(object);
-  if (ts.isIdentifier(receiver)) {
+const identityAtSite = (object: ts.Expression) => `@${object.getStart()}:${object.end}`;
+
+/** Reading a chain of local const bindings can preserve a parameter's identity across iterator advances. */
+function stableReceiverIdentity(object: ts.Expression, scope: ts.Node, checker: ts.TypeChecker): string | undefined {
+  let receiver = unwrapExpression(object);
+  while (ts.isIdentifier(receiver)) {
     const decl = declarationOf(receiver, checker);
-    // Nothing reached through an iterator can replace an unmodified parameter binding.
-    if (decl && ts.isParameter(decl) && decl.parent === enclosingNamedFunction(object)?.node &&
-        !decl.initializer && !decl.dotDotDotToken && ts.isExternalModule(decl.getSourceFile()) &&
-        checker.getSymbolAtLocation(receiver)?.declarations?.length === 1 && !reassignedValues(decl, checker).length) {
-      return `@${decl.getStart()}`;
-    }
+    if (!decl || checker.getSymbolAtLocation(receiver)?.declarations?.length !== 1) return;
+    if (ts.isParameter(decl) && decl.parent === scope && !decl.initializer && !decl.dotDotDotToken &&
+        ts.isExternalModule(decl.getSourceFile()) && !reassignedValues(decl, checker).length) return `@${decl.getStart()}`;
+    if (!ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) ||
+        !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer || decl.end > receiver.getStart()) return;
+    const statement = decl.parent.parent;
+    if (!ts.isVariableStatement(statement) || !ts.isBlock(statement.parent) ||
+        !contains(statement.parent, receiver) || ts.findAncestor(decl, ts.isFunctionLike) !== scope ||
+        reassignedValues(decl, checker).length) return;
+    receiver = unwrapExpression(decl.initializer);
   }
+}
+
+/** Resolve the receiver at the point of use. Undefined means all paths prove it was skipped. */
+function receiverIdentity(object: ts.Expression, checker: ts.TypeChecker): string | undefined {
+  const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
+  const stable = stableReceiverIdentity(object, scope, checker);
   // Keep the receiver only if every reachable iterator path agrees.
   const pending = [new Map<string, boolean>()];
   // Share the traversal budget across replays, including callbacks that extend a collection.
   let remainingSteps = 10_000;
   let identity: string | undefined;
-  let fallback: string | undefined;
   while (pending.length && remainingSteps > 0) {
     const guards = pending.pop()!;
-    const path = resolveIdentity(object, checker, guards, remainingSteps - 1);
+    const path = resolveIdentity(object, scope, checker, guards, remainingSteps - 1);
     remainingSteps = path.remainingSteps;
-    fallback ??= path.value;
+    if (path.incomplete) return identityAtSite(object);
+    // Cursor changes cannot affect an immutable binding. Once visited, its identity
+    // holds even if other paths skip evaluating it.
+    if (stable && path.reachedWithoutGuess) return stable;
     if (path.split) {
       pending.push(new Map(guards).set(path.split, false), new Map(guards).set(path.split, true));
     } else if (path.reached) {
-      if (identity !== undefined && identity !== path.value) return `@${object.getStart()}:${object.end}`;
+      if (identity !== undefined && identity !== path.value) return identityAtSite(object);
       identity = path.value;
+    } else if (!path.excluded) {
+      return identityAtSite(object);
     }
   }
-  return pending.length ? `@${object.getStart()}:${object.end}` : identity ?? fallback!;
+  return pending.length ? identityAtSite(object) : identity;
 }
 
-function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards: Map<string, boolean>, remainingSteps: number) {
-  const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
+function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
+  return receiverIdentity(object, checker) ?? identityAtSite(object);
+}
+
+function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.TypeChecker, guards: Map<string, boolean>, remainingSteps: number) {
   let frame = '';
   let evaluationEnd = object.end;
   let optional = false;
   let reached = false;
+  let reachedWithoutGuess = false;
+  let excluded = false;
+  let assumedControlFlow = false;
+  let assumedReceiverArm = false;
   let split: string | undefined;
+  // A single simulated pass cannot prove that a later iteration or invocation
+  // also skips the receiver.
+  const repeated = ts.findAncestor(object, (node) => node === scope ? 'quit' : ts.isIterationStatement(node, false) || ts.isFunctionLike(node));
+  const exclude = (node: ts.Node, returns?: Set<string>) => {
+    if (!returns && !optional && !repeated && !assumedControlFlow && contains(node, object)) excluded = true;
+  };
   const guardVisits = new Map<string, number>();
   // Cursor writes are local to a branch until its reachable exits are joined.
   const cursorBranches: Map<View, Set<number>>[] = [];
@@ -1000,8 +1028,10 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     if (source && (ts.isObjectLiteralExpression(source) || ts.isArrayLiteralExpression(source) || ts.isFunctionLike(source))) return true;
     const value = primitive(key);
     if (value !== undefined) return nullish ? value !== null : !!value;
-    const type = checker.getTypeAtLocation(expr);
-    if (type.flags & ts.TypeFlags.Object) return true;
+    if (checker.getTypeAtLocation(expr).flags & ts.TypeFlags.Object) {
+      assumedControlFlow = true;
+      return true;
+    }
     return undefined;
   };
   const variants = (value: string) => [...(alternatives.get(value) ?? [value])];
@@ -1180,12 +1210,20 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     replaceItems(key, values);
     return key;
   };
-  const withDefault = (value: string, init: ts.Expression, self: string, returns?: Set<string>) => {
+  const withDefault = (value: string, init: ts.Expression, self: string, returns?: Set<string>, knownInput = true) => {
     if (value === 'undefined') {
       if (visit(init, self, returns) === 'throw') return;
       return read(init, self);
     }
-    if (!alternatives.get(value)?.has('undefined')) return value;
+    if (!alternatives.get(value)?.has('undefined')) {
+      // An opaque expression or field may still supply undefined at runtime.
+      if (knownInput && !reached && contains(init, object) && variants(value).every((candidate) => {
+        const origin = sources.get(candidate);
+        return primitive(candidate) !== undefined || arrays.has(candidate) || maps.has(candidate) || views.has(candidate) ||
+          (origin && (ts.isObjectLiteralExpression(origin) || ts.isFunctionLike(origin)));
+      })) exclude(init, returns);
+      return value;
+    }
     const before = possibleThrows;
     const { result: flow, exit } = branch(() => visit(init, self, returns));
     // A default that consumes an iterator must stay on the path that supplied no value.
@@ -1196,6 +1234,7 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     if (flow !== 'throw') values.add(read(init, self));
     return choice(init, values);
   };
+  const knownIteration = (value: string) => iterable(value) && !uncertain(value) && !views.get(value)?.body;
   // Both binding and assignment patterns advance a live iterator one element at a time.
   const arrayPattern = (value: string, site: ts.Node) => {
     const view = views.get(value);
@@ -1226,9 +1265,10 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     const close = () => closeGenerator(view);
     return { next, close };
   };
-  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): 'throw' | undefined => {
+  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string,
+    returns?: Set<string>, knownInput = true): 'throw' | undefined => {
     if (decl.initializer && !ts.isVariableDeclaration(decl)) {
-      const initialized = withDefault(value, decl.initializer, self, returns);
+      const initialized = withDefault(value, decl.initializer, self, returns, knownInput);
       if (initialized === undefined) return 'throw';
       value = initialized;
     }
@@ -1240,7 +1280,8 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     const bindElement = (element: ts.ArrayBindingElement, index: number) => {
       const item = pattern?.next(element, index, ts.isBindingElement(element) && !!element.dotDotDotToken);
       if (!ts.isBindingElement(element)) return;
-      if (item !== undefined) return bind(element, item, self, returns);
+      const knownElement = knownInput && (!array || knownIteration(value));
+      if (item !== undefined) return bind(element, item, self, returns, knownElement);
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
@@ -1253,7 +1294,7 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
         if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
         return readField(v, key, element.name, self);
       });
-      return bind(element, choice(element, new Set(values)), self, returns);
+      return bind(element, choice(element, new Set(values)), self, returns, knownElement);
     };
     let mayThrow = false;
     for (const [index, element] of decl.name.elements.entries()) {
@@ -1419,7 +1460,7 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
             const step = pattern.next(element, i, rest);
             if (ts.isOmittedExpression(element)) return;
             const item = step ?? readField(value, String(i), element, self);
-            const assigned = fallback ? withDefault(item, element.right, self, returns) : item;
+            const assigned = fallback ? withDefault(item, element.right, self, returns, knownIteration(value)) : item;
             if (assigned === undefined) return 'throw';
             if (!returns && fallback && element.end > evaluationEnd) return;
             return possibleThrows !== before ? possibly(() => assign(assigned)) : assign(assigned);
@@ -1759,7 +1800,10 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
   };
   const evaluateNode = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
     if (!returns && node.pos >= evaluationEnd) return;
-    reached ||= node === object;
+    if (node === object) {
+      reached = true;
+      reachedWithoutGuess ||= !optional && !assumedControlFlow && !assumedReceiverArm;
+    }
     if (ts.isFunctionLike(node) && (returns || !contains(node, object))) {
       if (ts.isFunctionDeclaration(node) && node.body) scopes[0].set(node, source(node));
       return;
@@ -1772,13 +1816,19 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     const run = (child: ts.Node) => visit(child, self, returns);
     const sequence = (statements: readonly ts.Statement[]): Flow => {
       let pending: 'maybe' | 'maybeBreak' | undefined;
-      for (const statement of statements) {
+      for (const [index, statement] of statements.entries()) {
         const before = possibleThrows;
         let flow: Flow;
         if (pending) flow = possibly(() => run(statement));
         else flow = run(statement);
         if (flow && flow !== 'maybe' && flow !== 'maybeBreak') {
-          if (!pending) return flow;
+          if (!pending) {
+            if (flow === 'stop' || flow === 'throw') {
+              const next = statements[index + 1];
+              if (next && next.pos <= object.pos && object.end <= statements.at(-1)!.end) exclude(node, returns);
+            }
+            return flow;
+          }
           // Earlier paths that break and the remaining path leave the same loop.
           return pending === 'maybeBreak' && flow === 'break' && before === possibleThrows ? 'break' : 'maybe';
         }
@@ -1809,6 +1859,9 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
         return { flow, value };
       };
       if (decision !== undefined || (!returns && (contains(yes, object) || (no && contains(no, object))))) {
+        assumedReceiverArm ||= decision === undefined;
+        const skippedArm = decision ? no : yes;
+        if (decision !== undefined && skippedArm) exclude(skippedArm, returns);
         const { flow, value } = evaluate((decision ?? contains(yes, object)) ? yes : no);
         if (ts.isConditionalExpression(node) && value !== undefined) results.set(node, value);
         return flow;
@@ -2107,7 +2160,7 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
             if (exactTail) tail ??= values.length;
           } : undefined;
           for (const value of iterate(input, element, undefined, onShorter)) if (inside) values.push(value);
-          maySkip ||= uncertain(input);
+          maySkip ||= !iterable(input) || uncertain(input);
         } else if (inside) {
           if (ts.isOmittedExpression(element)) values.length++;
           else values.push(read(element, self));
@@ -2185,7 +2238,8 @@ function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards:
     }
   };
   visit(scope, 'this');
-  return { reached, remainingSteps, split: views.size ? split : undefined, value: incomplete ? id(object) : read(object, 'this') };
+  const value = reached && !incomplete ? read(object, 'this') : undefined;
+  return { reached, reachedWithoutGuess, excluded, incomplete, remainingSteps, split: views.size ? split : undefined, value };
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
@@ -3315,6 +3369,13 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     };
     for (const { site, callNode, region } of entry.writes) {
       const receiver = !site.atomicRegion && ts.isPropertyAccessExpression(callNode.expression) ? callNode.expression.expression : undefined;
+      const alarmReceiver = site.store === 'do_alarm' ? receiver : undefined;
+      const kvReceiver = site.store === 'do_sync_kv' && receiver && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
+        ? receiver.expression : undefined;
+      const object = alarmReceiver ?? kvReceiver;
+      const identity = object && receiverIdentity(object, checker);
+      // Keep every detected write in the inventory. Only reachable writes can add a commit step.
+      if (object && identity === undefined) continue;
       addStep(
         {
           node: callNode,
@@ -3324,9 +3385,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           inLoop: isInsideLoop(callNode, entry.node),
           onlyPrepares: site.operation.startsWith('d1.prepare('),
           direct: true,
-          alarmStorage: receiver && site.store === 'do_alarm' ? identityOf(receiver, checker) : undefined,
-          kvStorage: receiver && site.store === 'do_sync_kv' && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
-            ? identityOf(receiver.expression, checker) : undefined,
+          alarmStorage: alarmReceiver ? identity : undefined,
+          kvStorage: kvReceiver ? identity : undefined,
           asCallback: false,
         },
         site.atomicRegion,
