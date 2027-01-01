@@ -1058,18 +1058,32 @@ function assertTraceDelivery({ strategy, steps }) {
   const browser = browserStep(steps);
   const install = steps.findIndex((step) => step.run === installCommand);
   assert.ok(install >= 0 && install < steps.indexOf(browser), "Install Chromium before running the browser tests");
-  // The shard has started and setup succeeded. Only the upload should need a failure.
-  assert.ok(evaluate(condition(browser).expression, {}, {}, {}, ["success"]), "Run the browser tests after successful setup");
+  // Evaluate the step guards once the shard has started and setup has succeeded.
+  const runsAfterSetup = (step) => evaluate(condition(step).expression, {}, {}, {}, ["success"]);
+  assert.ok(runsAfterSetup(steps[install]), "Run the Chromium install after successful setup");
+  assert.ok(runsAfterSetup(browser), "Run the browser tests after successful setup");
   assert.ok(
     !("continue-on-error" in browser) || browser["continue-on-error"] === false,
     "Omit continue-on-error or set it to false so browser failures trigger the upload",
   );
   const tracePath = "apps/web/test-results";
-  const traceDir = `${tracePath}/`;
+  const traceParts = tracePath.split("/");
+  const tracePrefixes = traceParts.map((_, i) => traceParts.slice(0, i + 1).join("/"));
   function overlapsTraces(line) {
-    // Compare whole path components so siblings such as test-results-report stay separate.
-    const path = posix.normalize(`${line.trim()}/`);
-    return path.startsWith(traceDir) || traceDir.startsWith(path);
+    const input = line.trim();
+    const negation = input.match(/^!*/)[0];
+    const include = input.slice(negation.length);
+    if (!include || include.startsWith("#") || negation.length % 2 !== 0) return false;
+
+    // The artifact action treats brace expansion and extglob syntax as literal text.
+    const pattern = posix.normalize(include).replace(/\/$/, "")
+      .replace(/\\.|[{}()]/g, (part) => part.length === 1 ? `\\${part}` : part);
+    if (pattern === ".") return true;
+
+    // An upload can match the trace directory, one of its parents, or a path inside it.
+    const parts = pattern.split("/");
+    return tracePrefixes.some((prefix) => posix.matchesGlob(prefix, pattern)) ||
+      parts.some((_, i) => i > 0 && posix.matchesGlob(tracePath, parts.slice(0, i).join("/")));
   }
   const uploads = steps.filter((step) =>
     step.uses?.startsWith("actions/upload-artifact@") &&
@@ -1156,29 +1170,48 @@ for (const [position, offset] of [["before", 0], ["after", 1]]) {
   test(`ci.yml: trace retention ignores a test report ${position} the trace upload`, () => {
     const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
     const trace = assertTraceDelivery(job);
-    const report = { uses: trace.uses, with: { name: "report", path: "apps/web/playwright-report", "retention-days": 30 } };
+    const path = parse(`|
+  apps/web/playwright-report
+  ./apps/w?b/playwright-report/**
+  apps/*/test-results-report
+  apps/web/test-[p]*/**
+  apps/web/test-{results,reports}/**
+  apps/web/test-@(results|reports)/**
+  !apps/web/test-*/**
+  # apps/web/test-*/**`);
+    const report = { uses: trace.uses, with: { name: "report", path, "retention-days": 30 } };
     job.steps.splice(job.steps.indexOf(trace) + offset, 0, report);
     assertTraceRetention(job);
     assert.equal(report.with["retention-days"], 30);
   });
 }
 
-for (const [guard, runs] of [
-  ["true", true],
-  ["success()", true],
-  ["${{ !cancelled() && !failure() }}", true],
-  ["false", false],
-  ["${{ false }}", false],
-  ["cancelled()", false],
-  ["${{ failure() }}", false],
+for (const [name, command, reason] of [
+  ["Chromium install", installCommand, /Run the Chromium install/],
+  ["browser", browserCommand, /Run the browser tests/],
 ]) {
-  test(`ci.yml: trace policy ${runs ? "accepts" : "rejects"} browser if: ${guard}`, () => {
-    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
-    const browser = browserStep(job.steps);
-    browser.if = parse(`if: ${guard}`).if;
-    if (runs) assertTraceDelivery(job);
-    else assert.throws(() => assertTraceDelivery(job), /Run the browser tests/);
-  });
+  for (const [guard, runs] of [
+    ["true", true],
+    ["success()", true],
+    ["${{ !cancelled() && !failure() }}", true],
+    ["always()", true],
+    ["false", false],
+    ["${{ false }}", false],
+    ["cancelled()", false],
+    ["${{ failure() }}", false],
+  ]) {
+    test(`ci.yml: trace policy ${runs ? "accepts" : "rejects"} ${name} if: ${guard}`, () => {
+      const { text } = workflows.find(({ file }) => file === "ci.yml");
+      const workflow = parseDocument(text);
+      const path = ["jobs", "mail_browser", "steps"];
+      const index = workflow.getIn(path, true).items.findIndex((step) => step.get("run") === command);
+      assert.notEqual(index, -1, `Find the ${name} command in ci.yml`);
+      workflow.setIn([...path, index, "if"], parse(guard));
+      const job = parse(String(workflow)).jobs.mail_browser;
+      if (runs) assertTraceDelivery(job);
+      else assert.throws(() => assertTraceDelivery(job), reason);
+    });
+  }
 }
 
 test("ci.yml: trace policy ignores an unrelated skipped step", () => {
@@ -1194,6 +1227,15 @@ for (const [position, offset, path] of [
   ["with a trailing slash", 0, "apps/web/test-results/"],
   ["with a relative prefix", 1, "./apps/web/test-results"],
   ["with a recursive glob", 0, "apps/web/test-results/**"],
+  ["with a wildcard trace directory before the allowed upload", 0, "apps/web/test-*/**"],
+  ["with a wildcard trace directory after the allowed upload", 1, "apps/web/test-*/**"],
+  ["with a single-character wildcard", 0, "./apps/web/test-?esults/"],
+  ["with a character class in a parent directory", 1, "apps/w[b-e]b/"],
+  ["with a leading globstar and a nested trace", 1, "'**/test-results/**/trace.zip'"],
+  ["with a globstar matching no directories", 0, "apps/**/web/test-*/trace.zip"],
+  ["with a wildcard among multiple paths", 1, "|\n  logs\n    ./apps/web/test-*/**  \n  reports"],
+  ["with two leading negations", 0, "'!!apps/web/test-*/**'"],
+  ["of the workspace directory", 1, "./"],
   ["of a nested trace", 1, "apps/web/test-results/example/trace.zip"],
   ["of the parent directory", 0, "apps/web"],
   ["with a glob among multiple paths", 1, "|\n  logs\n  ./apps/web/test-results/**\n  reports"],
