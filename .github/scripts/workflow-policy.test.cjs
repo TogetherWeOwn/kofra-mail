@@ -1021,7 +1021,7 @@ const installCommand = "npm exec -- playwright install --with-deps chromium";
 const tracePath = "apps/web/test-results";
 
 function unquoteAnsiC(text) {
-  return text.replace(
+  const decoded = text.replace(
     /\\([abefnrtvE\\'"?]|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c[\s\S])/g,
     (_, esc) => {
       const map = {
@@ -1034,6 +1034,8 @@ function unquoteAnsiC(text) {
       return String.fromCharCode(parseInt(esc, 8) & 0xff);
     },
   );
+  const nul = decoded.indexOf("\0");
+  return nul === -1 ? decoded : decoded.slice(0, nul);
 }
 
 function unquoteShellWord(word) {
@@ -1467,12 +1469,40 @@ function assertPlaywrightTraces(text) {
   host.getSourceFile = (name) => name === source.fileName ? source : undefined;
   const checker = ts.createProgram([source.fileName], compilerOptions, host).getTypeChecker();
   const constDeclaration = (identifier) => {
-    const declaration = checker.getSymbolAtLocation(identifier)?.valueDeclaration;
+    const symbol = ts.isShorthandPropertyAssignment(identifier.parent) && identifier.parent.name === identifier
+      ? checker.getShorthandAssignmentValueSymbol(identifier.parent)
+      : checker.getSymbolAtLocation(identifier);
+    const declaration = symbol?.valueDeclaration;
     if (constants.includes(declaration) && declaration.end <= identifier.pos) return declaration;
   };
   const unparenthesize = (expression) => {
     while (expression && ts.isParenthesizedExpression(expression)) expression = expression.expression;
     return expression;
+  };
+  const isStaticPrimitive = (expression, seen = new Set()) => {
+    expression = unparenthesize(expression);
+    if (!expression) return false;
+    if (
+      ts.isLiteralExpression(expression) ||
+      expression.kind === ts.SyntaxKind.TrueKeyword ||
+      expression.kind === ts.SyntaxKind.FalseKeyword ||
+      expression.kind === ts.SyntaxKind.NullKeyword
+    ) return true;
+    if (ts.isIdentifier(expression)) {
+      if (expression.text === "undefined" && !checker.getSymbolAtLocation(expression)) return true;
+      const declaration = constDeclaration(expression);
+      if (!declaration || seen.has(declaration)) return false;
+      seen.add(declaration);
+      return isStaticPrimitive(declaration.initializer, seen);
+    }
+    if (
+      ts.isPrefixUnaryExpression(expression) &&
+      [ts.SyntaxKind.PlusToken, ts.SyntaxKind.MinusToken, ts.SyntaxKind.ExclamationToken, ts.SyntaxKind.TildeToken].includes(expression.operator)
+    ) return isStaticPrimitive(expression.operand, seen);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      return staticString(expression) !== undefined;
+    }
+    return false;
   };
 
   function spreadInitializer(identifier) {
@@ -1481,12 +1511,11 @@ function assertPlaywrightTraces(text) {
     const binding = checker.getSymbolAtLocation(identifier);
     const initializer = unparenthesize(declaration.initializer);
     const hasNestedReference = !initializer || !ts.isObjectLiteralExpression(initializer) ||
-      initializer.properties.some((prop) => !ts.isPropertyAssignment(prop) || (
-        !ts.isLiteralExpression(unparenthesize(prop.initializer)) &&
-        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.TrueKeyword &&
-        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.FalseKeyword &&
-        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.NullKeyword
-      ));
+      initializer.properties.some((prop) => {
+        if (ts.isPropertyAssignment(prop)) return !isStaticPrimitive(prop.initializer);
+        if (ts.isShorthandPropertyAssignment(prop)) return !isStaticPrimitive(prop.name);
+        return true;
+      });
     function mayModify(node, hoisted = false) {
       const inHoisted = hoisted || ts.isFunctionDeclaration(node);
       if (node !== declaration.name && ts.isIdentifier(node) && node.text === identifier.text) {
@@ -1638,6 +1667,20 @@ test("ci.yml: Playwright accepts a flat shallow copy mutated independently befor
     copy.trace = 'off';
     export default defineConfig({ use: { ...options } });
   `);
+  assertPlaywrightTraces(`
+    const color = 'dark';
+    const options = { trace: 'retain-on-failure', colorScheme: color };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
+  `);
+  assertPlaywrightTraces(`
+    const colorScheme = 'dark';
+    const options = { trace: 'retain-on-failure', colorScheme };
+    const copy = { ...options };
+    copy.trace = 'off';
+    export default defineConfig({ use: { ...options } });
+  `);
 });
 
 test("ci.yml: Playwright rejects hoisted function and shallow-copy nested mutations of spread constants", () => {
@@ -1654,6 +1697,13 @@ test("ci.yml: Playwright rejects hoisted function and shallow-copy nested mutati
     export default defineConfig({ ...options });
   `), /modified before spreading/);
   assert.throws(() => assertPlaywrightTraces(`
+    const nested = { trace: 'retain-on-failure' };
+    const options = { use: nested };
+    const copy = { ...options };
+    copy.use.trace = 'off';
+    export default defineConfig({ ...options });
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
     const options = { use: { trace: 'retain-on-failure' } };
     export default defineConfig({ ...options });
     options.use.trace = 'off';
@@ -1663,6 +1713,10 @@ test("ci.yml: Playwright rejects hoisted function and shallow-copy nested mutati
 test("ci.yml: heredoc scanner closes ANSI-C quoted delimiters before later browser runs", () => {
   const cmds = [...shellCommands("cat <<$'EOF'\nhello\nEOF\nnpm run test:e2e\n")];
   assert.ok(cmds.some(isBrowserInvocation), "expected browser run after <<$'EOF' heredoc to be detected");
+  const nulCmds = [...shellCommands("cat <<$'EOF\\0ignored'\nhello\nEOF\nnpm run test:e2e\n")];
+  assert.ok(nulCmds.some(isBrowserInvocation), "expected browser run after NUL-truncated <<$'EOF\\0ignored' heredoc to be detected");
+  const tailCmds = [...shellCommands("cat <<$'EOF\\x00ignored'TAIL\nhello\nEOFTAIL\nnpm run test:e2e\n")];
+  assert.ok(tailCmds.some(isBrowserInvocation), "expected browser run after <<$'EOF\\x00ignored'TAIL heredoc to be detected");
 });
 
 test("ci.yml: Playwright accepts spreads that preserve trace settings and the results directory", () => {
