@@ -447,6 +447,7 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   const expected = { ...original, [id]: [saved ? 'trash' : 'inbox'] };
   expect(await foldersById(service, mailbox.id)).toEqual(expected);
 
+  await using alerts = await watchAlerts(page);
   await first.giveAway();
   await first.assignSecond();
   const state = await first.mailboxState();
@@ -501,6 +502,7 @@ for (const outcome of ['cancelled', 'in the second mailbox', 'after switching ba
   expect(first.moves).toEqual(saved ? [{ ids: [id], folder: 'trash' }] : []);
   expect(await first.folders()).toEqual([saved ? 'trash' : 'inbox']);
   expect(await first.extraFolders()).toEqual(extra!.folders);
+  expect(await alerts.read()).toEqual([]);
 });
 
 for (const phase of ['before', 'during'] as const) test(
@@ -719,16 +721,31 @@ for (const { first, held, end, results } of [
   await expect(page.getByText('Refresh mail to try the search again.')).toHaveCount(results === 'stay' ? 0 : 1);
 });
 
+async function watchAlerts(page: Page) {
+  const observation = await page.evaluateHandle(() => {
+    const seen: (string | null)[] = [];
+    const observer = new MutationObserver(() => {
+      for (const alert of document.querySelectorAll('[role="alert"]')) seen.push(alert.textContent);
+    });
+    observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+    return { observer, seen };
+  });
+  return {
+    read: () => observation.evaluate(({ seen }) => seen),
+    async [Symbol.asyncDispose]() {
+      try {
+        if (!page.isClosed()) await observation.evaluate(({ observer }) => observer.disconnect());
+      } finally {
+        await observation.dispose();
+      }
+    },
+  };
+}
+
 for (const order of ['before', 'after'] as const) test(`a move cancelled ${order} Mail finds another mailbox is never reported there`, oncePerLayout, async ({ page, origins }) => {
   const { moves, folders, giveBack, assignSecond, returnSecond, confirm, finishFirst, waitForMail } = await refuseNextResult(
     page, origins.appOrigin, 'Delete');
-  await page.evaluate(() => {
-    const seen: string[] = [];
-    Object.assign(window, { seenAlerts: seen });
-    new MutationObserver(() => {
-      for (const alert of document.querySelectorAll('[role="alert"]')) seen.push(alert.textContent);
-    }).observe(document.body, { childList: true, subtree: true, characterData: true });
-  });
+  await using alerts = await watchAlerts(page);
   await assignSecond();
   if (order === 'before') await finishFirst();
   confirm();
@@ -737,7 +754,7 @@ for (const order of ['before', 'after'] as const) test(`a move cancelled ${order
   await waitForMail();
   await expect(page.getByRole('heading', { name: 'Inbox' })).toBeVisible();
   await expect(page.getByRole('searchbox')).toHaveValue('');
-  expect(await page.evaluate(() => (window as unknown as { seenAlerts: string[] }).seenAlerts)).toEqual([]);
+  expect(await alerts.read()).toEqual([]);
   expect(moves).toEqual([]);
   await returnSecond();
   await giveBack();
