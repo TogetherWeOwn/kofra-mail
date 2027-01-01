@@ -1164,7 +1164,7 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={() => checkForChanges(true)} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={() => checkForChanges(true)} onpagehide={(event) => { forgetRetainedDraft(); truncatedQuotes.clear(event); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
 <svelte:document onfocusincapture={() => { focusChanges++; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>

@@ -17,15 +17,28 @@ async function folder(page: Page, name: 'Inbox' | 'Drafts' | 'All mail') {
   await button.click();
 }
 
-test('warns in Compose when quoted text is truncated and stays silent for short messages', async ({ page }) => {
+async function forwardLongMessage(page: Page) {
   await page.goto('/');
   await expect(page.getByRole('searchbox')).toBeEnabled();
 
   await folder(page, 'All mail');
   await page.getByRole('button', { name: /^Mira Chen.*Long plain message/ }).click();
   await page.getByRole('button', { name: 'Forward', exact: true }).click();
+  return page.getByRole('dialog', { name: 'New message' });
+}
 
-  const compose = page.getByRole('dialog', { name: 'New message' });
+async function hideAndFocus(page: Page, persisted: boolean) {
+  const views = page.waitForResponse('**/api/v1/views?bound=1');
+  await page.evaluate((persisted) => {
+    window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted }));
+    window.dispatchEvent(new Event('focus'));
+  }, persisted);
+  // The focus check applies the session before requesting the mailbox views.
+  expect((await views).ok()).toBe(true);
+}
+
+test('warns in Compose when quoted text is truncated and stays silent for short messages', async ({ page }) => {
+  const compose = await forwardLongMessage(page);
   const notice = compose.getByText(truncatedNotice, { exact: true });
   const send = compose.getByRole('button', { name: 'Send', exact: true });
   await expect(notice).toBeVisible();
@@ -70,4 +83,29 @@ test('warns in Compose when quoted text is truncated and stays silent for short 
   await expect(compose).toBeVisible();
   await expect(notice).toHaveCount(0);
   await compose.getByRole('button', { name: 'Discard draft' }).click();
+});
+
+test('keeps the Compose quote warning after persisted pagehide and focus', async ({ page }) => {
+  const compose = await forwardLongMessage(page);
+  const notice = compose.getByText(truncatedNotice, { exact: true });
+  await expect(notice).toBeVisible();
+
+  await hideAndFocus(page, true);
+  await expect(notice).toBeVisible();
+
+  await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+  await expect(compose).toBeHidden();
+  await folder(page, 'Drafts');
+  await page.getByRole('button', { name: 'Open draft Fwd: Long plain message' }).click();
+  await expect(notice).toBeVisible();
+});
+
+test('clears the Compose quote warning after uncached pagehide and focus', async ({ page }) => {
+  const compose = await forwardLongMessage(page);
+  const notice = compose.getByText(truncatedNotice, { exact: true });
+  await expect(notice).toBeVisible();
+
+  await hideAndFocus(page, false);
+  await expect(compose).toBeVisible();
+  await expect(notice).toHaveCount(0);
 });
