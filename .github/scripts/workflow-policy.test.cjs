@@ -997,6 +997,11 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
   assert.equal(passes({ ...all("success"), rust_content: { result: "cancelled" } }), false);
   assert.equal(passes({ ...all("success"), rust_content: { result: "skipped" } }), false);
   assert.equal(passes({ ...all("success", "false"), rust_content: { result: "skipped" } }), true);
+  // Check sees reported job results. The browser job may skip when changes explicitly says tests are unnecessary.
+  for (const result of ["failure", "cancelled", "skipped"]) {
+    assert.equal(passes({ ...all("success"), mail_browser: { result } }), false, result);
+  }
+  assert.equal(passes({ ...all("success", "false"), mail_browser: { result: "skipped" } }), true);
 });
 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
@@ -1009,13 +1014,125 @@ function browserStep(steps) {
   return browser;
 }
 
-test("ci.yml: the browser jobs run every browser test once, whatever the length of their list", () => {
-  const { name, strategy, steps } = workflowFor("ci.yml").jobs.mail_browser;
-  const { shard, ...others } = strategy.matrix;
+const ungroup = (node) => node.group ? ungroup(node.group) : node;
+const stringValue = (node) => {
+  const value = ungroup(node).literal?.value;
+  return typeof value === "string" ? value.toLowerCase() : undefined;
+};
+
+function isTestOutput(node) {
+  for (const key of ["test", "outputs", "changes"]) {
+    const { expr, index } = ungroup(node);
+    if (!index || stringValue(index) !== key) return false;
+    node = expr;
+  }
+  return ungroup(node).name?.lexeme.toLowerCase() === "needs";
+}
+
+function hasBrowserGuard(job) {
+  if (typeof job.if !== "string") return false;
+  const guard = ungroup(condition({ if: job.if.trim() }).expression);
+  if (guard.operator?.lexeme !== "&&" || guard.args.length !== 2) return false;
+  const [left, right] = guard.args.map(ungroup);
+  const notCancelled = (node) =>
+    node.operator?.lexeme === "!" && ungroup(node.expr).functionName?.lexeme.toLowerCase() === "cancelled";
+  const testsNeeded = (node) => node.operator?.lexeme === "!=" && (
+    (isTestOutput(node.left) && stringValue(node.right) === "false") ||
+    (isTestOutput(node.right) && stringValue(node.left) === "false")
+  );
+  return (notCancelled(left) && testsNeeded(right)) || (notCancelled(right) && testsNeeded(left));
+}
+
+function assertBrowserJob(jobs) {
+  const browserJobs = Object.entries(jobs).flatMap(([id, { steps }]) =>
+    (steps ?? []).filter(({ run }) => run === browserCommand).map(() => id));
+  assert.deepEqual(browserJobs, ["mail_browser"], "Run the sharded browser command exactly once, in mail_browser");
+  const job = jobs.mail_browser;
+  assert.deepEqual(needed(job), ["changes"], "mail_browser must depend only on changes");
+  // Match the two predicates directly so an extra event, ref, or retry rule cannot change when shards start.
+  assert.ok(hasBrowserGuard(job), "Run mail_browser when not cancelled and needs.changes.outputs.test != 'false'");
+
+  const { name, strategy, steps } = job;
+  const { shard, ...others } = strategy?.matrix ?? {};
   assert.deepEqual(others, {}, "strategy.job-total counts every matrix job, so it is the number of shards only when shard is the only key");
+  assert.ok(Array.isArray(shard) && shard.length > 0, "List at least one browser shard");
   assert.deepEqual([...shard].sort((a, b) => a - b), shard.map((_, i) => i + 1), "List each shard from 1 to the number of jobs once");
   assert.equal(name, "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})");
   browserStep(steps);
+}
+
+test("ci.yml: the browser job runs every browser test once when tests are needed", () => {
+  assertBrowserJob(workflowFor("ci.yml").jobs);
+});
+
+function browserJobsFixture() {
+  return {
+    mail_browser: {
+      name: "Browser (shard ${{ matrix.shard }}/${{ strategy.job-total }})",
+      needs: "changes",
+      if: "${{ !cancelled() && needs.changes.outputs.test != 'false' }}",
+      strategy: { matrix: { shard: Array.from({ length: 12 }, (_, i) => i + 1) } },
+      steps: [{ run: browserCommand, env: { SHARD: "${{ matrix.shard }}", SHARDS: "${{ strategy.job-total }}" } }],
+    },
+    check: { needs: ["changes", "mail_browser"] },
+  };
+}
+
+test("ci.yml: browser policy rejects a second shard matrix even when Check needs it", () => {
+  const jobs = browserJobsFixture();
+  jobs.mail_browser_copy = structuredClone(jobs.mail_browser);
+  jobs.check.needs.push("mail_browser_copy");
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
+
+test("ci.yml: browser policy accepts a resized matrix, equivalent guard syntax, and unrelated jobs", () => {
+  const jobs = browserJobsFixture();
+  const browser = jobs.mail_browser;
+  browser.needs = ["changes"];
+  browser.if = "('false' != needs['changes'].outputs.test) && (!cancelled())";
+  browser.strategy.matrix.shard = [2, 1];
+  jobs.diagnostics = { steps: [{ run: `echo ${browserCommand}` }] };
+  jobs.reusable = { uses: "./.github/workflows/diagnostics.yml" };
+  jobs.check.needs.push("diagnostics", "reusable");
+  assertBrowserJob(jobs);
+
+  const { expression } = condition(browser);
+  const runs = (test, result = "success") =>
+    evaluate(expression, {}, {}, { changes: { result, outputs: { test } } });
+  assert.equal(runs("true"), true);
+  assert.equal(runs(""), true);
+  assert.equal(runs("false"), false);
+  assert.equal(runs("true", "cancelled"), false);
+  browser.if = parse("|\n  ${{ " + browser.if + " }}\n");
+  assertBrowserJob(jobs);
+});
+
+for (const [label, guard] of [
+  ["an omitted guard", undefined],
+  ["a disabled job", false],
+  ["a false expression", "${{ false }}"],
+  ["an unconditional run", "${{ !cancelled() }}"],
+  ["an unguarded cancellation", "${{ needs.changes.outputs.test != 'false' }}"],
+  ["a boolean output comparison", "${{ !cancelled() && needs.changes.outputs.test != false }}"],
+  ["an opt-in gate", "${{ !cancelled() && needs.changes.outputs.test == 'true' }}"],
+  ["a retry restriction", "${{ !cancelled() && needs.changes.outputs.test != 'false' && github.run_attempt == 1 }}"],
+  ["an alternate event", "${{ (!cancelled() && needs.changes.outputs.test != 'false') || github.event_name == 'push' }}"],
+]) {
+  test(`ci.yml: browser policy rejects ${label}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.mail_browser.if = guard;
+    assert.throws(() => assertBrowserJob(jobs), /Run mail_browser when not cancelled/);
+  });
+}
+
+test("ci.yml: browser policy requires changes as the sole dependency and at least one shard", () => {
+  const jobs = browserJobsFixture();
+  const browser = jobs.mail_browser;
+  browser.needs = ["changes", "lint"];
+  assert.throws(() => assertBrowserJob(jobs), /depend only on changes/);
+  browser.needs = "changes";
+  browser.strategy.matrix.shard = [];
+  assert.throws(() => assertBrowserJob(jobs), /List at least one browser shard/);
 });
 
 test("change detection fails open: an unknown path or an unresolved diff runs every job", () => {
@@ -1075,8 +1192,10 @@ function assertTraceDelivery({ strategy, steps }) {
     const include = input.slice(negation.length);
     if (!include || include.startsWith("#") || negation.length % 2 !== 0) return false;
 
+    // Compare paths rooted at GitHub's workspace with the relative trace directory.
+    const workspaceRelative = include.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
     // The artifact action treats brace expansion and extglob syntax as literal text.
-    const pattern = posix.normalize(include).replace(/\/$/, "")
+    const pattern = posix.normalize(workspaceRelative).replace(/\/$/, "")
       .replace(/\\.|[{}()]/g, (part) => part.length === 1 ? `\\${part}` : part);
     if (pattern === ".") return true;
 
@@ -1229,6 +1348,8 @@ for (const [position, offset, path] of [
   ["with a recursive glob", 0, "apps/web/test-results/**"],
   ["with a wildcard trace directory before the allowed upload", 0, "apps/web/test-*/**"],
   ["with a wildcard trace directory after the allowed upload", 1, "apps/web/test-*/**"],
+  ["with a GitHub workspace-prefixed trace directory", 0, "${{ github.workspace }}/apps/web/test-results"],
+  ["with a GitHub workspace-prefixed trace glob among multiple paths", 1, "|\n  logs\n  ${{ github.workspace }}/apps/web/test-*/**\n  reports"],
   ["with a single-character wildcard", 0, "./apps/web/test-?esults/"],
   ["with a character class in a parent directory", 1, "apps/w[b-e]b/"],
   ["with a leading globstar and a nested trace", 1, "'**/test-results/**/trace.zip'"],
@@ -1254,6 +1375,14 @@ test("ci.yml: trace policy allows unrelated logs and reports on either side of t
   const trace = assertTraceDelivery(job);
   job.steps.unshift({ uses: trace.uses, with: { name: "logs", path: parse("|\n  logs\n  reports"), "retention-days": 30 } });
   const reports = parse("|\n  apps/web/playwright-report/**\n  apps/web/test-results-report\n  apps/web/test\n");
+  job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
+  assert.equal(assertTraceDelivery(job), trace);
+});
+
+test("ci.yml: trace policy allows unrelated uploads with GitHub workspace prefixes", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const trace = assertTraceDelivery(job);
+  const reports = parse("|\n  ${{ github.workspace }}/apps/web/playwright-report/**\n  ${{github.workspace}}/apps/web/test-results-report");
   job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
   assert.equal(assertTraceDelivery(job), trace);
 });
