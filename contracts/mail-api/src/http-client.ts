@@ -7,6 +7,8 @@ import type { Session } from './wire.ts';
 
 interface Call {
   params?: Record<string, string | number>;
+  signal?: AbortSignal;
+  onHttpFailure?: () => void;
   query?: object;
   json?: unknown;
   upload?: UploadInput;
@@ -32,10 +34,33 @@ function contextOf(session: Session | undefined): string | undefined {
   return session?.mailbox && mailboxContext(session.user.id, session.workspace.id, session.mailbox.id);
 }
 
-/** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
-export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem }: {
+export class MailSessionTimeoutError extends Error {
+  constructor() {
+    super('Mail session check timed out');
+    this.name = 'MailSessionTimeoutError';
+  }
+}
+
+/**
+ * Same-origin browser adapter. The local HTTP harness injects `fetch`.
+ * Server problems reject with a `MailApiError` carrying a catalogue code.
+ * Fetch failures propagate unchanged. Local timeouts and caller cancellation
+ * bypass `onProblem`. Once a session problem reaches `onProblem`, cancellation
+ * cannot replace that read's failure. Exceptions from `onProblem` propagate to
+ * the caller. A superseded session check adopts the latest check's result when
+ * the older read settles.
+ *
+ * Both session options apply to `getSession()` and to the session read a
+ * mutation starts or awaits for CSRF. If that read rejects, the mutation
+ * rejects before sending. Neither option applies to the mutation request.
+ */
+export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs, sessionSignal }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
+  /** Per-read deadline in milliseconds. Expiry rejects with a `MailSessionTimeoutError`. */
+  sessionTimeoutMs?: number;
+  /** Cancels session reads with the exact `sessionSignal.reason` value, which can be any type. */
+  sessionSignal?: AbortSignal;
   expectedMailbox?: () => Session | undefined;
   /** `late`: a newer session check started after this mailbox-bound request was sent. That check may have read the session before the server refused the request. */
   onProblem?: (error: MailApiError, operation: Operation, late: boolean) => void;
@@ -49,12 +74,37 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
   let latestSession: Promise<Session>;
   let pending = false;
 
+  async function readSession() {
+    if (sessionTimeoutMs === undefined && !sessionSignal) return request('getSession');
+    const controller = new AbortController();
+    const signal = sessionSignal ? AbortSignal.any([controller.signal, sessionSignal]) : controller.signal;
+    signal.throwIfAborted();
+    const timeout = sessionTimeoutMs === undefined ? undefined
+      : setTimeout(() => controller.abort(new MailSessionTimeoutError()), sessionTimeoutMs);
+    // An injected fetch (or its response body) can ignore cancellation.
+    let onAbort!: () => void;
+    const cancelled = new Promise<never>((_, reject) => {
+      onAbort = () => reject(signal.reason);
+    });
+    signal.addEventListener('abort', onAbort);
+    function stopWaitingForCancellation() {
+      clearTimeout(timeout);
+      signal.removeEventListener('abort', onAbort);
+    }
+    try {
+      // Fetch can cancel and throw synchronously, settling both before the race starts.
+      return await Promise.race([cancelled, request('getSession', { signal, onHttpFailure: stopWaitingForCancellation })]);
+    } finally {
+      stopWaitingForCancellation();
+    }
+  }
+
   function getSession(): Promise<Session> {
     // An explicit check must start after its caller's action. An older
     // response cannot replace the identity or token of a newer check.
     const version = ++generation;
     pending = true;
-    latestSession = request('getSession').then(session => {
+    latestSession = readSession().then(session => {
       if (version !== generation) return latestSession;
       if (typeof session.csrfToken !== 'string' || !session.csrfToken) {
         csrfToken = undefined;
@@ -121,8 +171,10 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     // Under the page's no-referrer policy, Firefox and Safari send `Origin: null` with these requests and the API refuses it.
     const init: RequestInit & { credentials: 'same-origin'; mode: 'same-origin'; referrerPolicy: 'same-origin' } = {
       method: route.method, headers, body,
+      ...(call.signal && { signal: call.signal }),
       credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'manual', cache: 'no-store',
     };
+    call.options?.onDispatch?.();
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
     // The API never redirects. Cloudflare Access does, to its sign-in page, once the sign-in in front of Mail has ended.
@@ -130,6 +182,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     const signedOut = (response.type as string) === 'opaqueredirect';
     const status = signedOut ? ERROR_STATUS.unauthenticated : response.status;
     const value: unknown = signedOut ? problem('unauthenticated', { title: 'Your sign-in has ended' }) : await response.json().catch(() => undefined);
+    // Discard a late answer before it can clear a token or trigger recovery.
+    call.signal?.throwIfAborted();
     const current = version === generation;
     if (current && status === 401 && csrfToken === token) csrfToken = undefined;
     const { onAnswer, idempotencyKey } = call.options ?? {};
@@ -139,6 +193,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     if (status !== route.success) {
       const error = isProblem(value, status) ? new MailApiError(value) : unexpected(response);
       if (current && isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
+      // The response has won the race. onProblem can synchronously cancel the session signal.
+      call.onHttpFailure?.();
       if (current || (!context && operation !== 'getSession')) onProblem?.(error, operation, false);
       else if (context && context === contextOf(binding?.())) onProblem?.(error, operation, true);
       throw error;
