@@ -593,6 +593,9 @@ export async function startMailHttpFixture({ demo = false, draftsUploads: upload
       consumer: <T>(method: string, ...args: unknown[]) => readControl<T>('consumer', JSON.stringify({ method, args })),
       logs: () => [...logs],
       sendState: (id: string, mb?: string) => readControl<SendStateView>('send-state', id, mb && { 'x-fixture-send-mailbox': mb } || undefined),
+      authorizeObserved: (id: string, fence: { epoch: number; attempt: number }, recipients: number[], quotaDayEnd: number) =>
+        readControl<{ answer: unknown; authorizedBeforeRelease: boolean | null }>('authorize-observed',
+          JSON.stringify({ id, fence, recipients, quotaDayEnd })),
       pauseNextEnqueue: () => controlAction('pause-enqueue'),
       enqueuePaused: () => controlAction('enqueue-paused'),
       resumeEnqueue: () => controlAction('resume-enqueue'),

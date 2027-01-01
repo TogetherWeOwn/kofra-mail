@@ -218,6 +218,25 @@ export class HttpMailbox extends Mailbox {
   fileSentAgain(ws: string, id: string, messageId: string, folderRev: number) {
     return this.workLane(async () => this.fixtureIndex(ws).fileSent(id, messageId, folderRev));
   }
+  async authorizeObserved(ws: string, mb: string, id: string, fence: { epoch: number; attempt: number }, recipients: number[], quotaDayEnd: number) {
+    const lane = (this as unknown as { work: { run<T>(op: () => Promise<T>): Promise<T> } }).work;
+    const original = lane.run.bind(lane);
+    let authorizedBeforeRelease: boolean | null = null;
+    lane.run = operation => original(async () => {
+      try { return await operation(); }
+      finally {
+        authorizedBeforeRelease = this.sendState(id).fences.some(
+          row => row.epoch === fence.epoch && row.attempt === fence.attempt && row.authorized === 1,
+        );
+      }
+    });
+    try {
+      const answer = await this.authorizeDispatch(ws, mb, id, fence, recipients, quotaDayEnd);
+      return { answer, authorizedBeforeRelease };
+    } finally {
+      lane.run = original;
+    }
+  }
   sendState(id: string) {
     const sql = this.ctx.storage.sql;
     return {
@@ -1190,6 +1209,13 @@ export default {
           case '/__fixture/send-state': {
             const mb = req.headers.get('x-fixture-send-mailbox') ?? mailboxId!;
             return Response.json(await env.MAILBOX.getByName(mailboxName(ws, mb)).sendState(await req.text()));
+          }
+          case '/__fixture/authorize-observed': {
+            const { id, fence, recipients, quotaDayEnd } = await req.json<{
+              id: string; fence: { epoch: number; attempt: number }; recipients: number[]; quotaDayEnd: number;
+            }>();
+            return Response.json(await env.MAILBOX.getByName(mailboxName(ws, mailboxId!))
+              .authorizeObserved(ws, mailboxId!, id, fence, recipients, quotaDayEnd));
           }
           case '/__fixture/consumer': {
             const { method, args } = await req.json<{ method: string; args: unknown[] }>();
