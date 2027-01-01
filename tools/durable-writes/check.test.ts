@@ -2163,7 +2163,57 @@ const uncertainArrayCases = [
     `${opaqueStores('x', 's, ')} if (false) arr.unshift(x); (arr[0] ?? x).kv.put('b', 2);`,
     'single', ['s:alarm,s:b'], []],
 ] as const;
+const arrayIteratorConsumers = [
+  ['binding', 'const [value] = array;'],
+  ['assignment', 'let value; [value] = array;'],
+  ['for-of', 'for (const value of array) {}'],
+  ['array spread', 'void [...array];'],
+  ['argument spread', 'function consume(...values: unknown[]) {} consume(...array);'],
+  ['Array.from', 'Array.from(array);'],
+  ['Set', 'new Set(array);'],
+  ['Map', 'new Map(array);'],
+] as const;
+const throwingArrayIterator = 'array[Symbol.iterator] = () => { throw 0; };';
 const receiverReachabilityCases = [
+  ...arrayIteratorConsumers.flatMap(([consumer, consume]) =>
+    (['x', 's', 'ordinary', 'skipped'] as const).map((mode) => {
+      const replace = mode === 'ordinary' ? '' : throwingArrayIterator;
+      const use = mode === 'skipped' ? `if (false) { ${consume} }` : consume;
+      return [`${consumer} with ${mode === 'ordinary' ? 'the built-in array iterator' : `a throwing array iterator (${mode})`}`,
+        `let store = s; const array: [number, number][] = [[0, 1]]; ${replace}
+          try { ${use} } catch { store = ${mode === 's' ? 's' : 'x'}; } store.kv.put('b', 2);`,
+        mode === 'x' ? 'multi' : 'single', [mode === 'x' ? 's:alarm,x:b' : 's:alarm,s:b'], []] as const;
+    })),
+  ['array iterator acquisition precedes the assignment target',
+    `let store = s; const array = [1]; const target = [0]; ${throwingArrayIterator}
+      try { [target[(store = x, 0)]] = array; } catch {} store.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+  ['a throwing array iterator stops later array elements',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      try { void [(store = x), ...array, (store = s)]; } catch {} store.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['a throwing array iterator stops later call arguments and the call',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      function consume(...values: unknown[]) { store = s; }
+      try { consume((store = x), ...array, (store = s)); } catch {} store.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['array values bypasses Symbol.iterator',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      try { const [value] = array.values(); if (value !== 1) store = x; } catch { store = x; }
+      store.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['a successful array iterator override uses its receiver and runs once',
+    `let calls = 0; const array = [s];
+      array[Symbol.iterator] = function () { calls++; return this.values(); };
+      const [store] = array; (calls === 1 ? store : x).kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+  ['a conditional array iterator override can throw',
+    `let store = s; const array = [1]; if (flag) { ${throwingArrayIterator} }
+      try { void [...array]; } catch { store = x; } store.kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a conditional array iterator override is skipped on the alternate path',
+    `let store = s; const array = [1]; if (flag) { ${throwingArrayIterator} }
+      try { if (!flag) void [...array]; } catch { store = x; } store.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
   ...([
     ['lookup can miss a conditional constructor entry', 'flag ? [[0, 1]] : []', '', 'multi', ['s:alarm', 's:alarm,x:b']],
     ['lookup misses in an empty constructor', '[]', '', 'multi', ['s:alarm,x:b']],
@@ -2215,6 +2265,19 @@ const receiverReachabilityCases = [
       closeCase('uses an override without running the generator finally', `${noOpReturn} ${step}`, 'x'),
       closeCase('runs an override that selects the alarm store', `${setOnReturn('s')} ${step}`, 's', 'x', '1', 'x'),
       closeCase('runs an override that selects a distinct store', `${setOnReturn('x')} ${step}`, 'x', 's'),
+      closeCase('uses the inherited return after deleting a distinct-store override',
+        `${setOnReturn('x')} delete it.return; ${step}`, 's', 's'),
+      closeCase('uses the inherited return after deleting a no-op override',
+        `${noOpReturn} delete it['return']; ${step}`, 'x', 's', '1', 'x'),
+      closeCase('keeps the override when deletion is skipped',
+        `${setOnReturn('x')} if (false) delete it.return; ${step}`, 'x', 's'),
+      closeCase('looks up the inherited return after deletion in a default',
+        `${setOnReturn('x')} const remove = () => { delete it.return; };
+          ${destructure('value = remove()', 'it')}`, 's', 's', 'undefined'),
+      closeCase('uses the inherited return on the deletion branch',
+        `${noOpReturn} if (flag) delete it.return; ${step} if (!flag) a = x;`, 'x', 's', '1', 'x'),
+      closeCase('can skip the inherited return on the branch that keeps the override',
+        `${noOpReturn} if (flag) delete it.return; ${step} if (flag) a = s;`, 's', 's', '1', 'x'),
       closeCase('propagates a throwing override to the caller',
         `it.return = () => { a = x; throw 1; }; try { ${step} a = s; } catch {}`, 'x', 's'),
       closeCase('runs the built-in generator finally', step, 's'),

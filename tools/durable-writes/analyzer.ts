@@ -739,6 +739,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   let assumedReceiverArm = false;
   let split: string | undefined;
   let callbackThrowGuard: string | undefined;
+  let iteratorMethodGuard: string | undefined;
   let mapLookupGuard: string | undefined;
   // A single simulated pass cannot prove that a later iteration or invocation
   // also skips the receiver.
@@ -874,8 +875,12 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     alternatives.set(key, values);
     return key;
   };
+  const iteratorKey = '\0Symbol.iterator';
   const keyOf = (name: ts.Expression) => {
     const type = checker.getTypeAtLocation(name);
+    if (type.flags & ts.TypeFlags.UniqueESSymbol && type.symbol?.name === 'iterator' &&
+        type.symbol.declarations?.some((decl) => decl.getSourceFile().hasNoDefaultLib &&
+          ts.isInterfaceDeclaration(decl.parent) && decl.parent.name.text === 'SymbolConstructor')) return iteratorKey;
     return type.isStringLiteral() || type.isNumberLiteral() ? String(type.value) : '*';
   };
   const propertyKey = (name: ts.PropertyName) =>
@@ -1441,7 +1446,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   };
   const knownIteration = (value: string) => iterable(value) && !uncertain(value) && !views.get(value)?.body;
   // Both binding and assignment patterns advance a live iterator one element at a time.
-  const arrayPattern = (value: string, site: ts.Node, self: string) => {
+  const arrayPattern = (input: string, site: ts.Node, self: string) => {
+    const value = acquireArrayIterator(input, site, self);
     const overridden = hasOverriddenNext(value);
     const iterator = views.get(value);
     const view = overridden ? undefined : iterator;
@@ -1550,6 +1556,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         // IteratorClose gets return from the iterator after the pattern has run.
         const inherited = `${value}.return`;
         const method = fields(value).get('return') ?? inherited;
+        iteratorMethodGuard ??= conditionalGuards.get(method);
         if (method === inherited) {
           closeGenerator(iterator, site);
           return;
@@ -1828,7 +1835,11 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         if (!alternatives.has(owner) && thrown.has(site)) return 'throw';
       } else {
         const previous = fields(target).get(key) ?? `${target}.${key}`;
-        fields(target).set(key, optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value);
+        const assigned = optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value;
+        if (branchGuard && assigned !== value && arrays.has(target) && key === iteratorKey) {
+          conditionalGuards.set(assigned, branchGuard);
+        }
+        fields(target).set(key, assigned);
       }
     }
   };
@@ -1892,6 +1903,44 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   };
   const callbackReceiver = (fn: ts.SignatureDeclaration, self: string, thisArg?: string) =>
     ts.isArrowFunction(fn) ? self : thisArg ?? 'undefined';
+  // GetIterator calls the array's own method before any consumer advances it.
+  // Indexed array operations and Array.prototype.values do not use that method.
+  const acquireArrayIterator = (input: string, site: ts.Node, self: string) => {
+    const owners = variants(input);
+    if (!owners.some((owner) => arrays.has(owner) && fields(owner).has(iteratorKey))) return input;
+    const methods = owners.flatMap((owner) => {
+      const inherited = `${owner}.${iteratorKey}`;
+      const method = arrays.has(owner) ? fields(owner).get(iteratorKey) : undefined;
+      if (method !== undefined) iteratorMethodGuard ??= conditionalGuards.get(method);
+      return variants(method ?? inherited).map((target) => ({ owner, inherited, target }));
+    });
+    const acquire = ({ owner, inherited, target }: typeof methods[number]) => {
+      if (target === inherited) return owner;
+      const fn = sources.get(target);
+      if (fn && ts.isFunctionLike(fn) && 'body' in fn && fn.body &&
+          !(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))) {
+        thrown.delete(site);
+        const result = invoke(fn, [], callbackReceiver(fn, self, owner), site, target);
+        if (thrown.delete(site)) throw generatorThrow;
+        if (views.has(result)) return result;
+      }
+      return `${id(site)}:iterator`;
+    };
+    if (methods.length === 1) return acquire(methods[0]);
+    const results = new Set<string>();
+    for (const method of methods) {
+      possibly(() => {
+        try {
+          results.add(acquire(method));
+        } catch (error) {
+          if (error !== generatorThrow) throw error;
+          possibleThrows++;
+        }
+      });
+    }
+    if (!results.size) throw generatorThrow;
+    return choice(site, results);
+  };
   const knownMapKey = (key: string) => key === 'undefined' || primitive(key) !== undefined;
   const mapKey = (key = 'undefined') => {
     const value = primitive(key);
@@ -2289,7 +2338,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && args.length) {
       const callback = sources.get(args[1]);
       if (!args[1] || (callback && ts.isFunctionLike(callback))) {
-        const input = args[0];
+        const input = acquireArrayIterator(args[0], node, self);
         checkIteratorAdvance(input);
         const maySkip = uncertain(input);
         const view = views.get(input);
@@ -2558,15 +2607,29 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       results.set(node, ts.isPostfixUnaryExpression(node) ? previous : next);
       return;
     }
-    if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression)) {
-      const access = node.expression;
-      const owner = read(access.expression, self);
-      if (isList(owner)) {
-        const key = keyOf(access.argumentExpression);
-        if (optional || key === '*' || alternatives.has(owner)) markUncertain(owner);
-        else fields(owner).delete(key);
-        return;
+    if (ts.isDeleteExpression(node)) {
+      if (run(node.expression) === 'throw') return 'throw';
+      const access = accesses.get(unwrapExpression(node.expression));
+      if (!access || (!returns && node.end > evaluationEnd)) return;
+      const { owner, key } = access;
+      const element = ts.isElementAccessExpression(unwrapExpression(node.expression));
+      for (const target of variants(owner)) {
+        const maybe = optional || alternatives.has(owner);
+        const properties = fields(target);
+        if ((views.has(target) && key === 'return') || (arrays.has(target) && key === iteratorKey)) {
+          const previous = properties.get(key);
+          if (previous === undefined) continue;
+          if (maybe) {
+            const method = choice(node, new Set([previous, `${target}.${key}`]));
+            if (branchGuard && method !== previous) conditionalGuards.set(method, branchGuard);
+            properties.set(key, method);
+          } else properties.delete(key);
+        } else if (arrays.has(target) && element) {
+          if (maybe || key === '*') markUncertain(target);
+          else properties.delete(key);
+        }
       }
+      return;
     }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
@@ -2612,7 +2675,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
     if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
       if (run(node.expression) === 'throw') return 'throw';
-      const list = read(node.expression, self);
+      const input = read(node.expression, self);
+      const list = ts.isForOfStatement(node) ? acquireArrayIterator(input, node, self) : input;
       if (ts.isForOfStatement(node)) checkIteratorAdvance(list);
       const pass = (item: string) => {
         const outer = scopes;
@@ -2710,7 +2774,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             if (!returns && arg.end > evaluationEnd) return;
             const before = possibleThrows;
             const sequences = ts.isSpreadElement(arg)
-              ? spreadAlternatives(read(arg.expression, self), arg)
+              ? spreadAlternatives(acquireArrayIterator(read(arg.expression, self), arg, self), arg)
               : [{ values: [read(arg, self)], offsets: [0], prefix: 0, opaqueFrom: undefined }];
             interrupted ||= possibleThrows !== before;
             if (incomplete) return;
@@ -2779,7 +2843,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         if ((interrupted ? possibly(evaluateElement) : evaluateElement()) === 'throw') return 'throw';
         if (!returns && element.end > evaluationEnd) break;
         if (ts.isSpreadElement(element)) {
-          const input = read(element.expression, self);
+          const before = possibleThrows;
+          const input = acquireArrayIterator(read(element.expression, self), element, self);
+          interrupted ||= possibleThrows !== before;
           const owners = variants(input);
           if (owners.length > 1 && owners.some((owner) => views.has(owner)) && owners.every(iterable)) {
             const sequences = spreadAlternatives(input, element);
@@ -2805,9 +2871,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             continue;
           }
           const view = views.get(input);
-          const before = possibleThrows;
+          const beforeAdvance = possibleThrows;
           checkIteratorAdvance(input);
-          interrupted ||= possibleThrows !== before;
+          interrupted ||= possibleThrows !== beforeAdvance;
           const cursors = view?.cursors;
           const start = values.length;
           const exactTail = inside && element === node.elements.at(-1) && !maySkip &&
@@ -2865,7 +2931,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       if (node.expression.text === 'Set') sets.add(owner);
       const arg = node.arguments?.[0];
       if (arg) {
-        const input = read(arg, self);
+        const input = acquireArrayIterator(read(arg, self), node, self);
         checkIteratorAdvance(input);
         const view = views.get(input);
         const cursors = view?.cursors;
@@ -2934,7 +3000,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     reached = reachedWithoutGuess = false;
   }
   return { reached, reachedWithoutGuess, excluded, incomplete, remainingSteps,
-    split: callbackThrowGuard ?? (views.size ? split : undefined) ?? mapLookupGuard, value };
+    split: callbackThrowGuard ?? iteratorMethodGuard ?? (views.size ? split : undefined) ?? mapLookupGuard, value };
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
