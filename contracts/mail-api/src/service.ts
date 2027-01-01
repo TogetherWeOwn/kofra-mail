@@ -5,9 +5,14 @@ import type {
   ThreadSummary, ThreadUpdate, Upload, ViewList,
 } from './wire.ts';
 
-/** `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry. */
+/**
+ * `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry.
+ * The in-memory implementation accepts these options and ignores the HTTP lifecycle callbacks.
+ */
 export interface Idempotent {
   idempotencyKey: string;
+  /** HTTP client only: called immediately before fetch, after any required session check. */
+  onDispatch?: () => void;
   /**
    * HTTP client only: called once Mail answers this request, with a success or a problem. `replayed` is `Idempotency-Replayed: true`, and
    * `idempotencyKey` names the save that answered (the response's `Idempotency-Key`, else the key sent).
@@ -25,7 +30,10 @@ export interface LinkPartInput { bytes: Blob }
  * The Mail API. One method per HTTP route in `ROUTES`; the method name is the
  * operation name. An instance is bound to one authenticated session: user
  * methods act on that session's mailbox, admin methods on its workspace.
- * Failures throw `MailApiError` with a catalogue code.
+ * API rejections use `MailApiError` with a catalogue code. The HTTP client
+ * also propagates transport failures. A session read can reject with a local
+ * timeout `Error` or the caller's original abort reason, including when a
+ * mutation awaits that read for its CSRF token.
  *
  * Implemented by the in-memory fake (`@riaklo/mail-core`), the backend
  * (`/api/v1` on the mail app host) and the browser's HTTP client.

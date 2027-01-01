@@ -8,6 +8,8 @@ test('only an assigned Access identity can read the shared inbox or download its
   const issuer = 'https://test-team.cloudflareaccess.com';
   const audience = 'a'.repeat(64);
   const subject = 'staff-subject';
+  // Keep the 60-second fixture valid even if CI pauses between requests.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 1) });
   const now = Math.floor(Date.now() / 1000);
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const key = { ...await exportJWK(publicKey), kid: 'fixture-key', alg: 'RS256' };
@@ -30,6 +32,10 @@ test('only an assigned Access identity can read the shared inbox or download its
       return {
         async mailApi(_ws: string, _mb: string, op: string, params: Record<string, string>) {
           operations.push([op, params]);
+          if (op === 'getThread') {
+            if (params.threadId !== 'valid-id_1') return { error: { code: 'not_found' as const } };
+            return { body: { thread: { id: params.threadId }, messages: [] } };
+          }
           return { body: { state: 'fixture-state' } };
         },
         async mailContent() {
@@ -105,9 +111,15 @@ test('only an assigned Access identity can read the shared inbox or download its
   assert.equal(await attachment.text(), 'fixture');
   assert.equal(calls, 2);
 
-  const thread = request(valid, '/api/v1/thread?threadId=message&bound=1');
-  thread.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
-  assert.equal((await handleMailApi(thread, env)).status, 200);
+  const readThread = (threadId: string) => {
+    const thread = request(valid, `/api/v1/thread?threadId=${threadId}&bound=1`);
+    thread.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
+    return handleMailApi(thread, env);
+  };
+  const found = await readThread('valid-id_1');
+  assert.equal(found.status, 200);
+  assert.deepEqual(await found.json(), { thread: { id: 'valid-id_1' }, messages: [] });
+  assert.equal((await readThread('valid-id1')).status, 404);
   for (const method of ['PATCH', 'DELETE']) {
     const change = () => new Request(request(valid, '/api/v1/label?labelId=work'), {
       method, body: method === 'PATCH' ? JSON.stringify({ name: 'Work' }) : undefined,
@@ -120,10 +132,11 @@ test('only an assigned Access identity can read the shared inbox or download its
     assert.equal((await handleMailApi(write, env)).status, method === 'PATCH' ? 200 : 204);
   }
   assert.deepEqual(operations, [
-    ['getSession', {}], ['getThread', { threadId: 'message' }],
+    ['getSession', {}],
+    ['getThread', { threadId: 'valid-id_1' }], ['getThread', { threadId: 'valid-id1' }],
     ['renameLabel', { labelId: 'work' }], ['deleteLabel', { labelId: 'work' }],
   ]);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
 
   const read = request(valid, '/api/v1/threads?q=floor&bound=1');
   read.headers.set('X-Mail-Context', mailboxContext(subject, 'fixture', 'staff-inbox'));
@@ -131,9 +144,9 @@ test('only an assigned Access identity can read the shared inbox or download its
     ...env, MAIL_RATE_READS: { async limit() { assigned = false; return { success: true }; } },
   });
   assert.equal(revoked.status, 403);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
   assert.equal(assigned, false);
   assert.equal((await handleMailApi(request(valid), env)).status, 401);
   assert.equal((await download(valid)).status, 401);
-  assert.equal(calls, 5);
+  assert.equal(calls, 6);
 });
