@@ -675,10 +675,35 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
 /** Resolve every link of the receiver at the point of use. Aliases share an object's fields,
  * but replacing a field does not change references already taken from it. */
 function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
+  // Keep the receiver only if every reachable iterator path agrees.
+  const pending = [new Map<string, boolean>()];
+  // Share the traversal budget across replays, including callbacks that extend a collection.
+  let remainingSteps = 10_000;
+  let identity: string | undefined;
+  let fallback: string | undefined;
+  while (pending.length && remainingSteps > 0) {
+    const guards = pending.pop()!;
+    const path = resolveIdentity(object, checker, guards, remainingSteps - 1);
+    remainingSteps = path.remainingSteps;
+    fallback ??= path.value;
+    if (path.split) {
+      pending.push(new Map(guards).set(path.split, false), new Map(guards).set(path.split, true));
+    } else if (path.reached) {
+      if (identity !== undefined && identity !== path.value) return `@${object.getStart()}:${object.end}`;
+      identity = path.value;
+    }
+  }
+  return pending.length ? `@${object.getStart()}:${object.end}` : identity ?? fallback!;
+}
+
+function resolveIdentity(object: ts.Expression, checker: ts.TypeChecker, guards: Map<string, boolean>, remainingSteps: number) {
   const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
   let frame = '';
   let evaluationEnd = object.end;
   let optional = false;
+  let reached = false;
+  let split: string | undefined;
+  const guardVisits = new Map<string, number>();
   // Cursor writes are local to a branch until its reachable exits are joined.
   const cursorBranches: Map<View, Set<number>>[] = [];
   const setCursors = (view: View, cursors: Set<number>) => {
@@ -882,6 +907,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const primitive = (value: string) => {
     if (value?.startsWith('number:')) return Number(value.slice(7));
     if (value === 'true' || value === 'false') return value === 'true';
+    if (guards.has(value)) return guards.get(value);
     const n = sources.get(value);
     if (!n) return undefined;
     if (ts.isStringLiteralLike(n)) return n.text;
@@ -918,7 +944,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     return `number:${value}`;
   };
-  const truth = (expr: ts.Expression, self: string, nullish = false): boolean | undefined => {
+  const truth = (expression: ts.Expression, self: string, nullish = false): boolean | undefined => {
+    const expr = unwrapExpression(expression);
     if (!nullish && ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
       const operand = truth(expr.operand, self);
       return operand === undefined ? undefined : !operand;
@@ -951,8 +978,6 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // Iterators read the collection as they advance. Array callbacks fix the index
   // range at the start, but still fetch each element just before calling back.
   let incomplete = false;
-  // A callback can keep extending its own collection. A partial traversal cannot prove a reset.
-  let remainingSteps = 10_000;
   const indexes = (value: string) => [...keysOf(value)].filter((k) => /^\d+$/.test(k)).map(Number);
   // Deleting an element leaves a hole. Only a length write or an array operation can shrink the array.
   const lengthOf = (value: string) => variants(value).reduce((size, v) => Math.max(size, arrays.get(v) ?? 0), 0);
@@ -1070,7 +1095,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     setCursors(view, new Set([closed]));
     return sequences;
   };
-  const spreadArguments = (value: string, site: ts.Node) => {
+  const spreadAlternatives = (value: string, site: ts.Node) => {
     const owners = variants(value);
     if (!owners.some((owner) => views.has(owner)) || owners.length === 1 || !owners.every((owner) => iterable(owner))) {
       return spreadSequences(value, site);
@@ -1635,10 +1660,36 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (list) expose(list);
   };
   // A conditional write adds a possible value. Only a write known to run can discard the old one.
-  type Flow = 'stop' | 'throw' | 'break' | 'labeledBreak' | 'breakOrThrow' | 'maybe' | 'maybeBreak' | undefined;
-  const isBreak = (flow: Flow) => flow === 'break' || flow === 'labeledBreak';
+  type Flow = 'stop' | 'throw' | 'break' | ts.LabeledStatement | 'breakOrThrow' | 'maybe' | 'maybeBreak' | undefined;
+  const isBreak = (flow: Flow) => flow === 'break';
+  const loopBreak = (flow: Flow, loop: ts.IterationStatement) => {
+    if (isBreak(flow)) return true;
+    if (typeof flow !== 'object') return false;
+    let target: ts.Statement = flow.statement;
+    while (ts.isLabeledStatement(target)) target = target.statement;
+    return target === loop;
+  };
+  // Replay only decisions that can change iterator identity, cursors or which
+  // completion reaches the next statement. A boolean parameter keeps its
+  // value through aliases and negation. Other tests may change on each visit.
+  const guardKey = (condition: ts.Expression, self: string) => {
+    let test = unwrapExpression(condition);
+    while (ts.isPrefixUnaryExpression(test) && test.operator === ts.SyntaxKind.ExclamationToken) {
+      test = unwrapExpression(test.operand);
+    }
+    if (ts.isIdentifier(test)) {
+      const value = read(test, self);
+      const origin = sources.get(value);
+      if (origin && ts.isParameter(origin) && (checker.getTypeAtLocation(origin).flags & ts.TypeFlags.Boolean)) return value;
+    }
+    const site = id(condition);
+    const count = (guardVisits.get(site) ?? 0) + 1;
+    guardVisits.set(site, count);
+    return `${site}:guard:${count}`;
+  };
   const visit = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
     if (!returns && node.pos >= evaluationEnd) return;
+    reached ||= node === object;
     if (ts.isFunctionLike(node) && (returns || !contains(node, object))) {
       if (ts.isFunctionDeclaration(node) && node.body) scopes[0].set(node, source(node));
       return;
@@ -1678,19 +1729,38 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const condition = ts.isIfStatement(node) ? node.expression : node.condition;
       if (run(condition) === 'throw') return 'throw';
       const test = truth(condition, self);
-      if (test === true || (!returns && contains(yes, object))) return run(yes);
-      if (test === false || (!returns && no && contains(no, object))) return no && run(no);
-      const yesPath = branch(() => run(yes));
-      const noPath = branch(() => no && run(no));
+      const guard = test === undefined ? guardKey(condition, self) : undefined;
+      const decision = guard === undefined ? test : guards.get(guard);
+      const evaluate = (arm: typeof yes | undefined) => {
+        if (!arm) return {};
+        const flow = run(arm);
+        const value = ts.isConditionalExpression(node) && ts.isExpression(arm) && flow !== 'throw' && (returns || arm.end <= evaluationEnd)
+          ? read(arm, self) : undefined;
+        return { flow, value };
+      };
+      if (decision !== undefined || (!returns && (contains(yes, object) || (no && contains(no, object))))) {
+        const { flow, value } = evaluate((decision ?? contains(yes, object)) ? yes : no);
+        if (ts.isConditionalExpression(node) && value !== undefined) results.set(node, value);
+        return flow;
+      }
+      const yesPath = branch(() => evaluate(yes));
+      const noPath = branch(() => evaluate(no));
+      const { flow: left, value: leftValue } = yesPath.result;
+      const { flow: right, value: rightValue } = noPath.result;
+      const values = [leftValue, rightValue].filter((value) => value !== undefined);
+      if (ts.isConditionalExpression(node) && values.length) results.set(node, choice(node, new Set(values)));
+      if (guard && !split && (left !== right || yesPath.exit.size || noPath.exit.size ||
+          (leftValue !== rightValue && values.some((value) => variants(value).some((v) => views.has(v)))))) split = guard;
       joinCursors([yesPath.exit, noPath.exit]);
-      const left = yesPath.result;
-      const right = noPath.result;
-      if (!left && !right) return;
-      if (left === right && (left === 'break' || left === 'breakOrThrow')) return left;
-      if (left !== right && [left, right].every((flow) => flow === 'break' || flow === 'throw' || flow === 'breakOrThrow')) {
+      if (left === right) return left;
+      if ([left, right].every((flow) => flow === 'break' || flow === 'throw' || flow === 'breakOrThrow')) {
         return 'breakOrThrow';
       }
       return [left, right].every((flow) => !flow || flow === 'break' || flow === 'maybeBreak') ? 'maybeBreak' : 'maybe';
+    }
+    if (ts.isLabeledStatement(node)) {
+      const flow = run(node.statement);
+      return flow === node ? undefined : flow;
     }
     if (ts.isTryStatement(node)) {
       const before = possibleThrows;
@@ -1698,7 +1768,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let flow = run(node.tryBlock);
       tryDepth--;
       const handler = node.catchClause?.block;
-      if (handler) {
+      if (handler && (flow === 'throw' || possibleThrows !== before)) {
         possibleThrows = before;
         if (flow === 'throw') flow = run(handler);
         else {
@@ -1782,7 +1852,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       return;
     }
     if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
-      run(node.expression);
+      if (run(node.expression) === 'throw') return 'throw';
       const list = read(node.expression, self);
       const pass = (item: string) => {
         const outer = scopes;
@@ -1808,14 +1878,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           const item = step.value;
           const maybePass: boolean = uncertain(list) || mayBreak;
           const flow: Flow = maybePass ? possibly(() => pass(item)) : pass(item);
-          if (flow === 'break' || flow === 'breakOrThrow') {
+          if (loopBreak(flow, node) || flow === 'breakOrThrow') {
             closeGenerator(view);
             mayBreak ||= flow === 'breakOrThrow';
             break;
           }
           if (flow && flow !== 'maybe' && flow !== 'maybeBreak' && (!maybePass || view?.body)) {
             closeGenerator(view);
-            if (flow === 'labeledBreak') break;
             return maybePass ? 'maybe' : flow;
           }
           mayBreak ||= !!flow;
@@ -1846,8 +1915,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let exit = false;
       possibly(() => {
         const flow = run(node.statement);
-        if (flow && !isBreak(flow)) exit = true;
-        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && !isBreak(flow)) run(node.incrementor);
+        if (flow && !loopBreak(flow, node)) exit = true;
+        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && !loopBreak(flow, node)) run(node.incrementor);
       });
       return exit ? 'maybe' : undefined;
     }
@@ -1871,7 +1940,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
             if (run(arg) === 'throw') return 'throw';
             if (!returns && arg.end > evaluationEnd) return;
             const sequences = ts.isSpreadElement(arg)
-              ? spreadArguments(read(arg.expression, self), arg)
+              ? spreadAlternatives(read(arg.expression, self), arg)
               : [{ values: [read(arg, self)], offsets: [0], prefix: 0 }];
             if (incomplete) return;
             const nextLengths = new Set<number>();
@@ -1929,6 +1998,26 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (!returns && element.end > evaluationEnd) break;
         if (ts.isSpreadElement(element)) {
           const input = read(element.expression, self);
+          const owners = variants(input);
+          if (owners.length > 1 && owners.some((owner) => views.has(owner)) && owners.every(iterable)) {
+            const sequences = spreadAlternatives(input, element);
+            if (incomplete) return;
+            if (inside) {
+              const length = Math.max(...sequences.map(({ values }) => values.length));
+              const minLength = Math.min(...sequences.map(({ values, offsets }) => values.length - offsets.at(-1)!));
+              if (minLength < length) {
+                const start = values.length + minLength;
+                const array = source(node);
+                if (element === node.elements.at(-1) && !maySkip && !uncertainCollections.has(array)) tail = start;
+                markUncertain(array, start);
+              }
+              for (let i = 0; i < length; i++) {
+                const slot = new Set(sequences.flatMap(({ values }) => i < values.length ? [values[i]] : []));
+                values.push(choice(element, slot));
+              }
+            }
+            continue;
+          }
           const view = views.get(input);
           const exactTail = inside && element === node.elements.at(-1) && !maySkip &&
             !uncertainCollections.has(source(node)) && view && arrays.has(view.owner) && !uncertain(view.owner);
@@ -1999,18 +2088,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     } else if (ts.isBreakStatement(node)) {
       if (!node.label) return 'break';
       for (let parent = node.parent; parent; parent = parent.parent) {
-        if (ts.isForOfStatement(parent)) {
-          for (let target: ts.Node = parent; ts.isLabeledStatement(target.parent); target = target.parent) {
-            if (target.parent.label.text === node.label.text) return 'break';
-          }
-        }
-        if (ts.isIterationStatement(parent, false) || ts.isSwitchStatement(parent)) break;
+        if (ts.isLabeledStatement(parent) && parent.label.text === node.label.text) return parent;
       }
-      return 'labeledBreak';
+      return 'break';
     } else if (ts.isContinueStatement(node)) return 'maybe';
   };
   visit(scope, 'this');
-  return incomplete ? id(object) : read(object, 'this');
+  return { reached, remainingSteps, split: views.size ? split : undefined, value: incomplete ? id(object) : read(object, 'this') };
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
