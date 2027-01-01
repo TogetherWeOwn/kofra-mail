@@ -8,6 +8,8 @@ test('only an assigned Access identity can read the shared inbox or download its
   const issuer = 'https://test-team.cloudflareaccess.com';
   const audience = 'a'.repeat(64);
   const subject = 'staff-subject';
+  // Keep the 60-second fixture valid even if CI pauses between requests.
+  t.mock.timers.enable({ apis: ['Date'], now: Date.UTC(2026, 11, 1) });
   const now = Math.floor(Date.now() / 1000);
   const { publicKey, privateKey } = await generateKeyPair('RS256');
   const key = { ...await exportJWK(publicKey), kid: 'fixture-key', alg: 'RS256' };
