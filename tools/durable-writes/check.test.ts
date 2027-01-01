@@ -1972,6 +1972,52 @@ test('#294 iterator fixtures match native JavaScript', () => {
   }
 });
 
+const iteratorConversionCases = [
+  ['override via binding default', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); const [v = x.kv.put('b',2)] = it;"],
+  ['override via assignment default', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); let v; [v = x.kv.put('b',2)] = it;"],
+  ['override via spread', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); if ([...it].values().next().done) x.kv.put('b',2);"],
+  ['override via Array.from', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); if (!Array.from(it).length) x.kv.put('b',2);"],
+  ['opaque Map', "const input: [number, number][] = Reflect.get({a:[[0,1]]},'a'); if (!new Map(input).values().next().done) x.kv.put('b',2);"],
+  ['opaque array destructuring rest', "const it = [...Reflect.get({a:[1]},'a')].values(); const [...rest] = it; if (!rest.values().next().done) x.kv.put('b',2);"],
+  ['array iterator overridden through computed property', "const it = [1].values(); const k: 'next' = 'next'; it[k] = () => ({done:true,value:undefined}); const [v = x.kv.put('b',2)] = it;"],
+  ['opaque Set construction', "const input: number[]=Reflect.get({a:[1]},'a'); if (!new Set(input).values().next().done) x.kv.put('b',2);"],
+  ['aliased overridden next in spread', "const it=[1].values(), alias=it; alias.next=()=>({done:true,value:undefined}); if ([...it].values().next().done) x.kv.put('b',2);"],
+  ['opaque snapshot mapped before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); if (![...input].map(v=>v).values().next().done) x.kv.put('b',2);"],
+  ['opaque snapshot mapped with known prefix before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); const it=[0,...input].map(v=>v).values(); it.next(); if (!it.next().done) x.kv.put('b',2);"],
+  ['opaque snapshot Array.from before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); if (!Array.from([...input]).values().next().done) x.kv.put('b',2);"],
+  ['early generator close reaches a finally guarded distinct write', "function* gen(){try { yield 1; } finally { yield 2; }} const it=gen(); it.next(); if (!it.return(undefined).done) x.kv.put('b',2);"],
+  ['generator for-of close can suspend in finally', "function* gen(){try { yield 1; } finally { yield 2; yield 3; }} const it=gen(); for (const _ of it) break; if (!it.next().done) x.kv.put('b',2);"],
+  ['generator array binding close can suspend in finally', "function* gen(){try { yield 1; } finally { yield 2; yield 3; }} const it=gen(); const [v]=it; if (!it.next().done) x.kv.put('b',2);"],
+  ['generator close can suspend at an unmodeled yield', "function* gen() { try { yield 1; } finally { while (Reflect.get({ more: true }, 'more')) { yield 2; break; } } } const it = gen(); it.next(); if (!it.return(undefined).done) x.kv.put('b', 2);"],
+] as const;
+const iteratorConversionControls = [
+  ['built-in next skips the binding default', "const it = [1].values(); const [v = x.kv.put('b',2)] = it;", 's:alarm'],
+  ['known prefix survives mapping an opaque tail', "const input:number[]=Reflect.get({a:[1]},'a'); if ([0,...input].map(v=>v).values().next().done) x.kv.put('b',2);", 's:alarm'],
+  ['a finally without a yield completes the close', "function* gen(){try { yield 1; } finally { const v = 2; }} const it=gen(); for (const _ of it) break; if (!it.next().done) x.kv.put('b',2);", 's:alarm'],
+  ['next completes a close after the last finally yield', "function* gen() { try { yield 1; } finally { yield 2; } } const it = gen(); const [v] = it; if (!it.next().done) x.kv.put('b', 2);", 's:alarm'],
+  ['an empty Map has no value to iterate', "if (!new Map([]).values().next().done) x.kv.put('b', 2);", 's:alarm'],
+  ['a known Array.from input skips the empty case', "if (!Array.from([1].values()).length) x.kv.put('b', 2);", 's:alarm'],
+  ['Array.from and map keep the alarm receiver before an opaque tail', "const input: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); const it = Array.from([s, ...input]).map(v => v).values(); it.next().value.kv.put('b', 2);", 's:alarm,s:b'],
+  ['the next yield after a suspended close keeps the alarm receiver', "function* gen() { try { yield x; } finally { yield x; yield s; } } const it = gen(); const [v] = it; it.next().value.kv.put('b', 2);", 's:alarm,s:b'],
+  ...iteratorConversionCases.map(([name, body]) =>
+    [`${name} with the alarm store`, body.replace('x.kv.put', 's.kv.put'), 's:alarm,s:b'] as const),
+] as const;
+
+test('#294 iteration conversions and generator close match native JavaScript', () => {
+  for (const [name, body, expected] of [
+    ...iteratorConversionCases.map(([name, body]) => [name, body, 's:alarm,x:b'] as const),
+    ...iteratorConversionControls,
+  ]) {
+    const run = new Function('s', 'x', stripTypeScriptTypes(`void s.setAlarm(1); ${body}`));
+    const trace: string[] = [];
+    run(
+      { setAlarm: () => trace.push('s:alarm'), kv: { put: () => trace.push('s:b') } },
+      { kv: { put: () => trace.push('x:b') } },
+    );
+    assert.equal(trace.join(','), expected, name);
+  }
+});
+
 const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`);
 const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
   `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
@@ -2182,6 +2228,8 @@ for (const [name, body, expected, extra = []] of [
   ['conditional drain before argument spread may shift a following argument',
     "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it, x).kv.put('b', 2);", 'multi'],
   ...iteratorReviewCases,
+  ...iteratorConversionCases.map(([name, body]) => [name, body, 'multi'] as const),
+  ...iteratorConversionControls.map(([name, body]) => [name, body, 'single'] as const),
   ...receiverReachabilityCases.map(([name, body, expected, , extra]) => [name, body, expected, extra] as const),
 ] as const) {
   issue294[name] = ['run', expected, `
