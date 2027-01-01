@@ -17,6 +17,36 @@ async function folder(page: Page, name: 'Inbox' | 'Drafts' | 'All mail') {
   await button.click();
 }
 
+for (const [action, prefix] of [['Forward', 'Fwd'], ['Reply', 'Re']]) {
+  test(`${action} clears the truncation warning only when the entire quote is removed`, async ({ page }) => {
+    await page.goto('/');
+    await expect(page.getByRole('searchbox')).toBeEnabled();
+    await folder(page, 'All mail');
+    await page.getByRole('button', { name: /^Mira Chen.*Long plain message/ }).click();
+    await page.getByRole('button', { name: action, exact: true }).click();
+
+    const compose = page.getByRole('dialog', { name: 'New message' });
+    const body = compose.getByLabel('Message body');
+    const notice = compose.getByText(truncatedNotice, { exact: true });
+    const send = compose.getByRole('button', { name: 'Send', exact: true });
+    await expect(notice).toBeVisible();
+    await body.fill('My own words\n> Preview of long plain message');
+    await expect(notice).toBeVisible();
+    await expect(send).toHaveAccessibleDescription(/quoted text was cut off/i);
+
+    await body.fill('My own words');
+    await expect(notice).toHaveCount(0);
+    await expect(send).not.toHaveAccessibleDescription(/cut off/i);
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+    await folder(page, 'Drafts');
+    await page.getByRole('button', { name: `Open draft ${prefix}: Long plain message` }).click();
+    await expect(body).toHaveValue('My own words');
+    await expect(notice).toHaveCount(0);
+    await expect(send).not.toHaveAccessibleDescription(/cut off/i);
+  });
+}
+
 test('warns in Compose when quoted text is truncated and stays silent for short messages', async ({ page }) => {
   await page.goto('/');
   await expect(page.getByRole('searchbox')).toBeEnabled();

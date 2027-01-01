@@ -35,6 +35,8 @@
   const { lostSave, replacement: earlierReplacement, lostSend, edits } = startInitial();
   let replacement = earlierReplacement;
   let form = $state<FormEdits>(edits);
+  // Reply and forward keep the source ID even after the last line quoted by quoteMessage is removed.
+  const showTruncationWarning = $derived(quotedTextTruncated && /^[ \t]*>/m.test(form.body));
   export function snapshotEdits(): DraftEdits {
     const saveOpen = !('id' in form) && (creating || createUnconfirmed);
     const sendOpen = sending || sendUnconfirmed;
@@ -369,7 +371,7 @@
         {/each}
       </ul>
     {/if}
-    {#if quotedTextTruncated}
+    {#if showTruncationWarning}
       <p id="quoted-truncated" class="notice warning form-error" role="status">The quoted text was cut off. The end of the original message is not included.</p>
     {/if}
     {#if error}<p class="notice warning form-error" role="alert">{error}</p>{/if}
@@ -381,7 +383,7 @@
     {@render sendNotices()}
     <footer class="compose-actions">
       <button class="pill primary" type="button" disabled={!m3 || pending || conflict}
-        aria-describedby={[!m3 ? 'send-availability' : '', budgetWarning ? 'attachment-budget' : '', quotedTextTruncated ? 'quoted-truncated' : ''].filter(Boolean).join(' ') || undefined}
+        aria-describedby={[!m3 ? 'send-availability' : '', budgetWarning ? 'attachment-budget' : '', showTruncationWarning ? 'quoted-truncated' : ''].filter(Boolean).join(' ') || undefined}
         onclick={send}>{sendUnconfirmed ? 'Retry send' : 'Send'}</button>
       <label class="file-picker icon" title="Upload attachments"><Paperclip size={20} /><input type="file" multiple aria-label="Upload attachments" disabled={pending || (!draftUploads && !fileLinks)} onchange={addFiles} /></label>
       <button class="icon" type="button" aria-label="Attach from Drive" disabled><HardDrive size={20} /></button>
