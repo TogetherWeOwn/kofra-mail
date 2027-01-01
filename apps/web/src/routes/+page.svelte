@@ -105,6 +105,7 @@
   let undoPopover = $state<HTMLElement>();
   const sendTimers = new Map<string, ReturnType<typeof setTimeout>>();
   let settings = $state<Settings>();
+  let settingsError = $state<string>();
   let admin = $state(false);
   let draft = $state.raw<ComposeDraft>();
   let restoredEdits = $state.raw<DraftEdits>();
@@ -571,7 +572,6 @@
         if (location.hash !== '#mail-settings') location.hash = '#mail-settings';
         else if (!settings) {
           // A retry at the same hash will not fire hashchange.
-          clearErrors();
           syncHash();
         }
         return;
@@ -602,9 +602,13 @@
   });
   $effect(() => { undoPopover?.showPopover?.(); });
 
-  function abandonSettingsRead() {
+  function finishSettingsRead() {
     openingSettings?.abort();
     openingSettings = undefined;
+  }
+  function abandonSettingsRead() {
+    finishSettingsRead();
+    settingsError = undefined;
   }
   function leavePendingSettings() {
     abandonSettingsRead();
@@ -613,6 +617,7 @@
   }
   async function openSettings() {
     if (staffInbox || openingSettings) return;
+    settingsError = undefined;
     const attempt = openingSettings = new AbortController();
     try {
       const [value, available] = await Promise.all([api.getSettings(attempt.signal), api.listIdentities(attempt.signal)]);
@@ -621,8 +626,8 @@
       navOpen = false;
       admin = false;
       await focusHeading();
-    } catch (cause) { if (openingSettings === attempt && location.hash === '#mail-settings') showError(cause); }
-    finally { if (openingSettings === attempt) abandonSettingsRead(); }
+    } catch (cause) { if (openingSettings === attempt && location.hash === '#mail-settings') settingsError = errorMessage(cause); }
+    finally { if (openingSettings === attempt) finishSettingsRead(); }
   }
   function enterMailPanel() {
     // Keep the list for Back to mail, but retire its focus and warning ownership.
@@ -1218,6 +1223,7 @@
     {#if error}
       {#key checkAlertRevision}<p role="alert" class="notice warning">{error.message}</p>{/key}
     {/if}
+    {#if settingsError}<p role="alert" class="notice warning">{settingsError}</p>{/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />

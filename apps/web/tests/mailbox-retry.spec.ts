@@ -407,6 +407,59 @@ test.describe('Settings reads', () => {
     await expect(page).toHaveURL(/#mail-settings$/);
   });
 
+  for (const withWarnings of [false, true]) test(`Back to list clears a displayed Settings failure${withWarnings ? ' and preserves mail warnings' : ''}`, async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    await row.click();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeFocused();
+
+    const settingsFailure = page.getByRole('alert').filter({ hasText: 'Settings unavailable' });
+    const mailboxWarning = page.getByRole('alert').filter({ hasText: 'Internal error' });
+    const updateWarning = page.getByRole('alert').filter({ hasText: 'Archive unavailable' });
+    if (withWarnings) {
+      await page.route('**/api/v1/threads/update?bound=1', route => changeIn(route.request())?.folder === 'archive'
+        ? route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Archive unavailable', status: 500 } })
+        : route.fallback());
+      await page.getByRole('button', { name: 'Archive', exact: true }).click();
+      await expect(updateWarning).toBeVisible();
+      const { reading, failRead } = await failNextSessionRead(page);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await reading;
+      failRead();
+      await expect(mailboxWarning).toBeVisible();
+    }
+
+    await page.route(endpoint('settings'), route => route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 }
+    }), { times: 1 });
+    const failed = page.waitForResponse(endpoint('settings'));
+    await clickSettings(page);
+    expect((await failed).status()).toBe(500);
+    await expect(settingsFailure).toBeVisible();
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Back to list' }).click();
+    await expect(row).toBeFocused();
+    await expect(page).toHaveURL(/#mail$/);
+    await expect.soft(settingsFailure).toHaveCount(0);
+    if (withWarnings) {
+      await expect.soft(mailboxWarning).toBeVisible();
+      await expect.soft(updateWarning).toBeVisible();
+    }
+
+    const reopened = Promise.all(reads.map(read => page.waitForResponse(endpoint(read))));
+    await clickSettings(page);
+    expect((await reopened).map(response => response.status())).toEqual([200, 200]);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
+    await expect.soft(settingsFailure).toHaveCount(0);
+    if (withWarnings) {
+      await expect.soft(mailboxWarning).toBeVisible();
+      await expect.soft(updateWarning).toBeVisible();
+    }
+  });
+
   for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
     await letFirstSettingsReadFinish(page);
     await ready(page);
