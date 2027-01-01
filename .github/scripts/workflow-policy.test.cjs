@@ -1005,6 +1005,7 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 });
 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
+const browserInvocation = /^[ \t]*(?:npm[ \t]+run(?:-script)?[ \t]+test:e2e|(?:(?:npx|npm[ \t]+exec[ \t]+--)[ \t]+)?playwright[ \t]+test)(?=[\s;&|]|$)/m;
 const installCommand = "npm exec -- playwright install --with-deps chromium";
 
 function browserStep(steps) {
@@ -1045,7 +1046,7 @@ function hasBrowserGuard(job) {
 
 function assertBrowserJob(jobs) {
   const browserJobs = Object.entries(jobs).flatMap(([id, { steps }]) =>
-    (steps ?? []).filter(({ run }) => run === browserCommand).map(() => id));
+    (steps ?? []).filter(({ run }) => browserInvocation.test(run ?? "")).map(() => id));
   assert.deepEqual(browserJobs, ["mail_browser"], "Run the sharded browser command exactly once, in mail_browser");
   const job = jobs.mail_browser;
   assert.deepEqual(needed(job), ["changes"], "mail_browser must depend only on changes");
@@ -1084,6 +1085,33 @@ test("ci.yml: browser policy rejects a second shard matrix even when Check needs
   jobs.check.needs.push("mail_browser_copy");
   assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
 });
+
+for (const [label, axis, command, uploadTraces] of [
+  ["without trace upload", "shard", "npm run test:e2e --", false],
+  ["with a different matrix axis", "part", "npm exec -- playwright test", true],
+]) {
+  test(`ci.yml: browser policy rejects a differently named second 12-shard job ${label}`, () => {
+    const jobs = structuredClone(workflowFor("ci.yml").jobs);
+    const extra = structuredClone(jobs.mail_browser);
+    const browser = browserStep(extra.steps);
+    const trace = assertTraceDelivery(extra);
+    extra.name = "Additional Playwright coverage";
+    if (axis !== "shard") {
+      extra.strategy.matrix = { include: extra.strategy.matrix.shard.map((shard) => ({ [axis]: shard })) };
+    }
+    browser.run = `${command} --shard="\${{ matrix.${axis} }}/12"`;
+    delete browser.env;
+    if (uploadTraces) {
+      browser["working-directory"] = "apps/web";
+      trace.with.name = `extra-playwright-traces-\${{ matrix.${axis} }}`;
+    } else {
+      extra.steps.splice(extra.steps.indexOf(trace), 1);
+    }
+    jobs.extra_coverage = extra;
+    jobs.check.needs.push("extra_coverage");
+    assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+  });
+}
 
 test("ci.yml: browser policy accepts a resized matrix, equivalent guard syntax, and unrelated jobs", () => {
   const jobs = browserJobsFixture();
@@ -1187,7 +1215,7 @@ function assertTraceDelivery({ strategy, steps }) {
   const traceParts = tracePath.split("/");
   const tracePrefixes = traceParts.map((_, i) => traceParts.slice(0, i + 1).join("/"));
   function overlapsTraces(line) {
-    const input = line.trim();
+    const input = line.trim().replaceAll("\\", "/");
     const negation = input.match(/^!*/)[0];
     const include = input.slice(negation.length);
     if (!include || include.startsWith("#") || negation.length % 2 !== 0) return false;
@@ -1196,7 +1224,7 @@ function assertTraceDelivery({ strategy, steps }) {
     const workspaceRelative = include.replace(/^\$\{\{\s*github\.workspace\s*\}\}(?=\/|$)/i, ".");
     // The artifact action treats brace expansion and extglob syntax as literal text.
     const pattern = posix.normalize(workspaceRelative).replace(/\/$/, "")
-      .replace(/\\.|[{}()]/g, (part) => part.length === 1 ? `\\${part}` : part);
+      .replace(/[{}()]/g, "\\$&");
     if (pattern === ".") return true;
 
     // An upload can match the trace directory, one of its parents, or a path inside it.
@@ -1350,6 +1378,8 @@ for (const [position, offset, path] of [
   ["with a wildcard trace directory after the allowed upload", 1, "apps/web/test-*/**"],
   ["with a GitHub workspace-prefixed trace directory", 0, "${{ github.workspace }}/apps/web/test-results"],
   ["with a GitHub workspace-prefixed trace glob among multiple paths", 1, "|\n  logs\n  ${{ github.workspace }}/apps/web/test-*/**\n  reports"],
+  ["with backslashes in a nested trace path", 0, String.raw`apps\web\test-results\example\trace.zip`],
+  ["with mixed separators in a workspace-prefixed trace glob", 1, "${{ github.workspace }}\\apps/web\\test-*\\**"],
   ["with a single-character wildcard", 0, "./apps/web/test-?esults/"],
   ["with a character class in a parent directory", 1, "apps/w[b-e]b/"],
   ["with a leading globstar and a nested trace", 1, "'**/test-results/**/trace.zip'"],
@@ -1382,7 +1412,7 @@ test("ci.yml: trace policy allows unrelated logs and reports on either side of t
 test("ci.yml: trace policy allows unrelated uploads with GitHub workspace prefixes", () => {
   const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
   const trace = assertTraceDelivery(job);
-  const reports = parse("|\n  ${{ github.workspace }}/apps/web/playwright-report/**\n  ${{github.workspace}}/apps/web/test-results-report");
+  const reports = parse("|\n  ${{ github.workspace }}/apps/web/playwright-report/**\n  ${{github.workspace}}/apps/web/test-results-report\n  ${{ github.workspace }}\\apps/web\\playwright-report\\**");
   job.steps.push({ uses: trace.uses, with: { name: "reports", path: reports, "retention-days": 30 } });
   assert.equal(assertTraceDelivery(job), trace);
 });
