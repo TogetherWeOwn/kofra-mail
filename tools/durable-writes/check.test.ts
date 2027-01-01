@@ -2164,6 +2164,25 @@ const uncertainArrayCases = [
     'single', ['s:alarm,s:b'], []],
 ] as const;
 const receiverReachabilityCases = [
+  ...([
+    ['lookup can miss a conditional constructor entry', 'flag ? [[0, 1]] : []', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+    ['lookup misses in an empty constructor', '[]', '', 'multi', ['s:alarm,x:b']],
+    ['lookup finds a definite constructor entry', '[[0, 1]]', '', 'single', ['s:alarm']],
+    ['lookup finds a definite prefix before a conditional constructor entry',
+      '[[0, 1], ...(flag ? [[1, 1] as const] : [])]', '', 'single', ['s:alarm']],
+    ['lookup can miss a conditional constructor entry after a definite prefix',
+      '[[1, 1], ...(flag ? [[0, 1] as const] : [])]', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+    ['lookup finds a reinserted conditional constructor entry', 'flag ? [[0, 1]] : []', 'm.set(0, 1);', 'single', ['s:alarm']],
+    ['lookup finds a definite entry after an optional constructor overwrite',
+      '[[0, 1], ...(flag ? [[0, 2] as const] : [])]', '', 'single', ['s:alarm']],
+    ['lookup can use a falsy optional constructor overwrite',
+      '[[0, 1], ...(flag ? [[0, 0] as const] : [])]', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+  ] as const).map(([name, input, update, verdict, traces]) =>
+    [`Map ${name}`, `const m = new Map(${input}); ${update} if (!m.get(0)) x.kv.put('b', 2);`,
+      verdict, traces, []] as const),
+  ['Map lookup can run a default after a conditional constructor omits the entry',
+    "const m = new Map(flag ? [[0, s]] : []); const [v = x] = [m.get(0)]; v.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
   ...(['binding', 'assignment'] as const).flatMap((pattern) => {
     const destructure = (elements: string, input: string) => pattern === 'binding' ?
       `const [${elements}] = ${input};` : `[${elements}] = ${input};`;
@@ -2174,7 +2193,29 @@ const receiverReachabilityCases = [
     const collection = (kind: 'Map' | 'Set', prefix: string, iterable: string, index = '', condition = 'entry') =>
       `${prefix} ${pattern === 'assignment' ? 'let entry;' : ''}
         ${destructure(`${index}entry`, `new ${kind}(${iterable})`)} if (${condition}) x.kv.put('b', 2);`;
+    const getter = (initial: 's' | 'x', body: string, elided: boolean, reset = false) => {
+      const step = destructure(elided ? ',' : 'item', 'it');
+      const consume = reset ? `try { ${step} v = s; } catch {}` : step;
+      return `let v = ${initial}; ${pattern === 'assignment' ? 'let item;' : ''} const it = [1].values();
+        it.next = () => ({ done: false as const, get value() { ${body} } });
+        ${consume} v.kv.put('b', 2);`;
+    };
     return [
+      [`${pattern} elision skips a value getter that assigns the alarm store`,
+        getter('x', 'v = s; return 1;', true), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} elision skips a value getter that assigns a distinct store`,
+        getter('s', 'v = x; return 1;', true), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} named element reads a value getter`,
+        getter('x', 'v = s; return 1;', false), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} elision skips a throwing value getter`,
+        getter('x', 'throw 1;', true, true), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} named element propagates a throwing value getter`,
+        getter('x', 'throw 1;', false, true), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} elision checks a throwing done getter`,
+        `let v = x; const it = [1].values();
+          it.next = () => ({ get done(): false { throw 1; }, value: 1 });
+          try { ${destructure(',', 'it')} v = s; } catch {} v.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
       ...(['Map', 'Set'] as const).flatMap((kind) => {
         const [type, item, tail] = kind === 'Map' ? ['[number, number]', '[0, 1]', '[1, 2]'] : ['number', '1', '2'];
         const input = (value: string) => `const input: ${type}[] = Reflect.get({ a: [${value}] }, 'a');`;

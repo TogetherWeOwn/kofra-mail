@@ -818,7 +818,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     uncertainCollections.set(owner, Math.min(from, uncertainCollections.get(owner) ?? from));
     if (branchGuard && !collectionGuards.has(owner)) collectionGuards.set(owner, branchGuard);
   };
-  // A possibly deleted entry still participates in iteration and may be absent on lookup.
+  // An entry that is only present on some paths still participates in iteration.
   type MapEntry = [key: string, value: string, mayBeAbsent?: boolean];
   const maps = new Map<string, Map<string, MapEntry>>();
   const mapsWithUnknownKeys = new Set<string>();
@@ -1460,7 +1460,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         return;
       }
     }) : action();
-    const overrideStep = (element: ts.Node) => {
+    const overrideStep = (element: ts.Node, elided = false) => {
       const unknown = () => choice(element, new Set([`${id(element)}:item`, 'undefined']));
       if (!fn) {
         checkIteratorAdvance(value);
@@ -1489,7 +1489,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             if (thrown.delete(element)) throw generatorThrow;
             return item;
           };
-          const item = finished === true ? 'undefined' : whenOpen(readItem, finished === undefined);
+          const item = elided || finished === true ? 'undefined' : whenOpen(readItem, finished === undefined);
           return { finished, item };
         };
         const candidates = variants(result);
@@ -1505,7 +1505,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     };
     const next = (element: ts.Node, index: number, rest: boolean) => {
       if (overridden) {
-        if (!rest) return overrideStep(element);
+        if (!rest) return overrideStep(element, ts.isOmittedExpression(element));
         const remaining: string[] = [];
         while (done === false) {
           const item = overrideStep(element);
@@ -1861,7 +1861,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       }
     }
     const previous = entries.get(key);
-    if (maybe && !previous) markUncertain(list);
+    if (maybe && !previous) markUncertain(list, entries.size);
     entries.set(key, [argument, maybe ? choice(site, new Set([previous?.[1] ?? 'undefined', value])) : value,
       maybe && (!previous || previous[2])]);
   };
@@ -2821,27 +2821,25 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         const cursors = view?.cursors;
         const canIterate = input !== 'undefined' && primitive(input) !== null;
         const opaque = canIterate ? opaqueIteration(input, cursors) : undefined;
-        if (uncertain(input)) {
-          if (opaque === undefined) markUncertain(owner);
-          mapsWithUncertainInput.add(owner);
-        }
-        let stable = !alternatives.has(input) && !view?.escaped && (view?.cursors.size ?? 0) <= 1 ?
-          Math.min(opaque ?? 0, optionalArrayTail.get(view?.owner ?? input) ?? Infinity) : 0;
+        if (uncertain(input)) mapsWithUncertainInput.add(owner);
+        const backing = view?.owner ?? input;
+        const start = view?.cursors.values().next().value ?? 0;
+        const limit = view?.escaped || (cursors?.size ?? 0) > 1 ? 0 : opaque ?? Infinity;
+        let index = 0;
         let prefix = 0;
         let knownPrefixKeys = true;
         for (const item of iterate(input, node)) {
+          const stable = Math.min(limit, Math.min(stablePrefix(backing), optionalArrayTail.get(backing) ?? Infinity) - start);
+          const maybe = index++ >= stable;
           const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
           if (key && value) {
             // Only definite, distinct insertions contribute to the prefix before an opaque tail.
-            if (stable > 0) {
+            if (!maybe && (prefix === 0 || knownPrefixKeys)) {
               knownPrefixKeys &&= knownMapKey(key);
-              if (!prefix || knownPrefixKeys) {
-                if (!entries.has(mapKey(key))) prefix++;
-              } else stable = 0;
+              if ((!prefix || knownPrefixKeys) && !entries.has(mapKey(key))) prefix++;
             }
-            setMapEntry(owner, entries, key, value, node);
+            setMapEntry(owner, entries, key, value, node, maybe);
           }
-          stable--;
         }
         if (canIterate && (opaque !== undefined || opaqueIteration(input, cursors) !== undefined)) {
           if (!sets.has(owner)) {
