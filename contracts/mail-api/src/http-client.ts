@@ -121,6 +121,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
   }
 
   async function request<K extends Operation>(operation: K, call: Call = {}): Promise<Awaited<ReturnType<MailService[K]>>> {
+    call.signal?.throwIfAborted();
     const route = ROUTES[operation];
     const query = new URLSearchParams();
     for (const [name, value] of Object.entries(call.query ?? {})) {
@@ -216,8 +217,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     createLabel: (json, options) => request('createLabel', { json, options }),
     renameLabel: (labelId, json) => request('renameLabel', { params: { labelId }, json }),
     deleteLabel: (labelId) => request('deleteLabel', { params: { labelId } }),
-    listIdentities: () => request('listIdentities'),
-    getSettings: () => request('getSettings'),
+    listIdentities: (signal) => request('listIdentities', { signal }),
+    getSettings: (signal) => request('getSettings', { signal }),
     updateSettings: (json) => request('updateSettings', { json }),
     listDrafts: (query) => request('listDrafts', { query }),
     getDraft: (draftId) => request('getDraft', { params: { draftId } }),

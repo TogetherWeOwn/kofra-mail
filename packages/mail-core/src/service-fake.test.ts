@@ -7,6 +7,17 @@ import { createFakeMailHarness } from './service-fake.ts';
 defineConformance('in-memory fake', async () => createFakeMailHarness({ contentOrigin: 'https://content.usercontent.example' }));
 defineConformance('in-memory fake, Drive off', async () => createFakeMailHarness({ contentOrigin: 'https://content.usercontent.example', drive: false }));
 
+for (const operation of ['getSettings', 'listIdentities'] as const) {
+  test(`the fake skips a pre-cancelled ${operation} and allows a retry`, async () => {
+    const mail = createFakeMailHarness().as('member');
+    const expected = await mail[operation]();
+    const reason = { message: 'left Settings' };
+
+    await assert.rejects(mail[operation](AbortSignal.abort(reason)), error => error === reason);
+    assert.deepEqual(await mail[operation](new AbortController().signal), expected);
+  });
+}
+
 test('a workspace cannot register a domain already used by another workspace', async () => {
   const harness = createFakeMailHarness();
   const foreignAdmin = harness.as('foreignAdmin');
