@@ -286,6 +286,7 @@ test.describe('Settings reads', () => {
       window.fetch = async (input, init) => {
         if (input !== '/api/v1/settings' || !first) return fetch(input, init);
         first = false;
+        init?.signal?.addEventListener('abort', () => { document.documentElement.dataset.lateSettingsRead = 'aborted'; }, { once: true });
         const response = await fetch(input, { ...init, signal: undefined });
         const json = response.json.bind(response);
         response.json = async () => {
@@ -373,6 +374,31 @@ test.describe('Settings reads', () => {
     await expect.soft(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
     await expect.soft(page.getByRole('alert')).toHaveCount(0);
     await expect(page).toHaveURL(/#mail$/);
+  });
+
+  test('Compose abandons a pending Settings read and ignores its late success', async ({ page }) => {
+    await letFirstSettingsReadFinish(page);
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const held = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([held.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Compose', exact: true }).click();
+    const compose = page.getByRole('dialog', { name: 'New message' });
+    const subject = compose.getByLabel('Subject');
+    await subject.fill('Still composing');
+    const html = page.locator('html');
+    await expect.soft(html).toHaveAttribute('data-late-settings-read', 'aborted');
+
+    await stale.continue();
+    await expect(html).toHaveAttribute('data-late-settings-read', 'finished');
+    await expect.soft(page.getByRole('heading', { name: 'Mail settings', includeHidden: true })).toHaveCount(0);
+    await expect.soft(page).toHaveURL(/#mail$/);
+    await expect(compose).toBeVisible();
+    await expect(subject).toBeFocused();
+    await expect(subject).toHaveValue('Still composing');
   });
 
   for (const outcome of ['success', 'failure'] as const) test(`Back to list ignores a late Settings ${outcome}`, async ({ page }) => {

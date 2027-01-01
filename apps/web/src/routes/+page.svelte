@@ -1225,7 +1225,10 @@
 </TopBar>
 <div class="frame" class:nav-collapsed={navCollapsed}>
   {#if navOpen}<button class="backdrop" aria-label="Close mail navigation" onclick={() => navOpen = false}></button>{/if}
-  {#if !staffInbox}<button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => compose()}><Pencil size={19} /> Compose</button>{/if}
+  {#if !staffInbox}<button class="compose-trigger pill primary" disabled={!canUseMail} onclick={() => {
+    if (!settings) leavePendingSettings();
+    void compose();
+  }}><Pencil size={19} /> Compose</button>{/if}
   <nav id="mail-nav" class:mobile-open={navOpen} aria-label="Mail navigation">
     <ul>
       {#each availableLinks as item (item.key)}
