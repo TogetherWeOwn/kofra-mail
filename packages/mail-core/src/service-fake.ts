@@ -1091,6 +1091,12 @@ export function createFakeMailHarness(options: { contentOrigin?: string; start?:
             if (!admin) fail('forbidden');
             if (route.reauth && now - authTime > maxAuthAge * second) fail('reauth_required', { maxAgeSeconds: maxAuthAge });
           } else if (op !== 'getSession') mailbox();
+          const options = input.at(-1);
+          if (route.idempotency === 'required' && options && typeof options === 'object') {
+            // HTTP lifecycle callbacks are client-side and never cross the request boundary.
+            const { onDispatch: _onDispatch, onAnswer: _onAnswer, ...requestOptions } = options as Idempotent;
+            input[input.length - 1] = requestOptions;
+          }
           return copy(await Reflect.apply(target[op], target, copy(input)));
         };
       },
