@@ -1401,6 +1401,14 @@ for (const [label, order, change, expected] of [
     'let v; if (Math.random() < 0.5) Array.from(it); [v = s] = it;', 'single'],
   ['conditional drain may run assignment default', 's',
     'let v = s, r; if (Math.random() < 0.5) Array.from(it); [r = (v = x)] = it;', 'multi'],
+  ['assignment default after conditional drain and definite exhaustion', 's',
+    'let v = s, r; if (Math.random() < 0.5) Array.from(it); it.next(); [r = (v = x)] = it;', 'multi'],
+  ['assignment default after conditional drain and full traversal', 's, s',
+    'let v = s, r; if (Math.random() < 0.5) Array.from(it); Array.from(it); [r = (v = x)] = it;', 'multi'],
+  ['conditional drain followed by a loop break can leave the second store', 's, x',
+    'if (Math.random() < 0.5) Array.from(it); for (const item of it) break; const [v = s] = it;', 'multi'],
+  ['conditional drain followed by a loop break keeps identical stores', 's, s',
+    'if (Math.random() < 0.5) Array.from(it); for (const item of it) break; const [v = s] = it;', 'single'],
   ['conditional advance cannot exhaust two items', 's, x',
     'let v = s, r; if (Math.random() < 0.5) it.next(); [r = (v = x)] = it;', 'single'],
   ['partial loop may leave the second store', 's, x',
@@ -1422,6 +1430,14 @@ for (const [label, order, change, expected] of [
   ['index before later increment selects x', 'x, s', 'let i = 0; const v = pick(arr[i], i++);', 'multi'],
   ['index after earlier increment', 'x, s', 'let i = 0; function last(n: number, store: DurableObjectStorage) { return store; } const v = last(i++, arr[i]);', 'single'],
   ['captured index in helper', 's, x', 'let i = 0; function at(n: number, ignored: number) { return arr[n]; } const v = at(i, i++);', 'single'],
+  ['call captures a function before an argument reassigns it', '',
+    'let select = (_: unknown) => x; const v = select(select = () => s);', 'multi'],
+  ['call captures a method receiver before an argument reassigns it', '',
+    'let target = { s, update(_: unknown) { this.s = x; } }; const first = target, other = { ...target }; target.update(target = other); const v = first.s;', 'multi'],
+  ['computed access captures its receiver before evaluating the key', '',
+    'let target = [s]; const other = [x]; const v = target[(target = other, 0)];', 'single'],
+  ['Object.assign captures a source before a later argument reassigns it', '',
+    'const dest = { s }; let from = { s: x }; Object.assign(dest, from, (from = { s }, {})); const v = dest.s;', 'multi'],
   ['unknown index', 's, x', 'let i = s === x ? 0 : 1; const v = pick(arr[i], i++);', 'multi'],
 ] as const) {
   storageCases[`receiver evaluation order: ${label}`] = ['run', expected, `
@@ -1452,6 +1468,22 @@ const followUps: typeof VERDICTS = {
       await bucket.delete('b');
     }`],
   ...storageCases,
+  'argument spread drains an iterator before a write in a later argument': ['run', 'multi', `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function ignore(...args: unknown[]) {}
+      const it = [s].values();
+      let v = s;
+      void s.setAlarm(1);
+      ignore(...it, ([v = x] = it, v.kv.put('b', 2)));
+    }`],
+  'argument spread keeps the same store for a write in a later argument': ['run', 'single', `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function ignore(...args: unknown[]) {}
+      const it = [x].values();
+      let v = s;
+      void s.setAlarm(1);
+      ignore(...it, ([v = s] = it, v.kv.put('b', 2)));
+    }`],
   'catch restores after rejected selection': ['run', 'single', `
     export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
       const h = { s };

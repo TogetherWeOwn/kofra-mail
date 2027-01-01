@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
 import { createServer, type RequestListener } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { expect, test as playwright, type Frame, type Page } from '@playwright/test';
+import { errors, expect, test as playwright, type Frame, type Page } from '@playwright/test';
 import { svelte, vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { build } from 'vite';
 import { createSignedRuntime } from '../../../workers/mail-content/test/signed-runtime.ts';
@@ -19,10 +20,216 @@ interface Parsed { subject: string; body: string; attachments: { part: number }[
 const { parseMail }: { parseMail(raw: Uint8Array<ArrayBuffer>, key: string, mailApi: boolean): Promise<Parsed> } =
   await import(new URL('../../../workers/mail-backend/src/parse-mail.ts', import.meta.url).href);
 
-async function listen(handler: RequestListener) {
-  const server = createServer(handler);
+function reportFailures(errors: unknown[]) {
+  if (errors.length === 1) throw errors[0];
+  if (errors.length) throw new AggregateError(errors, 'Fixture requests failed');
+}
+
+async function listen(handler: (...args: Parameters<RequestListener>) => Promise<void>) {
+  const pending = new Set<Promise<void>>();
+  const errors: unknown[] = [];
+  const server = createServer((request, response) => {
+    const task = Promise.try(handler, request, response).catch((error: unknown) => {
+      errors.push(error);
+      if (response.destroyed) return;
+      if (response.headersSent) response.destroy();
+      else response.writeHead(500).end('Fixture request failed');
+    }).finally(() => pending.delete(task));
+    pending.add(task);
+  });
   await new Promise<void>((resolve, reject) => server.listen(0, '127.0.0.1', resolve).once('error', reject));
-  return { port: (server.address() as AddressInfo).port, close: () => { server.closeAllConnections(); return new Promise((resolve) => server.close(resolve)); } };
+  async function drain() {
+    // A disconnected browser can leave a handler waiting on the worker.
+    while (pending.size) await Promise.all(pending);
+    reportFailures(errors.splice(0));
+  }
+  let closing: Promise<void> | undefined;
+  function close() {
+    if (closing) return closing;
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    closing = closed.then(drain);
+    server.closeAllConnections();
+    return closing;
+  }
+  return { port: (server.address() as AddressInfo).port, drain, close };
+}
+
+function deferFixtureResponse() {
+  const body = Promise.withResolvers<string>();
+  return {
+    resolve: body.resolve,
+    reject: body.reject,
+    async response() { return new Response(await body.promise); },
+  };
+}
+
+async function checkListenerReleased(port: number) {
+  const probe = createServer();
+  await new Promise<void>((resolve, reject) => probe.listen(port, '127.0.0.1', resolve).once('error', reject));
+  await new Promise<void>((resolve) => probe.close(() => resolve()));
+}
+
+playwright('fixture teardown succeeds repeatedly after a healthy request', async ({ request }) => {
+  const server = await listen(async (_, response) => { response.end('ok'); });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(await result.text()).toBe('ok');
+  } finally {
+    await Promise.all([server.close(), server.close()]);
+    await server.close();
+  }
+});
+
+playwright('fixture teardown reports a synchronous throw', async ({ request }) => {
+  const failure = new Error('fixture threw');
+  const server = await listen(() => { throw failure; });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(result.status()).toBe(500);
+  } finally {
+    await expect(server.close()).rejects.toBe(failure);
+  }
+});
+
+playwright('fixture teardown preserves a rejection that cannot be converted to text', async ({ request }) => {
+  const failure: unknown = Object.create(null);
+  const server = await listen(async () => { throw failure; });
+  try {
+    const result = await request.get(`http://127.0.0.1:${server.port}/`);
+    expect(result.status()).toBe(500);
+    expect(await result.text()).toBe('Fixture request failed');
+  } finally {
+    await expect(server.close()).rejects.toBe(failure);
+  }
+});
+
+playwright('fixture delivers separate bodies to concurrent and repeated requests', async ({ request }) => {
+  const answer = deferFixtureResponse();
+  const bothStarted = Promise.withResolvers<void>();
+  let started = 0;
+  const server = await listen(async (_, response) => {
+    if (++started === 2) bothStarted.resolve();
+    response.end(await (await answer.response()).text());
+  });
+  const url = `http://127.0.0.1:${server.port}/`;
+  try {
+    const pending = Promise.all([request.get(url), request.get(url)]);
+    await Promise.race([bothStarted.promise, pending]);
+    answer.resolve('done');
+    const results = [...await pending, await request.get(url)];
+    for (const result of results) {
+      expect(result.status()).toBe(200);
+      expect(await result.text()).toBe('done');
+    }
+  } finally {
+    answer.resolve('done');
+    await server.close();
+  }
+});
+
+async function checkDisconnect(
+  page: Pick<Page, 'goto' | 'close'>,
+  outcome: 'late rejection' | 'delayed success',
+  timeout?: PromiseWithResolvers<never>,
+  requestCount = 1,
+) {
+  const started = Promise.withResolvers<void>();
+  const disconnected = Promise.withResolvers<void>();
+  const answer = deferFixtureResponse();
+  let startsRemaining = requestCount;
+  let closesRemaining = requestCount;
+  const server = await listen(async (_, response) => {
+    response.once('close', () => {
+      if (--closesRemaining === 0) disconnected.resolve();
+    });
+    if (--startsRemaining === 0) started.resolve();
+    response.end(await (await answer.response()).text());
+  });
+  const deadline = timeout ?? Promise.withResolvers<never>();
+  const timer = setTimeout(() => deadline.reject(new Error('Timed out waiting for disconnect')), 10_000);
+  const wait = (...events: Promise<unknown>[]) => Promise.race([...events, deadline.promise]);
+  let failure: Error | undefined;
+  try {
+    const navigation = page.goto(`http://127.0.0.1:${server.port}/`);
+    // Surface navigation failures before the request starts. Closing the page then interrupts goto.
+    await wait(started.promise, navigation);
+    await wait(page.close());
+    await wait(disconnected.promise);
+    await wait(expect(navigation).rejects.toThrow());
+
+    const closing = server.close();
+    const concurrent = server.close();
+    const early = await Promise.race([closing.then(() => true), setImmediate(false)]);
+    if (outcome === 'late rejection') {
+      failure = new Error('fixture fetch failed');
+      answer.reject(failure);
+      await Promise.all([closing, concurrent].map((result) => expect(result).rejects.toBe(failure)));
+    } else {
+      answer.resolve('done');
+      await Promise.all([closing, concurrent]);
+    }
+    expect(early).toBe(false);
+  } finally {
+    clearTimeout(timer);
+    // Release the handler before close drains it, even if the page never disconnected.
+    answer.resolve('done');
+    if (failure) await expect(server.close()).rejects.toBe(failure);
+    else await server.close();
+  }
+}
+
+playwright('fixture teardown preserves a navigation timeout with concurrent requests', async ({ page, request }) => {
+  let port = 0;
+  let navigation: ReturnType<Page['goto']>;
+  let secondRequest: Promise<unknown> | undefined;
+  let navigationError: unknown;
+  const result = await checkDisconnect({
+    goto(url) {
+      port = Number(new URL(url).port);
+      secondRequest = request.get(url).catch((error: unknown) => error);
+      navigation = page.goto(url, { timeout: 2_000 });
+      return navigation;
+    },
+    async close() {
+      // The helper reaches this point only after both requests are waiting for the answer.
+      await navigation.catch((error: unknown) => {
+        navigationError = error;
+        throw error;
+      });
+    },
+  }, 'delayed success', undefined, 2).catch((error: unknown) => error);
+  await secondRequest;
+  await checkListenerReleased(port);
+  expect(navigationError).toBeInstanceOf(errors.TimeoutError);
+  expect(result).toBe(navigationError);
+});
+
+for (const outcome of ['late rejection', 'delayed success'] as const) {
+  playwright(`fixture teardown waits for ${outcome} after disconnect`, async ({ page }) => {
+    await checkDisconnect(page, outcome);
+  });
+}
+
+for (const stage of ['navigation failure', 'close rejection', 'disconnect timeout']) {
+  playwright(`fixture teardown releases the listener after ${stage}`, async ({ page }) => {
+    const failure = new Error(stage);
+    const deadline = Promise.withResolvers<never>();
+    let port = 0;
+    const result = checkDisconnect({
+      async goto(url) {
+        port = Number(new URL(url).port);
+        if (stage === 'navigation failure') throw failure;
+        return page.goto(url);
+      },
+      async close() {
+        if (stage === 'close rejection') throw failure;
+        // Leave the connection open and expire the deadline on the next turn.
+        globalThis.setImmediate(() => deadline.reject(failure));
+      },
+    }, 'delayed success', deadline);
+    await expect(result).rejects.toBe(failure);
+    await checkListenerReleased(port);
+  });
 }
 
 async function startReader() {
@@ -32,14 +239,12 @@ async function startReader() {
   const app = await listen(async (request, response) => {
     const url = new URL(request.url ?? '/', appOrigin);
     const send = (type: string, body: string) => response.writeHead(200, { 'content-type': type, 'content-security-policy': `frame-src ${contentOrigin}; object-src 'none'` }).end(body);
-    try {
-      if (url.pathname === '/') send('text/html; charset=utf-8', '<!doctype html><html lang="en"><title>Mail</title><meta name="viewport" content="width=device-width, initial-scale=1"><main></main><script type="module" src="/reader.js"></script></html>');
-      else if (url.pathname === '/reader.js') send('text/javascript', script);
-      else if (url.pathname === '/messages') send('application/json', JSON.stringify({ origin: contentOrigin, messages: await load(Number(url.searchParams.get('from'))) }));
-      else if (url.pathname === '/body-url') {
-        send('application/json', JSON.stringify(await worker.bodyUrl(url.searchParams.get('id')!, url.searchParams.get('images') === 'true')));
-      } else response.writeHead(404).end();
-    } catch (error) { response.writeHead(500).end(String(error)); }
+    if (url.pathname === '/') send('text/html; charset=utf-8', '<!doctype html><html lang="en"><title>Mail</title><meta name="viewport" content="width=device-width, initial-scale=1"><main></main><script type="module" src="/reader.js"></script></html>');
+    else if (url.pathname === '/reader.js') send('text/javascript', script);
+    else if (url.pathname === '/messages') send('application/json', JSON.stringify({ origin: contentOrigin, messages: await load(Number(url.searchParams.get('from'))) }));
+    else if (url.pathname === '/body-url') {
+      send('application/json', JSON.stringify(await worker.bodyUrl(url.searchParams.get('id')!, url.searchParams.get('images') === 'true')));
+    } else response.writeHead(404).end();
   });
   const content = await listen(async (request, response) => {
     const answer = await worker.fetch(request.url!, request.method);
@@ -74,15 +279,23 @@ async function startReader() {
       return { id, subject: parsed.subject, text: parsed.body, textTruncated: !hasHtml, hasHtml, remoteImages, verdict: { level: item.verdict } };
     }));
   }
-  return { appOrigin, contentOrigin, mail, fetched: () => fetched, async close() { await Promise.all([app.close(), content.close(), worker.dispose()]); } };
+  async function settle(action: 'drain' | 'close') {
+    const results = await Promise.allSettled([app[action](), content[action]()]);
+    if (action === 'close') await worker.dispose();
+    reportFailures(results.filter((result) => result.status === 'rejected').map((result) => result.reason));
+  }
+  return { appOrigin, contentOrigin, mail, fetched: () => fetched, settle };
 }
 
 type Reader = Awaited<ReturnType<typeof startReader>>;
-const test = playwright.extend<object, { reader: Reader }>({
+const test = playwright.extend<{ requests: void }, { reader: Reader }>({
+  // Start before the page fixture so teardown checks this batch after the page closes.
+  requests: [async ({ reader }, use) => {
+    try { await use(); } finally { await reader.settle('drain'); }
+  }, { auto: true }],
   reader: [async ({}, use) => {
     const reader = await startReader();
-    await use(reader);
-    await reader.close();
+    try { await use(reader); } finally { await reader.settle('close'); }
   }, { scope: 'worker', timeout: 60_000 }],
 });
 // The trace recorder adds its own script to every frame, and the sandbox reports each one as blocked.

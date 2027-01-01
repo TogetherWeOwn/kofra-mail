@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createHttpMailService, ERROR_STATUS, isMailApiError, LIMITS } from './index.ts';
-import type { DraftInput, Idempotent, Problem, Session } from './index.ts';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { createHttpMailService, ERROR_STATUS, isMailApiError, LIMITS, problem } from './index.ts';
+import type { DraftInput, Idempotent, MailApiError, Operation, Problem, Session } from './index.ts';
 
 const session: Session = {
   user: { id: 'user-1', name: 'Mailbox owner' },
@@ -28,6 +29,173 @@ function recording(...replies: ((request: Request) => Response | Promise<Respons
   };
   return { requests, fetch };
 }
+
+for (const behavior of ['returns', 'cancels synchronously', 'queues cancellation', 'throws', 'cancels and throws'] as const) {
+  test(`session failure reaches the read and waiting mutation when onProblem ${behavior}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const reason = { message: 'inbox closed' };
+    const callbackError = new Error('problem handler failed');
+    const throws = behavior === 'throws' || behavior === 'cancels and throws';
+    const refusal = problem('unauthenticated');
+    const onProblem = t.mock.fn((_error: MailApiError, _operation: Operation, _late: boolean) => {
+      if (behavior === 'cancels synchronously' || behavior === 'cancels and throws') controller.abort(reason);
+      if (behavior === 'queues cancellation') queueMicrotask(() => controller.abort(reason));
+      if (throws) throw callbackError;
+    });
+    const { fetch, requests } = recording(
+      () => json(refusal, refusal.status),
+      () => json(session),
+      () => new Response(null, { status: 204 }),
+    );
+    const mail = createHttpMailService({ fetch, onProblem, sessionSignal: controller.signal, sessionTimeoutMs: 100 });
+    const read = mail.getSession();
+    const waiting = mail.deleteDraft(draft.id);
+    const [readResult, waitingResult] = await Promise.allSettled([read, waiting]);
+
+    assert.equal(onProblem.mock.callCount(), 1);
+    const [reported, operation, late] = onProblem.mock.calls[0].arguments;
+    assert.ok(isMailApiError(reported, 'unauthenticated'));
+    assert.deepEqual(reported.problem, refusal);
+    assert.equal(operation, 'getSession');
+    assert.equal(late, false);
+    assert.equal(readResult.status, 'rejected');
+    assert.equal(waitingResult.status, 'rejected');
+    assert.equal(waitingResult.reason, readResult.reason);
+    assert.equal(readResult.reason, throws ? callbackError : reported);
+    assert.deepEqual(requests.map(request => request.method), ['GET']);
+
+    t.mock.timers.runAll();
+    assert.equal(requests[0].signal.aborted, controller.signal.aborted);
+    if (controller.signal.aborted) {
+      await assert.rejects(mail.deleteDraft(draft.id), error => error === reason);
+      assert.equal(requests.length, 1);
+    } else {
+      await mail.deleteDraft(draft.id);
+      assert.deepEqual(requests.map(request => request.method), ['GET', 'GET', 'DELETE']);
+      assert.equal(requests[2].headers.get('X-CSRF-Token'), session.csrfToken);
+    }
+  });
+}
+
+test('session cancellation before the problem body arrives bypasses onProblem', async t => {
+  const controller = new AbortController();
+  const reason = { message: 'inbox closed' };
+  const refusal = problem('unauthenticated');
+  let release!: (value: Problem) => void;
+  const body = new Promise<Problem>(resolve => { release = resolve; });
+  const onProblem = t.mock.fn();
+  const { fetch, requests } = recording(() => {
+    const response = json(refusal, refusal.status);
+    response.json = () => body;
+    return response;
+  });
+  const mail = createHttpMailService({ fetch, onProblem, sessionSignal: controller.signal });
+  const read = mail.getSession();
+  const waiting = mail.deleteDraft(draft.id);
+  await nextTurn();
+  controller.abort(reason);
+  await Promise.all([assert.rejects(read, error => error === reason), assert.rejects(waiting, error => error === reason)]);
+  release(refusal);
+  await nextTurn();
+  assert.equal(onProblem.mock.callCount(), 0);
+  assert.deepEqual(requests.map(request => request.method), ['GET']);
+});
+
+for (const failure of ['throw', 'reject'] as const) {
+  test(`cancellation takes precedence when the transport fails immediately (${failure})`, async t => {
+    const controller = new AbortController();
+    const reason = new Error('inbox closed');
+    const transport = new TypeError('transport stopped');
+    const onProblem = t.mock.fn();
+    let requests = 0;
+    const mail = createHttpMailService({
+      sessionSignal: controller.signal,
+      onProblem,
+      fetch() {
+        requests++;
+        controller.abort(reason);
+        if (failure === 'throw') throw transport;
+        return Promise.reject(transport);
+      },
+    });
+    const read = mail.getSession();
+    const waiting = mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+    const results = await Promise.allSettled([read, waiting]);
+    for (const result of results) {
+      assert.equal(result.status, 'rejected');
+      assert.equal(result.reason, reason);
+    }
+    assert.equal(requests, 1);
+    assert.equal(onProblem.mock.callCount(), 0);
+  });
+}
+
+test('a session timeout permits retry without changing mutation deadlines', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let replyLate: (response: Response) => void = () => {};
+  const late = new Promise<Response>(resolve => { replyLate = resolve; });
+  const fresh = { ...session, csrfToken: 'fresh-token' };
+  let attempts = 0;
+  const fetch: typeof globalThis.fetch = async (_input, init) => {
+    const attempt = ++attempts;
+    if (attempt === 1) {
+      const signal = init?.signal;
+      assert.ok(signal, 'the session read has a deadline');
+      return new Promise<Response>((resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        void late.then(resolve, reject);
+      });
+    }
+    if (attempt === 2) return json(fresh);
+    assert.equal(init?.signal, undefined);
+    assert.equal(new Headers(init?.headers).get('X-CSRF-Token'), fresh.csrfToken);
+    return new Response(null, { status: 204 });
+  };
+  const mail = createHttpMailService({ fetch, sessionTimeoutMs: 100 });
+  const expired = assert.rejects(mail.getSession(), /Mail session check timed out/);
+  t.mock.timers.tick(100);
+  await expired;
+  assert.deepEqual(await mail.getSession(), fresh);
+  replyLate(json(session));
+  await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+});
+
+for (const outcome of ['success', 'failure', 'refusal', 'body']) test(`session deadline wins when fetch ignores abort (late ${outcome})`, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release!: () => void;
+  const late = new Promise<void>(resolve => { release = resolve; });
+  const fresh = { ...session, csrfToken: 'fresh-token' };
+  const { fetch, requests } = recording(async () => {
+    if (outcome === 'body') {
+      const response = json({}, 401);
+      response.json = async () => { await late; return {}; };
+      return response;
+    }
+    await late;
+    if (outcome === 'failure') throw new Error('late failure');
+    return outcome === 'success' ? json(session) : json({}, 401);
+  }, () => json(fresh), () => new Response(null, { status: 204 }));
+  const onProblem = t.mock.fn();
+  const mail = createHttpMailService({ fetch, sessionTimeoutMs: 100, onProblem });
+  const result = mail.getSession().catch((error: unknown) => error);
+  await nextTurn();
+  t.mock.timers.tick(100);
+  assert.ok(requests[0].signal.aborted);
+  const atDeadline = await Promise.race([result, nextTurn('pending')]);
+  release();
+  await nextTurn();
+  assert.equal(atDeadline, requests[0].signal.reason);
+  assert.ok(atDeadline instanceof Error);
+  assert.match(atDeadline.message, /Mail session check timed out/);
+  assert.equal(onProblem.mock.callCount(), 0);
+  assert.deepEqual(await mail.getSession(), fresh);
+  t.mock.timers.runAll();
+  assert.equal(requests[1].signal.aborted, false);
+  await mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+  assert.equal(requests[2].headers.get('X-CSRF-Token'), fresh.csrfToken);
+  assert.equal(requests.length, 3);
+});
 
 test('defaults to a same-origin session request that follows no redirect and uses no cache', async () => {
   const { fetch } = recording((request) => {
@@ -106,6 +274,36 @@ test('lazily obtains CSRF for mutations and sends the JSON, path and conditional
   const id = 'draft/#? é';
   assert.deepEqual(await mail.replaceDraft(id, draftInput, { ifMatch: draft.revision }), draft);
   assert.equal(await mail.deleteDraft(id, { ifMatch: draft.revision }), undefined);
+});
+
+test('sendDraft calls onDispatch immediately before fetch once its session check succeeds', async () => {
+  const events: string[] = [];
+  const sessionRefusal = problem('unauthenticated');
+  const sendRefusal = problem('invalid_recipients');
+  const { fetch } = recording(
+    () => {
+      events.push('session refused');
+      return json(sessionRefusal, sessionRefusal.status);
+    },
+    () => {
+      events.push('session accepted');
+      return json(session);
+    },
+    request => {
+      assert.equal(new URL(request.url).pathname, '/api/v1/drafts/draft-1/send');
+      events.push('send fetched');
+      return json(sendRefusal, sendRefusal.status);
+    },
+  );
+  const mail = createHttpMailService({ fetch });
+  const options = {
+    idempotencyKey: 'send', ifMatch: draft.revision,
+    onDispatch: () => { events.push('dispatched'); },
+  };
+  await assert.rejects(mail.sendDraft(draft.id, options), { code: 'unauthenticated' });
+  assert.deepEqual(events, ['session refused']);
+  await assert.rejects(mail.sendDraft(draft.id, options), { code: 'invalid_recipients' });
+  assert.deepEqual(events, ['session refused', 'session accepted', 'dispatched', 'send fetched']);
 });
 
 test('uses fresh CSRF after an explicit session read and never replays a rejected write', async () => {
