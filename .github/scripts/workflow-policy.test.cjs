@@ -1049,32 +1049,120 @@ function assertTraceDelivery({ strategy, steps }) {
   assert.equal(strategy["fail-fast"], false, "Set fail-fast to false so a failing shard cannot cancel the others");
   const browser = steps.find((step) => step.run?.includes("test:e2e"));
   assert.ok(browser, "Run the browser tests before collecting traces");
-  assert.ok(!("continue-on-error" in browser), "Omit continue-on-error so browser failures trigger the upload");
-  const upload = steps.find((step) => step.uses?.startsWith("actions/upload-artifact@"));
-  assert.ok(upload, "Add an actions/upload-artifact step to mail_browser so failed runs keep Playwright traces.");
+  // The shard has started and setup succeeded. Only the upload should need a failure.
+  assert.ok(evaluate(condition(browser).expression, {}, {}, {}, ["success"]), "Run the browser tests after successful setup");
+  assert.ok(
+    !("continue-on-error" in browser) || browser["continue-on-error"] === false,
+    "Omit continue-on-error or set it to false so browser failures trigger the upload",
+  );
+  const tracePath = "apps/web/test-results";
+  const uploads = steps.filter((step) =>
+    step.uses?.startsWith("actions/upload-artifact@") &&
+    String(step.with?.path ?? "").split("\n").some((line) => line.trim() === tracePath)
+  );
+  assert.equal(uploads.length, 1, "Keep exactly one trace upload in mail_browser");
+  const [upload] = uploads;
   assert.ok(steps.indexOf(upload) > steps.indexOf(browser), "Upload traces after the browser tests");
+  const days = upload.with?.["retention-days"];
+  assert.ok(days === 7 || days === "7", "Retain each failed shard trace for seven days");
+  assert.equal(upload.if, "${{ failure() }}");
+  assert.equal(upload.with?.path, tracePath);
+  assert.equal(upload.with?.["if-no-files-found"], "ignore");
+  assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
   return upload;
 }
 
 test("ci.yml: browser shards upload Playwright failure traces to distinct artifacts", () => {
-  const upload = assertTraceDelivery(workflowFor("ci.yml").jobs.mail_browser);
-  assert.equal(upload.if, "${{ failure() }}");
-  assert.equal(upload.with?.path, "apps/web/test-results");
-  assert.equal(upload.with?.["if-no-files-found"], "ignore");
-  assert.equal(upload.with?.["retention-days"], 7, "Retain each failed shard trace for seven days");
-  assert.match(String(upload.with?.name ?? ""), /\$\{\{\s*matrix\.shard\s*\}\}/, "Include matrix.shard in the artifact name so parallel shards do not collide.");
+  assertTraceDelivery(workflowFor("ci.yml").jobs.mail_browser);
   const config = readFileSync(join(__dirname, "..", "..", "apps", "web", "playwright.config.ts"), "utf8");
   assert.match(config, /trace:\s*['"]retain-on-failure['"]/, "Keep trace: 'retain-on-failure' in apps/web/playwright.config.ts so failed shards write traces to upload.");
 });
 
+test("ci.yml: the browser step may omit continue-on-error or set it to literal false", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const browser = job.steps.find((step) => step.run?.includes("test:e2e"));
+  delete browser["continue-on-error"];
+  assertTraceDelivery(job);
+  browser["continue-on-error"] = parse("false");
+  assertTraceDelivery(job);
+  for (const value of ["'false'", "null", "0", "${{ false }}", "${{ matrix.shard == 1 }}"]) {
+    browser["continue-on-error"] = parse(value);
+    assert.throws(() => assertTraceDelivery(job), /Omit continue-on-error/, value);
+  }
+});
+
+test("ci.yml: trace retention accepts only seven days as a number or canonical string", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const inputs = job.steps.find((step) => step.uses?.startsWith("actions/upload-artifact@")).with;
+  for (const value of ["7", "'7'"]) {
+    inputs["retention-days"] = parse(value);
+    assertTraceDelivery(job);
+  }
+  for (const value of ["6", "'8'", "'07'", "'7.0'", "' 7 '", "'7 days'", "[7]", "${{ matrix.shard == 1 && 7 || 8 }}"]) {
+    inputs["retention-days"] = parse(value);
+    assert.throws(() => assertTraceDelivery(job), /Retain each failed shard trace/, value);
+  }
+  delete inputs["retention-days"];
+  assert.throws(() => assertTraceDelivery(job), /Retain each failed shard trace/);
+});
+
+for (const [guard, runs] of [
+  ["true", true],
+  ["success()", true],
+  ["${{ !cancelled() && !failure() }}", true],
+  ["false", false],
+  ["${{ false }}", false],
+  ["cancelled()", false],
+  ["${{ failure() }}", false],
+]) {
+  test(`ci.yml: trace policy ${runs ? "accepts" : "rejects"} browser if: ${guard}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const browser = job.steps.find((step) => step.run?.includes("test:e2e"));
+    browser.if = parse(`if: ${guard}`).if;
+    if (runs) assertTraceDelivery(job);
+    else assert.throws(() => assertTraceDelivery(job), /Run the browser tests/);
+  });
+}
+
+test("ci.yml: trace policy ignores an unrelated skipped step", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  job.steps.unshift({ if: false, run: "echo skipped" });
+  assertTraceDelivery(job);
+});
+
+for (const [position, offset, path] of [
+  ["before the allowed upload", 0, "apps/web/test-results"],
+  ["after the allowed upload", 1, "apps/web/test-results"],
+  ["among multiple paths", 1, "logs\n  apps/web/test-results  \nreports"],
+]) {
+  test(`ci.yml: trace policy rejects a second 30-day trace upload ${position}`, () => {
+    const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+    const trace = assertTraceDelivery(job);
+    const extra = { ...trace.with, name: `extra-${trace.with.name}`, path, "retention-days": 30 };
+    job.steps.splice(job.steps.indexOf(trace) + offset, 0, { ...trace, with: extra });
+    assert.throws(() => assertTraceDelivery(job), /exactly one trace upload/);
+  });
+}
+
+test("ci.yml: trace policy allows unrelated logs before the seven-day trace upload", () => {
+  const job = structuredClone(workflowFor("ci.yml").jobs.mail_browser);
+  const trace = assertTraceDelivery(job);
+  job.steps.unshift({ uses: trace.uses, with: { name: "logs", path: "logs\nreports", "retention-days": 30 } });
+  assert.equal(assertTraceDelivery(job), trace);
+});
+
 for (const [change, mutate, reason] of [
+  ["30-day trace retention", (job) => {
+    assertTraceDelivery(job).with["retention-days"] = 30;
+  }, /Retain each failed shard trace for seven days/],
   ["missing fail-fast", ({ strategy }) => { delete strategy["fail-fast"]; }, /Set fail-fast to false/],
   ["fail-fast enabled", ({ strategy }) => { strategy["fail-fast"] = true; }, /Set fail-fast to false/],
-  ["upload before browser tests", ({ steps }) => {
-    const upload = steps.findIndex((step) => step.uses?.startsWith("actions/upload-artifact@"));
-    const [step] = steps.splice(upload, 1);
+  ["upload before browser tests", (job) => {
+    const { steps } = job;
+    const trace = assertTraceDelivery(job);
+    steps.splice(steps.indexOf(trace), 1);
     const browser = steps.findIndex((step) => step.run?.includes("test:e2e"));
-    steps.splice(browser, 0, step);
+    steps.splice(browser, 0, trace);
   }, /Upload traces after/],
   ["browser failures ignored", ({ steps }) => {
     steps.find((step) => step.run?.includes("test:e2e"))["continue-on-error"] = true;
