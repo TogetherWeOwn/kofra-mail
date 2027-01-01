@@ -78,7 +78,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     });
     signal.addEventListener('abort', onAbort);
     try {
-      return await Promise.race([request('getSession', { signal }), cancelled]);
+      // Fetch can cancel and throw synchronously, settling both before the race starts.
+      return await Promise.race([cancelled, request('getSession', { signal })]);
     } finally {
       clearTimeout(timeout);
       signal.removeEventListener('abort', onAbort);

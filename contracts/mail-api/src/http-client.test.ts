@@ -30,6 +30,35 @@ function recording(...replies: ((request: Request) => Response | Promise<Respons
   return { requests, fetch };
 }
 
+for (const failure of ['throw', 'reject'] as const) {
+  test(`cancellation takes precedence when the transport fails immediately (${failure})`, async t => {
+    const controller = new AbortController();
+    const reason = new Error('inbox closed');
+    const transport = new TypeError('transport stopped');
+    const onProblem = t.mock.fn();
+    let requests = 0;
+    const mail = createHttpMailService({
+      sessionSignal: controller.signal,
+      onProblem,
+      fetch() {
+        requests++;
+        controller.abort(reason);
+        if (failure === 'throw') throw transport;
+        return Promise.reject(transport);
+      },
+    });
+    const read = mail.getSession();
+    const waiting = mail.deleteDraft(draft.id, { ifMatch: draft.revision });
+    const results = await Promise.allSettled([read, waiting]);
+    for (const result of results) {
+      assert.equal(result.status, 'rejected');
+      assert.equal(result.reason, reason);
+    }
+    assert.equal(requests, 1);
+    assert.equal(onProblem.mock.callCount(), 0);
+  });
+}
+
 test('a session timeout permits retry without changing mutation deadlines', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   let replyLate: (response: Response) => void = () => {};
