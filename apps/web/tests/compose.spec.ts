@@ -27,24 +27,41 @@ async function queue(page: Page, subject: string, to = 'friend@example.net') {
 }
 
 async function submit(page: Page, keyboard = false) {
-  const response = page.waitForResponse(res => {
-    const { pathname } = new URL(res.url());
-    const method = res.request().method();
-    if (method === 'POST' && /^\/api\/v1\/drafts\/[^/]+\/send$/.test(pathname)) return true;
-    // Compose saves before sending. If the save fails there will be no send response.
-    return !res.ok() && (
-      (method === 'POST' && pathname === '/api/v1/drafts') ||
+  const initiated = new Set<import('@playwright/test').Request>();
+  const track = (req: import('@playwright/test').Request) => {
+    const { pathname } = new URL(req.url());
+    const method = req.method();
+    if (
+      (method === 'POST' && (pathname === '/api/v1/drafts' || /^\/api\/v1\/drafts\/[^/]+\/send$/.test(pathname))) ||
       (method === 'PUT' && /^\/api\/v1\/drafts\/[^/]+$/.test(pathname))
-    );
-  });
-  const button = page.getByRole('button', { name: 'Send', exact: true });
-  const [sent] = await Promise.all([response, keyboard ? button.press('Enter') : button.click()]);
-  if (sent.status() !== 202) {
-    const { pathname } = new URL(sent.url());
-    throw new Error(`${sent.request().method()} ${pathname} returned ${sent.status()}\n${await sent.text()}`);
+    ) {
+      initiated.add(req);
+    }
+  };
+  page.on('request', track);
+  try {
+    const response = page.waitForResponse(res => {
+      if (!initiated.has(res.request())) return false;
+      const { pathname } = new URL(res.url());
+      const method = res.request().method();
+      if (method === 'POST' && /^\/api\/v1\/drafts\/[^/]+\/send$/.test(pathname)) return true;
+      // Compose saves before sending. If the save fails there will be no send response.
+      return !res.ok() && (
+        (method === 'POST' && pathname === '/api/v1/drafts') ||
+        (method === 'PUT' && /^\/api\/v1\/drafts\/[^/]+$/.test(pathname))
+      );
+    });
+    const button = page.getByRole('button', { name: 'Send', exact: true });
+    const [sent] = await Promise.all([response, keyboard ? button.press('Enter') : button.click()]);
+    if (sent.status() !== 202) {
+      const { pathname } = new URL(sent.url());
+      throw new Error(`${sent.request().method()} ${pathname} returned ${sent.status()}\n${await sent.text()}`);
+    }
+    await expect(page.getByRole('dialog', { name: 'New message' })).toBeHidden();
+    return sent.json();
+  } finally {
+    page.off('request', track);
   }
-  await expect(page.getByRole('dialog', { name: 'New message' })).toBeHidden();
-  return sent.json();
 }
 
 async function release(page: Page, id: string, outcome: 'sending' | 'sent' | 'delayed' | 'partial' | 'failed') {
@@ -255,7 +272,9 @@ test.describe('real outbound compose', () => {
       } });
     });
 
-    await expect(queue(page, 'Second message')).rejects.toThrow(/POST \/api\/v1\/drafts returned 503/);
+    await expect(queue(page, 'Second message')).rejects.toThrow(
+      /POST \/api\/v1\/drafts returned 503[\s\S]*Draft storage unavailable/,
+    );
     const compose = page.getByRole('dialog', { name: 'New message' });
     await expect(compose.getByRole('alert')).toHaveText('Draft storage unavailable');
     await expect(compose.getByLabel('Subject')).toHaveValue('Second message');
