@@ -1704,6 +1704,67 @@ const followUps: typeof VERDICTS = {
   'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
+const iteratorReviewCases = [
+  ['generator binding uses the yielded store',
+    "function* values() { yield s; } const [v = x] = values(); v.kv.put('b', 2);", 'single'],
+  ['generator assignment starts the body',
+    "function* values() { h.store = x; yield s; } let first; [first] = values(); h.store.kv.put('b', 2);", 'multi'],
+  ['generator rest follows the elision',
+    "function* values() { yield x; yield s; } const [, ...rest] = values(); rest[0].kv.put('b', 2);", 'single'],
+  ['a partial binding closes the generator before another next',
+    "function* values() { yield s; h.store = x; yield x; } const it = values(); const [first] = it; it.next(); h.store.kv.put('b', 2);", 'single'],
+  ['a conditional binding leaves the generator untouched or closed',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['computed target changes the array before the iterator advances',
+    "const a = [s], it = a.values(); [h[(a[0] = x, 'store')]] = it; h.store.kv.put('b', 2);", 'multi'],
+  ['uncertain array iterator can run an assignment default',
+    "const a = [s]; if (flag) a.pop(); let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'multi'],
+  ['one alternative backing array can be empty',
+    "const a = flag ? [s] : []; let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'multi'],
+  ['conditional Map deletion can expose a later value',
+    "const a = new Map([[0, s], [1, x]]); if (flag) a.delete(0); const [v = s] = a.values(); v.kv.put('b', 2);", 'multi'],
+  ['conditional Map tail deletion leaves the first value present',
+    "const a = new Map([[0, s], [1, x]]); if (flag) a.delete(1); let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'single'],
+  ['a throwing target skips the generator advance',
+    "function fail() { throw 1; } function* values() { h.store = x; yield s; } try { [h[fail()]] = values(); } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a throwing target receiver skips a later assignment',
+    "function fail() { throw 1; } try { [fail().store, h.store] = [x, x]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a throwing setter skips a later reset',
+    "const target = { set first(value) { throw 1; } }; h.store = x; try { [target.first, h.store] = [s, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throwing assignment default skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = fail(), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throw in an assignment default condition skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (fail() ? x : s), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throw on the evaluated side of a logical assignment default skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (true && fail()), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a short-circuited throw in a default leaves the later reset reachable',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (false && fail()), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a possibly throwing assignment default can skip a later reset',
+    "function fail() { throw 1; } const a = [s]; if (flag) a.pop(); h.store = x; try { let first; [first = fail(), h.store = s] = a.values(); } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a present binding value skips a throwing default',
+    "function fail() { h.store = x; throw 1; } try { const [first = fail()] = [s]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['the binding RHS runs before a throwing default',
+    "function fail() { throw 1; } function input() { h.store = x; return []; } try { const [first = fail(), second = (h.store = s)] = input(); } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a write inside a binding default uses the store selected by the RHS',
+    "const [first = h.store.kv.put('b', 2)] = (h.store = x, []);", 'multi'],
+] as const;
+
+test('#294 array pattern fixtures match native JavaScript', () => {
+  for (const [name, body, expected] of iteratorReviewCases) {
+    const run = new Function('s', 'x', 'h', 'flag', body);
+    let multipleStores = false;
+    for (const flag of [false, true]) {
+      const stores = new Set<string>();
+      const s = { kv: { put: () => stores.add('s') } };
+      const x = { kv: { put: () => stores.add('x') } };
+      stores.add('s');
+      run(s, x, { store: s }, flag);
+      multipleStores ||= stores.size > 1;
+    }
+    assert.equal(multipleStores ? 'multi' : 'single', expected, name);
+  }
+});
+
 const issue294: typeof VERDICTS = {};
 for (const [name, body, expected] of [
   ['write in an assignment default uses the reassigned store',
@@ -1728,6 +1789,7 @@ for (const [name, body, expected] of [
     "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it).kv.put('b', 2);", 'single'],
   ['conditional drain before argument spread may shift a following argument',
     "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it, x).kv.put('b', 2);", 'multi'],
+  ...iteratorReviewCases,
 ] as const) {
   issue294[name] = ['run', expected, `
     export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean) {

@@ -680,13 +680,14 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   let evaluationEnd = object.end;
   let optional = false;
   const optionalCursors: Map<View, number>[] = [];
-  const possibly = (action: () => void) => {
+  const possibly = <T>(action: () => T): T => {
     const outer = optional;
     optional = true;
     optionalCursors.push(new Map());
-    action();
+    const result = action();
     optionalCursors.pop();
     optional = outer;
+    return result;
   };
   const id = (node: ts.Node) => `${frame}@${node.getStart()}:${node.end}`;
   // A closure retains the live local variables of one invocation, including later assignments.
@@ -697,12 +698,18 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   let invocation = 0;
   const objects = new Map<string, Map<string, string>>();
   const arrays = new Map<string, number>();
-  const uncertainCollections = new Set<string>();
+  // Entries before this index are unaffected by conditional collection changes.
+  const uncertainCollections = new Map<string, number>();
+  const markUncertain = (owner: string, from = 0) => {
+    uncertainCollections.set(owner, Math.min(from, uncertainCollections.get(owner) ?? from));
+  };
   const maps = new Map<string, Map<string, [string, string]>>();
   const sets = new Set<string>();
-  type View = { owner: string; iterator: Generator<string>; pending: string[]; drainLimit?: number; body?: ts.Block };
+  type View = {
+    owner: string; iterator: Generator<string>; pending: string[]; position: number;
+    drainLimit?: number; body?: ts.Block; kind?: string; liveCursorLimit?: number;
+  };
   const views = new Map<string, View>();
-  const impreciseBindings = new Set<string>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
     if (known) return known;
@@ -927,18 +934,22 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   }
   // Delegating to a recursive generator cannot establish a definite reset.
   const advance = (view: View): IteratorResult<string> => {
-    if (!view.body) return view.iterator.next();
+    if (!view.body) {
+      const step = view.iterator.next();
+      if (!step.done) view.position++;
+      return step;
+    }
     if (active.has(view.body)) {
       incomplete = true;
       return { done: true, value: undefined };
     }
     active.add(view.body);
-    const step = view.iterator.next();
+    const step = view.liveCursorLimit === undefined ? view.iterator.next() : possibly(() => view.iterator.next());
     active.delete(view.body);
     return step;
   };
   const branchEntryLimit = (view: View) => {
-    const limit = view.drainLimit ?? view.pending.length + 1;
+    const limit = Math.min(view.liveCursorLimit ?? Infinity, view.drainLimit ?? view.pending.length + 1);
     // Remember the live cursor candidates before the first step in each active branch.
     for (const cursors of optionalCursors) {
       if (!cursors.has(view)) cursors.set(view, limit);
@@ -948,14 +959,20 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // A conditional step can leave the cursor in place or move it forward by one.
   const nextValue = (owner: string, view: View, site: ts.Node) => {
     if (optional) branchEntryLimit(view);
-    const step = advance(view);
+    const liveLimit = view.liveCursorLimit;
+    // A branch that closed the generator cannot contribute its following yield.
+    const step: IteratorResult<string> = liveLimit !== undefined && view.pending.length >= liveLimit
+      ? { done: true, value: undefined } : advance(view);
     const value = step.done ? 'undefined' : step.value;
     const ambiguous = view.pending.length > 0;
-    const candidates = new Set(view.pending.slice(0, view.drainLimit));
-    const done = step.done && ambiguous ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
+    const candidates = new Set(view.pending.slice(0, Math.min(liveLimit ?? Infinity, view.drainLimit ?? Infinity)));
+    if (liveLimit !== undefined) candidates.add('undefined');
+    const done = (step.done && ambiguous) || (!step.done && liveLimit !== undefined)
+      ? choice(site, new Set(['true', 'false'])) : String(!!step.done);
     if (optional) {
-      uncertainCollections.add(owner);
+      markUncertain(owner);
       if (view.drainLimit !== undefined) view.drainLimit++;
+      if (liveLimit !== undefined) view.liveCursorLimit = liveLimit + 1;
     } else view.pending.shift();
     if (!step.done && (optional || ambiguous)) view.pending.push(value);
     return { value: choice(site, candidates.add(value)), done };
@@ -965,7 +982,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (view) {
       // A conditional consumer may leave the iterator untouched.
       const branchLimit = branchEntryLimit(view);
-      if (optional) uncertainCollections.add(owner);
+      if (optional) markUncertain(owner);
       let retained = 0;
       while (retained < view.pending.length) {
         const value = view.pending[retained];
@@ -979,7 +996,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       // A full drain leaves the branch-entry cursors or exhaustion.
       if (optional) {
-        uncertainCollections.add(owner);
+        markUncertain(owner);
         view.drainLimit = branchLimit;
       }
       return;
@@ -999,7 +1016,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     const limit = view?.drainLimit;
     const values = items(value, site);
     const offsets = new Set([0]);
-    if (view && !view.body && !impreciseBindings.has(value) && !uncertainCollections.has(view.owner)) {
+    if (view && !view.body && !uncertainCollections.has(view.owner)) {
       // Each possible cursor contributes a suffix, including an empty one after exhaustion.
       for (let i = 1; i <= pending && (limit === undefined || i < limit); i++) offsets.add(i);
       if (limit !== undefined) offsets.add(values.length);
@@ -1007,7 +1024,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     return { values, offsets: [...offsets] };
   };
   const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
-  const uncertain = (value: string) => alternatives.has(value) || impreciseBindings.has(value) || uncertainCollections.has(value) ||
+  const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
     uncertainCollections.has(views.get(value)?.owner ?? '');
   const replaceItems = (key: string, values: string[]) => {
     arrays.set(key, values.length);
@@ -1017,73 +1034,105 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   };
   const arrayValue = (site: ts.Node, values: string[], maySkip = false) => {
     const key = source(site);
-    if (maySkip) uncertainCollections.add(key);
+    if (maySkip) markUncertain(key);
     replaceItems(key, values);
     return key;
   };
   const withDefault = (value: string, init: ts.Expression, self: string, returns?: Set<string>) => {
     if (value === 'undefined') {
-      visit(init, self, returns);
+      if (visit(init, self, returns) === 'throw') return;
       return read(init, self);
     }
     if (!alternatives.get(value)?.has('undefined')) return value;
-    possibly(() => visit(init, self, returns));
+    const flow = possibly(() => visit(init, self, returns));
     const values = new Set(alternatives.get(value));
     values.delete('undefined');
-    return choice(init, values.add(read(init, self)));
+    if (flow !== 'throw') values.add(read(init, self));
+    return choice(init, values);
   };
   // Both binding and assignment patterns advance a live iterator one element at a time.
   const arrayPattern = (value: string, site: ts.Node) => {
     const view = views.get(value);
     const values = maps.has(value) ? iterate(value, site) : undefined;
-    return (element: ts.Node, index: number, rest: boolean) => {
-      if (view && !view.body && !uncertainCollections.has(view.owner) && (!uncertain(value) || view.pending.length)) {
-        if (rest) return arrayValue(element, items(value, element), uncertain(value));
-        return nextValue(value, view, element).value;
+    const next = (element: ts.Node, index: number, rest: boolean) => {
+      if (rest) {
+        const remaining = view ? items(value, element) : values ? [...values] : items(value, element).slice(index);
+        return arrayValue(element, remaining, uncertain(value));
       }
-      const iterator = !optional && !uncertain(value) ? values : undefined;
-      if (!iterator) {
-        // After a conditional pattern, either another item or the default can win.
-        if (!rest && impreciseBindings.has(value)) return choice(element, new Set([id(element), 'undefined']));
-        for (const owner of variants(value)) {
-          if (views.has(owner)) impreciseBindings.add(owner);
-        }
+      if (!view && !values) return;
+      const owner = view?.owner ?? value;
+      const position = view?.position ?? index;
+      const first = Math.max(0, position - (view?.pending.length ?? 0));
+      const step = view && nextValue(value, view, element);
+      const item = step?.value ?? values?.next().value ?? 'undefined';
+      if (view?.body || step?.done === 'true') return item;
+      const stable = variants(owner).reduce((limit, variant) => Math.min(limit,
+        uncertainCollections.get(variant) ?? Infinity,
+        alternatives.has(owner) ? arrays.get(variant) ?? 0 : Infinity,
+      ), Infinity);
+      if (position < stable) return item;
+      // A conditional change can remove entries and let a later entry or the default win.
+      const candidates = new Set([item, 'undefined']);
+      let cursor = 0;
+      for (const candidate of iterate(owner, element, view?.kind)) {
+        if (cursor++ >= first) candidates.add(candidate);
       }
-      if (rest) return arrayValue(element, iterator ? [...iterator] : items(value, element).slice(index), uncertain(value));
-      if (!iterator) return;
-      const step = iterator.next();
-      return step.done ? 'undefined' : step.value;
+      return choice(element, candidates);
     };
+    const close = () => {
+      if (!view?.body) return;
+      if (optional) {
+        view.liveCursorLimit = branchEntryLimit(view);
+        markUncertain(value);
+      } else {
+        view.iterator.return(undefined);
+        view.pending.length = 0;
+        view.liveCursorLimit = undefined;
+      }
+    };
+    return { next, close };
   };
-  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): void => {
-    if (decl.initializer && !ts.isVariableDeclaration(decl)) value = withDefault(value, decl.initializer, self, returns);
+  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): 'throw' | undefined => {
+    if (decl.initializer && !ts.isVariableDeclaration(decl)) {
+      const initialized = withDefault(value, decl.initializer, self, returns);
+      if (initialized === undefined) return 'throw';
+      value = initialized;
+    }
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
-    const next = array ? arrayPattern(value, decl) : undefined;
+    const pattern = array ? arrayPattern(value, decl) : undefined;
     const used = new Set<string>();
-    decl.name.elements.forEach((element, index) => {
-      const item = next?.(element, index, ts.isBindingElement(element) && !!element.dotDotDotToken);
+    const bindElement = (element: ts.ArrayBindingElement, index: number) => {
+      const item = pattern?.next(element, index, ts.isBindingElement(element) && !!element.dotDotDotToken);
       if (!ts.isBindingElement(element)) return;
-      if (item !== undefined) {
-        bind(element, item, self, returns);
-        return;
-      }
+      if (item !== undefined) return bind(element, item, self, returns);
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
         const rest = source(element);
         copyFields(rest, value, element, self, used);
-        bind(element, rest, self, returns);
-        return;
+        return bind(element, rest, self, returns);
       }
       used.add(key);
       const values = variants(value).map((v) => {
         if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
         return readField(v, key, element.name, self);
       });
-      bind(element, choice(element, new Set(values)), self, returns);
-    });
+      return bind(element, choice(element, new Set(values)), self, returns);
+    };
+    let mayThrow = false;
+    for (const [index, element] of decl.name.elements.entries()) {
+      if (array && !returns && element.pos >= evaluationEnd) break;
+      const before = possibleThrows;
+      const flow = mayThrow ? possibly(() => bindElement(element, index)) : bindElement(element, index);
+      if (flow === 'throw') {
+        pattern?.close();
+        return mayThrow ? undefined : 'throw';
+      }
+      mayThrow ||= possibleThrows !== before;
+    }
+    pattern?.close();
   };
 
   // Track throws even inside a declaration or an invoked helper. A catch can skip the rest of the try.
@@ -1104,14 +1153,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     frame = `${id(site)}#${++invocation}`;
     const params = fn.parameters.filter((p) => p.name.getText() !== 'this');
     const returns = new Set<string>();
-    params.forEach((p, i) => {
+    const parameterThrew = params.some((p, i) => {
       const value = p.dotDotDotToken ? arrayValue(p, args.slice(i), spread) : args[i] ?? 'undefined';
-      bind(p, value, self, returns);
+      return bind(p, value, self, returns) === 'throw';
     });
-    if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
+    if (parameterThrew) thrown.add(site);
+    else if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
       const result = id(site);
       const iterator = resume(fn.body, self, frame, scopes);
-      views.set(result, { owner: result, iterator, pending: [], body: fn.body });
+      views.set(result, { owner: result, iterator, pending: [], position: 0, body: fn.body });
       returns.add(result);
     } else {
       const flow = visit(fn.body, self, returns);
@@ -1166,12 +1216,12 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       else if (pause) yield value;
     }
   }
-  const setField = (owner: string, key: string, value: string, site: ts.Expression) => {
+  const setField = (owner: string, key: string, value: string, site: ts.Expression): 'throw' | undefined => {
     for (const target of alternatives.get(owner) ?? [owner]) {
       if (arrays.has(target) && key === 'length') {
         const length = primitive(value);
         if (optional || alternatives.has(owner) || typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) {
-          uncertainCollections.add(target);
+          markUncertain(target);
         } else {
           arrays.set(target, length);
           for (const i of indexes(target)) if (i >= length) fields(target).delete(String(i));
@@ -1180,17 +1230,20 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       if (arrays.has(target) && /^\d+$/.test(key) && Number(key) >= lengthOf(target)) {
         arrays.set(target, Number(key) + 1);
-        if (optional || alternatives.has(owner)) uncertainCollections.add(target);
+        if (optional || alternatives.has(owner)) markUncertain(target);
       }
       const setter = member(target, key, site)?.declarations?.find(ts.isSetAccessor);
-      if (setter?.body) invoke(setter, [value], target, site);
-      else {
+      if (setter?.body) {
+        thrown.delete(site);
+        invoke(setter, [value], target, site);
+        if (!alternatives.has(owner) && thrown.has(site)) return 'throw';
+      } else {
         const previous = fields(target).get(key) ?? `${target}.${key}`;
         fields(target).set(key, optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value);
       }
     }
   };
-  const write = (target: ts.Expression, value: string, self: string, returns?: Set<string>): void => {
+  const write = (target: ts.Expression, value: string, self: string, returns?: Set<string>): 'throw' | undefined => {
     const left = unwrapExpression(target);
     if (ts.isIdentifier(left)) {
       const decl = declarationOf(left, checker);
@@ -1198,36 +1251,48 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     } else if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
       const owner = read(left.expression, self);
       const key = ts.isPropertyAccessExpression(left) ? left.name.text : keyOf(left.argumentExpression);
-      setField(owner, key, value, left);
+      return setField(owner, key, value, left);
     } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
       if (ts.isArrayLiteralExpression(left)) {
-        const next = arrayPattern(value, left);
+        const pattern = arrayPattern(value, left);
+        let mayThrow = false;
         for (const [i, element] of left.elements.entries()) {
           if (!returns && element.pos >= evaluationEnd) break;
-          const rest = ts.isSpreadElement(element);
-          const fallback = ts.isBinaryExpression(element) && element.operatorToken.kind === ts.SyntaxKind.EqualsToken;
-          const target = unwrapExpression(fallback ? element.left : rest ? element.expression : element);
-          // Capture the reference before advancing the iterator or running the default.
-          let assign = (assigned: string) => write(target, assigned, self, returns);
-          if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
-            visit(target.expression, self, returns);
-            const owner = read(target.expression, self);
-            if (ts.isElementAccessExpression(target)) visit(target.argumentExpression, self, returns);
-            if (!returns && target.end > evaluationEnd) break;
-            const key = ts.isPropertyAccessExpression(target) ? target.name.text : elementKey(target.argumentExpression, self);
-            assign = (assigned) => setField(owner, key, assigned, target);
+          const before = possibleThrows;
+          const evaluate = () => {
+            const rest = ts.isSpreadElement(element);
+            const fallback = ts.isBinaryExpression(element) && element.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+            const target = unwrapExpression(fallback ? element.left : rest ? element.expression : element);
+            // Capture the reference before advancing the iterator or running the default.
+            let assign = (assigned: string) => write(target, assigned, self, returns);
+            if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+              if (visit(target.expression, self, returns) === 'throw') return 'throw';
+              const owner = read(target.expression, self);
+              if (ts.isElementAccessExpression(target) && visit(target.argumentExpression, self, returns) === 'throw') return 'throw';
+              if (!returns && target.end > evaluationEnd) return;
+              const key = ts.isPropertyAccessExpression(target) ? target.name.text : elementKey(target.argumentExpression, self);
+              assign = (assigned) => setField(owner, key, assigned, target);
+            }
+            const step = pattern.next(element, i, rest);
+            if (ts.isOmittedExpression(element)) return;
+            const item = step ?? readField(value, String(i), element, self);
+            const assigned = fallback ? withDefault(item, element.right, self, returns) : item;
+            if (assigned === undefined) return 'throw';
+            if (!returns && fallback && element.end > evaluationEnd) return;
+            return possibleThrows !== before ? possibly(() => assign(assigned)) : assign(assigned);
+          };
+          const flow = mayThrow ? possibly(evaluate) : evaluate();
+          if (flow === 'throw') {
+            pattern.close();
+            return mayThrow ? undefined : 'throw';
           }
-          const step = next(element, i, rest);
-          if (ts.isOmittedExpression(element)) continue;
-          const item = step ?? readField(value, String(i), element, self);
-          const assigned = fallback ? withDefault(item, element.right, self, returns) : item;
-          if (!returns && fallback && element.end > evaluationEnd) break;
-          assign(assigned);
+          mayThrow ||= possibleThrows !== before;
         }
+        pattern.close();
       } else for (const element of left.properties) {
         if (ts.isPropertyAssignment(element) || ts.isShorthandPropertyAssignment(element)) {
           const field = readField(value, propertyKey(element.name), element, self);
-          write(ts.isPropertyAssignment(element) ? element.initializer : element.name, field, self);
+          if (write(ts.isPropertyAssignment(element) ? element.initializer : element.name, field, self) === 'throw') return 'throw';
         }
       }
     }
@@ -1247,7 +1312,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
       const result = source(node);
-      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
+      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [], position: 0, kind: method });
       results.set(node, result);
       return true;
     }
@@ -1262,8 +1327,17 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (method === 'has') return true;
       }
       if (method === 'delete' || method === 'clear') {
-        if (optional || alternatives.has(args[0])) uncertainCollections.add(list);
-        else if (method === 'delete') entries.delete(key);
+        if (optional || alternatives.has(args[0])) {
+          let from = 0;
+          if (method === 'delete' && entries.has(key) && !alternatives.has(args[0])) {
+            for (const candidate of entries.keys()) {
+              if (candidate === key || --remainingSteps < 0) break;
+              from++;
+            }
+            if (remainingSteps < 0) incomplete = true;
+          }
+          markUncertain(list, from);
+        } else if (method === 'delete') entries.delete(key);
         else entries.clear();
         return true;
       }
@@ -1277,7 +1351,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         return true;
       }
       if (method === 'set' || method === 'add') {
-        if (optional && !entries.has(key)) uncertainCollections.add(list);
+        if (optional && !entries.has(key)) markUncertain(list);
         const previous = entries.get(key)?.[1] ?? 'undefined';
         const value = method === 'add' ? args[0] : args[1];
         entries.set(key, [args[0], optional ? choice(node, new Set([previous, value])) : value]);
@@ -1365,8 +1439,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         }
         for (const owner of variants(list)) {
           if (optional || maySkip) {
-            uncertainCollections.add(owner);
-            replaceItems(owner, [...new Set([...input, ...values])]);
+            if (method === 'pop' && !maySkip) markUncertain(owner, values.length);
+            else {
+              markUncertain(owner);
+              replaceItems(owner, [...new Set([...input, ...values])]);
+            }
           } else replaceItems(owner, values);
         }
         return true;
@@ -1494,7 +1571,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (callback && ts.isFunctionLike(callback)) possibly(() => invoke(callback, [], self, node, alias));
         else {
           for (const child of fields(alias).values()) expose(child);
-          if (iterable(alias)) uncertainCollections.add(alias);
+          if (iterable(alias)) markUncertain(alias);
           for (const [key, child] of maps.get(alias)?.values() ?? []) {
             expose(key);
             expose(child);
@@ -1542,7 +1619,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const yes = ts.isIfStatement(node) ? node.thenStatement : node.whenTrue;
       const no = ts.isIfStatement(node) ? node.elseStatement : node.whenFalse;
       const condition = ts.isIfStatement(node) ? node.expression : node.condition;
-      run(condition);
+      if (run(condition) === 'throw') return 'throw';
       const test = truth(condition, self);
       if (test === true || (!returns && contains(yes, object))) return run(yes);
       if (test === false || (!returns && no && contains(no, object))) return no && run(no);
@@ -1604,7 +1681,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const owner = read(access.expression, self);
       if (isList(owner)) {
         const key = keyOf(access.argumentExpression);
-        if (optional || key === '*' || alternatives.has(owner)) uncertainCollections.add(owner);
+        if (optional || key === '*' || alternatives.has(owner)) markUncertain(owner);
         else fields(owner).delete(key);
         return;
       }
@@ -1617,11 +1694,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const test = takesRight(node, self);
       if (test !== null) {
         const right = () => {
-          run(node.right);
-          if (isAssignment(op) && (returns || node.end <= evaluationEnd)) write(node.left, read(node.right, self), self);
+          if (run(node.right) === 'throw') return 'throw';
+          if (isAssignment(op) && (returns || node.end <= evaluationEnd)) return write(node.left, read(node.right, self), self);
         };
         if (test === undefined) possibly(right);
-        else if (test) right();
+        else if (test) return right();
         return;
       }
       const left = op === ts.SyntaxKind.EqualsToken ? undefined : read(node.left, self);
@@ -1636,7 +1713,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if (!returns && !entersPattern && node.end > evaluationEnd) return;
       const right = read(node.right, self);
       const value = left === undefined || op === ts.SyntaxKind.CommaToken ? right : calculate(op, left, right);
-      if (isAssignment(op)) write(node.left, value ?? id(node), self, returns);
+      if (isAssignment(op) && write(node.left, value ?? id(node), self, returns) === 'throw') return 'throw';
       if (value !== undefined) results.set(node, value);
       return;
     }
@@ -1647,11 +1724,12 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         const outer = scopes;
         const caller = frame;
         frame = `${id(node)}:iteration:${++invocation}`;
+        let initializer: Flow;
         if (ts.isVariableDeclarationList(node.initializer)) {
           if (node.initializer.flags & ts.NodeFlags.BlockScoped) scopes = [new Map(), ...scopes];
-          bind(node.initializer.declarations[0], item, self, returns);
-        } else write(node.initializer, item, self, returns);
-        const flow = run(node.statement);
+          initializer = bind(node.initializer.declarations[0], item, self, returns);
+        } else initializer = write(node.initializer, item, self, returns);
+        const flow = initializer ?? run(node.statement);
         frame = caller;
         scopes = outer;
         return flow;
@@ -1777,6 +1855,17 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if (inside) arrayValue(node, values, maySkip);
       return;
     }
+    // A write inside a binding default observes the declaration's later source initializer first.
+    if (!returns && ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name) && node.initializer && contains(node.name, object)) {
+      const end = evaluationEnd;
+      evaluationEnd = node.initializer.end;
+      const flow = run(node.initializer);
+      evaluationEnd = end;
+      if (flow === 'throw') return flow;
+      return bind(node, read(node.initializer, self), self);
+    }
+    // The binding pattern evaluates its defaults after the declaration's initializer.
+    if (ts.isArrayBindingPattern(node)) return;
     if (ts.forEachChild(node, (child) => run(child) === 'throw' || undefined)) return 'throw';
     if (!returns && node.end > evaluationEnd) return;
     // A caller that does not await this promise can reach its next write before the callback resumes.
@@ -1798,14 +1887,14 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const arg = node.arguments?.[0];
       if (arg) {
         const input = read(arg, self);
-        if (uncertain(input)) uncertainCollections.add(owner);
+        if (uncertain(input)) markUncertain(owner);
         for (const item of iterate(input, node)) {
           const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
           if (key && value) entries.set(mapKey(key), [key, value]);
         }
       }
     } else if (ts.isVariableDeclaration(node)) {
-      bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
+      return bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
     } else if (ts.isReturnStatement(node)) {
       returns?.add(node.expression ? read(node.expression, self) : 'undefined');
       return 'stop';
