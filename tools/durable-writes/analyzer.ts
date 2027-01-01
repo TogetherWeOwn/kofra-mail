@@ -1010,18 +1010,33 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
   }
   const items = (value: string, site: ts.Node) => [...iterate(value, site)];
+  const stablePrefix = (owner: string) => variants(owner).reduce((limit, variant) => Math.min(limit,
+    uncertainCollections.get(variant) ?? Infinity,
+    alternatives.has(owner) ? arrays.get(variant) ?? 0 : Infinity,
+  ), Infinity);
   const spreadArguments = (value: string, site: ts.Node) => {
     const view = views.get(value);
     const pending = view?.pending.length ?? 0;
-    const limit = view?.drainLimit;
+    const limit = Math.min(view?.drainLimit ?? Infinity, view?.liveCursorLimit ?? Infinity);
+    const stable = view?.body ? Infinity : stablePrefix(view?.owner ?? value);
+    const position = view?.position ?? 0;
     const values = items(value, site);
     const offsets = new Set([0]);
-    if (view && !view.body && !uncertainCollections.has(view.owner)) {
-      // Each possible cursor contributes a suffix, including an empty one after exhaustion.
-      for (let i = 1; i <= pending && (limit === undefined || i < limit); i++) offsets.add(i);
-      if (limit !== undefined) offsets.add(values.length);
+    let prefix = 0;
+    if (stable !== Infinity) {
+      // Conditional mutations can shorten or rearrange the tail after the known prefix.
+      if (!pending && limit === Infinity) prefix = Math.min(values.length, Math.max(0, stable - position));
+      if (prefix < values.length) {
+        const tail = choice(site, new Set(values.slice(prefix)));
+        values.fill(tail, prefix);
+        for (let i = 1; i <= values.length - prefix; i++) offsets.add(i);
+      }
+    } else if (view) {
+      // Each live cursor contributes a suffix. A drained or closed branch contributes no arguments.
+      for (let i = 1; i <= pending && i < limit; i++) offsets.add(i);
+      if (limit !== Infinity) offsets.add(values.length);
     }
-    return { values, offsets: [...offsets] };
+    return { values, offsets: [...offsets], prefix };
   };
   // A standalone next() and a standalone drain both eliminate the entry cursor.
   const consumedInBranch = (branch: ts.Statement, self: string) => {
@@ -1094,11 +1109,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const step = view && nextValue(value, view, element);
       const item = step?.value ?? values?.next().value ?? 'undefined';
       if (view?.body || step?.done === 'true') return item;
-      const stable = variants(owner).reduce((limit, variant) => Math.min(limit,
-        uncertainCollections.get(variant) ?? Infinity,
-        alternatives.has(owner) ? arrays.get(variant) ?? 0 : Infinity,
-      ), Infinity);
-      if (position < stable) return item;
+      if (position < stablePrefix(owner)) return item;
       // A conditional change can remove entries and let a later entry or the default win.
       const candidates = new Set([item, 'undefined']);
       let cursor = 0;
@@ -1651,6 +1662,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const test = truth(condition, self);
       if (test === true || (!returns && contains(yes, object))) return run(yes);
       if (test === false || (!returns && no && contains(no, object))) return no && run(no);
+      // An enclosing optional branch can skip both consumers and keep the entry cursor.
       const joined = !optional && ts.isIfStatement(node) && node.elseStatement && (returns || node.end <= evaluationEnd)
         ? exclusiveIterator(node.thenStatement, node.elseStatement, self) : undefined;
       let exit = false;
@@ -1828,9 +1840,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           for (const arg of node.arguments) {
             if (run(arg) === 'throw') return 'throw';
             if (!returns && arg.end > evaluationEnd) return;
-            const { values, offsets } = ts.isSpreadElement(arg)
+            const { values, offsets, prefix } = ts.isSpreadElement(arg)
               ? spreadArguments(read(arg.expression, self), arg)
-              : { values: [read(arg, self)], offsets: [0] };
+              : { values: [read(arg, self)], offsets: [0], prefix: 0 };
             const ambiguous = lengths.size > 1 || offsets.length > 1;
             const nextLengths = new Set<number>();
             for (const length of lengths) {
@@ -1840,8 +1852,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
                   if (remainingSteps < 0) { incomplete = true; return; }
                 }
                 nextLengths.add(length + values.length - offset);
-                for (let i = offset; i < values.length; i++) {
-                  (slots[length + i - offset] ??= new Set()).add(values[i]);
+                for (let i = 0; i < values.length - offset; i++) {
+                  (slots[length + i] ??= new Set()).add(values[i < prefix ? i : i + offset]);
                 }
               }
             }

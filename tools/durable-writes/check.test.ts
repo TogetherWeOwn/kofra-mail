@@ -1767,17 +1767,45 @@ const iteratorReviewCases = [
     "function fail() { throw 1; } function input() { h.store = x; return []; } try { const [first = fail(), second = (h.store = s)] = input(); } catch {} h.store.kv.put('b', 2);", 'multi'],
   ['a write inside a binding default uses the store selected by the RHS',
     "const [first = h.store.kv.put('b', 2)] = (h.store = x, []);", 'multi'],
+  ['argument spread after a possible pop can use its parameter default',
+    "const stores = [s]; if (flag) stores.pop(); function pick(store = x, ...rest) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after a possible pop can default to the alarm store',
+    "const stores = [s]; if (flag) stores.pop(); function pick(store = s, ...rest) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a possible pop keeps a known first value',
+    "const stores = [s, x]; if (flag) stores.pop(); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a possible pop can shift a following argument',
+    "const stores = [s, s]; if (flag) stores.pop(); function pick(first, second = s) { return second; } pick(...stores.values(), x).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion can use its parameter default',
+    "const stores = new Map([[0, s]]); if (flag) stores.delete(0); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion can shift a later value to the front',
+    "const stores = new Map([[0, s], [1, x]]); if (flag) stores.delete(0); function pick(store = s) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion keeps a known first value',
+    "const stores = new Map([[0, s], [1, x]]); if (flag) stores.delete(1); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after Set deletion can use its parameter default',
+    "const stores = new Set([s]); if (flag) stores.delete(s); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Set deletion can default to the alarm store',
+    "const stores = new Set([s]); if (flag) stores.delete(s); function pick(store = s) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a partial generator binding can use its parameter default',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } function pick(store = x) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['argument spread after a partial generator binding can default to the alarm store',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'single'],
+  ['argument spread of an open generator skips the parameter default',
+    "function* values() { yield s; yield x; } function pick(store = x) { return store; } pick(...values()).kv.put('b', 2);", 'single'],
+  ['nested iterator branches can leave the first value untouched',
+    "const it = [x, s].values(); if (flag) { if (other) it.next(); else Array.from(it); } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['nested iterator branches can expose the second value before a drain',
+    "const it = [s, x].values(); if (flag) { if (other) Array.from(it); else it.next(); } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
 ] as const;
 
-test('#294 array pattern fixtures match native JavaScript', () => {
+test('#294 iterator fixtures match native JavaScript', () => {
   for (const [name, body, expected] of iteratorReviewCases) {
-    const run = new Function('s', 'x', 'h', 'flag', `void s.setAlarm(1); ${body}`);
+    const run = new Function('s', 'x', 'h', 'flag', 'other', `void s.setAlarm(1); ${body}`);
     let multipleStores = false;
-    for (const flag of [false, true]) {
+    for (const [flag, other] of [[false, false], [false, true], [true, false], [true, true]]) {
       const stores = new Set<string>();
       const s = { setAlarm: () => stores.add('s'), kv: { put: () => stores.add('s') } };
       const x = { kv: { put: () => stores.add('x') } };
-      run(s, x, { store: s }, flag);
+      run(s, x, { store: s }, flag, other);
       multipleStores ||= stores.size > 1;
     }
     assert.equal(multipleStores ? 'multi' : 'single', expected, name);
@@ -1811,7 +1839,7 @@ for (const [name, body, expected] of [
   ...iteratorReviewCases,
 ] as const) {
   issue294[name] = ['run', expected, `
-    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean) {
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean, other: boolean) {
       void s.setAlarm(1);
       const h = { store: s };
       ${body}
