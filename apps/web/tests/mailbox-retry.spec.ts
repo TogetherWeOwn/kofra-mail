@@ -332,6 +332,7 @@ test.describe('Settings reads', () => {
 
     await page.getByRole('button', { name: 'Account menu' }).click();
     const settingsHash = await settingsLink(page).evaluate((link, id) => {
+      if (!(link instanceof HTMLAnchorElement)) throw new Error('Expected the Mail settings link');
       link.click();
       const hash = location.hash;
       const button = document.getElementById(id!)!;
