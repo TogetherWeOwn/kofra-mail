@@ -81,7 +81,7 @@
   let searchText = $state('');
   let query = $state('');
   let status = $state('');
-  let error = $state('');
+  let error = $state<{ message: string; fromCheck?: boolean }>();
   let updateErrors = $state<string[]>([]);
   let selected = $state<string[]>([]);
   let newLabel = $state('');
@@ -120,6 +120,7 @@
   let labelDialog: HTMLDialogElement;
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
+  let navigation = 0;
   let request = 0;
   let access = 0;
   let threadRequest = 0;
@@ -160,8 +161,8 @@
     return { view: view === 'drafts' ? 'inbox' : view };
   }
   const errorMessage = (cause: unknown) => cause instanceof Error ? cause.message : 'This action did not complete.';
-  function showError(cause: unknown) { error = errorMessage(cause); }
-  function clearErrors() { error = ''; updateErrors = []; }
+  function showError(cause: unknown) { error = { message: errorMessage(cause) }; }
+  function clearErrors() { error = undefined; updateErrors = []; }
   function showUpdateError(message: string) {
     cancelledNotices.delete(message);
     if (!updateErrors.includes(message)) updateErrors.push(message);
@@ -258,7 +259,7 @@
   }
   async function retryMailbox() {
     if (recoveringAccess) return;
-    error = '';
+    error = undefined;
     await recoverSession();
     await tick();
     if (mounted && document.activeElement === document.body) await focusHeading();
@@ -383,7 +384,7 @@
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
     if (mode === 'manual' && !latestOpen?.waiting) clearErrors();
-    if (view === 'search') error = '';
+    if (view === 'search') error = undefined;
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
@@ -529,14 +530,17 @@
       const latest = view === 'search' && next.state !== listState ? undefined : await api.listViews();
       const state = latest?.state ?? next.state;
       if (!stillRelevant()) return;
+      if (error?.fromCheck) error = undefined;
       if (latest && listState === state) views = latest;
       await Promise.all([
         view === 'search' ? reconcileSearch(state) : listState !== state ? refresh(true) : undefined,
         listState === state && (sendsFailed || sendEnabled) && view === 'sent' && next.features.m3 ? refreshSends(ticket) : undefined,
         thread && thread.state !== state ? refreshOpenThread() : undefined,
       ]);
-    } catch (cause) { if (ticket === request) showError(cause); }
-    finally { checkingForChanges = false; }
+    } catch (cause) {
+      // A background check must never replace an operation's warning.
+      if (ticket === request && (!error || error.fromCheck)) error = { message: errorMessage(cause), fromCheck: true };
+    } finally { checkingForChanges = false; }
   }
   onMount(() => {
     mounted = true;
@@ -771,21 +775,23 @@
       else showError(cause);
     }
   }
-  async function focusHeading() {
+  async function focusHeading(ticket = navigation) {
     await tick();
-    if (mounted) headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus();
+    if (mounted && ticket === navigation) headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus();
   }
   function toggleNav() {
     if (matchMedia('(max-width: 720px)').matches) navOpen = !navOpen;
     else navCollapsed = !navCollapsed;
   }
   async function navigate(next: UiView, id?: string) {
+    // A search can retry several list requests, but only the latest navigation owns focus.
+    const ticket = ++navigation;
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++; latestOpen = undefined; heldSearch = undefined;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
-    await refresh(); await focusHeading();
+    await refresh(); await focusHeading(ticket);
   }
   function submitSearch(event: SubmitEvent) {
     event.preventDefault(); query = searchText.trim(); void navigate(query ? 'search' : 'inbox');
@@ -838,7 +844,7 @@
   }
   async function open(id: string, button: HTMLButtonElement, revision?: string) {
     const ticket = ++threadRequest;
-    lastOpen = button; error = '';
+    lastOpen = button; error = undefined;
     const target: NonNullable<typeof latestOpen> = latestOpen = { id, button, ticket };
     try {
       const latest = await readThread(id, ticket);
@@ -856,7 +862,7 @@
       if (isDiscarded(latest)) {
         if (revision) return;
         if (view !== 'search') {
-          error = `This conversation was moved to ${latest.thread.folders.includes('trash') ? 'Trash' : 'Spam'}. Open it there to change it.`;
+          error = { message: `This conversation was moved to ${latest.thread.folders.includes('trash') ? 'Trash' : 'Spam'}. Open it there to change it.` };
           await refresh(true);
           await tick();
           if (ticket === threadRequest && document.activeElement === document.body) await focusHeading();
@@ -1163,7 +1169,7 @@
     {#if canAdmin}<ul class="admin-entry"><li><button aria-current={admin ? 'page' : undefined} onclick={openAdmin}><Shield size={20} /> <span>Mail admin</span></button></li></ul>{/if}
   </nav>
   <main id="mail-content" class="card" bind:this={headingHost} tabindex="-1" aria-busy={initializing || busy}>
-    {#if error}<p role="alert" class="notice warning">{error}</p>{/if}
+    {#if error}<p role="alert" class="notice warning">{error.message}</p>{/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />

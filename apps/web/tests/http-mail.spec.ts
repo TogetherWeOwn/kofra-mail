@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import { createHttpMailService, type DraftInput } from '@riaklo/mail-contract';
+import { createHttpMailService, type DraftInput, type ViewList } from '@riaklo/mail-contract';
 import type { Browser, Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
@@ -1488,6 +1488,109 @@ test('preserves unsaved draft during CSRF recovery, while outbound controls stay
   await expect(editor).toBeHidden();
   await expect(page.getByRole('heading', { name: 'No mailbox assigned' })).toBeVisible();
   await expect(page.getByRole('button', { name: 'Compose', exact: true })).toBeDisabled();
+});
+
+const sessionTimeout = 'Mail session check timed out';
+
+async function timeOutFocusCheck(page: Page, expectedAlert = sessionTimeout) {
+  const check = hold(request => request.url().endsWith('/api/v1/session'));
+  await page.route('**/api/v1/session', check.handle, { times: 1 });
+  const aborted = page.waitForEvent('requestfailed', request => request.url().endsWith('/api/v1/session'));
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await check.reached;
+    await page.clock.fastForward(10_500);
+  } finally { check.release(); }
+  await aborted;
+  await expect(page.getByRole('alert')).toHaveText(expectedAlert);
+}
+
+for (const { name, repeat, beforeRetry, duringRetry } of [
+  { name: 'clean retry' },
+  { name: 'another deadline', repeat: true },
+  { name: 'read error before another deadline', repeat: true, beforeRetry: 'Could not open conversation' },
+  // The same wording can belong to a newer operation.
+  { name: 'read error during retry', duringRetry: sessionTimeout },
+]) test(`Inbox focus check after a timeout: ${name}`, async ({ page }) => {
+  // A changed count proves the page applied the fresh views response.
+  await page.route('**/api/v1/views?bound=1', async route => {
+    const views: ViewList = await (await route.fetch()).json();
+    views.items.find(item => item.view === 'inbox')!.unreadThreads = 99;
+    await route.fulfill({ json: views });
+  }, { times: 1 });
+  await page.goto('/');
+  await expect(page.locator('#count-inbox')).toHaveText('99 unread');
+  await page.clock.install();
+  await timeOutFocusCheck(page);
+  const alert = page.getByRole('alert');
+  async function failOpen(title: string) {
+    await page.route('**/api/v1/threads/*?*', route => route.fulfill({
+      status: 503, json: { ...unavailable.json, title },
+    }));
+    const failed = page.waitForResponse('**/api/v1/threads/*?*');
+    await page.getByRole('button', { name: planRow }).click();
+    expect((await failed).status()).toBe(503);
+    await expect(alert).toHaveText(title);
+  }
+  if (beforeRetry) await failOpen(beforeRetry);
+  if (repeat) await timeOutFocusCheck(page, beforeRetry);
+
+  const views = hold(request => request.url().endsWith('/api/v1/views?bound=1'));
+  await page.route('**/api/v1/views?bound=1', views.handle);
+  const session = page.waitForResponse('**/api/v1/session');
+  const counts = page.waitForResponse('**/api/v1/views?bound=1');
+  try {
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    expect((await session).status()).toBe(200);
+    await views.reached;
+    await expect(alert).toHaveText(beforeRetry ?? sessionTimeout);
+    if (duringRetry) await failOpen(duringRetry);
+  } finally { views.release(); }
+  expect((await counts).status()).toBe(200);
+  await expect(page.locator('#count-inbox')).toHaveText('2 unread');
+  const operationError = duringRetry ?? beforeRetry;
+  if (operationError) await expect(alert).toHaveText(operationError);
+  else await expect(alert).toHaveCount(0);
+});
+
+test('a completed search focuses the results heading', async ({ page }) => {
+  await searchMira(page);
+  await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+});
+
+for (const outcome of ['late reply', 'timeout']) test(`an obsolete search leaves focus in Search mail after returning to Inbox (${outcome})`, async ({ page }) => {
+  await page.goto('/');
+  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  if (outcome === 'timeout') await page.clock.install();
+
+  // Allow the initial check and hold the confirmation after the results arrive.
+  const pending = Promise.withResolvers<Route>();
+  let reads = 0;
+  await page.route('**/api/v1/session', route => ++reads === 2 ? pending.resolve(route) : route.continue());
+  const search = page.getByRole('searchbox', { name: 'Search mail' });
+  await search.fill('floor');
+  await search.press('Enter');
+  const held = await pending.promise;
+  await openView(page, 'Inbox');
+  await expect(page.getByRole('heading', { name: 'Inbox', exact: true })).toBeFocused();
+  await search.fill('next');
+  await expect(search).toBeFocused();
+
+  if (outcome === 'timeout') {
+    const cancelled = page.waitForEvent('requestfailed', request => request === held.request());
+    await page.clock.fastForward(10_001);
+    await cancelled;
+  } else {
+    await held.continue();
+    const response = await held.request().response();
+    expect(response?.status()).toBe(200);
+    await response?.finished();
+  }
+  await expectRequestsToStop(page);
+  // Send keys to the active element without refocusing the search box.
+  await page.keyboard.type(' query');
+  await expect.soft(search).toBeFocused();
+  await expect(search).toHaveValue('next query');
 });
 
 test('Try again recovers when a mailbox confirmation never replies', async ({ page }) => {
