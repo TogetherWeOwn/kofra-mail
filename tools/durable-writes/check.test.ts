@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -1975,6 +1976,66 @@ const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`
 const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
   `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
 const receiverReachabilityCases = [
+  ['an opaque argument spread can displace a later argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); pick(...args, s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a fixed empty argument spread keeps the later argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = []; pick(...args, s).kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['a fixed nonempty argument spread supplies the first argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = [x]; pick(...args, s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an opaque argument spread can fill a later parameter',
+    "function pick(first = s, second = s) { return second; } const args: DurableObjectStorage[] = Reflect.get({ a: [s, x] }, 'a'); pick(...args).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an opaque argument spread leaves an earlier fixed parameter intact',
+    "function pick(first: DurableObjectStorage, ...rest: DurableObjectStorage[]) { return first; } const args: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); pick(s, ...args).kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque argument spread stays open when forwarding a rest parameter',
+    "function pick(first = s, second = s) { return second; } function forward(...args: DurableObjectStorage[]) { return pick(...args); } const args: DurableObjectStorage[] = Reflect.get({ a: [s, x] }, 'a'); forward(...args).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a conditional pop can make the iterator done',
+    "const a = [1]; if (flag) a.pop(); if (a.values().next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['an unreachable pop leaves the iterator open',
+    "const a = [1]; if (false) a.pop(); if (a.values().next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a conditional Map deletion can make the iterator done',
+    "const a = new Map([[0, 1]]); if (flag) a.delete(0); if (a.values().next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a deletion after the first Map entry keeps that entry reachable',
+    "const a = new Map([[0, 1], [1, 2]]); if (flag) a.delete(1); if (a.values().next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a conditional Map deletion can shift a distinct value to the front',
+    "const m = new Map([[0, s], [1, x]]); if (flag) m.delete(0); m.values().next().value!.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a conditional Map deletion preserves a shared receiver',
+    "const m = new Map([[0, s], [1, s]]); if (flag) m.delete(0); m.values().next().value!.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an iterator escaped through an alias can expose a distinct binding default',
+    "const it = [s].values(); let alias = it; Reflect.apply(alias.next, alias, []); const [v = x] = it; v.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an iterator escaped through an alias can keep a shared binding receiver',
+    "const it = [s].values(); let alias = it; Reflect.apply(alias.next, alias, []); const [v = s] = it; v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an escaped iterator can report done',
+    "const it = [1].values(); Reflect.apply(it.next, it, []); if (it.next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an escaped iterator can report a distinct later value',
+    "const it = [s, x].values(); Reflect.apply(it.next, it, []); (it.next().value ?? s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an unreachable iterator escape leaves its first result open',
+    "const it = [1].values(); if (false) Reflect.apply(it.next, it, []); if (it.next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a short circuit return precludes a write guarded by the same flag',
+    "const it = [s, x].values(); if (flag && it.next()) return; if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
+  ['a short circuit return allows a write guarded by an independent flag',
+    "const it = [x, s].values(); if (flag && it.next()) return; if (other) { const [v = s] = it; v.kv.put('b', 2); }",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a disjunction can return before a write guarded by its left operand',
+    "const it = [s, x].values(); if (flag || !it.next()) return; if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
   ['a repeated guard cannot reach the write after returning',
     "const it = [s, x].values(); if (flag) { it.next(); return; } if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
     'single', ['s:alarm'], []],
@@ -2013,7 +2074,8 @@ const receiverReachabilityCases = [
 test('#294 receiver reachability and aliases match native JavaScript', () => {
   for (const [name, body, , expected, extra] of receiverReachabilityCases) {
     const flags = ['flag', 'other', ...extra];
-    const run = new Function('s', 'x', 'h', ...flags, `void s.setAlarm(1); ${body}`);
+    const source = `(function(s, x, h, ${flags.join(', ')}) { void s.setAlarm(1); ${body} })`;
+    const run = new Function(`return ${stripTypeScriptTypes(source)}`)();
     const traces = new Set<string>();
     for (let mask = 0; mask < 2 ** flags.length; mask++) {
       const trace: string[] = [];
