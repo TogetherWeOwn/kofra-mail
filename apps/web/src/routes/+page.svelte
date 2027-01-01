@@ -565,11 +565,15 @@
     const followMailLink = (event: MouseEvent) => {
       if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey || event.defaultPrevented) return;
       if (!(event.target instanceof Element)) return;
-      // A link to the current hash fires no hashchange, so a failed settings
-      // read would leave the link dead.
-      if (event.target.closest('a[href="#mail-settings"]') && location.hash === '#mail-settings' && !settings) {
-        clearErrors();
-        syncHash();
+      if (event.target.closest('a[href="#mail-settings"]')) {
+        // After a shallow navigation, SvelteKit can still compare against the previous hash.
+        event.preventDefault();
+        if (location.hash !== '#mail-settings') location.hash = '#mail-settings';
+        else if (!settings) {
+          // A retry at the same hash will not fire hashchange.
+          clearErrors();
+          syncHash();
+        }
         return;
       }
       if (!event.target.closest('a[href="#mail"]')) return;
