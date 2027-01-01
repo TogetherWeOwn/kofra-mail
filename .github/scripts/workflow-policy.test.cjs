@@ -1016,15 +1016,37 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
 const shellAssignment = /^[A-Za-z_]\w*=/;
 // Tokenize literal shell words without expanding or executing workflow text.
-const shellToken = /(?<comment>#[^\r\n]*)|(?<redirect>\d*(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?)|(?<separator>[;&|()\r\n])|(?<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|[^ \t\r\n'"\\;&|()<>])+)/g;
+const shellToken = /(?<comment>#[^\r\n]*)|(?<redirect>\d*(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?)|(?<separator>[;&|()\r\n])|(?<word>(?:\$'(?:\\[\s\S]|[^'\\])*'|\$"(?:\\[\s\S]|[^"\\])*"|'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|[^ \t\r\n'"\\;&|()<>])+)/g;
 const installCommand = "npm exec -- playwright install --with-deps chromium";
 const tracePath = "apps/web/test-results";
 
+function unquoteAnsiC(text) {
+  return text.replace(
+    /\\([abefnrtvE\\'"?]|x[0-9a-fA-F]{1,2}|u[0-9a-fA-F]{1,4}|U[0-9a-fA-F]{1,8}|[0-7]{1,3}|c[\s\S])/g,
+    (_, esc) => {
+      const map = {
+        a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n",
+        r: "\r", t: "\t", v: "\v", "\\": "\\", "'": "'", '"': '"', "?": "?",
+      };
+      if (esc in map) return map[esc];
+      if (esc[0] === "x" || esc[0] === "u" || esc[0] === "U") return String.fromCodePoint(parseInt(esc.slice(1), 16));
+      if (esc[0] === "c") return String.fromCharCode(esc.charCodeAt(1) & 0x1f);
+      return String.fromCharCode(parseInt(esc, 8) & 0xff);
+    },
+  );
+}
+
 function unquoteShellWord(word) {
-  return word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\(\r?\n|[\s\S])/g,
-    (_, single, double, escaped) => single ??
-      double?.replace(/\\(\r?\n|[$`"\\])/g, (_, char) => char.replace(/\r?\n/, "")) ??
-      escaped.replace(/\r?\n/, ""));
+  return word.replace(
+    /\$'((?:\\[\s\S]|[^'\\])*)'|\$"((?:\\[\s\S]|[^"\\])*)"|'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\(\r?\n|[\s\S])/g,
+    (_, ansi, locale, single, double, escaped) => {
+      if (ansi !== undefined) return unquoteAnsiC(ansi);
+      const dbl = locale ?? double;
+      if (dbl !== undefined) return dbl.replace(/\\(\r?\n|[$`"\\])/g, (_, char) => char.replace(/\r?\n/, ""));
+      if (single !== undefined) return single;
+      return escaped.replace(/\r?\n/, "");
+    },
+  );
 }
 
 function* shellCommands(run) {
@@ -1457,22 +1479,33 @@ function assertPlaywrightTraces(text) {
     const declaration = constDeclaration(identifier);
     if (!declaration) return;
     const binding = checker.getSymbolAtLocation(identifier);
-    function mayModify(node) {
-      if (node.pos >= identifier.pos) return false;
+    const initializer = unparenthesize(declaration.initializer);
+    const hasNestedReference = !initializer || !ts.isObjectLiteralExpression(initializer) ||
+      initializer.properties.some((prop) => !ts.isPropertyAssignment(prop) || (
+        !ts.isLiteralExpression(unparenthesize(prop.initializer)) &&
+        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.TrueKeyword &&
+        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.FalseKeyword &&
+        unparenthesize(prop.initializer).kind !== ts.SyntaxKind.NullKeyword
+      ));
+    function mayModify(node, hoisted = false) {
+      const inHoisted = hoisted || ts.isFunctionDeclaration(node);
       if (node !== declaration.name && ts.isIdentifier(node) && node.text === identifier.text) {
         const symbol = ts.isShorthandPropertyAssignment(node.parent)
           ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
         if (symbol === binding) {
           let reference = node;
           while (ts.isParenthesizedExpression(reference.parent)) reference = reference.parent;
-          // A spread reads the object. Other uses may mutate it or pass it to code that does.
-          return !ts.isSpreadAssignment(reference.parent) || reference.parent.expression !== reference;
+          const isConfigSpread = ts.isSpreadAssignment(reference.parent) &&
+            reference.parent.expression === reference &&
+            reference.pos >= call.pos && reference.end <= call.end;
+          if (isConfigSpread) return false;
+          if (inHoisted || hasNestedReference || node.pos < identifier.pos) return true;
         }
       }
-      return ts.forEachChild(node, mayModify);
+      return Boolean(ts.forEachChild(node, (child) => mayModify(child, inHoisted)));
     }
     assert.ok(!mayModify(source), `Playwright spread constant ${identifier.text} may be modified before spreading`);
-    return unparenthesize(declaration.initializer);
+    return initializer;
   }
 
   function staticString(expression) {
@@ -1596,6 +1629,31 @@ test("ci.yml: Playwright accepts a spread before a later mutation of a copied se
     export default defineConfig({ use: { ...options } });
     options.trace = 'off';
   `);
+});
+
+test("ci.yml: Playwright rejects hoisted function and shallow-copy nested mutations of spread constants", () => {
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    setTrace();
+    export default defineConfig({ use: { ...options } });
+    function setTrace() { options.trace = 'off'; }
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { use: { trace: 'retain-on-failure' } };
+    const copy = { ...options };
+    copy.use.trace = 'off';
+    export default defineConfig({ ...options });
+  `), /modified before spreading/);
+  assert.throws(() => assertPlaywrightTraces(`
+    const options = { use: { trace: 'retain-on-failure' } };
+    export default defineConfig({ ...options });
+    options.use.trace = 'off';
+  `), /modified before spreading/);
+});
+
+test("ci.yml: heredoc scanner closes ANSI-C quoted delimiters before later browser runs", () => {
+  const cmds = [...shellCommands("cat <<$'EOF'\nhello\nEOF\nnpm run test:e2e\n")];
+  assert.ok(cmds.some(isBrowserInvocation), "expected browser run after <<$'EOF' heredoc to be detected");
 });
 
 test("ci.yml: Playwright accepts spreads that preserve trace settings and the results directory", () => {
