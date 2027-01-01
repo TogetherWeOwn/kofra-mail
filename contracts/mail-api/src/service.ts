@@ -25,7 +25,10 @@ export interface LinkPartInput { bytes: Blob }
  * The Mail API. One method per HTTP route in `ROUTES`; the method name is the
  * operation name. An instance is bound to one authenticated session: user
  * methods act on that session's mailbox, admin methods on its workspace.
- * Failures throw `MailApiError` with a catalogue code.
+ * API rejections use `MailApiError` with a catalogue code. The HTTP client
+ * also propagates transport failures. A session read can reject with a local
+ * timeout `Error` or the caller's original abort reason, including when a
+ * mutation awaits that read for its CSRF token.
  *
  * Implemented by the in-memory fake (`@riaklo/mail-core`), the backend
  * (`/api/v1` on the mail app host) and the browser's HTTP client.

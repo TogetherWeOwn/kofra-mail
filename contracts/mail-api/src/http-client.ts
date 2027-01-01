@@ -33,12 +33,23 @@ function contextOf(session: Session | undefined): string | undefined {
   return session?.mailbox && mailboxContext(session.user.id, session.workspace.id, session.mailbox.id);
 }
 
-/** Same-origin browser adapter. The injected fetch is used by the local HTTP harness. */
+/**
+ * Same-origin browser adapter. The local HTTP harness injects `fetch`.
+ * Server problems reject with a `MailApiError` carrying a catalogue code.
+ * Fetch failures propagate unchanged. Local timeouts and caller cancellation
+ * bypass `onProblem`. A superseded session check adopts the latest check's
+ * result when the older read settles.
+ *
+ * Both session options apply to `getSession()` and to the session read a
+ * mutation starts or awaits for CSRF. If that read rejects, the mutation
+ * rejects before sending. Neither option applies to the mutation request.
+ */
 export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = globalThis.fetch, expectedMailbox, onProblem, sessionTimeoutMs, sessionSignal }: {
   baseUrl?: string;
   fetch?: typeof globalThis.fetch;
+  /** Per-read deadline in milliseconds. Expiry rejects with `Error('Mail session check timed out')`. */
   sessionTimeoutMs?: number;
-  /** Cancels session reads when their owner goes away. Never sent with a mutation. */
+  /** Cancels session reads with the exact `sessionSignal.reason` value, which can be any type. */
   sessionSignal?: AbortSignal;
   expectedMailbox?: () => Session | undefined;
   /** `late`: a newer session check started after this mailbox-bound request was sent. That check may have read the session before the server refused the request. */
