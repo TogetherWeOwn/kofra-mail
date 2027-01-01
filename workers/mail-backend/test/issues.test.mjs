@@ -100,6 +100,7 @@ test('corrupt stored JSON fails at decode, before any outer error handler', asyn
 });
 
 test('mailbox startup replaces a storage failure with a fixed error', async t => {
+  capture(t);
   const ctx = context(() => rows());
   const getAlarm = t.mock.method(ctx.storage, 'getAlarm', async () => fault());
   new Mailbox(ctx, env);
