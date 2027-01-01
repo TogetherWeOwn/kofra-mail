@@ -125,7 +125,8 @@ export function createTruncatedQuoteTracker() {
       || (draft.inReplyTo !== undefined && ids.has(draft.inReplyTo));
   }
 
-  function clear() {
+  function clear(event?: Pick<PageTransitionEvent, 'persisted'>) {
+    if (event?.persisted) return;
     owner = undefined;
     ids.clear();
   }
