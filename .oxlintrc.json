@@ -25,13 +25,5 @@
       "error",
       { "considerDefaultExhaustiveForUnions": true }
     ]
-  },
-  "overrides": [
-    {
-      "files": ["apps/web/tests/benign-rendering.spec.ts"],
-      "rules": {
-        "typescript/no-misused-promises": "off"
-      }
-    }
-  ]
+  }
 }
