@@ -796,7 +796,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (possible) return choice(access, new Set([...possible].map((o) => readField(o, key, access, self))));
     const properties = fields(owner);
     if (key === 'length' && arrays.has(owner)) return uncertain(owner) ? id(access) : `number:${lengthOf(owner)}`;
-    if (uncertainCollections.has(owner) && /^\d+$/.test(key)) return choice(access, new Set([...properties.values(), 'undefined']));
+    if (/^\d+$/.test(key) && Number(key) >= (uncertainCollections.get(owner) ?? Infinity)) {
+      return choice(access, new Set([...properties.values(), 'undefined']));
+    }
     if (key === '*') return choice(access, new Set([id(access), ...properties.values()]));
     if (properties.has('*')) return id(access);
     const known = properties.get(key);
@@ -1019,10 +1021,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     return kind === 'keys' ? key : value;
   };
-  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
+  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values', onShorter?: () => void): Generator<string> {
     const view = views.get(owner);
     if (view) {
       for (let step = stepView(view, site); step.values.size; step = stepView(view, site)) {
+        if (step.done) onShorter?.();
         yield choice(site, step.values);
       }
       return;
@@ -1250,7 +1253,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const value = pause?.expression ? read(pause.expression, self) : 'undefined';
       ({ frame, scopes, optional } = outer);
       if (flow === 'stop' || flow === 'throw') return;
-      if (flow === 'maybe') mayExit = true;
+      if (flow === 'maybe' || flow === 'maybeBreak') mayExit = true;
       if (pause?.asteriskToken) yield* iterate(value, pause);
       else if (pause) yield value;
     }
@@ -1625,7 +1628,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (list) expose(list);
   };
   // A conditional write adds a possible value. Only a write known to run can discard the old one.
-  type Flow = 'stop' | 'throw' | 'break' | 'maybe' | undefined;
+  type Flow = 'stop' | 'throw' | 'break' | 'labeledBreak' | 'maybe' | 'maybeBreak' | undefined;
+  const isBreak = (flow: Flow) => flow === 'break' || flow === 'labeledBreak';
   const visit = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
     if (!returns && node.pos >= evaluationEnd) return;
     if (ts.isFunctionLike(node) && (returns || !contains(node, object))) {
@@ -1639,16 +1643,21 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     const run = (child: ts.Node) => visit(child, self, returns);
     const sequence = (statements: readonly ts.Statement[]): Flow => {
-      let maybe = false;
+      let pending: 'maybe' | 'maybeBreak' | undefined;
       for (const statement of statements) {
         const before = possibleThrows;
         let flow: Flow;
-        if (maybe) possibly(() => { flow = run(statement); });
+        if (pending) flow = possibly(() => run(statement));
         else flow = run(statement);
-        if (flow && flow !== 'maybe') return maybe ? 'maybe' : flow;
-        if (flow === 'maybe' || before !== possibleThrows) maybe = true;
+        if (flow && flow !== 'maybe' && flow !== 'maybeBreak') {
+          if (!pending) return flow;
+          // Earlier paths that break and the remaining path leave the same loop.
+          return pending === 'maybeBreak' && flow === 'break' && before === possibleThrows ? 'break' : 'maybe';
+        }
+        if (flow === 'maybe' || before !== possibleThrows) pending = 'maybe';
+        else if (flow === 'maybeBreak') pending ??= flow;
       }
-      return maybe ? 'maybe' : undefined;
+      return pending;
     };
     if (ts.isBlock(node) || ts.isSourceFile(node)) return sequence(node.statements);
     if (ts.isExpressionStatement(node)) return run(node.expression);
@@ -1667,8 +1676,11 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const yesPath = branch(() => run(yes));
       const noPath = branch(() => no && run(no));
       joinCursors([yesPath.exit, noPath.exit]);
-      const exit = yesPath.result || noPath.result;
-      return exit ? 'maybe' : undefined;
+      const left = yesPath.result;
+      const right = noPath.result;
+      if (!left && !right) return;
+      if (left === 'break' && right === 'break') return 'break';
+      return [left, right].every((flow) => !flow || flow === 'break' || flow === 'maybeBreak') ? 'maybeBreak' : 'maybe';
     }
     if (ts.isTryStatement(node)) {
       const before = possibleThrows;
@@ -1697,13 +1709,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         const first = match >= 0 ? match : clauses.findIndex(ts.isDefaultClause);
         if (first < 0) return;
         const flow = sequence(clauses.slice(first).flatMap((c) => [...c.statements]));
-        return flow === 'break' ? undefined : flow;
+        return isBreak(flow) ? undefined : flow === 'maybeBreak' ? 'maybe' : flow;
       }
       let exit = false;
       for (const clause of clauses) {
         possibly(() => {
           const flow = sequence(clause.statements);
-          if (flow && flow !== 'break') exit = true;
+          if (flow && !isBreak(flow)) exit = true;
         });
       }
       return exit ? 'maybe' : undefined;
@@ -1786,9 +1798,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           const item = step.value;
           const maybePass: boolean = uncertain(list) || mayBreak;
           const flow: Flow = maybePass ? possibly(() => pass(item)) : pass(item);
-          if (flow && flow !== 'maybe' && (!maybePass || view?.body)) {
+          if (flow === 'break') {
             closeGenerator(view);
-            if (flow === 'break') break;
+            break;
+          }
+          if (flow && flow !== 'maybe' && flow !== 'maybeBreak' && (!maybePass || view?.body)) {
+            closeGenerator(view);
+            if (flow === 'labeledBreak') break;
             return maybePass ? 'maybe' : flow;
           }
           mayBreak ||= !!flow;
@@ -1819,8 +1835,8 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let exit = false;
       possibly(() => {
         const flow = run(node.statement);
-        if (flow && flow !== 'break') exit = true;
-        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && flow !== 'break') run(node.incrementor);
+        if (flow && !isBreak(flow)) exit = true;
+        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && !isBreak(flow)) run(node.incrementor);
       });
       return exit ? 'maybe' : undefined;
     }
@@ -1901,7 +1917,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (!returns && element.end > evaluationEnd) break;
         if (ts.isSpreadElement(element)) {
           const input = read(element.expression, self);
-          for (const value of iterate(input, element)) if (inside) values.push(value);
+          // Some cursors can finish before others, even though all are closed after the spread.
+          const onShorter = inside ? () => markUncertain(source(node), values.length) : undefined;
+          for (const value of iterate(input, element, undefined, onShorter)) if (inside) values.push(value);
           maySkip ||= uncertain(input);
         } else if (inside) {
           if (ts.isOmittedExpression(element)) values.length++;
@@ -1957,7 +1975,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     } else if (ts.isThrowStatement(node)) {
       possibleThrows++;
       return 'throw';
-    } else if (ts.isBreakStatement(node)) return 'break';
+    } else if (ts.isBreakStatement(node)) return node.label ? 'labeledBreak' : 'break';
     else if (ts.isContinueStatement(node)) return 'maybe';
   };
   visit(scope, 'this');
