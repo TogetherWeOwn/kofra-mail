@@ -2843,7 +2843,7 @@ test('fails on real past mistake #112 when RestorePorts.release or post-commit o
 });
 
 test('fails on #117 regression when the link_probes recovery columns are removed, or its gap is declared again', () => {
-  const rel = 'workers/mail-backend/migrations/0019_link_probes.sql';
+  const rel = 'workers/mail-backend/migrations/0020_link_probes.sql';
   const original = fs.readFileSync(path.join(ROOT, rel), 'utf8');
   for (const column of ['recover_after', 'next_attempt_at']) {
     const without = original.replaceAll(column, 'removed_col');
