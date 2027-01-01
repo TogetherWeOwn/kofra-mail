@@ -1016,29 +1016,51 @@ test("ci.yml: Check needs every other job, always runs, and fails a job skipped 
 const browserCommand = 'npm run test:e2e -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"';
 const shellAssignment = /^[A-Za-z_]\w*=/;
 // Tokenize literal shell words without expanding or executing workflow text.
-const shellToken = /(?<comment>#[^\r\n]*)|(?<redirect>\d*(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?)|(?<separator>[;&|\r\n])|(?<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|[^ \t\r\n'"\\;&|<>])+)/g;
+const shellToken = /(?<comment>#[^\r\n]*)|(?<redirect>\d*(?:<<<|<<-|<<|<>|<&|<|>>|>&|>\||>)|&>>?)|(?<separator>[;&|()\r\n])|(?<word>(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\(?:\r?\n|[\s\S])|[^ \t\r\n'"\\;&|()<>])+)/g;
 const installCommand = "npm exec -- playwright install --with-deps chromium";
 const tracePath = "apps/web/test-results";
 
+function unquoteShellWord(word) {
+  return word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\(\r?\n|[\s\S])/g,
+    (_, single, double, escaped) => single ??
+      double?.replace(/\\(\r?\n|[$`"\\])/g, (_, char) => char.replace(/\r?\n/, "")) ??
+      escaped.replace(/\r?\n/, ""));
+}
+
 function* shellCommands(run) {
+  const tokens = new RegExp(shellToken);
+  const heredocs = [];
   let words = [];
-  let redirect = false;
-  for (const { groups } of run.matchAll(shellToken)) {
-    if (groups.separator) {
+  let redirect;
+  for (let token; (token = tokens.exec(run)); ) {
+    const { separator, redirect: operator, word } = token.groups;
+    if (separator) {
       yield words;
       words = [];
-      redirect = false;
-    } else if (groups.redirect) {
-      redirect = true;
-    } else if (groups.word && !/^(?:\\\r?\n)+$/.test(groups.word)) {
-      const { word } = groups;
-      if (!redirect && (words.length || !shellAssignment.test(word))) {
-        words.push(word.replace(/'([^']*)'|"((?:\\[\s\S]|[^"\\])*)"|\\(\r?\n|[\s\S])/g,
-          (_, single, double, escaped) => single ??
-            double?.replace(/\\(\r?\n|[$`"\\])/g, (_, char) => char.replace(/\r?\n/, "")) ??
-            escaped.replace(/\r?\n/, "")));
+      redirect = undefined;
+      if (separator === "\n") {
+        // Heredoc bodies start on the next line, in redirection order.
+        for (const { delimiter, stripTabs } of heredocs) {
+          while (tokens.lastIndex < run.length) {
+            const start = tokens.lastIndex;
+            const newline = run.indexOf("\n", start);
+            const end = newline === -1 ? run.length : newline;
+            tokens.lastIndex = newline === -1 ? end : end + 1;
+            const line = run.slice(start, end).replace(/\r$/, "");
+            if ((stripTabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+          }
+        }
+        heredocs.length = 0;
       }
-      redirect = false;
+    } else if (operator) {
+      redirect = operator;
+    } else if (word && !/^(?:\\\r?\n)+$/.test(word)) {
+      if (redirect && /^\d*<<-?$/.test(redirect)) {
+        heredocs.push({ delimiter: unquoteShellWord(word), stripTabs: redirect.endsWith("-") });
+      } else if (!redirect && (words.length || !shellAssignment.test(word))) {
+        words.push(unquoteShellWord(word));
+      }
+      redirect = undefined;
     }
   }
   yield words;
@@ -1046,6 +1068,11 @@ function* shellCommands(run) {
 
 function isBrowserInvocation(words) {
   let i = 0;
+  if (words[i] === "command") {
+    i++;
+    if (words[i] === "-p") i++;
+    if (words[i] === "--") i++;
+  }
   if (words[i] === "env") {
     i++;
     while (shellAssignment.test(words[i] ?? "")) i++;
@@ -1053,8 +1080,9 @@ function isBrowserInvocation(words) {
   if (words[i] === "npm") {
     i++;
     while (i < words.length) {
-      if (["-w", "--workspace", "--prefix", "-C"].includes(words[i])) i += 2;
-      else if (/^--(?:workspace|prefix)=.+/.test(words[i])) i++;
+      if (["-w", "--workspace", "--prefix", "-C", "--loglevel"].includes(words[i])) i += 2;
+      else if (/^--(?:workspace|prefix|loglevel)=/.test(words[i]) ||
+        ["-s", "--silent", "-q", "--quiet"].includes(words[i])) i++;
       else break;
     }
     if (["run", "run-script"].includes(words[i])) return words[i + 1] === "test:e2e";
@@ -1164,6 +1192,39 @@ for (const command of [
     assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
   });
 }
+
+for (const command of [
+  "npm --silent run test:e2e",
+  "command npm run test:e2e",
+  "(npm run test:e2e)",
+]) {
+  test(`ci.yml: browser policy rejects the wrapped duplicate ${command}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.extra_coverage = { steps: [{ run: command }] };
+    assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+  });
+}
+
+for (const [label, run] of [
+  ["a single-quoted delimiter", "cat <<'EOF'\nnpm run test:e2e\nEOF"],
+  ["multiple delimiters and tab stripping", `cat <<"FIRST" <<-'SECOND'
+npm run test:e2e
+FIRST
+\tnpm run test:e2e
+\tSECOND`],
+]) {
+  test(`ci.yml: browser policy ignores a heredoc body with ${label}`, () => {
+    const jobs = browserJobsFixture();
+    jobs.diagnostics = { steps: [{ run }] };
+    assertBrowserJob(jobs);
+  });
+}
+
+test("ci.yml: browser policy checks commands after a quoted heredoc", () => {
+  const jobs = browserJobsFixture();
+  jobs.extra_coverage = { steps: [{ run: "cat <<'EOF'\nBrowser diagnostics\nEOF\nnpm run test:e2e" }] };
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
 
 for (const [label, axis, command, uploadTraces] of [
   ["without trace upload", "shard", "npm run test:e2e --", false],
@@ -1362,7 +1423,7 @@ function assertTraceDelivery(job, workflow = {}) {
 
 function assertPlaywrightTraces(text) {
   const ts = require("typescript");
-  const source = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest);
+  const source = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true);
   const call = source.statements.find(ts.isExportAssignment)?.expression;
   assert.ok(call && ts.isCallExpression(call) && ts.isIdentifier(call.expression) &&
     call.expression.text === "defineConfig" && call.arguments.length === 1,
@@ -1379,18 +1440,46 @@ function assertPlaywrightTraces(text) {
       : [];
   });
 
-  const constInitializer = (identifier) =>
-    constants.find(({ name, end }) => end <= identifier.pos && ts.isIdentifier(name) && name.text === identifier.text)?.initializer;
+  const compilerOptions = { noLib: true, noResolve: true };
+  const host = ts.createCompilerHost(compilerOptions);
+  host.getSourceFile = (name) => name === source.fileName ? source : undefined;
+  const checker = ts.createProgram([source.fileName], compilerOptions, host).getTypeChecker();
+  const constDeclaration = (identifier) => {
+    const declaration = checker.getSymbolAtLocation(identifier)?.valueDeclaration;
+    if (constants.includes(declaration) && declaration.end <= identifier.pos) return declaration;
+  };
   const unparenthesize = (expression) => {
     while (expression && ts.isParenthesizedExpression(expression)) expression = expression.expression;
     return expression;
   };
 
+  function spreadInitializer(identifier) {
+    const declaration = constDeclaration(identifier);
+    if (!declaration) return;
+    const binding = checker.getSymbolAtLocation(identifier);
+    function mayModify(node) {
+      if (node.pos >= identifier.pos) return false;
+      if (node !== declaration.name && ts.isIdentifier(node) && node.text === identifier.text) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent) : checker.getSymbolAtLocation(node);
+        if (symbol === binding) {
+          let reference = node;
+          while (ts.isParenthesizedExpression(reference.parent)) reference = reference.parent;
+          // A spread reads the object. Other uses may mutate it or pass it to code that does.
+          return !ts.isSpreadAssignment(reference.parent) || reference.parent.expression !== reference;
+        }
+      }
+      return ts.forEachChild(node, mayModify);
+    }
+    assert.ok(!mayModify(source), `Playwright spread constant ${identifier.text} may be modified before spreading`);
+    return unparenthesize(declaration.initializer);
+  }
+
   function staticString(expression) {
     expression = unparenthesize(expression);
     if (!expression) return;
     if (ts.isStringLiteralLike(expression)) return expression.text;
-    if (ts.isIdentifier(expression)) return staticString(constInitializer(expression));
+    if (ts.isIdentifier(expression)) return staticString(constDeclaration(expression)?.initializer);
     if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
       const left = staticString(expression.left);
       const right = staticString(expression.right);
@@ -1410,7 +1499,7 @@ function assertPlaywrightTraces(text) {
           ts.isStringLiteralLike(expression.argumentExpression) && ts.isIdentifier(expression.expression) &&
           deviceImports.some(({ name }) => name.text === expression.expression.text)) continue;
 
-        const spread = ts.isIdentifier(expression) ? unparenthesize(constInitializer(expression)) : expression;
+        const spread = ts.isIdentifier(expression) ? spreadInitializer(expression) : expression;
         assert.ok(spread && ts.isObjectLiteralExpression(spread),
           `Use an object literal or an earlier const object for spreads that may set Playwright ${key}`);
         const value = property(spread, key);
@@ -1486,6 +1575,28 @@ for (const [label, setup, config, reason] of [
     assert.throws(() => assertPlaywrightTraces(`${setup} export default defineConfig(${config});`), reason);
   });
 }
+
+for (const [label, initializer, mutation, config] of [
+  ["trace", "{ trace: 'retain-on-failure' }", "options.trace = 'off'", "{ use: { ...options } }"],
+  ["outputDir", "{ outputDir: './test-results' }", "options.outputDir = './other-results'", "{ use: { trace: 'retain-on-failure' }, ...options }"],
+  ["a computed key", "{ trace: 'retain-on-failure' }", "options['trace'] = 'off'", "{ use: { ...(options) } }"],
+]) {
+  test(`ci.yml: Playwright rejects a mutated spread setting ${label}`, () => {
+    assert.throws(() => assertPlaywrightTraces(`
+      const options = ${initializer};
+      ${mutation};
+      export default defineConfig(${config});
+    `), /modified before spreading/);
+  });
+}
+
+test("ci.yml: Playwright accepts a spread before a later mutation of a copied setting", () => {
+  assertPlaywrightTraces(`
+    const options = { trace: 'retain-on-failure' };
+    export default defineConfig({ use: { ...options } });
+    options.trace = 'off';
+  `);
+});
 
 test("ci.yml: Playwright accepts spreads that preserve trace settings and the results directory", () => {
   assertPlaywrightTraces(`
