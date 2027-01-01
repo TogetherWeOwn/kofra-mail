@@ -2164,6 +2164,78 @@ const uncertainArrayCases = [
     'single', ['s:alarm,s:b'], []],
 ] as const;
 const receiverReachabilityCases = [
+  ...(['binding', 'assignment'] as const).flatMap((pattern) => {
+    const destructure = (elements: string, input: string) => pattern === 'binding' ?
+      `const [${elements}] = ${input};` : `[${elements}] = ${input};`;
+    const next = (override: string, fallback: 's' | 'x') =>
+      `const it = [s].values(); ${override} ${pattern === 'assignment' ? 'let v;' : ''}
+        ${destructure(`v = ${fallback}`, 'it')} v.kv.put('b', 2);`;
+    const done = 'it.next = () => ({ done: true as const, value: undefined });';
+    const collection = (kind: 'Map' | 'Set', prefix: string, iterable: string, index = '', condition = 'entry') =>
+      `${prefix} ${pattern === 'assignment' ? 'let entry;' : ''}
+        ${destructure(`${index}entry`, `new ${kind}(${iterable})`)} if (${condition}) x.kv.put('b', 2);`;
+    return [
+      ...(['Map', 'Set'] as const).flatMap((kind) => {
+        const [type, item, tail] = kind === 'Map' ? ['[number, number]', '[0, 1]', '[1, 2]'] : ['number', '1', '2'];
+        const input = (value: string) => `const input: ${type}[] = Reflect.get({ a: [${value}] }, 'a');`;
+        return [
+          [`${pattern} reads an opaque ${kind} entry`, collection(kind, input(item), 'input'), 'multi', ['s:alarm,x:b'], []],
+          [`${pattern} reads an opaque ${kind} tail`, collection(kind, input(tail), `[${item}, ...input]`, ', '), 'multi', ['s:alarm,x:b'], []],
+          [`${pattern} keeps a definite ${kind} entry before an opaque tail`, collection(kind, input(tail), `[${item}, ...input]`, '', '!entry'), 'single', ['s:alarm'], []],
+          [`${pattern} keeps an empty ${kind} exhausted`, collection(kind, '', '[]'), 'single', ['s:alarm'], []],
+        ] as const;
+      }),
+      [`${pattern} uses the alarm default after an overridden next completes`, next(done, 's'), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} uses a distinct default after an overridden next completes`, next(done, 'x'), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} keeps a yielded value from an overridden next`,
+        next('it.next = () => ({ done: false as const, value: s });', 'x'), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps the yielded path of an unknown done value`,
+        next("it.next = () => ({ done: Reflect.get({ flag }, 'flag') as true, value: x });", 's'),
+        'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+      [`${pattern} keeps the default path of an unknown done value`,
+        next("it.next = () => ({ done: Reflect.get({ flag }, 'flag') as false, value: s });", 'x'),
+        'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+      [`${pattern} keeps an opaque next override possible`,
+        next("it.next = Reflect.get({ next: () => ({ done: true, value: undefined }) }, 'next');", 'x'),
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} keeps an opaque next result possible`,
+        next("it.next = () => Reflect.get({ result: { done: false, value: x } }, 'result') as { done: true; value: undefined };", 's'),
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} observes captured effects of an overridden next`,
+        next('it.next = () => { h.store = x; return { done: true as const, value: undefined }; };', 's') + " h.store.kv.put('c', 3);",
+        'multi', ['s:alarm,s:b,x:c'], []],
+      [`${pattern} observes effects before an overridden next throws`,
+        `const it = [s].values(); it.next = () => { h.store = x; throw 1; }; ${pattern === 'assignment' ? 'let v;' : ''}
+          try { ${destructure('v = (h.store = s)', 'it')} } catch {} h.store.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} caches an overridden next across steps`,
+        `const it = [s, x].values(); it.next = () => {
+          it.next = () => ({ done: false as const, value: x }); return { done: false as const, value: s };
+        }; ${pattern === 'assignment' ? 'let v;' : ''} ${destructure(', v', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps completion after the default replaces next`,
+        `const it = [s].values(); ${done} ${pattern === 'assignment' ? 'let first, v;' : ''}
+          ${destructure('first = (it.next = () => ({ done: false as const, value: x })), v = s', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps an overridden next when draining the rest`,
+        `const it = [s, x].values(); let count = 0;
+          it.next = () => {
+            it.next = () => ({ done: true as const, value: undefined });
+            return count++ === 2 ? { done: true as const, value: undefined } : { done: false as const, value: s };
+          };
+          ${pattern === 'assignment' ? 'let rest;' : ''} ${destructure(', ...rest', 'it')}
+          (rest[0] ?? x).kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} caches the built-in next across steps`,
+        `const it = [undefined, s].values(); ${pattern === 'assignment' ? 'let first, v;' : ''}
+          ${destructure('first = (it.next = () => ({ done: false as const, value: x })), v', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+    ] as const;
+  }),
+  ['assignment caches next before evaluating the first target',
+    `const it = [s].values(); const out = [x];
+      [out[(it.next = () => ({ done: false as const, value: x }), 0)]] = it;
+      out[0].kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
   ...delegatedCleanupCases.map(([name, cleanup, consume, suffix, store]) =>
     [name, delegatedCleanup(cleanup, consume, suffix), store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const),
   ...(['direct', 'delegated'] as const).flatMap((kind) =>

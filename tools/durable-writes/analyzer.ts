@@ -1046,6 +1046,14 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
     return `number:${value}`;
   };
+  const valueTruth = (key: string, nullish = false): boolean | undefined => {
+    if (key === 'undefined') return false;
+    if (arrays.has(key) || maps.has(key) || views.has(key) || iteratorResults.has(key)) return true;
+    const source = sources.get(key);
+    if (source && (ts.isObjectLiteralExpression(source) || ts.isFunctionLike(source))) return true;
+    const value = primitive(key);
+    if (value !== undefined) return nullish ? value !== null : !!value;
+  };
   const truth = (expression: ts.Expression, self: string, nullish = false): boolean | undefined => {
     const expr = unwrapExpression(expression);
     if (!nullish && ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
@@ -1054,12 +1062,10 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
     const key = read(expr, self);
     mapLookupGuard ??= lookupGuards.get(key);
-    if (key === 'undefined') return false;
-    if (iteratorResults.has(key)) return true;
-    const source = sources.get(key);
-    if (source && (ts.isObjectLiteralExpression(source) || ts.isArrayLiteralExpression(source) || ts.isFunctionLike(source))) return true;
-    const value = primitive(key);
-    if (value !== undefined) return nullish ? value !== null : !!value;
+    const outcomes = new Set(variants(key).map((value) => valueTruth(value, nullish)));
+    if (outcomes.size > 1) return;
+    const known = outcomes.values().next().value;
+    if (known !== undefined) return known;
     if (checker.getTypeAtLocation(expr).flags & ts.TypeFlags.Object) {
       assumedControlFlow = true;
       return true;
@@ -1250,14 +1256,17 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
     return kind === 'keys' ? key : value;
   };
+  function* iterateView(view: View, site: ts.Node, onShorter?: () => void): Generator<string> {
+    for (let step = stepView(view, site); step.values.size; step = stepView(view, site)) {
+      if (step.done) onShorter?.();
+      yield choice(site, step.values);
+    }
+  }
   function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values', onShorter?: () => void): Generator<string> {
     if (hasOverriddenNext(owner)) return;
     const view = views.get(owner);
     if (view) {
-      for (let step = stepView(view, site); step.values.size; step = stepView(view, site)) {
-        if (step.done) onShorter?.();
-        yield choice(site, step.values);
-      }
+      yield* iterateView(view, site, onShorter);
       return;
     }
     for (const [key, value] of entriesOf(owner, site)) {
@@ -1347,18 +1356,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     if (tryDepth && variants(value).some(hasOverriddenNext)) possibleThrows++;
   };
   const iterable = (value: string) => isList(value) || maps.has(value) || (views.has(value) && !hasOverriddenNext(value));
-  // An unmodeled source can both end immediately and supply more values.
-  const opaqueIteration = (value: string, cursors: Iterable<number> | undefined = views.get(value)?.cursors): number | undefined => {
-    const possible = alternatives.get(value);
-    if (possible) {
-      const first = Math.min(...[...possible].map((owner) => opaqueIteration(owner) ?? Infinity));
-      return first < Infinity ? Math.min(first, stablePrefix(value)) : undefined;
-    }
-    if (!iterable(value)) return 0;
-    const view = views.get(value);
-    const owner = view?.owner ?? value;
-    const tail = opaqueTails.has(owner) ? stablePrefix(owner) : undefined;
-    if (tail === undefined || !cursors) return tail;
+  const opaqueViewTail = (view: View, cursors: Iterable<number> = view.cursors): number | undefined => {
+    if (!opaqueTails.has(view.owner)) return;
+    const tail = stablePrefix(view.owner);
     let first = Infinity;
     let mayBeClosed = false;
     for (const cursor of cursors) {
@@ -1366,6 +1366,18 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       else first = Math.min(first, Math.max(0, tail - cursor));
     }
     return first < Infinity ? (mayBeClosed ? 0 : first) : undefined;
+  };
+  // An unmodeled source can both end immediately and supply more values.
+  const opaqueIteration = (value: string, cursors?: Iterable<number>): number | undefined => {
+    const possible = alternatives.get(value);
+    if (possible) {
+      const first = Math.min(...[...possible].map((owner) => opaqueIteration(owner) ?? Infinity));
+      return first < Infinity ? Math.min(first, stablePrefix(value)) : undefined;
+    }
+    if (!iterable(value)) return 0;
+    const view = views.get(value);
+    if (view) return opaqueViewTail(view, cursors);
+    return opaqueTails.has(value) ? stablePrefix(value) : undefined;
   };
   const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
     uncertainCollections.has(views.get(value)?.owner ?? '') || (views.get(value)?.cursors.size ?? 0) > 1;
@@ -1429,16 +1441,84 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   };
   const knownIteration = (value: string) => iterable(value) && !uncertain(value) && !views.get(value)?.body;
   // Both binding and assignment patterns advance a live iterator one element at a time.
-  const arrayPattern = (value: string, site: ts.Node) => {
-    const view = iterable(value) ? views.get(value) : undefined;
+  const arrayPattern = (value: string, site: ts.Node, self: string) => {
+    const overridden = hasOverriddenNext(value);
+    const view = overridden ? undefined : views.get(value);
+    // GetIterator captures next before evaluating any assignment targets or defaults.
+    const method = overridden && !views.get(value)?.unknownOwnProperty && !fields(value).has('*') ?
+      fields(value).get('next') : undefined;
+    const callback = method === undefined ? undefined : sources.get(method);
+    const fn = callback && ts.isFunctionLike(callback) && 'body' in callback && callback.body &&
+      !('asteriskToken' in callback && callback.asteriskToken) &&
+      !(ts.canHaveModifiers(callback) && ts.getModifiers(callback)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) ? callback : undefined;
     const values = maps.has(value) ? iterate(value, site) : undefined;
+    let done: boolean | undefined = false;
+    const whenOpen = <T>(action: () => T, mayBeDone: boolean): T | undefined => mayBeDone ? possibly(() => {
+      try { return action(); } catch (error) {
+        if (error !== generatorThrow) throw error;
+        possibleThrows++;
+        return;
+      }
+    }) : action();
+    const overrideStep = (element: ts.Node) => {
+      const unknown = () => choice(element, new Set([`${id(element)}:item`, 'undefined']));
+      if (!fn) {
+        checkIteratorAdvance(value);
+        done = undefined;
+        return unknown();
+      }
+      if (done === true) return 'undefined';
+      if (--remainingSteps < 0) { incomplete = true; done = undefined; return unknown(); }
+      const mayBeDone = done === undefined;
+      const call = () => {
+        thrown.delete(element);
+        const result = invoke(fn, [], callbackReceiver(fn, self, value), element, method);
+        if (thrown.delete(element)) throw generatorThrow;
+        const readResult = (candidate: string) => {
+          if (candidate === 'undefined' || primitive(candidate) !== undefined) {
+            possibleThrows++;
+            throw generatorThrow;
+          }
+          if (tryDepth && valueTruth(candidate) !== true) possibleThrows++;
+          const completion = readField(candidate, 'done', element, self);
+          if (thrown.delete(element)) throw generatorThrow;
+          const outcomes = new Set(variants(completion).map((status) => valueTruth(status)));
+          const finished = outcomes.size === 1 ? outcomes.values().next().value : undefined;
+          const readItem = () => {
+            const item = readField(candidate, 'value', element, self);
+            if (thrown.delete(element)) throw generatorThrow;
+            return item;
+          };
+          const item = finished === true ? 'undefined' : whenOpen(readItem, finished === undefined);
+          return { finished, item };
+        };
+        const candidates = variants(result);
+        return candidates.flatMap((candidate) => whenOpen(() => readResult(candidate), candidates.length > 1) ?? []);
+      };
+      const outcomes = whenOpen(call, mayBeDone) ?? [];
+      if (!mayBeDone && !outcomes.length) throw generatorThrow;
+      done = outcomes.every(({ finished }) => finished === true) ? true :
+        !mayBeDone && outcomes.every(({ finished }) => finished === false) ? false : undefined;
+      const items = new Set(outcomes.flatMap(({ item }) => item === undefined ? [] : [item]));
+      if (done !== false) items.add('undefined');
+      return choice(element, items);
+    };
     const next = (element: ts.Node, index: number, rest: boolean) => {
-      checkIteratorAdvance(value);
+      if (overridden) {
+        if (!rest) return overrideStep(element);
+        const remaining: string[] = [];
+        while (done === false) {
+          const item = overrideStep(element);
+          if (done === false) remaining.push(item);
+        }
+        return arrayValue(element, remaining, false, done === true ? undefined : remaining.length);
+      }
+      if (!view) checkIteratorAdvance(value);
       if (rest) {
         const maySkip = uncertain(value);
         const cursors = view?.cursors;
-        const remaining = view ? items(value, element) : values ? [...values] : items(value, element).slice(index);
-        const opaque = opaqueIteration(value, cursors);
+        const remaining = view ? [...iterateView(view, element)] : values ? [...values] : items(value, element).slice(index);
+        const opaque = view ? opaqueViewTail(view, cursors) : opaqueIteration(value);
         return arrayValue(element, remaining, maySkip, opaque === undefined ? undefined : Math.max(0, opaque - (view ? 0 : index)));
       }
       if (view) return nextValue(view, element, 'pattern').value;
@@ -1448,6 +1528,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       if (index < stablePrefix(value)) return item;
       // A conditional change can remove entries and let a later entry or the default win.
       const candidates = new Set([item, 'undefined']);
+      if (opaqueTails.has(value)) candidates.add(`${id(element)}:item`);
       let cursor = 0;
       for (const candidate of iterate(value, element)) {
         if (cursor++ >= index) candidates.add(candidate);
@@ -1455,7 +1536,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       return choice(element, candidates);
     };
     const close = () => closeGenerator(view, site);
-    return { next, close };
+    const known = () => !!fn || (view ? !uncertain(value) && !view.body : knownIteration(value));
+    return { next, close, known };
   };
   const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string,
     returns?: Set<string>, knownInput = true): 'throw' | undefined => {
@@ -1467,13 +1549,13 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
-    const pattern = array ? arrayPattern(value, decl) : undefined;
+    const pattern = array ? arrayPattern(value, decl, self) : undefined;
     const used = new Set<string>();
     const bindElement = (element: ts.ArrayBindingElement, index: number) => {
       const before = possibleThrows;
       const item = pattern?.next(element, index, ts.isBindingElement(element) && !!element.dotDotDotToken);
       if (!ts.isBindingElement(element)) return;
-      const knownElement = knownInput && (!array || knownIteration(value));
+      const knownElement = knownInput && (!pattern || pattern.known());
       if (item !== undefined) {
         const bindItem = () => bind(element, item, self, returns, knownElement);
         return possibleThrows === before ? bindItem() : possibly(bindItem);
@@ -1711,7 +1793,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       return setField(owner, key, value, left);
     } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
       if (ts.isArrayLiteralExpression(left)) {
-        const pattern = arrayPattern(value, left);
+        const pattern = arrayPattern(value, left, self);
         let mayThrow = false;
         for (const [i, element] of left.elements.entries()) {
           if (!returns && element.pos >= evaluationEnd) break;
@@ -1735,7 +1817,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             const item = step ?? readField(value, String(i), element, self);
             const finish = () => {
               const prior = possibleThrows;
-              const assigned = fallback ? withDefault(item, element.right, self, returns, knownIteration(value)) : item;
+              const assigned = fallback ? withDefault(item, element.right, self, returns, pattern.known()) : item;
               if (assigned === undefined) return 'throw';
               if (!returns && fallback && element.end > evaluationEnd) return;
               return possibleThrows !== prior ? possibly(() => assign(assigned)) : assign(assigned);
@@ -1836,7 +1918,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         } else {
           const exact = entries.has(key);
           const checkCollisions = sets.has(list) ? !exact : !known || mapsWithUnknownKeys.has(list);
-          if (exact && !optional && !checkCollisions) {
+          if (exact && !optional && !checkCollisions && !opaqueTails.has(list)) {
             entries.delete(key);
             return true;
           }
@@ -1844,6 +1926,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
           for (const [candidate, entry] of entries) {
             if (--remainingSteps < 0) { incomplete = true; break; }
             if (candidate === key && !optional) {
+              if (opaqueTails.has(list)) markUncertain(list, from);
               entries.delete(candidate);
               continue;
             }
@@ -2734,20 +2817,37 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       if (arg) {
         const input = read(arg, self);
         checkIteratorAdvance(input);
-        const cursors = views.get(input)?.cursors;
+        const view = views.get(input);
+        const cursors = view?.cursors;
+        const canIterate = input !== 'undefined' && primitive(input) !== null;
+        const opaque = canIterate ? opaqueIteration(input, cursors) : undefined;
         if (uncertain(input)) {
-          markUncertain(owner);
+          if (opaque === undefined) markUncertain(owner);
           mapsWithUncertainInput.add(owner);
         }
+        let stable = !alternatives.has(input) && !view?.escaped && (view?.cursors.size ?? 0) <= 1 ?
+          Math.min(opaque ?? 0, optionalArrayTail.get(view?.owner ?? input) ?? Infinity) : 0;
+        let prefix = 0;
+        let knownPrefixKeys = true;
         for (const item of iterate(input, node)) {
           const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
-          if (key && value) setMapEntry(owner, entries, key, value, node);
+          if (key && value) {
+            // Only definite, distinct insertions contribute to the prefix before an opaque tail.
+            if (stable > 0) {
+              knownPrefixKeys &&= knownMapKey(key);
+              if (!prefix || knownPrefixKeys) {
+                if (!entries.has(mapKey(key))) prefix++;
+              } else stable = 0;
+            }
+            setMapEntry(owner, entries, key, value, node);
+          }
+          stable--;
         }
-        if (input !== 'undefined' && primitive(input) !== null && opaqueIteration(input, cursors) !== undefined) {
+        if (canIterate && (opaque !== undefined || opaqueIteration(input, cursors) !== undefined)) {
           if (!sets.has(owner)) {
             for (const entry of entries.values()) entry[1] = choice(node, new Set([entry[1], `${id(node)}:value`]));
           }
-          markOpaqueTail(owner, 0);
+          markOpaqueTail(owner, prefix);
         }
       }
     } else if (ts.isVariableDeclaration(node)) {
