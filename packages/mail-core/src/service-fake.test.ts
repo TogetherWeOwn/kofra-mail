@@ -147,6 +147,39 @@ test('sending to a receiving address or its alias-domain variant keeps the sent 
   }
 });
 
+test('sendDraft accepts onDispatch when queuing a valid draft and replaying its send', async (t) => {
+  const mail = createFakeMailHarness().as('member');
+  const { defaultFrom } = await mail.getSettings();
+  const draft = await mail.createDraft({
+    from: defaultFrom, to: [{ email: 'recipient@example.net' }], cc: [], bcc: [], subject: 'Send with callback', body: '', attachments: [],
+  }, { idempotencyKey: 'draft' });
+  const onDispatch = t.mock.fn();
+  const onAnswer = t.mock.fn();
+  const options = { idempotencyKey: 'send', ifMatch: draft.revision, onDispatch };
+  const send = await mail.sendDraft(draft.id, options);
+  assert.equal(send.state, 'pending');
+  assert.equal(send.draftId, draft.id);
+  assert.deepEqual(await mail.sendDraft(draft.id, { ...options, onAnswer }), send);
+  assert.deepEqual((await mail.listSends({})).items, [send]);
+  assert.equal(onDispatch.mock.callCount(), 0);
+  assert.equal(onAnswer.mock.callCount(), 0);
+});
+
+test('sendDraft with onDispatch returns the API error for a draft without recipients', async (t) => {
+  const mail = createFakeMailHarness().as('member');
+  const { defaultFrom } = await mail.getSettings();
+  const draft = await mail.createDraft({
+    from: defaultFrom, to: [], cc: [], bcc: [], subject: 'No recipients', body: '', attachments: [],
+  }, { idempotencyKey: 'draft' });
+  const onDispatch = t.mock.fn();
+  await assert.rejects(mail.sendDraft(draft.id, { idempotencyKey: 'send', ifMatch: draft.revision, onDispatch }), {
+    name: 'MailApiError', code: 'invalid_recipients', status: 422,
+  });
+  assert.deepEqual(await mail.getDraft(draft.id), draft);
+  assert.deepEqual((await mail.listSends({})).items, []);
+  assert.equal(onDispatch.mock.callCount(), 0);
+});
+
 test('the first send response stays pending if the send releases before the response is copied out', async () => {
   const h = createFakeMailHarness();
   const mail = h.as('member');
