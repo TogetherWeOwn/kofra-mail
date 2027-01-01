@@ -279,18 +279,26 @@
       const { id, revision } = await persist(true);
       // Compose handed its text over when it closed, so only a new click may send it.
       if (closed) return;
+      let dispatched = false;
       try {
         sending = true;
         const earlierOpen = sendUnconfirmed;
-        const reply = api.sendDraft(id, { ...submission.options({ id, revision }), ifMatch: revision, onAnswer: () => { sending = false; } });
-        sendRefused = reply.then(() => false, cause => !earlierOpen && wasRefused(cause));
+        const reply = api.sendDraft(id, {
+          ...submission.options({ id, revision }), ifMatch: revision,
+          onDispatch: () => { dispatched = true; },
+          onAnswer: () => { sending = false; },
+        });
+        sendRefused = reply.then(() => false, cause => !earlierOpen && (!dispatched || wasRefused(cause)));
         const sent = await reply;
         onSent(sent, body.subject, event.detail === 0);
         finish();
       } catch (cause) {
         sending = false;
-        if (!wasRefused(cause)) sendUnconfirmed = true;
-        else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
+        // A failed session check says nothing about an earlier send with this key.
+        if (dispatched) {
+          if (!wasRefused(cause)) sendUnconfirmed = true;
+          else if (cause.status === 422 && cause.code !== 'idempotency_key_reused') sendUnconfirmed = false;
+        }
         await draftFailure(cause);
         if (sendUnconfirmed && !conflict) error = 'Send could not be confirmed. Retry send to check its status.';
       }

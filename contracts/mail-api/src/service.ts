@@ -8,6 +8,8 @@ import type {
 /** `Idempotency-Key`: 1 to 64 characters of `[A-Za-z0-9_-]`, new per user action, reused on retry. */
 export interface Idempotent {
   idempotencyKey: string;
+  /** HTTP client only: called immediately before fetch, after any required session check. */
+  onDispatch?: () => void;
   /**
    * HTTP client only: called once Mail answers this request, with a success or a problem. `replayed` is `Idempotency-Replayed: true`, and
    * `idempotencyKey` names the save that answered (the response's `Idempotency-Key`, else the key sent).

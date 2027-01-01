@@ -363,6 +363,75 @@ test.describe('real outbound compose', () => {
       },
     };
   }
+  async function hangFocusCheck(page: Page) {
+    const check = page.waitForRequest('**/api/v1/session');
+    await page.route('**/api/v1/session', () => {}, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await check;
+  }
+
+  test('a session timeout on retry leaves a lost send unconfirmed', async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    const writes = countWrites(page);
+    const reply = await holdReply(page, '**/api/v1/drafts/*/send');
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await reply.reached;
+    await reply.release(true);
+    const retry = compose.getByRole('button', { name: 'Retry send' });
+    await expect(retry).toBeEnabled();
+
+    await hangFocusCheck(page);
+    await retry.click();
+    await page.clock.fastForward(10_500);
+    await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+    expect(writes).toEqual(['POST', 'POST send']);
+    const replay = page.waitForResponse('**/api/v1/drafts/*/send');
+    await retry.click();
+    expect((await replay).headers()['idempotency-replayed']).toBe('true');
+    await expect(compose).toBeHidden();
+    expect(await items(page, 'sends')).toHaveLength(1);
+  });
+
+  for (const action of ['Send', 'Save draft']) test(`session timeout before dispatch keeps the saved draft ready for ${action}`, async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Still here');
+    const writes = countWrites(page);
+    const save = await holdReply(page, '**/api/v1/drafts');
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await save.reached;
+
+    // Start the focus check after the server saves, before Compose gets the revision.
+    await hangFocusCheck(page);
+    const saved = page.waitForResponse('**/api/v1/drafts');
+    await save.release();
+    await (await saved).finished();
+    await page.clock.fastForward(10_500);
+
+    await expect(compose.getByLabel('Subject')).toBeEnabled();
+    expect(writes).toEqual(['POST']);
+    expect(await items(page, 'sends')).toEqual([]);
+    expect(await items(page, 'drafts')).toMatchObject([{ subject: 'Still here' }]);
+    await expect(compose.getByRole('alert')).toHaveText('Mail session check timed out');
+    await expect(compose.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+    if (action === 'Send') {
+      await submit(page);
+      expect(writes).toEqual(['POST', 'POST send']);
+      expect(await items(page, 'sends')).toHaveLength(1);
+      expect(await items(page, 'drafts')).toEqual([]);
+    } else {
+      await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await expect(page.getByText('Draft saved.', { exact: true })).toBeVisible();
+      expect(writes).toEqual(['POST', 'PUT']);
+      expect(await items(page, 'drafts')).toMatchObject([{ subject: 'Still here' }]);
+    }
+  });
+
   /** The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose. */
   const reopened = (compose: ReturnType<Page['getByRole']>) => expect(compose.getByLabel('Subject')).toBeEnabled();
   async function interrupt(page: Page, compose: ReturnType<Page['getByRole']>, status: 401 | 403) {

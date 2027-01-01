@@ -8,6 +8,7 @@ import type { Session } from './wire.ts';
 interface Call {
   params?: Record<string, string | number>;
   signal?: AbortSignal;
+  onHttpFailure?: () => void;
   query?: object;
   json?: unknown;
   upload?: UploadInput;
@@ -37,8 +38,10 @@ function contextOf(session: Session | undefined): string | undefined {
  * Same-origin browser adapter. The local HTTP harness injects `fetch`.
  * Server problems reject with a `MailApiError` carrying a catalogue code.
  * Fetch failures propagate unchanged. Local timeouts and caller cancellation
- * bypass `onProblem`. A superseded session check adopts the latest check's
- * result when the older read settles.
+ * bypass `onProblem`. Once a session problem reaches `onProblem`, cancellation
+ * cannot replace that read's failure. Exceptions from `onProblem` propagate to
+ * the caller. A superseded session check adopts the latest check's result when
+ * the older read settles.
  *
  * Both session options apply to `getSession()` and to the session read a
  * mutation starts or awaits for CSRF. If that read rejects, the mutation
@@ -77,12 +80,15 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       onAbort = () => reject(signal.reason);
     });
     signal.addEventListener('abort', onAbort);
-    try {
-      // Fetch can cancel and throw synchronously, settling both before the race starts.
-      return await Promise.race([cancelled, request('getSession', { signal })]);
-    } finally {
+    function stopWaitingForCancellation() {
       clearTimeout(timeout);
       signal.removeEventListener('abort', onAbort);
+    }
+    try {
+      // Fetch can cancel and throw synchronously, settling both before the race starts.
+      return await Promise.race([cancelled, request('getSession', { signal, onHttpFailure: stopWaitingForCancellation })]);
+    } finally {
+      stopWaitingForCancellation();
     }
   }
 
@@ -161,6 +167,7 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
       ...(call.signal && { signal: call.signal }),
       credentials: 'same-origin', mode: 'same-origin', referrerPolicy: 'same-origin', redirect: 'manual', cache: 'no-store',
     };
+    call.options?.onDispatch?.();
     const response = await fetcher(`${base}${path}${search}`, init);
     if (response.status === 204 && route.success === 204) return undefined as Awaited<ReturnType<MailService[K]>>;
     // The API never redirects. Cloudflare Access does, to its sign-in page, once the sign-in in front of Mail has ended.
@@ -179,6 +186,8 @@ export function createHttpMailService({ baseUrl = API_PREFIX, fetch: fetcher = g
     if (status !== route.success) {
       const error = isProblem(value, status) ? new MailApiError(value) : unexpected(response);
       if (current && isMailApiError(error, 'csrf_failed') && csrfToken === token) csrfToken = undefined;
+      // The response has won the race. onProblem can synchronously cancel the session signal.
+      call.onHttpFailure?.();
       if (current || (!context && operation !== 'getSession')) onProblem?.(error, operation, false);
       else if (context && context === contextOf(binding?.())) onProblem?.(error, operation, true);
       throw error;

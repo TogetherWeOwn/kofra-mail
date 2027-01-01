@@ -82,6 +82,7 @@
   let query = $state('');
   let status = $state('');
   let error = $state<{ message: string; fromCheck?: boolean }>();
+  let checkAlertRevision = $state(0);
   let updateErrors = $state<string[]>([]);
   let selected = $state<string[]>([]);
   let newLabel = $state('');
@@ -121,6 +122,7 @@
   let headingHost: HTMLElement;
   let lastOpen: HTMLButtonElement | undefined;
   let navigation = 0;
+  let focusChanges = 0;
   let request = 0;
   let access = 0;
   let threadRequest = 0;
@@ -362,14 +364,14 @@
       }
     }
   }
-  function listFailed(cause: unknown, page: 'refresh' | 'more', rebuilding = false) {
+  function listFailed(cause: unknown, page: 'refresh' | 'more', owner: number, rebuilding = false) {
     if (view === 'search') {
       // A failed refresh can still have outstanding reads. Retire the entire
       // attempt before exposing any actions or starting one fresh read.
       if (page === 'refresh' || cause === searchChanged) invalidateSearchPages(latestOpen?.waiting);
       if (cause === searchChanged) {
         searchFailure = 'refresh';
-        if (!rebuilding) return refresh(false, 'rebuild');
+        if (!rebuilding) return refresh(false, 'rebuild', owner);
         return;
       }
       if (isMailApiError(cause, 'mailbox_restoring')) {
@@ -378,13 +380,13 @@
       }
       searchFailure ??= 'error';
     }
-    showError(cause);
+    if (owner === navigation) showError(cause);
   }
-  async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto'): Promise<void> {
+  async function refresh(preservePages = false, mode: 'auto' | 'manual' | 'rebuild' = 'auto', owner = navigation): Promise<void> {
     if (!session?.mailbox || (pausedSearch && mode === 'auto')) return;
     const ticket = ++request;
     if (mode === 'manual' && !latestOpen?.waiting) clearErrors();
-    if (view === 'search') error = undefined;
+    if (view === 'search' && owner === navigation) error = undefined;
     busy = true;
     moreBusy = false;
     const isDrafts = view === 'drafts';
@@ -427,7 +429,7 @@
         latestOpen = undefined;
         if (rows.some(row => row.id === target.id)) void open(target.id, target.button);
       }
-    } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh', mode === 'rebuild'); }
+    } catch (cause) { if (ticket === request) return listFailed(cause, 'refresh', owner, mode === 'rebuild'); }
     finally { if (ticket === request) busy = false; }
   }
   async function refreshSends(ticket: number) {
@@ -450,6 +452,7 @@
   async function loadMore(event: MouseEvent & { currentTarget: HTMLButtonElement }) {
     if (!cursor || busy || moreBusy) return;
     const ticket = ++request;
+    const owner = navigation;
     const button = event.currentTarget;
     const hadFocus = document.activeElement === button;
     const isDrafts = view === 'drafts';
@@ -482,7 +485,7 @@
           (target || headingHost).focus();
         }
       }
-    } catch (cause) { if (ticket === request) return listFailed(cause, 'more'); }
+    } catch (cause) { if (ticket === request) return listFailed(cause, 'more', owner); }
     finally { if (ticket === request) moreBusy = false; }
   }
   async function initialize() {
@@ -509,7 +512,7 @@
       return refresh(true);
     }
   }
-  async function checkForChanges() {
+  async function checkForChanges(announceRepeat = false) {
     if (initializing || busy || moreBusy || mutating || checkingForChanges) return;
     checkingForChanges = true;
     const scope = access;
@@ -539,7 +542,10 @@
       ]);
     } catch (cause) {
       // A background check must never replace an operation's warning.
-      if (ticket === request && (!error || error.fromCheck)) error = { message: errorMessage(cause), fromCheck: true };
+      if (ticket !== request || (error && !error.fromCheck)) return;
+      const message = errorMessage(cause);
+      if (error?.message !== message) error = { message, fromCheck: true };
+      else if (announceRepeat) checkAlertRevision++;
     } finally { checkingForChanges = false; }
   }
   onMount(() => {
@@ -594,11 +600,15 @@
     } catch (cause) { if (scope === access) showError(cause); }
     finally { if (openingSettings === scope) openingSettings = undefined; }
   }
-  function dropWaitingOpen() { if (latestOpen?.waiting) latestOpen = undefined; }
+  function enterMailPanel() {
+    // Keep the list for Back to mail, but retire its focus and warning ownership.
+    navigation++;
+    if (latestOpen?.waiting) latestOpen = undefined;
+  }
   function syncHash() {
-    if (location.hash === '#mail-settings' && session?.mailbox) { dropWaitingOpen(); if (!settings && openingSettings !== access) void openSettings(); }
+    if (location.hash === '#mail-settings' && session?.mailbox) { enterMailPanel(); if (!settings && openingSettings !== access) void openSettings(); }
     else if (location.hash === '#mail-admin' && canAdmin) {
-      dropWaitingOpen();
+      enterMailPanel();
       settings = undefined; admin = true; navOpen = false; heldSearch = undefined; clearErrors(); void focusHeading();
     } else if (settings || admin) {
       settings = undefined; admin = false; void focusHeading();
@@ -775,23 +785,27 @@
       else showError(cause);
     }
   }
-  async function focusHeading(ticket = navigation) {
+  async function focusHeading(ticket = navigation, origin?: { element: Element | null; changes: number }) {
     await tick();
-    if (mounted && ticket === navigation) headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus();
+    if (!mounted || ticket !== navigation) return;
+    if (origin && (origin.changes !== focusChanges || origin.element !== document.activeElement)) return;
+    headingHost.querySelector<HTMLElement>('[data-view-heading]')?.focus();
   }
   function toggleNav() {
     if (matchMedia('(max-width: 720px)').matches) navOpen = !navOpen;
     else navCollapsed = !navCollapsed;
   }
   async function navigate(next: UiView, id?: string) {
-    // A search can retry several list requests, but only the latest navigation owns focus.
+    // A search can retry several list requests under one navigation ticket.
     const ticket = ++navigation;
+    // Returning to the original control counts as a focus change too.
+    const origin = next === 'search' ? { element: document.activeElement, changes: focusChanges } : undefined;
     if (location.hash === '#mail-settings' || location.hash === '#mail-admin') replaceState('#mail', page.state);
     threadRequest++; latestOpen = undefined; heldSearch = undefined;
     navOpen = false; settings = undefined; admin = false; view = next; labelId = id; thread = undefined; lastOpen = undefined; clearErrors(); selected = [];
     rows = []; drafts = []; cursor = null; loadedPages = 1; listState = undefined; searchFailure = undefined;
     recentSends = []; sendsFailed = false;
-    await refresh(); await focusHeading(ticket);
+    await refresh(); await focusHeading(ticket, origin);
   }
   function submitSearch(event: SubmitEvent) {
     event.preventDefault(); query = searchText.trim(); void navigate(query ? 'search' : 'inbox');
@@ -1140,7 +1154,8 @@
   function toggleSelect(id: string) { selected = selected.includes(id) ? selected.filter((item) => item !== id) : [...selected, id]; }
 </script>
 
-<svelte:window onhashchange={syncHash} onfocus={checkForChanges} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:window onhashchange={syncHash} onfocus={() => checkForChanges(true)} onpagehide={() => { forgetRetainedDraft(); truncatedQuotes.clear(); }} onkeydown={(event) => { if (event.key === 'Escape') navOpen = false; }} />
+<svelte:document onfocusincapture={() => { focusChanges++; }} />
 <svelte:head><title>Riaklo Mail</title><meta name="description" content="Riaklo Mail inbox" /></svelte:head>
 <a class="skip" href="#mail-content" onclick={(event) => { event.preventDefault(); headingHost.focus(); }}>Skip to mail</a>
 <TopBar productName="Riaklo Mail" productHref="#mail" productIcon="mail" currentAppId="mail" {apps} {account} accountHref={canUseMail && !staffInbox ? '#mail-settings' : '#mail'} onMenuClick={mounted ? toggleNav : undefined} menuControls="mail-nav" settingsLabel="Mail settings" settingsHref={canUseMail && !staffInbox ? '#mail-settings' : undefined}>
@@ -1169,7 +1184,9 @@
     {#if canAdmin}<ul class="admin-entry"><li><button aria-current={admin ? 'page' : undefined} onclick={openAdmin}><Shield size={20} /> <span>Mail admin</span></button></li></ul>{/if}
   </nav>
   <main id="mail-content" class="card" bind:this={headingHost} tabindex="-1" aria-busy={initializing || busy}>
-    {#if error}<p role="alert" class="notice warning">{error.message}</p>{/if}
+    {#if error}
+      {#key checkAlertRevision}<p role="alert" class="notice warning">{error.message}</p>{/key}
+    {/if}
     {#each updateErrors as message (message)}<p role="alert" class="notice warning">{message}</p>{/each}
     {#if admin && canAdmin}
       <MailAdmin {api} onBack={returnToMail} onMailbox={mailboxCreated} />

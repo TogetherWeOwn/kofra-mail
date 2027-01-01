@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setImmediate as nextTurn } from 'node:timers/promises';
-import { createHttpMailService, ERROR_STATUS, isMailApiError, LIMITS } from './index.ts';
-import type { DraftInput, Idempotent, Problem, Session } from './index.ts';
+import { createHttpMailService, ERROR_STATUS, isMailApiError, LIMITS, problem } from './index.ts';
+import type { DraftInput, Idempotent, MailApiError, Operation, Problem, Session } from './index.ts';
 
 const session: Session = {
   user: { id: 'user-1', name: 'Mailbox owner' },
@@ -29,6 +29,78 @@ function recording(...replies: ((request: Request) => Response | Promise<Respons
   };
   return { requests, fetch };
 }
+
+for (const behavior of ['returns', 'cancels synchronously', 'queues cancellation', 'throws', 'cancels and throws'] as const) {
+  test(`session failure reaches the read and waiting mutation when onProblem ${behavior}`, async t => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const controller = new AbortController();
+    const reason = { message: 'inbox closed' };
+    const callbackError = new Error('problem handler failed');
+    const throws = behavior === 'throws' || behavior === 'cancels and throws';
+    const refusal = problem('unauthenticated');
+    const onProblem = t.mock.fn((_error: MailApiError, _operation: Operation, _late: boolean) => {
+      if (behavior === 'cancels synchronously' || behavior === 'cancels and throws') controller.abort(reason);
+      if (behavior === 'queues cancellation') queueMicrotask(() => controller.abort(reason));
+      if (throws) throw callbackError;
+    });
+    const { fetch, requests } = recording(
+      () => json(refusal, refusal.status),
+      () => json(session),
+      () => new Response(null, { status: 204 }),
+    );
+    const mail = createHttpMailService({ fetch, onProblem, sessionSignal: controller.signal, sessionTimeoutMs: 100 });
+    const read = mail.getSession();
+    const waiting = mail.deleteDraft(draft.id);
+    const [readResult, waitingResult] = await Promise.allSettled([read, waiting]);
+
+    assert.equal(onProblem.mock.callCount(), 1);
+    const [reported, operation, late] = onProblem.mock.calls[0].arguments;
+    assert.ok(isMailApiError(reported, 'unauthenticated'));
+    assert.deepEqual(reported.problem, refusal);
+    assert.equal(operation, 'getSession');
+    assert.equal(late, false);
+    assert.equal(readResult.status, 'rejected');
+    assert.equal(waitingResult.status, 'rejected');
+    assert.equal(waitingResult.reason, readResult.reason);
+    assert.equal(readResult.reason, throws ? callbackError : reported);
+    assert.deepEqual(requests.map(request => request.method), ['GET']);
+
+    t.mock.timers.runAll();
+    assert.equal(requests[0].signal.aborted, controller.signal.aborted);
+    if (controller.signal.aborted) {
+      await assert.rejects(mail.deleteDraft(draft.id), error => error === reason);
+      assert.equal(requests.length, 1);
+    } else {
+      await mail.deleteDraft(draft.id);
+      assert.deepEqual(requests.map(request => request.method), ['GET', 'GET', 'DELETE']);
+      assert.equal(requests[2].headers.get('X-CSRF-Token'), session.csrfToken);
+    }
+  });
+}
+
+test('session cancellation before the problem body arrives bypasses onProblem', async t => {
+  const controller = new AbortController();
+  const reason = { message: 'inbox closed' };
+  const refusal = problem('unauthenticated');
+  let release!: (value: Problem) => void;
+  const body = new Promise<Problem>(resolve => { release = resolve; });
+  const onProblem = t.mock.fn();
+  const { fetch, requests } = recording(() => {
+    const response = json(refusal, refusal.status);
+    response.json = () => body;
+    return response;
+  });
+  const mail = createHttpMailService({ fetch, onProblem, sessionSignal: controller.signal });
+  const read = mail.getSession();
+  const waiting = mail.deleteDraft(draft.id);
+  await nextTurn();
+  controller.abort(reason);
+  await Promise.all([assert.rejects(read, error => error === reason), assert.rejects(waiting, error => error === reason)]);
+  release(refusal);
+  await nextTurn();
+  assert.equal(onProblem.mock.callCount(), 0);
+  assert.deepEqual(requests.map(request => request.method), ['GET']);
+});
 
 for (const failure of ['throw', 'reject'] as const) {
   test(`cancellation takes precedence when the transport fails immediately (${failure})`, async t => {
