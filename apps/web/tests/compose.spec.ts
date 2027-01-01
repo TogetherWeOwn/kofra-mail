@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
-import { LIMITS } from '@riaklo/mail-contract';
-import type { Page, Request } from '@playwright/test';
+import { LIMITS, type Send } from '@riaklo/mail-contract';
+import type { APIResponse, Page, Request } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 async function noSeriousIssues(page: Page) {
@@ -27,14 +27,41 @@ async function queue(page: Page, subject: string, to = 'friend@example.net') {
 }
 
 async function submit(page: Page, keyboard = false) {
-  const response = page.waitForResponse(res => /\/api\/v1\/drafts\/[^/]+\/send$/.test(new URL(res.url()).pathname));
-  const button = page.getByRole('button', { name: 'Send', exact: true });
-  if (keyboard) await button.press('Enter');
-  else await button.click();
-  const sent = await response;
-  expect(sent.status()).toBe(202);
-  await expect(page.getByRole('dialog', { name: 'New message' })).toBeHidden();
-  return sent.json();
+  const initiated = new Set<import('@playwright/test').Request>();
+  const track = (req: import('@playwright/test').Request) => {
+    const { pathname } = new URL(req.url());
+    const method = req.method();
+    if (
+      (method === 'POST' && (pathname === '/api/v1/drafts' || /^\/api\/v1\/drafts\/[^/]+\/send$/.test(pathname))) ||
+      (method === 'PUT' && /^\/api\/v1\/drafts\/[^/]+$/.test(pathname))
+    ) {
+      initiated.add(req);
+    }
+  };
+  page.on('request', track);
+  try {
+    const response = page.waitForResponse(res => {
+      if (!initiated.has(res.request())) return false;
+      const { pathname } = new URL(res.url());
+      const method = res.request().method();
+      if (method === 'POST' && /^\/api\/v1\/drafts\/[^/]+\/send$/.test(pathname)) return true;
+      // Compose saves before sending. If the save fails there will be no send response.
+      return !res.ok() && (
+        (method === 'POST' && pathname === '/api/v1/drafts') ||
+        (method === 'PUT' && /^\/api\/v1\/drafts\/[^/]+$/.test(pathname))
+      );
+    });
+    const button = page.getByRole('button', { name: 'Send', exact: true });
+    const [sent] = await Promise.all([response, keyboard ? button.press('Enter') : button.click()]);
+    if (sent.status() !== 202) {
+      const { pathname } = new URL(sent.url());
+      throw new Error(`${sent.request().method()} ${pathname} returned ${sent.status()}\n${await sent.text()}`);
+    }
+    await expect(page.getByRole('dialog', { name: 'New message' })).toBeHidden();
+    return sent.json();
+  } finally {
+    page.off('request', track);
+  }
 }
 
 async function release(page: Page, id: string, outcome: 'sending' | 'sent' | 'delayed' | 'partial' | 'failed') {
@@ -132,6 +159,46 @@ test.describe('real outbound compose', () => {
     expect(sends.items).toHaveLength(1);
   });
 
+  for (const action of ['Send', 'Discard draft', 'Save draft']) test(`Discard handles a draft after ${action} in another tab`, async ({ page, context }) => {
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Discard from a second tab');
+    await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+    await expect(compose).toBeHidden();
+
+    const other = await context.newPage();
+    await other.goto('/');
+    for (const tab of [page, other]) {
+      await drafts(tab);
+      await tab.getByRole('button', { name: 'Open draft Discard from a second tab' }).click();
+    }
+    const second = other.getByRole('dialog', { name: 'New message' });
+    if (action === 'Save draft') await second.getByLabel('Message body').fill('Newer draft');
+    await second.getByRole('button', { name: action, exact: true }).click();
+    await expect(second).toBeHidden();
+
+    if (action === 'Send') {
+      // The current server returns 204 when the draft is gone. Also cover a
+      // confirmed not_found response without relying on that server behavior.
+      await page.route(/\/api\/v1\/drafts\/[^/?]+(?:\?[^#]*)?$/, route => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        return route.fulfill({ status: 404, json: { type: 'about:blank', title: 'Not found', status: 404, code: 'not_found' } });
+      });
+    }
+    await compose.getByRole('button', { name: 'Discard draft', exact: true }).click();
+    if (action === 'Save draft') {
+      await expect(compose.getByRole('alert')).toHaveText(/This draft changed elsewhere/);
+      expect(await items(page, 'drafts')).toMatchObject([{ body: 'Newer draft' }]);
+    } else {
+      await expect(compose).toBeHidden();
+      const message = action === 'Send' ? 'This draft was already sent or discarded.' : 'Draft closed.';
+      await expect(page.getByText(message, { exact: true })).toBeVisible();
+      expect(await items(page, 'drafts')).toEqual([]);
+      expect(await items(page, 'sends')).toHaveLength(action === 'Send' ? 1 : 0);
+    }
+  });
+
   test('shows transient undo feedback alongside the retry action', async ({ page }) => {
     await page.goto('/');
     const send = await queue(page, 'Try undo again');
@@ -193,6 +260,25 @@ test.describe('real outbound compose', () => {
     await expect(conversation.getByText('Partly sent', { exact: true })).toBeVisible();
     await expect(conversation.getByText(/Delivery was blocked for blocked@example.net/)).toBeVisible();
     await noSeriousIssues(page);
+  });
+
+  test('reports a draft write failure when sending a second message', async ({ page }) => {
+    await page.goto('/');
+    const first = await queue(page, 'First message');
+    await page.route('**/api/v1/drafts', route => {
+      if (route.request().method() !== 'POST') return route.fallback();
+      return route.fulfill({ status: 503, json: {
+        type: 'urn:kofra-mail:problem:unavailable', title: 'Draft storage unavailable', status: 503, code: 'unavailable',
+      } });
+    });
+
+    await expect(queue(page, 'Second message')).rejects.toThrow(
+      /POST \/api\/v1\/drafts returned 503[\s\S]*Draft storage unavailable/,
+    );
+    const compose = page.getByRole('dialog', { name: 'New message' });
+    await expect(compose.getByRole('alert')).toHaveText('Draft storage unavailable');
+    await expect(compose.getByLabel('Subject')).toHaveValue('Second message');
+    expect(await items(page, 'sends')).toMatchObject([{ id: first.id }]);
   });
 
   test('warns about the inline budget and keeps the saved draft when the server refuses it', async ({ page }) => {
@@ -300,7 +386,7 @@ test.describe('real outbound compose', () => {
   /** Lets the server act on the next matching write and keeps its reply back. */
   async function holdReply(page: Page, url: string, method: 'POST' | 'PUT' = 'POST') {
     let held = false;
-    const reached = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<{ request: Request; response: APIResponse }>();
     const released = Promise.withResolvers<boolean>();
     const settled = Promise.withResolvers<void>();
     // Keep this route registered until the test ends: expiring a `{ times: 1 }` route
@@ -310,7 +396,7 @@ test.describe('real outbound compose', () => {
       held = true;
       const response = await route.fetch();
       expect(response.ok()).toBe(true);
-      reached.resolve();
+      reached.resolve({ request: route.request(), response });
       const lost = await released.promise;
       try { await (lost ? route.abort() : route.fulfill({ response })); }
       finally { settled.resolve(); }
@@ -323,6 +409,120 @@ test.describe('real outbound compose', () => {
       },
     };
   }
+  async function hangFocusCheck(page: Page) {
+    const check = page.waitForRequest('**/api/v1/session');
+    await page.route('**/api/v1/session', () => {}, { times: 1 });
+    await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+    await check;
+  }
+
+  const sessionTimeout = 'Mail session check timed out';
+  const pageAlert = (page: Page) => page.locator('#mail-content').getByRole('alert', { includeHidden: true });
+
+  for (const warningView of [undefined, 'inbox', 'search']) test(`acknowledged retry after a session timeout ${warningView ? `keeps a later warning in ${warningView}` : 'clears the timeout'}`, async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    if (warningView === 'search') {
+      const search = page.getByRole('searchbox', { name: 'Search mail' });
+      await search.fill('floor');
+      await search.press('Enter');
+      await expect(page.getByRole('heading', { name: 'Search results' })).toBeFocused();
+    }
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    const writes = countWrites(page);
+    const reply = await holdReply(page, '**/api/v1/drafts/*/send');
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    const first = await reply.reached;
+    await reply.release(true);
+    const pending: Send = await first.response.json();
+    const key = first.request.headers()['idempotency-key'];
+    expect(key).toBeTruthy();
+    expect(pending.state).toBe('pending');
+    expect(pending.undoRemainingMs).toBeGreaterThan(0);
+    const retry = compose.getByRole('button', { name: 'Retry send' });
+    await expect(retry).toBeEnabled();
+
+    await hangFocusCheck(page);
+    await retry.click();
+    await page.clock.fastForward(10_500);
+    await expect(compose.getByRole('alert')).toHaveText('Send could not be confirmed. Retry send to check its status.');
+    await expect(pageAlert(page)).toHaveText(sessionTimeout);
+    expect(writes).toEqual(['POST', 'POST send']);
+    await release(page, pending.id, 'sending');
+
+    const replyToRetry = await holdReply(page, '**/api/v1/drafts/*/send');
+    await retry.click();
+    const { request, response: replay } = await replyToRetry.reached;
+    const warning = 'Could not refresh mailbox counts';
+    try {
+      expect(replay.status()).toBe(202);
+      expect(replay.headers()['idempotency-replayed']).toBe('true');
+      expect(request.headers()['idempotency-key']).toBe(key);
+      expect(await replay.json()).toMatchObject({ id: pending.id, state: 'sending', undoRemainingMs: 0 });
+      await expect(pageAlert(page)).toHaveText(sessionTimeout);
+      if (warningView) {
+        await page.route('**/api/v1/session', route => route.fulfill({ status: 503, json: {
+          type: 'urn:kofra-mail:problem:unavailable', title: warning, status: 503, code: 'unavailable',
+        } }), { times: 1 });
+        await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await expect(pageAlert(page)).toHaveText(warning);
+      }
+    } finally { await replyToRetry.release(); }
+    await expect(compose).toBeHidden();
+    await expect(page.getByText('Sending', { exact: true })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Undo send' })).toHaveCount(0);
+    expect(writes).toEqual(['POST', 'POST send', 'POST send']);
+    expect(await items(page, 'sends')).toMatchObject([{ id: pending.id, state: 'sending' }]);
+    expect(await items(page, 'drafts')).toEqual([]);
+    if (warningView) await expect(pageAlert(page)).toHaveText(warning, { timeout: 1_000 });
+    else {
+      await expect.soft(pageAlert(page)).toHaveCount(0, { timeout: 1_000 });
+      await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await expect(pageAlert(page)).toHaveCount(0);
+    }
+  });
+
+  for (const action of ['Send', 'Save draft']) test(`session timeout before dispatch keeps the saved draft ready for ${action}`, async ({ page }) => {
+    await page.clock.install();
+    await page.goto('/');
+    const compose = await editor(page);
+    await compose.getByLabel('To', { exact: true }).fill('friend@example.net');
+    await compose.getByLabel('Subject').fill('Still here');
+    const writes = countWrites(page);
+    const save = await holdReply(page, '**/api/v1/drafts');
+    await compose.getByRole('button', { name: 'Send', exact: true }).click();
+    await save.reached;
+
+    // Start the focus check after the server saves, before Compose gets the revision.
+    await hangFocusCheck(page);
+    const saved = page.waitForResponse('**/api/v1/drafts');
+    await save.release();
+    await (await saved).finished();
+    await page.clock.fastForward(10_500);
+
+    await expect(compose.getByLabel('Subject')).toBeEnabled();
+    expect(writes).toEqual(['POST']);
+    expect(await items(page, 'sends')).toEqual([]);
+    expect(await items(page, 'drafts')).toMatchObject([{ subject: 'Still here' }]);
+    await expect(compose.getByRole('alert')).toHaveText(sessionTimeout);
+    await expect(pageAlert(page)).toHaveText(sessionTimeout);
+    await expect(compose.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
+    if (action === 'Send') {
+      await submit(page);
+      expect(writes).toEqual(['POST', 'POST send']);
+      expect(await items(page, 'sends')).toHaveLength(1);
+      expect(await items(page, 'drafts')).toEqual([]);
+      await expect(pageAlert(page)).toHaveCount(0, { timeout: 1_000 });
+    } else {
+      await compose.getByRole('button', { name: 'Save draft', exact: true }).click();
+      await expect(page.getByText('Draft saved.', { exact: true })).toBeVisible();
+      expect(writes).toEqual(['POST', 'PUT']);
+      expect(await items(page, 'drafts')).toMatchObject([{ subject: 'Still here' }]);
+    }
+  });
+
   /** The fields stay disabled while the first Compose waits, so an enabled one is the reopened Compose. */
   const reopened = (compose: ReturnType<Page['getByRole']>) => expect(compose.getByLabel('Subject')).toBeEnabled();
   async function interrupt(page: Page, compose: ReturnType<Page['getByRole']>, status: 401 | 403) {

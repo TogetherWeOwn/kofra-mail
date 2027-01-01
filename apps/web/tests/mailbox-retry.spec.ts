@@ -1,5 +1,5 @@
 import { createHttpMailService } from '@riaklo/mail-contract';
-import type { Page, Request } from '@playwright/test';
+import type { Page, Request, Route } from '@playwright/test';
 import { expect, test } from './fixtures/mail';
 
 function serviceAt(origin: string) {
@@ -231,80 +231,133 @@ test('a second click that arrives before hashchange does not read settings twice
   expect(reads).toBe(1);
 });
 
-for (const outcome of ['success', 'failure'] as const) test(`reopening settings ignores a late ${outcome} after Back`, async ({ page }) => {
-  await page.goto('/');
-  await expect(page.getByRole('searchbox')).toBeEnabled();
-  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  const first = Promise.withResolvers<void>();
-  const second = Promise.withResolvers<void>();
-  const releaseFirst = Promise.withResolvers<void>();
-  const releaseSecond = Promise.withResolvers<void>();
-  const firstSettled = Promise.withResolvers<void>();
-  let reads = 0;
-  await page.route('**/api/v1/settings', async route => {
-    if (++reads !== 1) {
-      second.resolve();
-      await releaseSecond.promise;
-      return route.continue();
+test.describe('Settings reads', () => {
+  const reads = ['settings', 'identities'] as const;
+  const endpoint = (read: typeof reads[number]) => `**/api/v1/${read}`;
+
+  async function ready(page: Page) {
+    await page.goto('/');
+    await expect(page.getByRole('searchbox')).toBeEnabled();
+    await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
+  }
+
+  async function clickSettings(page: Page) {
+    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
+    await settingsLink(page).click();
+  }
+
+  async function holdRead(page: Page, read: typeof reads[number]) {
+    const pending = Promise.withResolvers<Route>();
+    await page.route(endpoint(read), route => { pending.resolve(route); }, { times: 1 });
+    return { arrived: pending.promise };
+  }
+
+  function canceledReads(page: Page) {
+    const canceled: string[] = [];
+    page.on('requestfailed', request => {
+      const read = reads.find(read => request.url().endsWith(`/api/v1/${read}`));
+      if (read && request.failure()?.errorText === 'net::ERR_ABORTED') canceled.push(read);
+    });
+    return canceled;
+  }
+
+  test('Back cancels both reads on successive reopen attempts', async ({ page }) => {
+    await ready(page);
+    const canceled = canceledReads(page);
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+      await clickSettings(page);
+      await Promise.all([settings.arrived, identities.arrived]);
+      await page.evaluate(() => history.back());
+      await expect(page).not.toHaveURL(/#mail-settings$/);
+      await expect.poll(() => canceled.length).toBe(attempt * reads.length);
+      await expect(page.getByRole('heading', { name: 'Mail settings' })).toHaveCount(0);
+      await expect(page.getByRole('alert')).toHaveCount(0);
     }
-    first.resolve();
-    await releaseFirst.promise;
-    try {
-      if (outcome === 'success') await route.continue();
-      else await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
-    } catch { /* Leaving settings can abort this request. */ }
-    finally { firstSettled.resolve(); }
+    await clickSettings(page);
+    await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
   });
 
-  async function clickSettings() {
-    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
-    await settingsLink(page).click();
-  }
-  const heading = page.getByRole('heading', { name: 'Mail settings' });
-  try {
-    await clickSettings();
-    await first.promise;
+  for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
+    // Let the first transport and its response body finish even after cancellation.
+    await page.addInitScript(() => {
+      const fetch = window.fetch;
+      let first = true;
+      window.fetch = async (input, init) => {
+        if (input !== '/api/v1/settings' || !first) return fetch(input, init);
+        first = false;
+        const response = await fetch(input, { ...init, signal: undefined });
+        const json = response.json.bind(response);
+        response.json = async () => {
+          const value = await json();
+          setTimeout(() => { document.documentElement.dataset.lateSettingsRead = 'finished'; }, 0);
+          return value;
+        };
+        return response;
+      };
+    });
+    await ready(page);
+    const identities = page.waitForResponse(endpoint('identities'));
+    const first = await holdRead(page, 'settings');
+    await clickSettings(page);
+    const [stale] = await Promise.all([first.arrived, identities]);
+    await expect(page).toHaveURL(/#mail-settings$/);
     await page.evaluate(() => history.back());
     await expect(page).not.toHaveURL(/#mail-settings$/);
-    await clickSettings();
-    await second.promise;
-    releaseFirst.resolve();
-    await firstSettled.promise;
+
+    const second = await holdRead(page, 'settings');
+    let reopenReads = 0;
+    page.on('request', request => { if (request.url().endsWith('/api/v1/settings')) reopenReads++; });
+    await clickSettings(page);
+    await expect.poll(() => reopenReads).toBe(1);
+    const current = await second.arrived;
+    if (outcome === 'success') await stale.fulfill({ json: { displayName: 'Stale settings' } });
+    else await stale.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Late failure', status: 500 } });
+    await expect(page.locator('html')).toHaveAttribute('data-late-settings-read', 'finished');
+    const heading = page.getByRole('heading', { name: 'Mail settings' });
     await expect(heading).toHaveCount(0);
     await expect(page.getByRole('alert')).toHaveCount(0);
-    await clickSettings();
-    releaseSecond.resolve();
+    await clickSettings(page);
+    await current.continue();
     await expect(heading).toBeFocused();
-    expect(reads).toBe(2);
-  } finally {
-    releaseFirst.resolve();
-    releaseSecond.resolve();
-  }
-});
+    expect(reopenReads).toBe(1);
+  });
 
-test('a failed settings load cancels its pending identities request', async ({ page }) => {
-  await page.goto('/');
-  await expect(page.getByRole('searchbox')).toBeEnabled();
-  await expect(page.locator('#mail-content')).toHaveAttribute('aria-busy', 'false');
-  const firstIdentities = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  await page.route('**/api/v1/settings', async route => {
-    await firstIdentities.promise;
-    await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 } });
-  }, { times: 1 });
-  await page.route('**/api/v1/identities', async route => {
-    firstIdentities.resolve();
-    await release.promise;
-    await route.abort().catch(() => { /* The browser already canceled this request. */ });
-  }, { times: 1 });
-  const cancelled = page.waitForEvent('requestfailed', { predicate: request => request.url().endsWith('/api/v1/identities') });
-
-  try {
-    if (!(await settingsLink(page).isVisible())) await page.getByRole('button', { name: 'Account menu' }).click();
-    await settingsLink(page).click();
-    await expect(page.getByRole('alert')).toHaveText('Settings unavailable');
-    await cancelled;
-    await settingsLink(page).click();
+  for (const failed of reads) test(`failure of ${failed} cancels the other read and permits retry`, async ({ page }) => {
+    await ready(page);
+    const other = failed === 'settings' ? 'identities' : 'settings';
+    const canceled = canceledReads(page);
+    const [failure, sibling] = await Promise.all([holdRead(page, failed), holdRead(page, other)]);
+    await clickSettings(page);
+    const [route] = await Promise.all([failure.arrived, sibling.arrived]);
+    await route.fulfill({ status: 500, json: { type: 'about:blank', code: 'internal', title: `${failed} unavailable`, status: 500 } });
+    await expect(page.getByRole('alert')).toHaveText(`${failed} unavailable`);
+    await expect.poll(() => canceled).toEqual([other]);
+    await clickSettings(page);
     await expect(page.getByRole('heading', { name: 'Mail settings' })).toBeFocused();
-  } finally { release.resolve(); }
+    await expect(page.getByRole('alert')).toHaveCount(0);
+  });
+
+  test('unmount cancels both pending reads in the same document', async ({ page }) => {
+    await ready(page);
+    const documentElement = await page.locator('html').elementHandle();
+    const canceled = canceledReads(page);
+    const [settings, identities] = await Promise.all(reads.map(read => holdRead(page, read)));
+    await clickSettings(page);
+    await Promise.all([settings.arrived, identities.arrived]);
+
+    // A failed SvelteKit navigation replaces the page in the existing JS context.
+    await page.route('**/__data.json*', route => route.fulfill({ status: 500, json: { message: 'Page replaced' } }));
+    await page.locator('#mail-content').evaluate(main => {
+      // Remove the hash without firing hashchange so the reads are still pending at unmount.
+      history.replaceState(history.state, '', '/');
+      const link = document.createElement('a');
+      link.href = '/';
+      main.append(link);
+      link.click();
+    });
+    await expect(page.getByRole('heading', { name: 'Page replaced' })).toBeVisible();
+    expect(await documentElement!.evaluate(element => element === document.documentElement)).toBe(true);
+    await expect.poll(() => [...canceled].sort()).toEqual(['identities', 'settings']);
+  });
 });
