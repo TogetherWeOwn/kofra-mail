@@ -1018,7 +1018,7 @@ const npmLeadingFlag = "(?:(?:-w|--workspace|--prefix|-C)[ \\t]+\\S+|(?:--worksp
 const shellAssignment = String.raw`[A-Za-z_]\w*=(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|[^ \t'"])*[ \t]+`;
 const browserInvocation = new RegExp(
   `^[ \\t]*(?:${shellAssignment})*(?:env[ \\t]+(?:${shellAssignment})*)?` +
-  `(?:npm[ \\t]+(?:${npmLeadingFlag})*run(?:-script)?[ \\t]+(?:test:e2e|'test:e2e'|"test:e2e")|(?:(?:npx|npm[ \\t]+(?:${npmLeadingFlag})*exec[ \\t]+--)[ \\t]+)?playwright[ \\t]+test)(?=\\s|$)`,
+  `(?:npm[ \\t]+(?:${npmLeadingFlag})*run(?:-script)?[ \\t]+(?:test:e2e|'test:e2e'|"test:e2e")|(?:(?:npx|npm[ \\t]+(?:${npmLeadingFlag})*exec[ \\t]+--)[ \\t]+)?playwright[ \\t]+test)(?=[\\s<>]|$)`,
 );
 // Match command segments while keeping quoted or escaped separators and comments intact.
 const shellCommand = /(?:'[^']*'|"(?:\\[\s\S]|[^"\\])*"|\\[\s\S]|(?<![^\s;&|])#[^\n]*|[^'";&|\\\n])+/g;
@@ -1104,6 +1104,14 @@ test("ci.yml: browser policy rejects a second shard matrix even when Check needs
   assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
 });
 
+test("ci.yml: browser policy rejects a duplicate command with adjacent redirection", () => {
+  const jobs = browserJobsFixture();
+  jobs.mail_browser_copy = structuredClone(jobs.mail_browser);
+  jobs.mail_browser_copy.steps[0].run = `npm run 'test:e2e'>/dev/null -w @riaklo/mail-web -- --shard="$SHARD/$SHARDS"`;
+  jobs.check.needs.push("mail_browser_copy");
+  assert.throws(() => assertBrowserJob(jobs), /exactly once, in mail_browser/);
+});
+
 for (const [label, axis, command, uploadTraces] of [
   ["without trace upload", "shard", "npm run test:e2e --", false],
   ["with a different matrix axis", "part", "npm exec -- playwright test", true],
@@ -1162,6 +1170,7 @@ test("ci.yml: browser policy ignores quoted npm script names in diagnostics and 
   const jobs = browserJobsFixture();
   jobs.diagnostics = { steps: [
     { run: `echo npm run 'test:e2e' && npm run "test:e2e:report"` },
+    { run: `npm run 'test:e2e':report>/dev/null` },
   ] };
   jobs.check.needs.push("diagnostics");
   assertBrowserJob(jobs);
@@ -1314,6 +1323,16 @@ function assertPlaywrightTraces(text) {
       : [];
   });
 
+  function staticString(expression) {
+    if (ts.isStringLiteralLike(expression)) return expression.text;
+    if (ts.isParenthesizedExpression(expression)) return staticString(expression.expression);
+    if (ts.isBinaryExpression(expression) && expression.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = staticString(expression.left);
+      const right = staticString(expression.right);
+      if (left !== undefined && right !== undefined) return left + right;
+    }
+  }
+
   const property = (object, key) => {
     assert.ok(ts.isObjectLiteralExpression(object), "Use object literals for Playwright config, projects and use options");
     // The last property wins, including properties supplied by a spread.
@@ -1335,8 +1354,8 @@ function assertPlaywrightTraces(text) {
         if (value) return value;
       } else {
         const { name } = node;
-        if (name?.text === key ||
-          (name && ts.isComputedPropertyName(name) && ts.isStringLiteralLike(name.expression) && name.expression.text === key)) {
+        const propertyName = name && ts.isComputedPropertyName(name) ? staticString(name.expression) : name?.text;
+        if (propertyName === key) {
           assert.ok(ts.isPropertyAssignment(node), `Give Playwright ${key} an explicit value`);
           return node.initializer;
         }
@@ -1386,8 +1405,10 @@ test("ci.yml: Playwright writes traces where the workflow uploads them", () => {
 
 for (const [label, setup, config, reason] of [
   ["global trace", "", "{ use: { trace: 'retain-on-failure', ...{ trace: 'off' } } }", /Set Playwright trace/],
+  ["global trace via a computed key", "", "{ use: { trace: 'retain-on-failure', ...{ ['tr' + 'ace']: 'off' } } }", /Set Playwright trace/],
   ["project trace", "const options = { trace: 'off' };", "{ use: { trace: 'retain-on-failure' }, projects: [{ ...{ use: { ...options } } }] }", /Set Playwright trace/],
   ["global outputDir", "const options = { outputDir: './other-results' };", "{ use: { trace: 'retain-on-failure' }, outputDir: './test-results', ...options }", /Write Playwright results/],
+  ["global outputDir via a computed key", "", "{ use: { trace: 'retain-on-failure' }, outputDir: './test-results', ...{ ['output' + 'Dir']: './other-results' } }", /Write Playwright results/],
   ["project outputDir", "", "{ use: { trace: 'retain-on-failure' }, projects: [{ ...{ outputDir: './other-results' } }] }", /Write Playwright results/],
 ]) {
   test(`ci.yml: Playwright rejects spreads that override ${label}`, () => {
@@ -1403,6 +1424,16 @@ test("ci.yml: Playwright accepts spreads that preserve trace settings and the re
       use: { ...options, trace: 'retain-on-failure' },
       ...{ outputDir: './test-results/' },
       projects: [{ use: { ...{ colorScheme: 'light' } }, ...layout }],
+    });
+  `);
+});
+
+test("ci.yml: Playwright accepts computed keys that restore trace settings and the results directory", () => {
+  assertPlaywrightTraces(`
+    export default defineConfig({
+      use: { trace: 'off', ...{ [('t' + 'r') + 'ace']: 'retain-on-failure' } },
+      outputDir: './other-results',
+      ...{ ['output' + 'Dir']: './test-results/' },
     });
   `);
 });
