@@ -110,10 +110,10 @@
   let restoredEdits = $state.raw<DraftEdits>();
   type RetainedDraft = { userId: string; workspaceId: string; mailboxId: string; edits: DraftEdits };
   let retainedDraft: RetainedDraft | undefined;
-  let heldMailbox: { userId: string; workspaceId: string; mailboxId: string; scope: number } | undefined;
-  type HeldSearch = { query: string; pages: number; id: string; button: HTMLButtonElement; errors: string[] };
+  let heldMailbox: { userId: string; workspaceId: string; mailboxId: string; scope: number; navigation: number; errors: string[] } | undefined;
+  type HeldSearch = { query: string; pages: number; id: string; button: HTMLButtonElement };
   let heldSearch: HeldSearch | undefined;
-  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<SavedUpdate | undefined>; newerMoves: Map<string, PendingChange> };
+  type PendingChange = { scope: number; folder: ThreadChange['folder']; saved: boolean; ended: Promise<SavedUpdate | undefined>; newerMoves: Map<string, PendingChange>; suppressNotice?: boolean };
   const pendingChanges = new Set<PendingChange>();
   let latestMove: PendingChange | undefined;
   let composer = $state.raw<{ snapshotEdits(): DraftEdits }>();
@@ -134,10 +134,6 @@
   let latestOpen: { id: string; button: HTMLButtonElement; ticket: number; waiting?: boolean } | undefined;
   let discardedTicket: number | undefined;
   type SavedUpdate = { scope: number; ids: string[]; change: string };
-  let pendingUpdate: PendingChange | undefined;
-  function pendingUpdateForMailbox() {
-    return pendingUpdate?.scope === access ? pendingUpdate.ended : undefined;
-  }
   let listMayMissChange = false;
   // Notices for changes that Mail cancelled before it sent them, so no list can miss them.
   const cancelledNotices = new Set<string>();
@@ -190,10 +186,11 @@
     }
   }
   function reportUpdate(change: PendingChange, message: string, cancelled = false) {
+    if (change.suppressNotice) return;
     if (change.scope === access) (cancelled ? showCancelled : showUpdateError)(message);
-    else if (heldSearch && change.scope === heldMailbox?.scope && !heldSearch.errors.includes(message)) {
+    else if (heldMailbox?.navigation === navigation && change.scope === heldMailbox.scope && !heldMailbox.errors.includes(message)) {
       if (cancelled) cancelledNotices.add(message); else cancelledNotices.delete(message);
-      heldSearch.errors.push(message);
+      heldMailbox.errors.push(message);
     }
   }
   function matchingMailbox<T extends { userId: string; workspaceId: string; mailboxId: string }>(saved: T | undefined, current: Session | undefined): T | undefined {
@@ -205,7 +202,7 @@
   function clickToHold(): HeldSearch | undefined {
     if (view !== 'search' || settings || admin || !session?.mailbox || !latestOpen || thread?.thread.id === latestOpen.id) return;
     if (!latestOpen.waiting && !listMayMissChange && !updateErrors.length && !changesInScope().length) return;
-    return { query, pages: loadedPages, id: latestOpen.id, button: latestOpen.button, errors: [...updateErrors] };
+    return { query, pages: loadedPages, id: latestOpen.id, button: latestOpen.button };
   }
   function forgetRetainedDraft() { retainedDraft = undefined; }
   async function restoreRetainedDraft() {
@@ -233,12 +230,17 @@
     const restored = matchingMailbox(heldMailbox, next);
     heldMailbox = undefined;
     if (restored) {
-      for (const change of pendingChanges) if (change.scope === restored.scope) change.scope = access;
+      const navigated = restored.navigation !== navigation;
+      for (const change of pendingChanges) if (change.scope === restored.scope) {
+        change.scope = access;
+        if (navigated) change.suppressNotice = true;
+      }
+      if (!navigated) updateErrors = restored.errors;
     }
     const held = restored && heldSearch;
     heldSearch = undefined;
     if (held) {
-      view = 'search'; query = searchText = held.query; loadedPages = held.pages; updateErrors = held.errors;
+      view = 'search'; query = searchText = held.query; loadedPages = held.pages;
       latestOpen = { id: held.id, button: held.button, ticket: threadRequest, waiting: true };
     }
     session = next;
@@ -296,8 +298,9 @@
   function hideUnconfirmedMailbox(queue = false) {
     if (!session?.mailbox) return;
     const unsaved = unsavedDraft();
-    const mailbox = { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id, scope: access };
     const held = clickToHold();
+    const mailbox = { userId: session.user.id, workspaceId: session.workspace.id, mailboxId: session.mailbox.id,
+      scope: access, navigation, errors: held ? [...updateErrors] : [] };
     applySession({ ...session, mailbox: undefined, mailboxUnconfirmed: true });
     heldMailbox = mailbox;
     heldSearch = held;
@@ -884,8 +887,10 @@
       const latest = await readThread(id, ticket);
       if (!latest || ticket !== threadRequest) return;
       if (view === 'search' && latest.state !== (revision ?? listState)) {
-        await pendingUpdateForMailbox();
-        if (ticket !== threadRequest) return;
+        for (let changes = changesInScope(); changes.length; changes = changesInScope()) {
+          await Promise.all(changes.map(({ ended }) => ended));
+          if (ticket !== threadRequest) return;
+        }
         if (listMayMissChange) {
           invalidateSearchPages(true);
           return finishNewerOpen(target);
@@ -1003,7 +1008,7 @@
     let waited = false;
     while (shown && mutating) {
       waited = true;
-      const prior = await pendingUpdateForMailbox();
+      const prior = await changesInScope().at(-1)?.ended;
       if (scope !== access) return;
       if (prior && prior.scope === scope && ids.every(id => prior.ids.includes(id))) {
         satisfied = prior.change === requested;
@@ -1029,7 +1034,7 @@
     let saved: SavedUpdate | undefined;
     const listTicket = request;
     const partlyInTrash = change.folder !== 'spam' && (shown ? [shown.thread] : rows).some(({ id, folders }) => ids.includes(id) && folders.includes('trash'));
-    const pending: PendingChange = pendingUpdate = { scope, folder: change.folder, saved: false, ended, newerMoves: new Map() };
+    const pending: PendingChange = { scope, folder: change.folder, saved: false, ended, newerMoves: new Map() };
     if (change.folder) {
       // Restored access allows a newer move before this one ends.
       for (const earlier of pendingChanges) for (const id of ids) earlier.newerMoves.set(id, pending);

@@ -1217,6 +1217,83 @@ for (const held of [false, true]) test(`a stale result waits for a star across m
   } finally { star.release(); reply.resolve(); }
 });
 
+async function hideInboxDuringStar(page: Page, id: string) {
+  await page.route(`**/api/v1/threads/${id}?bound=1`, async route => {
+    await page.route('**/api/v1/session', check => check.fulfill(sessionFailure), { times: 1 });
+    await route.fulfill({ status: 403, json: { type: 'urn:kofra-mail:problem:forbidden', title: 'Forbidden', status: 403, code: 'forbidden' } });
+  }, { times: 1 });
+  await page.getByRole('button', { name: planRow }).click();
+  await expect(page.getByText('Your mail stays hidden until Mail can check your mailbox.')).toBeVisible();
+  await expect(page.getByRole('button', { name: 'Try again' })).toBeEnabled();
+}
+
+test('a stale search result waits for the older of two Inbox stars across mailbox recovery', async ({ page, origins }) => {
+  const { service, plan, schedule } = await openInbox(page, origins.appOrigin);
+  const saved = Promise.withResolvers<void>();
+  const reply = Promise.withResolvers<void>();
+  const star = await failChange(page, 'starred', async route => {
+    expect((await route.fetch()).ok()).toBe(true);
+    saved.resolve();
+    await reply.promise;
+    await route.abort('connectionreset');
+  });
+  try {
+    await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+    await star.sent;
+    await hideInboxDuringStar(page, plan);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await page.route('**/api/v1/threads/update?bound=1', route => route.continue(), { times: 1 });
+    await page.getByRole('button', { name: 'Star Project schedule', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'Unstar Project schedule', exact: true })).toBeEnabled();
+    expect((await service.getThread(plan)).thread.starred).toBe(false);
+
+    const searches: Request[] = [];
+    page.on('request', request => {
+      if (new URL(request.url()).searchParams.get('q') === 'floor') searches.push(request);
+    });
+    const search = page.getByRole('searchbox');
+    await search.fill('floor');
+    await search.press('Enter');
+    const row = page.getByRole('button', { name: planRow });
+    await expect(row).toBeVisible();
+    star.release();
+    await saved.promise;
+    const read = page.waitForResponse(response => isConversationRead(response.request()));
+    const checked = read.then(() => page.waitForResponse('**/api/v1/session'));
+    await row.click();
+    await (await checked).finished();
+    await expectRequestsToStop(page);
+    expect(searches).toHaveLength(1);
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toHaveCount(0);
+
+    reply.resolve();
+    await expect(starWarning(page)).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeVisible();
+    expect(searches).toHaveLength(2);
+    expect((await service.listThreads({ view: 'starred' })).items.map(item => item.id).sort()).toEqual([plan, schedule].sort());
+  } finally { star.release(); reply.resolve(); }
+});
+
+for (const navigate of [false, true]) test(`a failed Inbox star during mailbox refusal ${navigate ? 'is quiet after the user chooses Inbox' : 'warns when the same mailbox recovers'}`, async ({ page, origins }) => {
+  const { service, plan } = await openInbox(page, origins.appOrigin);
+  const star = await failChange(page, 'starred', route => route.fulfill(unavailable));
+  try {
+    await page.getByRole('button', { name: 'Star Floor plan revisions', exact: true }).click();
+    await star.sent;
+    await hideInboxDuringStar(page, plan);
+    if (navigate) await page.getByRole('link', { name: 'Riaklo Mail' }).click();
+    const answered = page.waitForEvent('requestfinished', request => changeIn(request)?.starred === true);
+    star.release();
+    await answered;
+    await expectRequestsToStop(page);
+    await expect(starWarning(page)).toHaveCount(0);
+    await page.getByRole('button', { name: 'Try again' }).click();
+    await expect(page.getByRole('button', { name: planRow })).toBeVisible();
+    await expect(starWarning(page)).toHaveCount(navigate ? 0 : 1);
+    expect((await service.getThread(plan)).thread.starred).toBe(false);
+  } finally { star.release(); }
+});
+
 for (const row of [1, 2]) for (const target of ['the same', 'another']) for (const reply of ['while the star is pending', 'after the star warning']) test(`one click opens ${target} result from loaded page ${row + 1} when a star reply is lost (clicked ${reply})`, async ({ page, origins }) => {
   const service = serviceAt(origins.appOrigin);
   await searchMiraPageByPage(page);
