@@ -48,13 +48,15 @@ for (const exit of ['Back to mail', 'Starred'] as const) {
     await settingsLink.click();
     expect((await refused).status()).toBe(503);
     await expect(page.getByRole('alert')).toBeVisible();
+    await expect(page).toHaveURL(/#mail-settings$/);
 
-    // After a failed settings read, one click opens Mail settings, and leaving via Back to mail / Starred
-    // still allows reopening Mail settings in one click.
-    await accountMenu.click();
+    // The failed read leaves the Account menu open for a retry.
+    await expect(accountMenu).toHaveAttribute('aria-expanded', 'true');
     await settingsLink.click();
     await expect(settingsHeading).toBeFocused();
     await expect(page).toHaveURL(/#mail-settings$/);
+    await expect(page.getByRole('alert')).toHaveCount(0);
+    await expect(accountMenu).toHaveAttribute('aria-expanded', 'false');
 
     const exitButton = page.getByRole('button', { name: exit, exact: true });
     if (exit === 'Starred' && !(await exitButton.isVisible())) {
