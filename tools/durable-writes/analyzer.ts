@@ -843,9 +843,14 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   const conditionalGuards = new Map<string, string>();
   const negatedBooleans = new Map<string, string>();
   const variableSpreadLength = new Set<ts.CallExpression>();
-  // An opaque spread can supply arbitrarily many values after a known prefix.
+  // An opaque sequence can supply arbitrarily many values after a known prefix.
   const opaqueArguments = new Map<ts.CallExpression, number>();
   const opaqueTails = new Map<string, number>();
+  const markOpaqueTail = (owner: string, from: number) => {
+    opaqueTails.set(owner, Math.min(from, opaqueTails.get(owner) ?? Infinity));
+    markUncertain(owner, from);
+  };
+  let resuming: string | undefined;
   type Access = { owner: string; key: string };
   const accesses = new Map<ts.Expression, Access>();
   const skipped = new Map<ts.Expression, 'always' | 'maybe'>();
@@ -1152,6 +1157,12 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       done = true;
       setCursors(view, new Set([...view.cursors, closed]));
       const first = Math.max(stable, Math.min(...open));
+      const opaque = opaqueTails.has(view.owner);
+      if (opaque) {
+        values.add(id(site));
+        // A simulated end does not exhaust an unmodeled stream.
+        setCursors(view, new Set([...view.cursors, ...open.map((cursor) => cursor + 1)]));
+      }
       if (view.body) {
         for (const candidate of view.buffer.slice(first)) values.add(candidate);
         if (!view.exhausted) values.add(id(site));
@@ -1160,7 +1171,6 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         for (const candidate of iterate(view.owner, site, view.kind)) {
           if (cursor++ >= first) values.add(candidate);
         }
-        if (opaqueTails.has(view.owner)) values.add(id(site));
       }
     }
     const status = done && values.size ? choice(site, new Set(['true', 'false'])) : String(done);
@@ -1204,7 +1214,6 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     };
     if (!iterable(owner)) return [spread([], 0, 0, 0)];
     if (!view) return [spread(items(owner, site), stablePrefix(owner), 0, opaqueTails.get(owner))];
-    const stable = view.escaped ? 0 : view.body ? Infinity : stablePrefix(view.owner);
     const starts = view.cursors;
     const sequences = [];
     for (const start of starts) {
@@ -1216,6 +1225,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         values.push(value);
       }
       const opaque = opaqueTails.get(view.owner);
+      const stable = view.escaped ? 0 : stablePrefix(view.owner);
       sequences.push(spread(values, stable, start, opaque === undefined || start === closed ? undefined : Math.max(0, opaque - start)));
     }
     setCursors(view, new Set([closed]));
@@ -1248,18 +1258,25 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     replaceItems(key, values);
     return key;
   };
+  const definitelyDefined = (value: string) => {
+    const origin = sources.get(value);
+    if (primitive(value) !== undefined || arrays.has(value) || maps.has(value) || views.has(value) || iteratorResults.has(value)) return true;
+    if (!origin) return false;
+    if (ts.isObjectLiteralExpression(origin) || ts.isFunctionLike(origin)) return true;
+    if (!ts.isParameter(origin) || origin.questionToken) return false;
+    const type = checker.getTypeAtLocation(origin);
+    return (type.isUnion() ? type.types : [type]).every((part) =>
+      !!(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null)));
+  };
   const withDefault = (value: string, init: ts.Expression, self: string, returns?: Set<string>, knownInput = true) => {
     if (value === 'undefined') {
       if (visit(init, self, returns) === 'throw') return;
       return read(init, self);
     }
-    if (!alternatives.get(value)?.has('undefined')) {
-      // An opaque expression or field may still supply undefined at runtime.
-      if (knownInput && !reached && contains(init, object) && variants(value).every((candidate) => {
-        const origin = sources.get(candidate);
-        return primitive(candidate) !== undefined || arrays.has(candidate) || maps.has(candidate) || views.has(candidate) ||
-          (origin && (ts.isObjectLiteralExpression(origin) || ts.isFunctionLike(origin)));
-      })) exclude(init, returns);
+    const candidates = variants(value);
+    if (candidates.every(definitelyDefined)) {
+      if (knownInput && !reached) exclude(init, returns);
       return value;
     }
     const before = possibleThrows;
@@ -1267,7 +1284,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     // A default that consumes an iterator must stay on the path that supplied no value.
     if (!split && (exit.size || flow === 'throw' || before !== possibleThrows)) split = conditionalGuards.get(value);
     joinCursors([exit, new Map()]);
-    const values = new Set(alternatives.get(value));
+    const values = new Set(candidates);
     values.delete('undefined');
     if (flow !== 'throw') values.add(read(init, self));
     return choice(init, values);
@@ -1323,10 +1340,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         return bind(element, rest, self, returns);
       }
       used.add(key);
-      const values = variants(value).map((v) => {
-        if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
-        return readField(v, key, element.name, self);
-      });
+      const values = variants(value).map((v) => readField(v, key, element.name, self));
       return bind(element, choice(element, new Set(values)), self, returns, knownElement);
     };
     let mayThrow = false;
@@ -1369,16 +1383,14 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         const value = p.dotDotDotToken ? arrayValue(p, args.slice(i), spread) :
           args[i] ?? (opaque ? choice(p, new Set([id(p), 'undefined'])) : 'undefined');
         if (p.dotDotDotToken && opaqueFrom !== undefined) {
-          const start = Math.max(0, opaqueFrom - i);
-          opaqueTails.set(value, start);
-          markUncertain(value, start);
+          markOpaqueTail(value, Math.max(0, opaqueFrom - i));
         }
         return bind(p, value, self, returns) === 'throw';
       });
       if (parameterThrew) thrown.add(site);
       else if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
         const result = id(site);
-        const iterator = resume(fn.body, self, frame, scopes);
+        const iterator = resume(fn.body, self, frame, scopes, result);
         views.set(result, { owner: result, iterator, buffer: [], cursors: new Set([0]), body: fn.body });
         returns.add(result);
       } else {
@@ -1397,7 +1409,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
   };
   // A generator call binds its parameters. Its body runs only when consumed.
-  function* resume(body: ts.Block, self: string, localFrame: string, locals: Locals[]): Generator<string> {
+  function* resume(body: ts.Block, self: string, localFrame: string, locals: Locals[], owner: string): Generator<string> {
     const returns = new Set<string>();
     let mayExit = false;
     const pending: ts.Statement[] = [...body.statements].reverse();
@@ -1407,24 +1419,31 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         pending.push(...[...statement.statements].reverse());
         continue;
       }
-      const outer = { frame, scopes, optional };
+      const outer = { frame, scopes, optional, resuming };
       frame = localFrame;
       scopes = locals;
       optional ||= mayExit;
+      resuming = owner;
       const pause = ts.isExpressionStatement(statement) && ts.isYieldExpression(statement.expression) ? statement.expression : undefined;
       let flow: Flow;
       if (ts.isIfStatement(statement)) {
         flow = visit(statement.expression, self, returns);
         if (flow !== 'throw') {
           const test = truth(statement.expression, self);
+          const guard = test === undefined ? guardKey(statement.expression, self) : undefined;
+          const decision = guard === undefined ? test : guards.get(guard);
           const otherwise = statement.elseStatement;
-          if (test === undefined) {
-            const yes = possibly(() => visit(statement.thenStatement, self, returns));
-            const no = otherwise && possibly(() => visit(otherwise, self, returns));
-            if (yes === no) flow = yes;
-            else mayExit ||= !!yes || !!no;
+          if (decision === undefined) {
+            const yes = branch(() => visit(statement.thenStatement, self, returns), guard);
+            const no = branch(() => otherwise && visit(otherwise, self, returns), guard);
+            joinCursors([yes.exit, no.exit]);
+            if (yes.result === no.result) flow = yes.result;
+            else {
+              mayExit = true;
+              if (guard && !collectionGuards.has(owner)) collectionGuards.set(owner, guard);
+            }
           } else {
-            const arm = test ? statement.thenStatement : otherwise;
+            const arm = decision ? statement.thenStatement : otherwise;
             if (arm) pending.push(arm);
           }
         }
@@ -1432,12 +1451,15 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         if (pause.expression) flow = visit(pause.expression, self, returns);
       } else flow = visit(statement, self, returns);
       const value = pause?.expression ? read(pause.expression, self) : 'undefined';
-      ({ frame, scopes, optional } = outer);
+      ({ frame, scopes, optional, resuming } = outer);
       if (flow === 'throw' && !mayExit) throw generatorThrow;
       if (flow === 'stop' || flow === 'throw') return;
       if (flow === 'maybe' || flow === 'maybeBreak') mayExit = true;
-      if (pause?.asteriskToken) yield* iterate(value, pause);
-      else if (pause) yield value;
+      if (pause && mayExit) markUncertain(owner, views.get(owner)!.buffer.length);
+      if (pause?.asteriskToken) {
+        if (!iterable(value) || uncertain(value)) markOpaqueTail(owner, views.get(owner)!.buffer.length);
+        yield* iterate(value, pause);
+      } else if (pause) yield value;
     }
   }
   const setField = (owner: string, key: string, value: string, site: ts.Expression): 'throw' | undefined => {
@@ -1524,10 +1546,16 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   };
   const callbackReceiver = (fn: ts.SignatureDeclaration, self: string, thisArg?: string) =>
     ts.isArrowFunction(fn) ? self : thisArg ?? 'undefined';
-  const mapKey = (key: string) => JSON.stringify(primitive(key)) ?? key;
+  const knownMapKey = (key: string) => key === 'undefined' || primitive(key) !== undefined;
+  const mapKey = (key = 'undefined') => {
+    const value = primitive(key);
+    return value === undefined ? key : `${typeof value}:${String(value)}`;
+  };
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
-    if (view && (method === 'next' || (view.body && method === 'return' && !fields(list).has(method)))) {
+    // An own property replaces the prototype method.
+    if (fields(list).has(method) || fields(list).has('*')) return false;
+    if (view && (method === 'next' || (view.body && method === 'return'))) {
       if (method === 'return') setCursors(view, new Set([closed]));
       const { value, done } = method === 'next' ? nextValue(view, node) : { value: args[0] ?? 'undefined', done: 'true' };
       const result = source(node);
@@ -1545,27 +1573,32 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     }
     const entries = maps.get(list);
     if (entries) {
-      const key = mapKey(args[0]);
+      const argument = args[0] ?? 'undefined';
+      const key = mapKey(argument);
       if (method === 'has' || method === 'delete') {
-        if (!uncertain(list) && !alternatives.has(args[0]) && (entries.has(key) || !entries.size ||
-            (primitive(args[0]) !== undefined && [...entries.values()].every(([k]) => primitive(k) !== undefined)))) {
+        if (!uncertain(list) && (entries.has(key) || !entries.size ||
+            (knownMapKey(argument) && [...entries.values()].every(([k]) => knownMapKey(k))))) {
           results.set(node, String(entries.has(key)));
         }
         if (method === 'has') return true;
       }
       if (method === 'delete' || method === 'clear') {
-        if (optional || alternatives.has(args[0])) {
+        if (method === 'clear') {
+          if (optional) markUncertain(list);
+          else entries.clear();
+        } else if (entries.has(key) && !optional) entries.delete(key);
+        else {
+          const exact = entries.has(key);
           let from = 0;
-          if (method === 'delete' && entries.has(key) && !alternatives.has(args[0])) {
-            for (const candidate of entries.keys()) {
-              if (candidate === key || --remainingSteps < 0) break;
-              from++;
+          for (const [candidate, [stored]] of entries) {
+            if (--remainingSteps < 0) { incomplete = true; break; }
+            if (exact ? candidate === key : !knownMapKey(argument) || !knownMapKey(stored)) {
+              markUncertain(list, from);
+              break;
             }
-            if (remainingSteps < 0) incomplete = true;
+            from++;
           }
-          markUncertain(list, from);
-        } else if (method === 'delete') entries.delete(key);
-        else entries.clear();
+        }
         return true;
       }
       const callback = sources.get(args[0]);
@@ -1776,6 +1809,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       for (const candidate of possible) {
         const fn = sources.get(candidate);
         if (fn && ts.isFunctionLike(fn)) possibly(() => outputs.add(invoke(fn, args, self, node, candidate)));
+        else outputs.add(id(node));
       }
       if (outputs.size) {
         results.set(node, choice(node, outputs));
@@ -1899,6 +1933,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     if (ts.isExpressionStatement(node)) return run(node.expression);
     if (ts.isYieldExpression(node)) {
       if (node.expression && run(node.expression) === 'throw') return 'throw';
+      // The statement walker evaluates effects but cannot suspend here.
+      if (resuming !== undefined) markOpaqueTail(resuming, views.get(resuming)!.buffer.length);
       return 'maybe';
     }
     if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
@@ -2199,6 +2235,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       const values: string[] = [];
       let maySkip = false;
       let tail: number | undefined;
+      let opaqueFrom = Infinity;
       for (const element of node.elements) {
         if (run(element) === 'throw') return 'throw';
         if (!returns && element.end > evaluationEnd) break;
@@ -2209,6 +2246,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             const sequences = spreadAlternatives(input, element);
             if (incomplete) return;
             if (inside) {
+              for (const sequence of sequences) {
+                if (sequence.opaqueFrom !== undefined) opaqueFrom = Math.min(opaqueFrom, values.length + sequence.opaqueFrom);
+              }
               const length = Math.max(...sequences.map(({ values }) => values.length));
               const minLength = Math.min(...sequences.map(({ values, offsets }) => values.length - offsets.at(-1)!));
               if (minLength < length) {
@@ -2225,6 +2265,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             continue;
           }
           const view = views.get(input);
+          const cursors = view?.cursors;
+          const start = values.length;
           const exactTail = inside && element === node.elements.at(-1) && !maySkip &&
             !uncertainCollections.has(source(node)) && view && arrays.has(view.owner) && !uncertain(view.owner);
           // Some cursors can finish before others, even though all are closed after the spread.
@@ -2233,7 +2275,15 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
             if (exactTail) tail ??= values.length;
           } : undefined;
           for (const value of iterate(input, element, undefined, onShorter)) if (inside) values.push(value);
-          maySkip ||= !iterable(input) || uncertain(input);
+          for (const owner of owners) {
+            const opaque = iterable(owner) ? opaqueTails.get(view?.owner ?? owner) : 0;
+            if (opaque === undefined) continue;
+            if (!cursors) opaqueFrom = Math.min(opaqueFrom, start + opaque);
+            else for (const cursor of cursors) {
+              if (cursor !== closed) opaqueFrom = Math.min(opaqueFrom, start + Math.max(0, opaque - cursor));
+            }
+          }
+          maySkip ||= uncertain(input);
         } else if (inside) {
           if (ts.isOmittedExpression(element)) values.length++;
           else values.push(read(element, self));
@@ -2241,7 +2291,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       }
       if (inside) {
         const array = arrayValue(node, values, maySkip);
-        if (tail !== undefined) optionalArrayTail.set(array, tail);
+        if (opaqueFrom < Infinity) markOpaqueTail(array, opaqueFrom);
+        else if (tail !== undefined) optionalArrayTail.set(array, tail);
       }
       return;
     }
