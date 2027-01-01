@@ -1704,7 +1704,41 @@ const followUps: typeof VERDICTS = {
   'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
+const replayFlags = Array.from({ length: 12 }, (_, i) => `f${i}`);
+const unrelatedAdvances = `const it = [0].values(); ${replayFlags.map((flag) => `if (${flag}) it.next();`).join(' ')}`;
+const replayRegressions = [
+  ['generator throw skips the write after consuming it',
+    "function* gen() { h.store = x; throw 1; } try { Array.from(flag ? gen() : [s].values()); h.store.kv.put('b', 2); } catch {}", 'single'],
+  ['generator exhaustion reaches the write with the changed receiver',
+    "function* gen() { h.store = x; } try { Array.from(flag ? gen() : [s].values()); h.store.kv.put('b', 2); } catch {}", 'multi'],
+  ['unrelated advances leave the receiver stable',
+    `${unrelatedAdvances} s.kv.put('b', 2);`, 'single', replayFlags],
+  ['unrelated advances still allow a reassigned receiver',
+    `${unrelatedAdvances} if (flag) s = x; s.kv.put('b', 2);`, 'multi', replayFlags],
+  ['continue skips an iterator advance',
+    "const it = [s, x].values(); for (const _ of [0]) { continue; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['continue leaves a distinct first item',
+    "const it = [x, s].values(); for (const _ of [0]) { continue; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['labelled continue skips both the inner and outer advances',
+    "const it = [s, x].values(); outer: for (const _ of [0]) { for (const _ of [0]) { continue outer; } it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['labelled continue preserves the cursor on the distinct item',
+    "const it = [s, x].values(); outer: for (const _ of [0]) { for (const _ of [0]) { it.next(); continue outer; } it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['boolean comparisons advance together',
+    "const it = [s, x].values(); if (flag === true) it.next(); if (flag === true) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a changed boolean comparison can expose the distinct item',
+    "const it = [s, x].values(); if (flag === true) it.next(); flag = !flag; if (flag === true) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['negated boolean aliases retain the original value across reassignment',
+    "const it = [s, x].values(); const skip = !flag; if (flag === true) it.next(); flag = false; if (false === skip) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a changed negated alias can expose the distinct item',
+    "const it = [s, x].values(); let skip = !flag; if (flag === true) it.next(); skip = !skip; if (false === skip) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['conditional parameter default consumes only the unshortened array',
+    "const a = [s, x], it = a.values(); if (flag) a.pop(); function pick(v = (it.next(), it.next(), s)) {} pick(flag ? s : undefined); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['conditional parameter default can leave a distinct binding fallback',
+    "const a = [s, x], it = a.values(); if (flag) a.pop(); function pick(v = (it.next(), it.next(), s)) {} pick(flag ? s : undefined); const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+] as const;
+
 const iteratorReviewCases = [
+  ...replayRegressions,
   ['an outer block break skips the following advance',
     "const it = [s, s, x].values(); label: { for (const _ of it) break label; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
   ['a local break reaches the following advance',
@@ -1922,14 +1956,15 @@ const iteratorReviewCases = [
 ] as const;
 
 test('#294 iterator fixtures match native JavaScript', () => {
-  for (const [name, body, expected] of iteratorReviewCases) {
-    const run = new Function('s', 'x', 'h', 'flag', 'other', `void s.setAlarm(1); ${body}`);
+  for (const [name, body, expected, extra = []] of iteratorReviewCases) {
+    const flags = ['flag', 'other', ...extra];
+    const run = new Function('s', 'x', 'h', ...flags, `void s.setAlarm(1); ${body}`);
     let multipleStores = false;
-    for (const [flag, other] of [[false, false], [false, true], [true, false], [true, true]]) {
+    for (let mask = 0; mask < 2 ** flags.length; mask++) {
       const stores = new Set<string>();
       const s = { setAlarm: () => stores.add('s'), kv: { put: () => stores.add('s') } };
       const x = { kv: { put: () => stores.add('x') } };
-      run(s, x, { store: s }, flag, other);
+      run(s, x, { store: s }, ...flags.map((_, i) => Boolean(mask & (1 << i))));
       multipleStores ||= stores.size > 1;
     }
     assert.equal(multipleStores ? 'multi' : 'single', expected, name);
@@ -1937,7 +1972,7 @@ test('#294 iterator fixtures match native JavaScript', () => {
 });
 
 const issue294: typeof VERDICTS = {};
-for (const [name, body, expected] of [
+for (const [name, body, expected, extra = []] of [
   ['write in an assignment default uses the reassigned store',
     "let ignored; [ignored = (h.store = x, h.store.kv.put('b', 2))] = [];", 'multi'],
   ['write in an assignment default can use the alarm store',
@@ -1963,7 +1998,7 @@ for (const [name, body, expected] of [
   ...iteratorReviewCases,
 ] as const) {
   issue294[name] = ['run', expected, `
-    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean, other: boolean) {
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean, other: boolean${extra.map((flag) => `, ${flag}: boolean`).join('')}) {
       void s.setAlarm(1);
       const h = { store: s };
       ${body}
