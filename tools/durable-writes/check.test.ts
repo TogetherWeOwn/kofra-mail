@@ -2042,6 +2042,34 @@ const delegatedCleanupCases = [
   ['breaking for-of can suspend delegated cleanup until next', 'yield s; alias = x;', 'for (const v of it) break; it.next();', '', 'x'],
   ['partial destructuring can suspend delegated cleanup until next', 'yield s; alias = x;', 'const [v] = it; it.next();', '', 'x'],
 ] as const;
+const generatorThrowCases = [
+  ['runs finally after throw', 'try { yield 1; } finally { alias = x; }', 'it.next(); try { it.throw(1); } catch {}', 'x'],
+  ['skips finally before the first next', 'try { yield 1; } finally { alias = x; }', 'try { it.throw(1); } catch {}', 's'],
+  ['skips finally when throw is unreachable', 'try { yield 1; } finally { alias = x; }', 'it.next(); if (false) it.throw(1);', 's'],
+  ['keeps the alarm store in finally', 'try { yield 1; } finally { alias = s; }', 'it.next(); try { it.throw(1); } catch {}', 's'],
+  ['catches throw inside the generator', 'try { yield 1; } catch { alias = x; }', 'it.next(); it.throw(1);', 'x'],
+  ['continues after an internally caught throw', 'try { yield 1; } catch { alias = x; } alias = s;', 'it.next(); it.throw(1);', 's'],
+  ['propagates throw to the caller after finally', 'try { yield 1; } finally { alias = s; }', 'it.next(); try { it.throw(1); } catch { alias = x; }', 'x'],
+  ['return still runs finally', 'try { yield 1; } finally { alias = x; }', 'it.next(); it.return(undefined);', 'x'],
+  ['throw can suspend in finally', 'try { yield 1; } finally { yield 2; alias = x; }', 'it.next(); try { it.throw(1); } catch {}', 's'],
+  ['throw reports a yield from finally', 'try { yield 1; } finally { yield 2; }', 'it.next(); try { if (!it.throw(1).done) alias = x; } catch {}', 'x'],
+  ['next resumes finally and propagates the pending throw', 'try { yield 1; } finally { yield 2; alias = x; }',
+    'it.next(); try { it.throw(1); it.next(); alias = s; } catch {}', 'x'],
+] as const;
+const abstractMapDeletion = (key: string, suffix: string) =>
+  `const key: number = ${key}; const map = new Map([[0, 1]]); map.set(key, 1); map.delete(key); ${suffix}`;
+const mapDeletionCases = [
+  ['has allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.has(0))', 'x'],
+  ['delete allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.delete(0))', 'x'],
+  ['get allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.get(0))', 'x'],
+  ['a definite collision removes the entry', '0', 'if (!map.has(0))', 'x'],
+  ['a definite noncollision preserves the entry', '1', 'if (!map.has(0))', undefined],
+  ['the deleted abstract key is absent from an otherwise empty Map', "Reflect.get({ key: 0 }, 'key')",
+    'map.clear(); map.set(key, 1); map.delete(key); if (map.get(key))', undefined],
+  ['reinserting a known key makes membership definite', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.has(0))', undefined],
+  ['reinserting a known key makes deletion succeed', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.delete(0))', undefined],
+  ['reinserting a known key restores its value', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.get(0))', undefined],
+] as const;
 const forEachCompletion = (callback: string, input = '[0, 1]') =>
   `let alias = s; try { ${input}.forEach(i => { ${callback} }); } catch {} alias.kv.put('b', 2);`;
 const arrayCallbackCompletionCases = ['Array.from', 'forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].flatMap((method) => {
@@ -2138,6 +2166,24 @@ const uncertainArrayCases = [
 const receiverReachabilityCases = [
   ...delegatedCleanupCases.map(([name, cleanup, consume, suffix, store]) =>
     [name, delegatedCleanup(cleanup, consume, suffix), store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const),
+  ...(['direct', 'delegated'] as const).flatMap((kind) =>
+    [
+      ...generatorThrowCases.map(([name, body, consume, store]) =>
+        [name, body, consume, store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`]] as const),
+      ['runs finally only on the branch that throws', 'try { yield 1; } finally { alias = x; }',
+        'it.next(); try { if (flag) it.throw(1); } catch {}', 'multi', ['s:alarm,s:b', 's:alarm,x:b']] as const,
+    ].map(([name, body, consume, verdict, traces]) => [
+      `${kind} generator ${name}`,
+      `let alias = s; function* inner() { ${body} } ${kind === 'delegated' ? 'function* outer() { yield* inner(); }' : ''}
+        const it = ${kind === 'delegated' ? 'outer' : 'inner'}(); ${consume} alias.kv.put('b', 2);`,
+      verdict, traces, [],
+    ] as const)),
+  ['the delegating generator catches a throw from its delegate',
+    "let alias = s; function* inner() { yield 1; } function* outer() { try { yield* inner(); } catch { alias = x; } } const it = outer(); it.next(); it.throw(1); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ...mapDeletionCases.map(([name, key, test, store]) =>
+    [name, abstractMapDeletion(key, `${test} x.kv.put('b', 2);`), store ? 'multi' : 'single',
+      [store ? 's:alarm,x:b' : 's:alarm'], []] as const),
   ['forEach discards a temporary store change on successful completion',
     forEachCompletion('if (i === 0 && flag) throw 0; alias = i === 0 ? x : s;'), 'single', ['s:alarm,s:b'], []],
   ['forEach retains a distinct store assigned before a conditional throw',

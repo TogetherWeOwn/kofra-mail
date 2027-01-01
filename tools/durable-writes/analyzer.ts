@@ -822,10 +822,12 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   type MapEntry = [key: string, value: string, mayBeAbsent?: boolean];
   const maps = new Map<string, Map<string, MapEntry>>();
   const mapsWithUnknownKeys = new Set<string>();
+  const mapsWithUncertainInput = new Set<string>();
   // Replay the mutation when a test of a possibly absent lookup narrows reachability.
   const lookupGuards = new Map<string, string>();
   const sets = new Set<string>();
   type GeneratorCompletion = { flow: Flow; values: Set<string> };
+  type GeneratorResume = { kind: 'return'; value: string } | { kind: 'throw' };
   type View = {
     owner: string; iterator: Generator<string, GeneratorCompletion | void>; buffer: string[]; cursors: Set<number>;
     completion?: Set<string>;
@@ -1124,13 +1126,13 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     if (view.exhausted) return;
     return advanceView(view, maybe);
   };
-  const advanceView = (view: View, maybe: boolean, returning?: string): string | undefined => {
+  const advanceView = (view: View, maybe: boolean, resume?: GeneratorResume): string | undefined => {
     if (view.body && (active.has(view.body) || --remainingSteps < 0)) { incomplete = true; return; }
     if (view.body) active.add(view.body);
     const advance = () => {
       try {
-        const step = returning === undefined ? view.iterator.next() :
-          view.iterator.return({ flow: 'stop', values: new Set([returning]) });
+        const step = !resume ? view.iterator.next() : resume.kind === 'throw' ? view.iterator.throw(generatorThrow) :
+          view.iterator.return({ flow: 'stop', values: new Set([resume.value]) });
         if (!step.done) {
           view.buffer.push(step.value);
           if (view.finalizerDepth) (view.protectedCursors ??= new Set()).add(view.buffer.length);
@@ -1156,30 +1158,34 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       if (view.body) active.delete(view.body);
     }
   };
-  const closeGenerator = (view: View | undefined, site: ts.Node, returning = 'undefined') => {
-    if (view?.body) {
-      const open = [...view.cursors].filter((cursor) => cursor !== closed);
-      const canClose = !optional && view.cursors.size === 1 && open[0] === view.buffer.length && !view.exhausted;
-      if (canClose) {
-        const value = advanceView(view, false, returning);
-        if (value !== undefined) {
-          setCursors(view, new Set([view.buffer.length]));
-          return { value, done: 'false' };
-        }
+  const resumeGenerator = (view: View, site: ts.Node, resume: GeneratorResume) => {
+    const throwing = resume.kind === 'throw';
+    const returning = throwing ? 'undefined' : resume.value;
+    const open = [...view.cursors].filter((cursor) => cursor !== closed);
+    const canResume = !optional && view.cursors.size === 1 && open[0] === view.buffer.length && !view.exhausted;
+    if (throwing && optional && open.length) split ??= branchGuard;
+    if (canResume) {
+      const value = advanceView(view, false, resume);
+      if (value !== undefined) {
+        setCursors(view, new Set([view.buffer.length]));
+        return { value, done: 'false' };
       }
-      const protectedPaths = open.filter((cursor) => view.protectedCursors?.has(cursor));
-      if (protectedPaths.length && (!canClose || opaqueTails.has(view.owner))) {
-        // A shared continuation can only execute a close at its current cursor.
-        // Earlier paths and unmodeled yields in a finalizer can still suspend.
-        markOpaqueTail(view.owner, Math.min(...protectedPaths));
-        setCursors(view, new Set([closed, ...protectedPaths.map((cursor) => cursor + 1)]));
-        return { value: choice(site, new Set([returning, id(site)])), done: choice(site, new Set(['true', 'false'])) };
-      }
-      setCursors(view, new Set([closed]));
-      if (canClose && view.completion) returning = choice(site, view.completion);
     }
-    return { value: returning, done: 'true' };
+    const protectedPaths = open.filter((cursor) => view.protectedCursors?.has(cursor));
+    if (protectedPaths.length && (!canResume || opaqueTails.has(view.owner))) {
+      // Earlier paths and unmodeled yields in a finalizer can still suspend.
+      markOpaqueTail(view.owner, Math.min(...protectedPaths));
+      setCursors(view, new Set([closed, ...protectedPaths.map((cursor) => cursor + 1)]));
+      if (throwing) possibleThrows++;
+      return { value: choice(site, new Set([returning, id(site)])), done: choice(site, new Set(['true', 'false'])) };
+    }
+    setCursors(view, new Set([closed]));
+    if (throwing && !canResume) throw generatorThrow;
+    const value = canResume && view.completion ? choice(site, view.completion) : returning;
+    return { value, done: 'true' };
   };
+  const closeGenerator = (view: View | undefined, site: ts.Node, value = 'undefined') =>
+    view?.body ? resumeGenerator(view, site, { kind: 'return', value }) : { value, done: 'true' };
   const stepView = (view: View, site: ts.Node) => {
     const cursors = new Set<number>();
     const values = new Set<string>();
@@ -1267,7 +1273,14 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         (owner.protectedCursors ??= new Set()).add(owner.buffer.length + 1);
       }
     };
-    // Let yield* forward a return to the modeled delegate, which may yield again in finally.
+    // Forward abrupt resumes to the delegate, which can suspend again in catch or finally.
+    const forward = (resume: GeneratorResume): IteratorResult<string, GeneratorCompletion> => {
+      const result = resumeGenerator(view, site, resume);
+      if (result.done === 'true') return { done: true, value: { flow: 'stop', values: new Set(variants(result.value)) } };
+      if (result.done !== 'false') markOpaqueTail(owner.owner, owner.buffer.length);
+      protect();
+      return { done: false, value: result.value };
+    };
     return {
       [Symbol.iterator]() { return this; },
       next() {
@@ -1276,13 +1289,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         return step;
       },
       return(completion) {
-        const returning = completion ? choice(site, completion.values) : 'undefined';
-        const result = closeGenerator(view, site, returning);
-        if (result.done === 'true') return { done: true, value: { flow: 'stop', values: new Set(variants(result.value)) } };
-        if (result.done !== 'false') markOpaqueTail(owner.owner, owner.buffer.length);
-        protect();
-        return { done: false, value: result.value };
+        return forward({ kind: 'return', value: completion ? choice(site, completion.values) : 'undefined' });
       },
+      throw() { return forward({ kind: 'throw' }); },
     };
   };
   const items = (value: string, site: ts.Node) => [...iterate(value, site)];
@@ -1778,8 +1787,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     const view = views.get(list);
     // An own property replaces the prototype method.
     if (fields(list).has(method) || fields(list).has('*')) return false;
-    if (view && (method === 'next' || (view.body && method === 'return'))) {
-      const { value, done } = method === 'next' ? nextValue(view, node, 'next') : closeGenerator(view, node, args[0]);
+    if (view && (method === 'next' || (view.body && (method === 'return' || method === 'throw')))) {
+      const { value, done } = method === 'next' ? nextValue(view, node, 'next') :
+        resumeGenerator(view, node, method === 'throw' ? { kind: 'throw' } : { kind: 'return', value: args[0] ?? 'undefined' });
       const result = source(node);
       iteratorResults.add(result);
       fields(result).set('value', value);
@@ -1797,10 +1807,16 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     if (entries) {
       const argument = args[0] ?? 'undefined';
       const key = mapKey(argument);
+      const known = knownMapKey(argument);
       if (method === 'has' || method === 'delete') {
-        if (!uncertain(list) && (entries.has(key) || !entries.size ||
-            (knownMapKey(argument) && [...entries.values()].every(([k]) => knownMapKey(k))))) {
-          results.set(node, String(entries.has(key)));
+        const entry = entries.get(key);
+        // Iteration can remain uncertain after reinsertion makes this key present again.
+        if (sets.has(list) ? !uncertain(list) : !mapsWithUncertainInput.has(list)) {
+          if (entry && !entry[2]) results.set(node, 'true');
+          else if (!entry && !opaqueTails.has(list) &&
+              (!entries.size || (known && [...entries.values()].every(([k]) => knownMapKey(k))))) {
+            results.set(node, 'false');
+          }
         }
         if (method === 'has') return true;
       }
@@ -1812,20 +1828,30 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
           } else {
             entries.clear();
             mapsWithUnknownKeys.delete(list);
+            mapsWithUncertainInput.delete(list);
             opaqueTails.delete(list);
             uncertainCollections.delete(list);
             collectionGuards.delete(list);
           }
-        } else if (entries.has(key) && !optional) entries.delete(key);
-        else {
+        } else {
           const exact = entries.has(key);
+          const checkCollisions = sets.has(list) ? !exact : !known || mapsWithUnknownKeys.has(list);
+          if (exact && !optional && !checkCollisions) {
+            entries.delete(key);
+            return true;
+          }
           let from = 0;
           for (const [candidate, entry] of entries) {
             if (--remainingSteps < 0) { incomplete = true; break; }
-            if (exact ? candidate === key : !knownMapKey(argument) || !knownMapKey(entry[0])) {
+            if (candidate === key && !optional) {
+              entries.delete(candidate);
+              continue;
+            }
+            // Removing the exact abstract entry may also remove a concrete entry it represents.
+            if (candidate === key || (checkCollisions && (!known || !knownMapKey(entry[0])))) {
               if (!entry[2]) markUncertain(list, from);
               entry[2] = true;
-              if (exact) break;
+              if (!checkCollisions) break;
             }
             from++;
           }
@@ -2709,7 +2735,10 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         const input = read(arg, self);
         checkIteratorAdvance(input);
         const cursors = views.get(input)?.cursors;
-        if (uncertain(input)) markUncertain(owner);
+        if (uncertain(input)) {
+          markUncertain(owner);
+          mapsWithUncertainInput.add(owner);
+        }
         for (const item of iterate(input, node)) {
           const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
           if (key && value) setMapEntry(owner, entries, key, value, node);
