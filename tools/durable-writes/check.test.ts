@@ -1704,6 +1704,38 @@ const followUps: typeof VERDICTS = {
   'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
+const issue294: typeof VERDICTS = {};
+for (const [name, body, expected] of [
+  ['write in an assignment default uses the reassigned store',
+    "let ignored; [ignored = (h.store = x, h.store.kv.put('b', 2))] = [];", 'multi'],
+  ['write in an assignment default can use the alarm store',
+    "let ignored; [ignored = (h.store = s, h.store.kv.put('b', 2))] = [];", 'single'],
+  ['a present assignment value skips the default',
+    "let ignored; [ignored = (h.store = x, h.store.kv.put('b', 2))] = [1]; h.store.kv.put('c', 3);", 'single'],
+  ['write in a computed assignment target uses the reassigned store',
+    "const target = [0]; [target[(h.store = x, h.store.kv.put('b', 2), 0)]] = [1];", 'multi'],
+  ['write in a computed assignment target can use the alarm store',
+    "const target = [0]; [target[(h.store = s, h.store.kv.put('b', 2), 0)]] = [1];", 'single'],
+  ['the assignment RHS runs before the computed target',
+    "const target = [0]; [target[(h.store.kv.put('b', 2), 0)]] = (h.store = x, [1]);", 'multi'],
+  ['the assignment RHS runs before the default',
+    "let ignored; [ignored = h.store.kv.put('b', 2)] = (h.store = x, []);", 'multi'],
+  ['a conditional advance and drain leave the initial item or the default',
+    "const it = [s, x].values(); if (flag) { it.next(); Array.from(it); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['conditional drain before argument spread may run the parameter default',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = x) { return v; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['conditional drain before argument spread can keep the alarm store',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it).kv.put('b', 2);", 'single'],
+  ['conditional drain before argument spread may shift a following argument',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it, x).kv.put('b', 2);", 'multi'],
+] as const) {
+  issue294[name] = ['run', expected, `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean) {
+      const h = { store: s };
+      void s.setAlarm(1);
+      ${body}
+    }`];
+}
 const fetchFixture = `
   import { AwsClient } from 'aws4fetch';
   declare const client: AwsClient;
@@ -1715,7 +1747,7 @@ const fetchFixture = `
   export async function overwritten() { await changed('GET'); await bucket.delete('a'); }
 `;
 const fetchFile = 'workers/mail-backend/src/synthetic-kofra.ts';
-const cases = { ...VERDICTS, ...followUps };
+const cases = { ...VERDICTS, ...followUps, ...issue294 };
 const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, {
   ...Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])),
   [fetchFile]: verdictHead + fetchFixture,
@@ -1726,7 +1758,7 @@ test('#253 shared S3 helper follows the HTTP method supplied by each caller', ()
   }
 });
 for (const [i, [name, [symbol, verdict]]] of Object.entries(cases).entries()) {
-  test(`#${name in followUps ? 253 : 163} ${name}`, () => {
+  test(`#${name in issue294 ? 294 : name in followUps ? 253 : 163} ${name}`, () => {
     const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
     assert.equal(found ? (found.multiStep ? 'multi' : 'single') : 'none', verdict);
   });
