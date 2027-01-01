@@ -2021,6 +2021,29 @@ test('#294 iteration conversions and generator close match native JavaScript', (
 const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`);
 const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
   `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
+const delegatedCleanup = (cleanup: string, consume: string, suffix = '') =>
+  `let alias = s; function* inner() { try { yield s; } finally { ${cleanup} } }
+    function* outer() { yield* inner(); ${suffix} } const it = outer();
+    ${consume} alias.kv.put('b', 2);`;
+const delegatedCleanupCases = [
+  ['explicit return closes a suspended delegate', 'alias = x;', 'it.next(); it.return(undefined);', '', 'x'],
+  ['breaking for-of closes a suspended delegate', 'alias = x;', 'for (const v of it) break;', '', 'x'],
+  ['partial destructuring closes a suspended delegate', 'alias = x;', 'const [v] = it;', '', 'x'],
+  ['full consumption runs delegated cleanup', 'alias = x;', 'const [...v] = it;', '', 'x'],
+  ['full consumption runs cleanup and continues past delegation', 'alias = x;', 'const [...v] = it;', 'alias = s;', 's'],
+  ['return skips the rest of the delegating body', 'alias = x;', 'it.next(); it.return(undefined);', 'alias = s;', 'x'],
+  ['return on an unstarted generator skips delegate cleanup', 'alias = x;', 'it.return(undefined);', '', 's'],
+  ['a skipped close leaves the delegate suspended', 'alias = x;', 'it.next(); if (false) it.return(undefined);', '', 's'],
+  ['delegated cleanup can retain the alarm store', 'alias = s;', 'for (const v of it) break;', '', 's'],
+  ['return reports a yield from delegated cleanup', 'yield x;', 'it.next(); const result = it.return(undefined); if (!result.done) alias = result.value;', '', 'x'],
+  ['return can suspend before the delegate finishes cleanup', 'yield s; alias = x;', 'it.next(); it.return(undefined);', '', 's'],
+  ['next resumes suspended delegate cleanup after return', 'yield s; alias = x;', 'it.next(); it.return(undefined); it.next();', '', 'x'],
+  ['next continues past delegation after a suspended return', 'yield s; alias = x;', 'it.next(); it.return(undefined); it.next();', 'alias = s;', 's'],
+  ['breaking for-of can suspend delegated cleanup until next', 'yield s; alias = x;', 'for (const v of it) break; it.next();', '', 'x'],
+  ['partial destructuring can suspend delegated cleanup until next', 'yield s; alias = x;', 'const [v] = it; it.next();', '', 'x'],
+] as const;
+const forEachCompletion = (callback: string, input = '[0, 1]') =>
+  `let alias = s; try { ${input}.forEach(i => { ${callback} }); } catch {} alias.kv.put('b', 2);`;
 const arrayCallbackCompletionCases = ['Array.from', 'forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].flatMap((method) => {
   const run = (input: string, callback: string) => {
     const call = method === 'Array.from' ? `Array.from(${input}, ${callback})` : `(${input}).${method}(${callback})`;
@@ -2113,6 +2136,16 @@ const uncertainArrayCases = [
     'single', ['s:alarm,s:b'], []],
 ] as const;
 const receiverReachabilityCases = [
+  ...delegatedCleanupCases.map(([name, cleanup, consume, suffix, store]) =>
+    [name, delegatedCleanup(cleanup, consume, suffix), store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const),
+  ['forEach discards a temporary store change on successful completion',
+    forEachCompletion('if (i === 0 && flag) throw 0; alias = i === 0 ? x : s;'), 'single', ['s:alarm,s:b'], []],
+  ['forEach retains a distinct store assigned before a conditional throw',
+    forEachCompletion('alias = i === 0 ? x : s; if (i === 0 && flag) throw 0;'), 'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['forEach can finish on a distinct store after avoiding a throw',
+    forEachCompletion('if (i === 0 && flag) throw 0; alias = i === 0 ? s : x;'), 'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['empty forEach skips a callback that changes the store and throws',
+    forEachCompletion('alias = x; if (flag) throw 0;', '[]'), 'single', ['s:alarm,s:b'], []],
   ...arrayCallbackCompletionCases,
   ...overriddenNextCases.flatMap(([label, consume]) => [
     [`${label} can throw through an overridden next`, nextInTry(consume), 'multi', ['s:alarm,x:b'], []],

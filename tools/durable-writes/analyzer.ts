@@ -738,6 +738,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   let assumedControlFlow = false;
   let assumedReceiverArm = false;
   let split: string | undefined;
+  let callbackThrowGuard: string | undefined;
   let mapLookupGuard: string | undefined;
   // A single simulated pass cannot prove that a later iteration or invocation
   // also skips the receiver.
@@ -1257,6 +1258,33 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       yield entryValue(key, value, site, kind);
     }
   }
+  const delegate = (value: string, site: ts.Node, owner: View): IterableIterator<string, GeneratorCompletion | void> => {
+    const values = iterate(value, site);
+    const view = views.get(value);
+    if (!view?.body || hasOverriddenNext(value)) return values;
+    const protect = () => {
+      if ([...view.cursors].some((cursor) => view.protectedCursors?.has(cursor))) {
+        (owner.protectedCursors ??= new Set()).add(owner.buffer.length + 1);
+      }
+    };
+    // Let yield* forward a return to the modeled delegate, which may yield again in finally.
+    return {
+      [Symbol.iterator]() { return this; },
+      next() {
+        const step = values.next();
+        if (!step.done) protect();
+        return step;
+      },
+      return(completion) {
+        const returning = completion ? choice(site, completion.values) : 'undefined';
+        const result = closeGenerator(view, site, returning);
+        if (result.done === 'true') return { done: true, value: { flow: 'stop', values: new Set(variants(result.value)) } };
+        if (result.done !== 'false') markOpaqueTail(owner.owner, owner.buffer.length);
+        protect();
+        return { done: false, value: result.value };
+      },
+    };
+  };
   const items = (value: string, site: ts.Node) => [...iterate(value, site)];
   const stablePrefix = (owner: string) => variants(owner).reduce((limit, variant) => Math.min(limit,
     uncertainCollections.get(variant) ?? Infinity,
@@ -1469,13 +1497,21 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   // Track throws even inside a declaration or an invoked helper. A catch can skip the rest of the try.
   let possibleThrows = 0;
   let tryDepth = 0;
+  let replayCallbackThrows = false;
   const thrown = new Set<ts.Node>();
   let detached = false;
   const callbackPass = (site: ts.CallExpression, callback: ts.SignatureDeclaration, pass: () => string, maySkip: boolean, mayThrow: boolean) => {
     const before = possibleThrows;
-    // Keep earlier throwing paths when simulating the next callback.
-    const result = maySkip || mayThrow ? possibly(pass) : pass();
     const async = ts.canHaveModifiers(callback) && ts.getModifiers(callback)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+    const replay = replayCallbackThrows;
+    replayCallbackThrows = !async && tryDepth > 0;
+    let result: string;
+    try {
+      // Keep earlier throwing paths when simulating the next callback.
+      result = maySkip || mayThrow ? possibly(pass) : pass();
+    } finally {
+      replayCallbackThrows = replay;
+    }
     const completed = async || !thrown.has(site);
     if (async) {
       // An async callback reports failure through its promise.
@@ -1618,8 +1654,9 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       if (flow === 'maybe' || flow === 'maybeBreak') mayExit = true;
       if (pause && mayExit) markUncertain(owner, views.get(owner)!.buffer.length);
       if (pause?.asteriskToken) {
-        if (opaqueIteration(value) !== undefined || uncertain(value)) markOpaqueTail(owner, views.get(owner)!.buffer.length);
-        yield* iterate(value, pause);
+        const view = views.get(owner)!;
+        if (opaqueIteration(value) !== undefined || uncertain(value)) markOpaqueTail(owner, view.buffer.length);
+        yield* delegate(value, pause, view);
       } else if (pause) yield value;
     }
     return { flow: mayExit ? 'maybe' : undefined, values: returns };
@@ -2288,8 +2325,11 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         if (ts.isConditionalExpression(node) && value !== undefined) results.set(node, value);
         return flow;
       }
+      const before = possibleThrows;
       const yesPath = branch(() => evaluate(yes), guard);
       const noPath = branch(() => evaluate(no), guard);
+      // Replay caught callback throws separately so later callbacks only run on the continuing path.
+      if (replayCallbackThrows && possibleThrows !== before) callbackThrowGuard ??= guard;
       const { flow: left, value: leftValue } = yesPath.result;
       const { flow: right, value: rightValue } = noPath.result;
       const values = [leftValue, rightValue].filter((value) => value !== undefined);
@@ -2382,8 +2422,10 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
         };
         if (test === undefined) {
           const guard = shortCircuitGuard(node, self);
+          const before = possibleThrows;
           const path = branch(right, guard);
           joinCursors([path.exit, new Map()]);
+          if (replayCallbackThrows && possibleThrows !== before) callbackThrowGuard ??= guard;
           if (path.exit.size || path.result === 'throw') split ??= guard;
         } else {
           const left = read(node.left, self);
@@ -2714,7 +2756,8 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
     exclude(object);
     reached = reachedWithoutGuess = false;
   }
-  return { reached, reachedWithoutGuess, excluded, incomplete, remainingSteps, split: (views.size ? split : undefined) ?? mapLookupGuard, value };
+  return { reached, reachedWithoutGuess, excluded, incomplete, remainingSteps,
+    split: callbackThrowGuard ?? (views.size ? split : undefined) ?? mapLookupGuard, value };
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
