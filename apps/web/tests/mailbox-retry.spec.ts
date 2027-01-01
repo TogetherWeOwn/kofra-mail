@@ -486,6 +486,30 @@ test.describe('Settings reads', () => {
     }
   });
 
+  test('Reply clears a displayed Settings failure and resets the Settings hash', async ({ page }) => {
+    await ready(page);
+    const row = page.getByRole('button', { name: planRow });
+    await row.click();
+    await expect(page.getByRole('heading', { name: 'Floor plan revisions' })).toBeFocused();
+
+    const settingsFailure = page.getByRole('alert').filter({ hasText: 'Settings unavailable' });
+    await page.route(endpoint('settings'), route => route.fulfill({
+      status: 500,
+      contentType: 'application/problem+json',
+      json: { type: 'about:blank', code: 'internal', title: 'Settings unavailable', status: 500 }
+    }), { times: 1 });
+    const failed = page.waitForResponse(endpoint('settings'));
+    await clickSettings(page);
+    expect((await failed).status()).toBe(500);
+    await expect(settingsFailure).toBeVisible();
+    await expect(page).toHaveURL(/#mail-settings$/);
+
+    await page.getByRole('button', { name: 'Reply', exact: true }).click();
+    await expect(page.getByRole('dialog', { name: 'Compose' })).toBeVisible();
+    await expect(page).toHaveURL(/#mail$/);
+    await expect(settingsFailure).toHaveCount(0);
+  });
+
   for (const outcome of ['success', 'failure'] as const) test(`reopening ignores a late ${outcome} after Back`, async ({ page }) => {
     await letFirstSettingsReadFinish(page);
     await ready(page);
