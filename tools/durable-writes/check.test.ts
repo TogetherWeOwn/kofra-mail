@@ -2186,6 +2186,17 @@ const receiverReachabilityCases = [
   ...(['binding', 'assignment'] as const).flatMap((pattern) => {
     const destructure = (elements: string, input: string) => pattern === 'binding' ?
       `const [${elements}] = ${input};` : `[${elements}] = ${input};`;
+    const closeCase = (name: string, body: string, store: 's' | 'x', initial = 'x', yielded = '1', cleanup = 's') =>
+      [`${pattern} IteratorClose ${name}`,
+        `let a = ${initial};
+          function* g() { try { yield ${yielded}; } finally { a = ${cleanup}; } }
+          const it = g(); ${pattern === 'assignment' ? 'let value, extra;' : ''}
+          ${body} a.kv.put('b', 2);`,
+        store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const;
+    const step = destructure('value', 'it');
+    const noOpReturn = 'it.return = () => ({ done: true as const, value: undefined });';
+    const setOnReturn = (store: 's' | 'x') =>
+      `it.return = () => { a = ${store}; return { done: true as const, value: undefined }; };`;
     const next = (override: string, fallback: 's' | 'x') =>
       `const it = [s].values(); ${override} ${pattern === 'assignment' ? 'let v;' : ''}
         ${destructure(`v = ${fallback}`, 'it')} v.kv.put('b', 2);`;
@@ -2201,6 +2212,34 @@ const receiverReachabilityCases = [
         ${consume} v.kv.put('b', 2);`;
     };
     return [
+      closeCase('uses an override without running the generator finally', `${noOpReturn} ${step}`, 'x'),
+      closeCase('runs an override that selects the alarm store', `${setOnReturn('s')} ${step}`, 's', 'x', '1', 'x'),
+      closeCase('runs an override that selects a distinct store', `${setOnReturn('x')} ${step}`, 'x', 's'),
+      closeCase('propagates a throwing override to the caller',
+        `it.return = () => { a = x; throw 1; }; try { ${step} a = s; } catch {}`, 'x', 's'),
+      closeCase('runs the built-in generator finally', step, 's'),
+      closeCase('skips an undefined return', `it.return = undefined; ${step}`, 'x'),
+      closeCase('skips a null return', `it.return = null; ${step}`, 'x'),
+      closeCase('skips a pattern in an untaken branch', `${setOnReturn('x')} if (false) { ${step} }`, 's', 's'),
+      closeCase('skips return after next reports exhaustion',
+        `${setOnReturn('x')} ${destructure('value, extra', 'it')}`, 's'),
+      closeCase('skips return when the cached next throws',
+        `${setOnReturn('x')} it.next = () => { throw 1; }; try { ${step} } catch {}`, 's', 's'),
+      closeCase('skips return when the cached next reports done',
+        `${setOnReturn('x')} it.next = () => ({ done: true as const, value: undefined }); ${step}`, 's', 's'),
+      closeCase('skips return after rest drains the iterator',
+        `${setOnReturn('x')} ${destructure('...value', 'it')}`, 's'),
+      closeCase('calls return for an empty pattern', `${setOnReturn('x')} ${destructure('', 'it')}`, 'x', 's'),
+      closeCase('looks up return after evaluating a default',
+        `${setOnReturn('s')} const replace = () => { ${setOnReturn('x')} };
+          ${destructure('value = replace()', 'it')}`, 'x', 's', 'undefined'),
+      closeCase('runs a throwing return after a default throws',
+        `it.return = () => { a = x; throw 1; }; function fail() { throw 0; }
+          try { ${destructure('value = fail()', 'it')} a = s; } catch {}`, 'x', 's', 'undefined'),
+      closeCase('rejects a non-callable return', `it.return = 1; try { ${step} a = s; } catch {}`, 'x'),
+      closeCase('rejects a primitive return result', `it.return = () => 1; try { ${step} a = s; } catch {}`, 'x'),
+      closeCase('does not read the close result properties',
+        `it.return = () => ({ get done() { a = s; return true; }, get value() { a = s; return undefined; } }); ${step}`, 'x'),
       [`${pattern} elision skips a value getter that assigns the alarm store`,
         getter('x', 'v = s; return 1;', true), 'multi', ['s:alarm,x:b'], []],
       [`${pattern} elision skips a value getter that assigns a distinct store`,

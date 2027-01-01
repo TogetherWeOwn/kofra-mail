@@ -1443,9 +1443,10 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
   // Both binding and assignment patterns advance a live iterator one element at a time.
   const arrayPattern = (value: string, site: ts.Node, self: string) => {
     const overridden = hasOverriddenNext(value);
-    const view = overridden ? undefined : views.get(value);
+    const iterator = views.get(value);
+    const view = overridden ? undefined : iterator;
     // GetIterator captures next before evaluating any assignment targets or defaults.
-    const method = overridden && !views.get(value)?.unknownOwnProperty && !fields(value).has('*') ?
+    const method = overridden && !iterator?.unknownOwnProperty && !fields(value).has('*') ?
       fields(value).get('next') : undefined;
     const callback = method === undefined ? undefined : sources.get(method);
     const fn = callback && ts.isFunctionLike(callback) && 'body' in callback && callback.body &&
@@ -1511,17 +1512,24 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
           const item = overrideStep(element);
           if (done === false) remaining.push(item);
         }
-        return arrayValue(element, remaining, false, done === true ? undefined : remaining.length);
+        const opaque = done === true ? undefined : remaining.length;
+        done = true;
+        return arrayValue(element, remaining, false, opaque);
       }
       if (!view) checkIteratorAdvance(value);
       if (rest) {
+        done = true;
         const maySkip = uncertain(value);
         const cursors = view?.cursors;
         const remaining = view ? [...iterateView(view, element)] : values ? [...values] : items(value, element).slice(index);
         const opaque = view ? opaqueViewTail(view, cursors) : opaqueIteration(value);
         return arrayValue(element, remaining, maySkip, opaque === undefined ? undefined : Math.max(0, opaque - (view ? 0 : index)));
       }
-      if (view) return nextValue(view, element, 'pattern').value;
+      if (view) {
+        const step = nextValue(view, element, 'pattern');
+        done = valueTruth(step.done);
+        return step.value;
+      }
       if (!iterable(value) && !alternatives.has(value)) return choice(element, new Set([id(element), 'undefined']));
       if (!values) return;
       const item = values.next().value ?? 'undefined';
@@ -1535,7 +1543,49 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       }
       return choice(element, candidates);
     };
-    const close = () => closeGenerator(view, site);
+    const close = (alreadyThrowing = false) => {
+      if (!iterator || done === true) return;
+      const before = possibleThrows;
+      try {
+        // IteratorClose gets return from the iterator after the pattern has run.
+        const inherited = `${value}.return`;
+        const method = fields(value).get('return') ?? inherited;
+        if (method === inherited) {
+          closeGenerator(iterator, site);
+          return;
+        }
+        const callReturn = (target: string) => {
+          if (target === inherited) {
+            closeGenerator(iterator, site);
+            return true;
+          }
+          const literal = primitive(target);
+          if (target === 'undefined' || literal === null) return true;
+          const fn = sources.get(target);
+          if (fn && ts.isFunctionLike(fn) && 'body' in fn && fn.body) {
+            thrown.delete(site);
+            const result = invoke(fn, [], callbackReceiver(fn, self, value), site, target);
+            if (thrown.delete(site)) throw generatorThrow;
+            const results = variants(result);
+            const invalid = (item: string) => item === 'undefined' || primitive(item) !== undefined;
+            if (results.every(invalid)) throw generatorThrow;
+            if (tryDepth && results.some((item) => invalid(item) || valueTruth(item) !== true)) possibleThrows++;
+          } else {
+            if (literal !== undefined || valueTruth(target) === true) throw generatorThrow;
+            if (tryDepth) possibleThrows++;
+          }
+          return true;
+        };
+        const methods = variants(method);
+        const outcomes = methods.map((target) => whenOpen(() => callReturn(target), done === undefined || methods.length > 1));
+        if (done === false && !outcomes.some(Boolean)) throw generatorThrow;
+      } catch (error) {
+        if (!alreadyThrowing || error !== generatorThrow) throw error;
+      } finally {
+        // A close still runs on an abrupt completion, but its error is suppressed.
+        if (alreadyThrowing) possibleThrows = before;
+      }
+    };
     const known = () => !!fn || (view ? !uncertain(value) && !view.body : knownIteration(value));
     return { next, close, known };
   };
@@ -1577,7 +1627,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
       const before = possibleThrows;
       const flow = mayThrow ? possibly(() => bindElement(element, index)) : bindElement(element, index);
       if (flow === 'throw') {
-        pattern?.close();
+        pattern?.close(true);
         return mayThrow ? undefined : 'throw';
       }
       mayThrow ||= possibleThrows !== before;
@@ -1826,7 +1876,7 @@ function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.Type
           };
           const flow = mayThrow ? possibly(evaluate) : evaluate();
           if (flow === 'throw') {
-            pattern.close();
+            pattern.close(true);
             return mayThrow ? undefined : 'throw';
           }
           mayThrow ||= possibleThrows !== before;
