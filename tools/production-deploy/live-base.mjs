@@ -1,11 +1,12 @@
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
-import { DeployError, EMPTY_DATABASE_SQL, LEDGER_SQL, prepareMigrations, versionId, WORKERS } from './deploy.mjs';
+import { DeployError, LEDGER_SQL, prepareMigrations, versionId, WORKERS } from './deploy.mjs';
 
 const directory = 'workers/mail-backend/migrations/';
 const scanner = '.github/scripts/check-migration-safety.cjs';
 const schemaSql = "SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index', 'trigger')";
+const emptyDatabaseSql = `${schemaSql} AND name NOT GLOB 'sqlite_*' AND NOT (type = 'table' AND name = '_cf_METADATA' COLLATE NOCASE) LIMIT 1`;
 const sha = /^[0-9a-f]{40}$/;
 const migrationName = /^\d{4}_[a-z0-9_-]+\.sql$/;
 const localEnv = {
@@ -127,8 +128,8 @@ function cloudflare(database) {
     async ledger() {
       const entries = await query(LEDGER_SQL, 'D1 migration ledger', true);
       if (entries) return entries.map(row => row.name);
-      if ((await query(EMPTY_DATABASE_SQL, 'D1 empty database check')).length) {
-        throw new Unavailable('Missing D1 migration ledger with application tables');
+      if ((await query(emptyDatabaseSql, 'D1 empty database check')).length) {
+        throw new Unavailable('Missing D1 migration ledger with application schema objects');
       }
       return [];
     },
@@ -208,8 +209,9 @@ function checkApplied(head, releases, ledger, names, candidate, overrides) {
 // Tokenize identifiers and strings together so quoted names, comments, and strings
 // containing SQL cannot masquerade as CREATE statements.
 function* creates(sql) {
-  const tokens = (sql.match(/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:""|[^"])*"|`(?:``|[^`])*`|'(?:''|[^'])*'|\[[^\]]*\]|[\w$\u0080-\uFEFE\uFF00-\uFFFF]+|[^\s]/g) ?? [])
-    .filter(token => !token.startsWith('--') && !token.startsWith('/*'));
+  // SQLite skips a BOM at the start of a token and preserves it within identifiers.
+  const tokens = (sql.match(/--[^\n]*|\/\*[\s\S]*?(?:\*\/|$)|"(?:""|[^"])*"|`(?:``|[^`])*`|'(?:''|[^'])*'|\[[^\]]*\]|\uFEFF|[\w$\u0080-\uFFFF]+|[^\s]/g) ?? [])
+    .filter(token => token !== '\uFEFF' && !token.startsWith('--') && !token.startsWith('/*'));
   for (let i = 0; i < tokens.length; i++) {
     if ((i > 0 && tokens[i - 1] !== ';') || tokens[i].toUpperCase() !== 'CREATE') continue;
     let j = i + 1;

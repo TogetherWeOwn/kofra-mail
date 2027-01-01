@@ -23,7 +23,6 @@ const next = "0003_next.sql";
 const initialSql = "CREATE TABLE directory (id TEXT);";
 const laterSql = "CREATE TABLE later (id TEXT);";
 const ledgerSql = "SELECT name FROM d1_migrations ORDER BY id";
-const emptySql = "SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*' AND name NOT GLOB '_cf_*' LIMIT 1";
 const schemaSql = "SELECT type, name FROM main.sqlite_schema WHERE type IN ('table', 'view', 'index', 'trigger')";
 const workflow = parse(readFileSync(join(root, ".github/workflows/deploy-production.yml"), "utf8"));
 const step = workflow.jobs.deploy.steps.find(({ run }) => run?.includes("scripts/shared-check live-base")).run;
@@ -44,7 +43,7 @@ function fixture(t) {
   for (const path of [bin, home, cache]) mkdirSync(path);
   const env = {
     PATH: `${bin}:${process.env.PATH}`, HOME: home, XDG_CACHE_HOME: cache, RUNNER_TEMP: cache,
-    GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ALLOW_PROTOCOL: "", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
   };
   const git = (...args) => execFileSync(gitBin, ["-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
     "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", ...args], { cwd, env, encoding: "utf8" }).trim();
@@ -64,7 +63,13 @@ esac
   writeFileSync(join(cwd, "http.cjs"), `
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
-const mock = JSON.parse(fs.readFileSync('http.json', 'utf8'));
+const { DatabaseSync } = require('node:sqlite');
+const { mock, databaseSql } = JSON.parse(fs.readFileSync('http.json', 'utf8'));
+const db = databaseSql === undefined ? null : new DatabaseSync(':memory:');
+if (db) {
+  db.exec(databaseSql);
+  db.exec('PRAGMA query_only = ON');
+}
 globalThis.fetch = async (url, options) => {
   const base = ${JSON.stringify(`https://api.cloudflare.com/client/v4/accounts/${account}`)};
   assert.ok(url.startsWith(base + '/'));
@@ -74,6 +79,16 @@ globalThis.fetch = async (url, options) => {
   assert.equal(options.headers.authorization, ${JSON.stringify(`Bearer ${token}`)});
   assert.equal(options.redirect, 'error');
   const response = mock[entry.sql || entry.path];
+  if (!response && db && entry.path === ${JSON.stringify(d1Path)} && entry.method === 'POST') {
+    try {
+      const results = db.prepare(entry.sql).all();
+      return Response.json({ success: true, result: [{ success: true, results }] });
+    } catch (error) {
+      if (entry.sql !== ${JSON.stringify(ledgerSql)} || error.message !== 'no such table: d1_migrations') throw error;
+      const { status, reply } = ${JSON.stringify(missingLedger)};
+      return Response.json(reply, { status });
+    }
+  }
   if (!response) throw Error('Unexpected mocked request');
   if (response.offline) throw Error(${JSON.stringify(token)});
   return new Response(response.raw ?? JSON.stringify(response.reply), { status: response.status ?? 200 });
@@ -88,7 +103,7 @@ globalThis.fetch = async (url, options) => {
     git("commit", "-qm", "fixture", "--allow-empty");
     return git("rev-parse", "HEAD");
   }
-  function run({ serves, ledger = [initial], schema = [], change = {}, override = "", credentials = token }) {
+  function run({ serves, ledger = [initial], schema = [], change = {}, override = "", credentials = token, databaseSql }) {
     const mock = {};
     for (const [name, commit] of Object.entries(serves)) {
       mock[worker(name, "deployments")] = { reply: success({ deployments: [
@@ -102,9 +117,11 @@ globalThis.fetch = async (url, options) => {
         ] },
       }) };
     }
-    mock[ledgerSql] = { reply: query(ledger.map(name => ({ name }))) };
-    mock[schemaSql] = { reply: query(schema) };
-    writeFileSync(join(cwd, "http.json"), JSON.stringify({ ...mock, ...change }));
+    if (databaseSql === undefined) {
+      mock[ledgerSql] = { reply: query(ledger.map(name => ({ name }))) };
+      mock[schemaSql] = { reply: query(schema) };
+    }
+    writeFileSync(join(cwd, "http.json"), JSON.stringify({ mock: { ...mock, ...change }, databaseSql }));
     writeFileSync(join(cwd, "requests"), "");
     const invocation = override ? step.replace(" -- \\", ` ${override} -- \\`) : step;
     if (override) assert.notEqual(step, invocation);
@@ -200,6 +217,19 @@ test("guarded CREATE collides case-insensitively with live objects and earlier p
   outcome(run({ serves, schema: [{ name: "directory", type: "table" }, { name: "later", type: "trigger" }] }), 0, /rollback-safe/);
   commit({ [initial]: initialSql, [later]: "CREATE VIRTUAL TABLE search USING fts5(body); CREATE TABLE IF NOT EXISTS search_data (id TEXT);" });
   outcome(run({ serves }), 2, /cannot verify CREATE IF NOT EXISTS after a pending virtual table/);
+});
+
+test("guarded CREATE handles a BOM before CREATE and within a SQLite identifier", t => {
+  const { commit, run } = fixture(t);
+  const base = commit({ [initial]: initialSql });
+  const serves = { [backend]: base, [web]: base };
+  const ledger = `CREATE TABLE d1_migrations (id, name); INSERT INTO d1_migrations VALUES (1, '${initial}');`;
+  for (const [prefix, name] of [["\uFEFF", "occupied"], ["", "occ\uFEFFupied"]]) {
+    commit({ [initial]: initialSql, [later]: `${prefix}CREATE TABLE IF NOT EXISTS ${name} (expected TEXT);` });
+    const databaseSql = ledger + `CREATE TABLE "${name}" (existing TEXT);`;
+    outcome(run({ serves, databaseSql }), 1, /CREATE IF NOT EXISTS collides/);
+    outcome(run({ serves, databaseSql: ledger }), 0, /Checked 1 migration file/);
+  }
 });
 
 test("merged pending files can be removed and renumbered before production applies them", t => {
@@ -301,12 +331,22 @@ test("missing checkout objects and a scanner crash are unavailable inputs", t =>
   outcome(run({ serves }), 2, /Migration scanner did not complete/);
 });
 
-test("an explicitly missing ledger is empty only when D1 has no application tables", t => {
+test("an explicitly missing ledger requires a database without application objects", t => {
   const { commit, run } = fixture(t);
   const base = commit({});
   commit({ [initial]: initialSql });
   const serves = { [backend]: base, [web]: base };
-  for (const [rows, status, message] of [[[], 0, /Checked 1 migration file/], [[{ name: "directory" }], 2, /Missing D1 migration ledger/]]) {
-    outcome(run({ serves, change: { [ledgerSql]: missingLedger, [emptySql]: { reply: query(rows) } } }), status, message);
+  for (const databaseSql of ["", "CREATE TABLE _cf_METADATA (id);"]) {
+    outcome(run({ serves, databaseSql }), 0, /Checked 1 migration file/);
+  }
+  for (const databaseSql of [
+    "CREATE TABLE payload (id);",
+    "CREATE VIEW payload AS SELECT 1;",
+    "CREATE TABLE _cf_application (id);",
+    "CREATE VIEW _cf_metadata AS SELECT 1;",
+  ]) {
+    const done = run({ serves, databaseSql });
+    outcome(done, 2, /Missing D1 migration ledger/);
+    assert.ok(!done.requests.some(request => request.sql === schemaSql));
   }
 });
