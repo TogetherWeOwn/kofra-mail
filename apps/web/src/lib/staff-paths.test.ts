@@ -22,3 +22,22 @@ test('legacy attachment paths cannot reach a binding failure', async () => {
   const response = await Reflect.apply(handleStaffAttachment, undefined, [request, env, marker, '1']);
   assert.equal(response.status, 404);
 });
+
+test('staff thread reads reject malformed identifiers before resolving bindings', async () => {
+  for (const [query, status, expectedReads] of [
+    ['', 400, 0],
+    ['threadId=', 400, 0],
+    ['threadId=a&threadId=b', 400, 0],
+    ['threadId=bad+id', 400, 0],
+    ['threadId=' + 'a'.repeat(65), 400, 0],
+    ['threadId=a', 503, 1],
+    ['threadId=valid-id_1', 503, 1],
+    ['threadId=' + 'a'.repeat(64), 503, 1],
+  ] as const) {
+    let reads = 0;
+    const bindings = { ...env, get DIRECTORY() { reads++; return undefined; } };
+    const request = new Request(host + '/api/v1/thread?' + query);
+    assert.equal((await handleMailApi(request, bindings)).status, status, query);
+    assert.equal(reads, expectedReads, query);
+  }
+});
