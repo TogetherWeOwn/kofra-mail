@@ -272,11 +272,11 @@ test('crash-delete-112-post-restore: deleting a restored message whose attachmen
       return { ws, mb };
     },
     execute: async ({ ws, mb }) => {
-      await lab.box(ws, mb).emptyTrashOp(ws, mb);
+      await lab.box(ws, mb).purgeTrashOp(ws, mb);
       await lab.box(ws, mb).runMailboxAlarm();
     },
     recover: async ({ ws, mb }) => {
-      await lab.box(ws, mb).emptyTrashOp(ws, mb);
+      await lab.box(ws, mb).purgeTrashOp(ws, mb);
       await lab.flushMailbox(ws, mb);
       await lab.runFullRetentionSweep(ws);
     },

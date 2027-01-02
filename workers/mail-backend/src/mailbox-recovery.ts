@@ -1,7 +1,7 @@
 import { storedJson } from './failures.ts';
 import { deltaRange, INCARNATION, journalPrefix, readDelta, writeDelta } from './journal-backup.ts';
 import { sha256 } from './bytes.ts';
-import { MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
+import { IndexPending, MissingMailError, PermanentMailError, type HolderConfirmationCursor, type MailboxIndex, type SnapshotRow } from './mailbox-index.ts';
 import { MailParseRefused } from './bounded-mime.ts';
 import type { ConfirmAnswer, ConfirmEntry } from './sweep-ledger.ts';
 import type { ReplayDelivery } from './outbox.ts';
@@ -17,6 +17,7 @@ const MAX_UPLOAD_PAGES_PER_RUN = 128;
 const MAX_DELTA_KEYS = 20_000;
 const EVENT_HASH = /^[a-f0-9]{64}$/;
 const MAX_CLEANUP_DELETES = 100;
+const REPLAY_INDEX_BATCH = 16;
 
 type Bucket = Pick<R2Bucket, 'get' | 'put'> & Partial<Pick<R2Bucket, 'list' | 'delete'>>;
 export type CleanupCursor = { incarnation: string; snapshot: string | null; snapshots: string | null; deltas: string | null };
@@ -494,18 +495,25 @@ export class MailboxRecovery {
         let after = life.after;
         for (const row of rows) {
           if (!uint(row.doneAt) || row.doneAt <= after) throw new Error('Non-monotonic mailbox delivery cursor');
-          let { skipped, refused = 0 } = life;
+          let skip: "missing" | "refused" | undefined;
           try {
             if (row.kind === 'file_sent') this.index.fileSent(row.id, row.fileMessageId!, row.fileFolderRev!);
             else await this.index.ingest(row.id, row.rawKey, row.createdAt, row.authResults, row.source === 'internal');
           } catch (error) {
+            if (error instanceof IndexPending) {
+              if (error.identify) {
+                for (const { id, rawKey } of this.index.unidentifiedCopies(REPLAY_INDEX_BATCH)) await this.index.reindex(id, rawKey);
+              }
+              return this.index.lifecycle<RestoringLife>()!;
+            }
             const parseRefused = error instanceof PermanentMailError && error.cause instanceof MailParseRefused;
             if (!(error instanceof MissingMailError) && !parseRefused) throw error;
-            this.index.skipMissing(row.id);
-            if (parseRefused) refused++; else skipped++;
+            skip = parseRefused ? 'refused' : 'missing';
           }
           after = row.doneAt;
-          life = save({ ...life, after, skipped, refused });
+          const stored = this.index.lifecycle<RestoringLife>()!;
+          life = save({ ...stored, after, skipped: stored.skipped + Number(skip === 'missing'),
+            refused: (stored.refused ?? 0) + Number(skip === 'refused') }, skip ? () => this.index.skipMissing(row.id) : undefined);
         }
         return life;
       }
