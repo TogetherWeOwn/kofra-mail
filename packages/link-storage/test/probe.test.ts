@@ -286,6 +286,29 @@ test('without a journal the whole cleanup still runs after a slow request, becau
   }
 });
 
+test('a fixed-probe check runs its whole cleanup after a slow request, also once it is aborted', async t => {
+  const { clock, silent, reset } = virtualTimeouts(t);
+  for (const options of [{}, { versioning: true }, r2]) {
+    for (const aborted of [false, true]) {
+      reset();
+      const s3 = provider(options);
+      const stop = new AbortController();
+      let silentFor = 0;
+      const result = await checkLinkLocation(fields, credentials, zones, { fixedProbe: true, signal: stop.signal, fetch: async request => {
+        if (request.method === 'POST' && new URL(request.url).searchParams.has('uploadId')) {
+          if (aborted) stop.abort();
+          await s3.fetch(request);
+          silentFor = 2;
+        }
+        return silentFor-- > 0 ? silent(request) : s3.fetch(request);
+      } });
+      assert.deepEqual(result, { ok: false, reason: 'network' });
+      assert.ok(clock.now >= 20_000, 'the cleanup had to outlast the limit of a recorded check');
+      assert.deepEqual(contents(s3), contents(provider()), `${JSON.stringify(options)}, aborted ${aborted}`);
+    }
+  }
+});
+
 test('recovery is finished when the provider says that the bucket is gone, and only then', async () => {
   const stranded = async (options: Partial<FakeS3Options>, at: number) => {
     const s3 = provider(options);
