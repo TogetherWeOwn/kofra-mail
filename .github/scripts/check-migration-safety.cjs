@@ -4,6 +4,20 @@
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 
+function quotedEnd(text, start) {
+  const quote = text[start];
+  if (quote === "[") {
+    const end = text.indexOf("]", start + 1);
+    return end === -1 ? text.length : end + 1;
+  }
+  if (quote !== "'" && quote !== '"' && quote !== "`") return undefined;
+  let end = start + 1;
+  while (end < text.length && !(text[end] === quote && text[end + 1] !== quote)) {
+    end += text[end] === quote ? 2 : 1;
+  }
+  return Math.min(end + 1, text.length);
+}
+
 function parseStatements(sql) {
   const statements = [];
   let text = "";
@@ -17,6 +31,7 @@ function parseStatements(sql) {
   };
   while (i < sql.length) {
     const two = sql.slice(i, i + 2);
+    const endQuote = quotedEnd(sql, i);
     if (two === "--") {
       const end = sql.indexOf("\n", i);
       const comment = sql.slice(i + 2, end === -1 ? sql.length : end);
@@ -26,12 +41,9 @@ function parseStatements(sql) {
       const end = sql.indexOf("*/", i + 2);
       i = end === -1 ? sql.length : end + 2;
       text += " ";
-    } else if (sql[i] === "'" || sql[i] === '"' || sql[i] === "`") {
-      const quote = sql[i];
-      let j = i + 1;
-      while (j < sql.length && !(sql[j] === quote && sql[j + 1] !== quote)) j += sql[j] === quote ? 2 : 1;
-      text += sql.slice(i, j + 1);
-      i = j + 1;
+    } else if (endQuote !== undefined) {
+      text += sql.slice(i, endQuote);
+      i = endQuote;
     } else if (sql[i] === ";") {
       finish();
       i += 1;
@@ -80,8 +92,8 @@ function inspect(sql) {
           !/^(constraint|primary|foreign|unique|check|index|default)$/i.test(bare(m[1]))) {
           findings.push({ kind: "reference", name: bare(m[1]), message: `drops column ${table}.${bare(m[1])}` });
         } else if (/^add\s+(?:column\s+)?(?!constraint\b|primary\b|foreign\b|unique\b|check\b)/i.test(part) &&
-          /\bnot\s+null\b/i.test(columnClauses(part)) && !/\bdefault\b|\bgenerated\b/i.test(columnClauses(part))) {
-          findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT` });
+          addsNotNullWithoutValue(part)) {
+          findings.push({ kind: "not-null", name: table, message: `adds a NOT NULL column to ${table} without a DEFAULT or virtual generated expression known to be rollback-safe` });
         } else if (/^alter\s+(?:column\s+)?\S+\s+set\s+not\s+null\b/i.test(part)) {
           findings.push({ kind: "not-null", name: table, message: `sets a column of ${table} NOT NULL` });
         }
@@ -95,27 +107,52 @@ function inspect(sql) {
   return findings;
 }
 
+const NUMBER = String.raw`[+-]?\s*(?:0x[0-9a-f]+|(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)`;
+// Keep this to literals. Even bare TRUE and FALSE can resolve to columns in generated expressions.
+const NON_NULL_GROUP = new RegExp(String.raw`^\s*(?:\(\s*)*(?:${NUMBER}|'(?:[^']|'')*'|x'(?:[0-9a-f]{2})*')(?:\s*\))*\s*$`, "i");
+const NON_NULL_DEFAULT = new RegExp(String.raw`^(?:${NUMBER}|\( Q \)|(?!(?:null|current_date|current_time|current_timestamp)(?![\w$]))[a-z_][\w$]*)(?=\s|$)`, "i");
+
+function addsNotNullWithoutValue(part) {
+  const clauses = columnClauses(part).replace(/^add\s+(?:column\s+)?\S+\s*/i, "");
+  if (!/(?:^|\s)not\s+null(?=\s|$)/i.test(clauses)) return false;
+
+  const generated = /(?:^|\s)as\s*(\([^)]*\))(?:\s+(stored)(?=\s|$))?/i.exec(clauses);
+  if (generated) return generated[1] !== "( Q )" || generated[2] !== undefined;
+
+  // SQLite uses the last DEFAULT clause when a column has more than one.
+  const defaults = clauses.replace(/(?:^|\s)on\s+(?:delete|update)\s+set\s+default(?=\s|$)/gi, " ");
+  const value = /^(?:.*\s)?default(?=\s|[(+.-])\s*(.*)/i.exec(defaults)?.[1];
+  return value === undefined || !NON_NULL_DEFAULT.test(value);
+}
+
 function columnClauses(part) {
+  // Q marks quoted top-level tokens and the contents of recognized literal groups.
   let out = "";
   let depth = 0;
+  let groupStart;
   for (let i = 0; i < part.length; i += 1) {
     const ch = part[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      let j = i + 1;
-      while (j < part.length && !(part[j] === ch && part[j + 1] !== ch)) j += part[j] === ch ? 2 : 1;
-      out += depth ? " " : " Q ";
-      i = j;
+    const endQuote = quotedEnd(part, i);
+    if (endQuote !== undefined) {
+      if (depth === 0) out += " Q ";
+      i = endQuote - 1;
     } else if (ch === "(") {
-      if (depth === 0) out += " ( ";
+      if (depth === 0) {
+        groupStart = i + 1;
+        out += " ( ";
+      }
       depth += 1;
     } else if (ch === ")") {
       depth -= 1;
-      if (depth === 0) out += " ) ";
+      if (depth === 0) {
+        if (NON_NULL_GROUP.test(part.slice(groupStart, i))) out += "Q";
+        out += " ) ";
+      }
     } else if (depth === 0) {
       out += ch;
     }
   }
-  return out.replace(/\bcheck\s*\(\s*\)/gi, " ");
+  return out;
 }
 
 function splitTopLevel(text) {
@@ -123,10 +160,9 @@ function splitTopLevel(text) {
   let depth = 0;
   let start = 0;
   for (let i = 0; i < text.length; i += 1) {
-    if (text[i] === "'" || text[i] === '"' || text[i] === "`") {
-      const quote = text[i];
-      i += 1;
-      while (i < text.length && !(text[i] === quote && text[i + 1] !== quote)) i += text[i] === quote ? 2 : 1;
+    const endQuote = quotedEnd(text, i);
+    if (endQuote !== undefined) {
+      i = endQuote - 1;
     } else if (text[i] === "(") depth += 1;
     else if (text[i] === ")") depth -= 1;
     else if (text[i] === "," && depth === 0) {
@@ -172,15 +208,22 @@ function run(base, dirs) {
   for (const file of applied) {
     console.log(`::error file=${file}::${file} is on main, so it already ran in production. Revert this edit, rename or delete, and add a new migration instead.`);
   }
+  return scan(changed, [base], (file) => fs.readFileSync(file, "utf8"), failed);
+}
+
+function scan(changed, bases, read, failed = false) {
   for (const file of changed) {
-    for (const finding of inspect(fs.readFileSync(file, "utf8"))) {
+    for (const finding of inspect(read(file))) {
       let reason = "";
       if (finding.kind === "not-null") {
         reason = "the previous release keeps writing rows without it";
-      } else if (referencedAt(base, finding.name)) {
-        reason = `the live release (${base.slice(0, 12)}) still uses "${finding.name}"; stop using it in one release and drop it in the next`;
-      } else if (referencedAt("HEAD", finding.name)) {
-        reason = `this change still uses "${finding.name}"`;
+      } else {
+        const base = bases.find((rev) => referencedAt(rev, finding.name));
+        if (base) {
+          reason = `the live release (${base.slice(0, 12)}) still uses "${finding.name}"; stop using it in one release and drop it in the next`;
+        } else if (referencedAt("HEAD", finding.name)) {
+          reason = `this change still uses "${finding.name}"`;
+        }
       }
       if (reason) {
         failed = true;
@@ -196,6 +239,16 @@ module.exports = { parseStatements, inspect };
 
 if (require.main === module) {
   const [base, ...dirs] = process.argv.slice(2);
+  if (dirs[1] === "--live-pending") {
+    const [dir, , ...files] = dirs;
+    const bases = (base || "").split(",");
+    if (dir !== "workers/mail-backend/migrations/" || bases.some((rev) => !/^[0-9a-f]{40}$/.test(rev)) ||
+        files.some((file) => !file.startsWith(dir) || !/^\d{4}_[a-z0-9_-]+\.sql$/.test(file.slice(dir.length)))) {
+      console.error("Invalid live migration scanner input");
+      process.exit(2);
+    }
+    process.exit(scan(files, bases, (file) => execFileSync("git", ["show", `HEAD:${file}`], { encoding: "utf8" })));
+  }
   if (!/^[0-9a-f]{7,40}$/.test(base || "")) {
     console.error("usage: check-migration-safety.cjs <base-sha> [migration-dir ...]");
     process.exit(2);

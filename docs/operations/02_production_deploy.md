@@ -30,6 +30,12 @@ The `Rollback-safe migrations` job in CI compares a pull request with `main` and
 
 A deploy ships every merge since the live release. So before it changes anything, `scripts/shared-check live-base` asks two questions. Cloudflare says which commit `mail-backend` and `kofra-mail-web` serve, also after a rollback by hand, and D1 says which migrations it has. The same check then runs on the pending migrations, with the serving code and with the new code, and here a finding stops the deploy. It also stops when a pending `CREATE ... IF NOT EXISTS` would be skipped because the name is taken, or when production gives no clear answer. `mail-observability` and `mail-content` have no database, so it does not ask about them.
 
+The check runs from this checkout and uses its first-parent history of `main`. Each database-bound Worker must serve one version at 100% and that version must point to a commit in the checkout. The D1 ledger must be an exact prefix of the migrations at HEAD. A missing ledger is accepted only when the database has no application schema objects. After a Worker rollback, D1 can still contain migrations from newer commits. The check verifies the applied files against history and scans only the suffix D1 has yet to apply.
+
+The `mail-production` concurrency group serializes participating GitHub Actions jobs. The live-base check reads the serving Workers, D1 ledger, and schema before the apply step. Apply rechecks the tip of `main`, checks the ledger prefix before running pending migrations, and checks for a complete ledger afterward. Before each Worker upload, apply compares the active version with the snapshot taken at the start of apply. A manual Worker deploy or rollback between live-base and that snapshot can become the new baseline without a migration compatibility check against its serving commit. D1 migrations and earlier Worker uploads may have already run when apply detects a later Worker change. A manual D1 schema change can leave the ledger unchanged. A guarded statement can then skip an object while the migration still adds its name to the ledger.
+
+Coordinate production changes with other operators before starting a release. Wait for any manual Worker deploy or rollback and any direct D1 migration or schema change to finish before starting the workflow. Hold those operations until the workflow finishes, including any rollback. If an out-of-band change overlaps a release, reconcile the active Worker versions, D1 schema, and migration ledger before retrying.
+
 **Take out or change a merged migration.** This works while production does not have it:
 
 1. In one pull request, change the file, or delete it and renumber every later migration so that the numbers have no gap. With `0002_drop.sql` and `0003_history.sql` waiting, delete the first and rename the second to `0002_history.sql`.
@@ -42,7 +48,7 @@ A migration that production has stays as it is, with its name and its text. Put 
 
 - A pending migration is not safe: change it or take it out as above, then start a new deploy.
 - A Worker serves a version that no deploy marked with its commit: somebody uploaded it by hand. Roll back to a version from a deploy, then start a new one. Each deploy marks its versions with the commit, as the variable `RELEASE_SHA` and as the version tag.
-- An applied migration had more than one text on `main`: D1 records only names, and an earlier deploy stopped between its migrations and the upload. Compare the production schema and data with each version of the file (`git log -p -- FILE`). Then add `--applied FILE=BLOB` to the step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
+- An applied migration had more than one text on `main`: D1 records only names, and an earlier deploy stopped between its migrations and the upload. Compare the production schema and data with each version of the file (`git log -p -- FILE`). Then add `--applied FILE=BLOB` before the `--` separator in the workflow step in a pull request, with the blob from `git rev-parse COMMIT:FILE`.
 
 ### Rolling back
 
