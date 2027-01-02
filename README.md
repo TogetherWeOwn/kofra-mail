@@ -35,7 +35,7 @@ The content origin is `workers/mail-content`. It sanitizes HTML, serves bodies o
 We have limited review capacity. Small, focused fixes are the most likely to be merged. A feature needs a maintainer's request unless you are a vouched contributor.
 
 - Read [CONTRIBUTING.md](./CONTRIBUTING.md) before you report a bug or open a pull request.
-- Put feature requests in [Ideas](https://github.com/TogetherWeOwn/kofra-mail/discussions/categories/ideas).
+- Put feature requests in [Ideas](https://github.com/TogetherWeOwn/riaklo-mail/discussions/categories/ideas).
 - Build from source with the [development runbook](./docs/operations/00_development.md#first-checkout). The [architecture overview](./docs/internals/01_architecture.md) explains how it works.
 
 ## License

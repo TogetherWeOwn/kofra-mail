@@ -11,20 +11,20 @@ Webmail inbox lets a signed-in user inspect synthetic conversations, toggle star
 
 ## How to get to it (user POV)
 
-- Open the loopback URL printed by `verify-kofra-mail.mjs launch` in a browser and click conversations in `Inbox`.
+- Open the loopback URL printed by `verify-riaklo-mail.mjs launch` in a browser and click conversations in `Inbox`.
 - Send authenticated same-origin requests to `/api/v1/session`, `/api/v1/threads`, and `/api/v1/threads/update`.
 - Run the Playwright end-to-end suite (`npm run test:e2e -w @riaklo/mail-web -- tests/mail.spec.ts`).
 
-## Driving it with verify-kofra-mail
+## Driving it with verify-riaklo-mail
 
 Preconditions:
 
-- Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs launch --run-id web-01 --evidence-dir /tmp/kofra-proof-web-01`.
-- Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs doctor --run-id web-01` and confirm `"ok": true`.
+- Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs launch --run-id web-01 --evidence-dir /tmp/riaklo-proof-web-01`.
+- Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs doctor --run-id web-01` and confirm `"ok": true`.
 
-- **Drive inbox star and second-view confirmation.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs drive --run-id web-01 --feature webmail-inbox`. Expect JSON with `"confirmedInStarredView": true`, `"restoredToOriginal": true`, and `"inboxThreadCount" >= 1`, plus saved proof files `webmail-inbox.proof.json` and `inbox.html`.
+- **Drive inbox star and second-view confirmation.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs drive --run-id web-01 --feature webmail-inbox`. Expect JSON with `"confirmedInStarredView": true`, `"restoredToOriginal": true`, and `"inboxThreadCount" >= 1`, plus saved proof files `webmail-inbox.proof.json` and `inbox.html`.
 - **Drive browser flows (optional full UI pass).** Run `npm run test:e2e -w @riaklo/mail-web -- tests/mail.spec.ts`. Expect Playwright assertions to pass using accessible names `heading "Inbox"`, `button "Archive"`, `button "Move to Inbox"`, `button "Delete"`, and `searchbox "Search mail"`.
-- **Clean up instance.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs cleanup --run-id web-01`. Expect `"cleaned": true` and `webmail-inbox/webmail-inbox.proof.json` listed in `preservedFiles`.
+- **Clean up instance.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs cleanup --run-id web-01`. Expect `"cleaned": true` and `webmail-inbox/webmail-inbox.proof.json` listed in `preservedFiles`.
 
 ## Gotchas
 

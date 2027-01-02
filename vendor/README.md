@@ -7,7 +7,7 @@ The package is marked private. Keeping the archive here lets npm install it
 without fetching a remote tarball or Git dependency.
 
 The SHA-512 integrity value in the root lockfile matches the original pin
-in Kofra Mail at `39072893`. To verify the archive, compare the following
+in Riaklo Mail (then Kofra Mail) at `39072893`. To verify the archive, compare the following
 output with the part after `sha512-` in the `node_modules/suite-shell` entry.
 
 ```sh

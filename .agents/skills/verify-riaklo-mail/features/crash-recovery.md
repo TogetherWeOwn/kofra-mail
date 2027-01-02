@@ -1,6 +1,6 @@
 # Crash recovery
 
-Crash recovery verifies that stopping Kofra Mail after every durable write `1..N` (and stopping a second time at sampled `(k1, k2)` recovery points) verifies each intended stop fired with zero monitored writes after stop (`monitored_after_stop=0`, reporting unmonitored DO constructor startup alarm writes before gate reset separately as `startup_after_stop`) and converges to the exact state of a never-stopped baseline with zero lost mail, duplicate sends, leaked holds, or orphaned objects.
+Crash recovery verifies that stopping Riaklo Mail after every durable write `1..N` (and stopping a second time at sampled `(k1, k2)` recovery points) verifies each intended stop fired with zero monitored writes after stop (`monitored_after_stop=0`, reporting unmonitored DO constructor startup alarm writes before gate reset separately as `startup_after_stop`) and converges to the exact state of a never-stopped baseline with zero lost mail, duplicate sends, leaked holds, or orphaned objects.
 
 ## Sub-features
 
@@ -13,19 +13,19 @@ Crash recovery verifies that stopping Kofra Mail after every durable write `1..N
 ## How to get to it (user POV)
 
 - Run the crash suites directly with `npm --prefix workers/mail-backend test` (included in `make test`).
-- Run targeted suites via `verify-kofra-mail.mjs drive --feature <crash-delivery|crash-send|crash-mailbox|crash-restore|crash-all>`.
+- Run targeted suites via `verify-riaklo-mail.mjs drive --feature <crash-delivery|crash-send|crash-mailbox|crash-restore|crash-all>`.
 
-## Driving it with verify-kofra-mail
+## Driving it with verify-riaklo-mail
 
 Preconditions:
 
 - Workspace dependencies are installed in both repository root and `workers/mail-backend`.
 - `npm --prefix workers/mail-backend run typecheck` exits `0`.
 
-- **Verify delivery and #98 recovery.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs drive --run-id crash-01 --feature crash-delivery --evidence-dir /tmp/kofra-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:delivery]` stdout reporting 0 unexpected counterexamples.
-- **Verify send and undo recovery.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs drive --run-id crash-01 --feature crash-send --evidence-dir /tmp/kofra-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:send-undo]` stdout.
-- **Verify draft, star, move, and #112 delete recovery.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs drive --run-id crash-01 --feature crash-mailbox --evidence-dir /tmp/kofra-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:mailbox-crud]` stdout.
-- **Verify restore and snapshot recovery.** Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs drive --run-id crash-01 --feature crash-restore --evidence-dir /tmp/kofra-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:restore-snapshot]` stdout.
+- **Verify delivery and #98 recovery.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs drive --run-id crash-01 --feature crash-delivery --evidence-dir /tmp/riaklo-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:delivery]` stdout reporting 0 unexpected counterexamples.
+- **Verify send and undo recovery.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs drive --run-id crash-01 --feature crash-send --evidence-dir /tmp/riaklo-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:send-undo]` stdout.
+- **Verify draft, star, move, and #112 delete recovery.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs drive --run-id crash-01 --feature crash-mailbox --evidence-dir /tmp/riaklo-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:mailbox-crud]` stdout.
+- **Verify restore and snapshot recovery.** Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs drive --run-id crash-01 --feature crash-restore --evidence-dir /tmp/riaklo-proof-crash`. Expect `"exitCode": 0` and `[crash-lab:restore-snapshot]` stdout.
 
 ## Gotchas
 

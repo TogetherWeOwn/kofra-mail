@@ -44,7 +44,7 @@ function requireRunId(opts) {
 }
 
 function scratchDirFor(runId) {
-  return `/tmp/kofra-verify-${runId}`;
+  return `/tmp/riaklo-verify-${runId}`;
 }
 
 function stateFileFor(runId) {
@@ -52,7 +52,7 @@ function stateFileFor(runId) {
 }
 
 function defaultEvidenceDir(runId) {
-  return `/tmp/kofra-evidence-${runId}`;
+  return `/tmp/riaklo-evidence-${runId}`;
 }
 
 function gitSha() {
@@ -412,6 +412,6 @@ else if (command === 'doctor') await cmdDoctor(opts);
 else if (command === 'drive') await cmdDrive(opts);
 else if (command === 'cleanup') await cmdCleanup(opts);
 else {
-  console.error('Usage: verify-kofra-mail.mjs <launch|doctor|drive|cleanup> --run-id <id> [options]');
+  console.error('Usage: verify-riaklo-mail.mjs <launch|doctor|drive|cleanup> --run-id <id> [options]');
   process.exit(2);
 }

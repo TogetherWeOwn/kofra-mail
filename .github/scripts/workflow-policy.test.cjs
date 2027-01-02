@@ -424,7 +424,7 @@ function startsNormally(all, name, github, inputs) {
 // also probe retries and hypothetical results to catch unintended access.
 function canStart(all, name, ref, inputs = {}, event) {
   const [, type, refName] = /^refs\/(head|tag)s\/(.+)$/.exec(ref);
-  const known = { repository: "TogetherWeOwn/kofra-mail", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
+  const known = { repository: "TogetherWeOwn/riaklo-mail", repository_id: "1467905569", ref, ref_name: refName, ref_type: type === "head" ? "branch" : "tag" };
   const events = event ? [event] : ["workflow_dispatch", "schedule", "push"];
   const attempts = event ? [1] : [1, 2];
   // Main is protected. An unprotected run can expose unintended access but cannot prove availability.
@@ -595,6 +595,18 @@ test("a job gets a production environment only on a production- tag", () => {
       for (const input of modes) assert.equal(canStart(all, name, ref, input), false, `${file} ${name} gets production on ${ref}`);
     }
     assert.ok(tagOnly(all, name), `${file} ${name} must require a production- tag`);
+  }
+  const deployJobs = workflowFor("deploy-production.yml").jobs;
+  for (const [label, ctx] of [
+    ["fork", { repository: "other/riaklo-mail", repository_id: "9999999999" }],
+    ["reused former name", { repository: "TogetherWeOwn/kofra-mail", repository_id: "1467905569" }],
+    ["wrong repository_id", { repository: "TogetherWeOwn/riaklo-mail", repository_id: "9999999999" }],
+  ]) {
+    assert.equal(
+      startsNormally(deployJobs, "deploy", { ...ctx, ref: productionTag, ref_name: productionTag.slice(10), ref_type: "tag", event_name: "workflow_dispatch", run_attempt: 1, ref_protected: true }, {}),
+      false,
+      `deploy-production.yml must reject ${label}`,
+    );
   }
 });
 

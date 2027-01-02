@@ -33,7 +33,7 @@ export function workflowFixture({ kind, sha, tip, deploy, sender, verifyCi, prep
   const workflow = readWorkflow(isSender ? 'sender-allowlist.yml' : 'deploy-production.yml');
   const dir = mkdtempSync(join(tmpdir(), 'mail-workflow-fixture-'));
   const completed = {};
-  const context = { github: { event_name: 'workflow_dispatch', ref: 'refs/tags/production-20261228-180000', repository: 'TogetherWeOwn/kofra-mail',
+  const context = { github: { event_name: 'workflow_dispatch', ref: 'refs/tags/production-20261228-180000', repository: 'TogetherWeOwn/riaklo-mail', repository_id: '1467905569',
     sha, token: 'fixture-workflow-token', run_id: '1', run_attempt: '1' }, vars: { MAIL_DEPLOY: 'on', MAIL_S3_PHASE: 'verified' },
     secrets: {}, inputs: { mode: inputMode } };
   const deployment = isSender ? 'sender-allowlist' : 'deploy';
