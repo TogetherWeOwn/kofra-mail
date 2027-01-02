@@ -43,5 +43,5 @@
   },
   "triggers": { "crons": ["* * * * *"] },
   // Email invocation metadata contains envelope addresses.
-  "observability": { "enabled": false, "logs": { "enabled": false }, "traces": { "enabled": false } }
+  "observability": { "enabled": false, "logs": { "enabled": false }, "traces": { "enabled": false }, "issues": { "enabled": true } }
 }

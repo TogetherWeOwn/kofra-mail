@@ -4,6 +4,7 @@ import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writ
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import ts from 'typescript';
 import { unstable_readConfig } from 'wrangler';
 import { EXPECTED_BUCKETS } from '../limiter-verify/expected-buckets.ts';
 import * as generator from './generate.mjs';
@@ -153,13 +154,13 @@ test('the disabled configuration is unrouted, injects D1 and web limits, fixes t
   assert.equal(configs.backend.vars.LINK_HOST, undefined);
 });
 
-test('only the sender and private collector enable Issues, independently of collector logs and traces', () => {
+test('mail sources and private collector enable Issues, independently of collector logs and traces', () => {
   const { configs } = generateProductionConfigs(templates(), inputs);
   const enabled = generateProductionConfigs(templates(), { ...inputs, MAIL_OBSERVABILITY_ENABLED: 'on' }).configs;
   for (const role of ['backend', 'web', 'send']) {
     assert.deepEqual(enabled[role].observability, {
       enabled: false, logs: { enabled: false }, traces: { enabled: false },
-      ...(role === 'send' && { issues: { enabled: true } }),
+      issues: { enabled: true },
     }, role);
     assert.deepEqual(enabled[role].observability, configs[role].observability);
     assert.equal(configs[role].version_metadata, undefined);
@@ -182,6 +183,25 @@ test('only the sender and private collector enable Issues, independently of coll
   assert.deepEqual(configs.send.analytics_engine_datasets, [
     { binding: 'MAIL_SEND_ERROR_METRICS', dataset: 'kofra_mail_send_errors' },
   ]);
+});
+
+test('mail sources require Issues alone and web and backend must deploy the protected entry points', () => {
+  for (const role of ['backend', 'web', 'send']) {
+    for (const change of [
+      config => { delete config.observability.issues; },
+      config => { config.observability.issues.enabled = false; },
+      config => { config.observability.logs.enabled = true; },
+      config => { config.observability.traces.enabled = true; },
+      config => { config.tail_consumers = [{ service: 'other' }]; },
+      ...(role === 'send' ? [] : [config => { config.main = role === 'web' ? '.svelte-kit/cloudflare/_worker.js' : 'src/worker.ts'; }]),
+    ]) {
+      const files = templates();
+      const { config } = ts.parseConfigFileTextToJson(paths[role], files[role]);
+      change(config);
+      files[role] = JSON.stringify(config);
+      assert.throws(() => generateProductionConfigs(files, inputs), new RegExp(role + ': unexpected mail observability settings'));
+    }
+  }
 });
 
 test('refuses native sender logs, bound collectors and invalid activation values', () => {

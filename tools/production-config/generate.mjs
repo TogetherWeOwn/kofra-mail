@@ -21,8 +21,9 @@ const ALERTS_SERVICE = 'velmora-alerts';
 const APP_ORIGIN = new URL('https://mail.riaklo.com');
 const WEB_RATES = Object.values(EXPECTED_BUCKETS);
 const FLOOD = { binding: 'LINK_FLOOD', limit: 120, period: 60 };
-const NATIVE_MAIL_TELEMETRY_OFF = { enabled: false, logs: { enabled: false }, traces: { enabled: false } };
-const SENDER_OBSERVABILITY = { ...NATIVE_MAIL_TELEMETRY_OFF, issues: { enabled: true } };
+const MAIL_OBSERVABILITY = {
+  enabled: false, logs: { enabled: false }, traces: { enabled: false }, issues: { enabled: true },
+};
 const MAIL_TELEMETRY_SOURCES = ['backend', 'send', 'web'];
 const telemetrySettings = enabled => ({
   enabled, redact_query_string: true,
@@ -333,8 +334,9 @@ function render(role, config, input, settings) {
     return { ...config, observability: telemetrySettings(observability) };
   }
   if (MAIL_TELEMETRY_SOURCES.includes(role)) {
-    const expected = role === 'send' ? SENDER_OBSERVABILITY : NATIVE_MAIL_TELEMETRY_OFF;
-    if (!isDeepStrictEqual(config.observability, expected) ||
+    if ((role === 'web' && config.main !== 'production_worker.js') ||
+        (role === 'backend' && config.main !== 'src/entry.ts') ||
+        !isDeepStrictEqual(config.observability, MAIL_OBSERVABILITY) ||
         Object.hasOwn(config, 'tail_consumers') || Object.hasOwn(config, 'streaming_tail_consumers')) {
       refuse(`${role}: unexpected mail observability settings`);
     }
