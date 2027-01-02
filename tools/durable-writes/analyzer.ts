@@ -245,15 +245,18 @@ const isAssignment = (kind: ts.SyntaxKind) => kind >= ts.SyntaxKind.FirstAssignm
 
 /** `value: null` is an assignment that we cannot read, such as destructuring. `appends` is `+=`. */
 type Reassignment = { value: ts.Expression | null; appends: boolean };
+type AssignmentSite = ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement | ts.PrefixUnaryExpression | ts.PostfixUnaryExpression;
 const reassignments = new WeakMap<ts.Declaration, Reassignment[]>();
-const assignmentSites = new WeakMap<ts.SourceFile, Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement>>();
+const assignmentSites = new WeakMap<ts.SourceFile, AssignmentSite[]>();
 
 function assignmentsIn(file: ts.SourceFile) {
   const cached = assignmentSites.get(file);
   if (cached) return cached;
-  const sites: Array<ts.BinaryExpression | ts.ForOfStatement | ts.ForInStatement> = [];
+  const sites: AssignmentSite[] = [];
   const visit = (n: ts.Node): void => {
-    if ((ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) || ts.isForOfStatement(n) || ts.isForInStatement(n)) sites.push(n);
+    if ((ts.isBinaryExpression(n) && isAssignment(n.operatorToken.kind)) || ts.isForOfStatement(n) || ts.isForInStatement(n) ||
+        ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) &&
+          (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken))) sites.push(n);
     ts.forEachChild(n, visit);
   };
   visit(file);
@@ -292,7 +295,7 @@ function reassignedValues(decl: ts.Declaration, checker: ts.TypeChecker): Reassi
         const whole = ts.isIdentifier(target) || ts.isPropertyAccessExpression(target);
         found.push({ value: whole ? n.right : null, appends: n.operatorToken.kind === ts.SyntaxKind.PlusEqualsToken });
       }
-    } else if (isTarget(n.initializer)) {
+    } else if (isTarget('operand' in n ? n.operand : n.initializer)) {
       found.push({ value: null, appends: false });
     }
   }
@@ -672,17 +675,129 @@ function atomicRegionFor(region: string | null, stores: Iterable<StoreKind>): st
   return region;
 }
 
-/** Resolve every link of the receiver at the point of use. Aliases share an object's fields,
- * but replacing a field does not change references already taken from it. */
-function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
+const identityAtSite = (object: ts.Expression) => `@${object.getStart()}:${object.end}`;
+
+/** Reading a chain of local const bindings can preserve a parameter's identity across iterator advances. */
+function stableReceiverIdentity(object: ts.Expression, scope: ts.Node, checker: ts.TypeChecker): string | undefined {
+  let receiver = unwrapExpression(object);
+  while (ts.isIdentifier(receiver)) {
+    const decl = declarationOf(receiver, checker);
+    if (!decl || checker.getSymbolAtLocation(receiver)?.declarations?.length !== 1) return;
+    if (ts.isParameter(decl) && decl.parent === scope && !decl.initializer && !decl.dotDotDotToken &&
+        ts.isExternalModule(decl.getSourceFile()) && !reassignedValues(decl, checker).length) return `@${decl.getStart()}`;
+    if (!ts.isVariableDeclaration(decl) || !ts.isVariableDeclarationList(decl.parent) ||
+        !(decl.parent.flags & ts.NodeFlags.Const) || !decl.initializer || decl.end > receiver.getStart()) return;
+    const statement = decl.parent.parent;
+    if (!ts.isVariableStatement(statement) || !ts.isBlock(statement.parent) ||
+        !contains(statement.parent, receiver) || ts.findAncestor(decl, ts.isFunctionLike) !== scope ||
+        reassignedValues(decl, checker).length) return;
+    receiver = unwrapExpression(decl.initializer);
+  }
+}
+
+/** Resolve the receiver at the point of use. Undefined means all paths prove it was skipped. */
+function receiverIdentity(object: ts.Expression, checker: ts.TypeChecker): string | undefined {
   const scope = enclosingNamedFunction(object)?.node ?? object.getSourceFile();
+  const stable = stableReceiverIdentity(object, scope, checker);
+  // Keep the receiver only if every reachable iterator path agrees.
+  const pending = [new Map<string, boolean>()];
+  // Share the traversal budget across replays, including callbacks that extend a collection.
+  let remainingSteps = 10_000;
+  let identity: string | undefined;
+  while (pending.length && remainingSteps > 0) {
+    const guards = pending.pop()!;
+    const path = resolveIdentity(object, scope, checker, guards, remainingSteps - 1);
+    remainingSteps = path.remainingSteps;
+    if (path.incomplete) return identityAtSite(object);
+    // Cursor changes cannot affect an immutable binding. Once visited, its identity
+    // holds even if other paths skip evaluating it.
+    if (stable && path.reachedWithoutGuess) return stable;
+    if (path.split) {
+      pending.push(new Map(guards).set(path.split, false), new Map(guards).set(path.split, true));
+    } else if (path.reached) {
+      if (identity !== undefined && identity !== path.value) return identityAtSite(object);
+      identity = path.value;
+    } else if (!path.excluded) {
+      return identityAtSite(object);
+    }
+  }
+  return pending.length ? identityAtSite(object) : identity;
+}
+
+function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
+  return receiverIdentity(object, checker) ?? identityAtSite(object);
+}
+
+function resolveIdentity(object: ts.Expression, scope: ts.Node, checker: ts.TypeChecker, guards: Map<string, boolean>, remainingSteps: number) {
   let frame = '';
+  let evaluationEnd = object.end;
   let optional = false;
-  const possibly = (action: () => void) => {
+  let reached = false;
+  let reachedWithoutGuess = false;
+  let excluded = false;
+  let assumedControlFlow = false;
+  let assumedReceiverArm = false;
+  let split: string | undefined;
+  let callbackThrowGuard: string | undefined;
+  let iteratorMethodGuard: string | undefined;
+  let mapLookupGuard: string | undefined;
+  // A single simulated pass cannot prove that a later iteration or invocation
+  // also skips the receiver.
+  const repeated = ts.findAncestor(object, (node) => node === scope ? 'quit' : ts.isIterationStatement(node, false) || ts.isFunctionLike(node));
+  const exclude = (node: ts.Node, returns?: Set<string>) => {
+    if (!returns && !optional && !repeated && !assumedControlFlow && contains(node, object)) excluded = true;
+  };
+  const guardVisits = new Map<string, number>();
+  let branchGuard: string | undefined;
+  // Cursor writes are local to a branch until its reachable exits are joined.
+  const cursorBranches: Map<View, Set<number>>[] = [];
+  const setCursors = (view: View, cursors: Set<number>) => {
+    if (cursors.size === view.cursors.size && [...cursors].every((cursor) => view.cursors.has(cursor))) return;
+    const entry = cursorBranches.at(-1);
+    if (entry && !entry.has(view)) entry.set(view, view.cursors);
+    view.cursors = cursors;
+  };
+  const branch = <T>(action: () => T, guard?: string) => {
     const outer = optional;
+    const outerGuard = branchGuard;
     optional = true;
-    action();
-    optional = outer;
+    branchGuard = guard ?? outerGuard;
+    const entry = new Map<View, Set<number>>();
+    cursorBranches.push(entry);
+    const exit = new Map<View, Set<number>>();
+    try {
+      return { result: action(), exit };
+    } finally {
+      cursorBranches.pop();
+      optional = outer;
+      branchGuard = outerGuard;
+      for (const [view, cursors] of entry) {
+        exit.set(view, view.cursors);
+        view.cursors = cursors;
+      }
+    }
+  };
+  const joinCursors = (exits: Map<View, Set<number>>[]) => {
+    const joined = new Map<View, { cursors: Set<number>; changed: number }>();
+    for (const exit of exits) {
+      for (const [view, cursors] of exit) {
+        const state = joined.get(view) ?? { cursors: new Set<number>(), changed: 0 };
+        for (const cursor of cursors) state.cursors.add(cursor);
+        state.changed++;
+        joined.set(view, state);
+      }
+    }
+    for (const [view, { cursors, changed }] of joined) {
+      if (changed < exits.length) {
+        for (const cursor of view.cursors) cursors.add(cursor);
+      }
+      setCursors(view, cursors);
+    }
+  };
+  const possibly = <T>(action: () => T): T => {
+    const { result, exit } = branch(action);
+    joinCursors([exit, new Map()]);
+    return result;
   };
   const id = (node: ts.Node) => `${frame}@${node.getStart()}:${node.end}`;
   // A closure retains the live local variables of one invocation, including later assignments.
@@ -693,11 +808,37 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   let invocation = 0;
   const objects = new Map<string, Map<string, string>>();
   const arrays = new Map<string, number>();
-  const uncertainCollections = new Set<string>();
-  const maps = new Map<string, Map<string, [string, string]>>();
+  // A trailing spread can end early without moving any of its yielded entries.
+  const optionalArrayTail = new Map<string, number>();
+  // Entries before this index are unaffected by conditional collection changes.
+  const uncertainCollections = new Map<string, number>();
+  // Replay a conditional mutation when a later iterator read depends on it.
+  const collectionGuards = new Map<string, string>();
+  const markUncertain = (owner: string, from = 0) => {
+    optionalArrayTail.delete(owner);
+    uncertainCollections.set(owner, Math.min(from, uncertainCollections.get(owner) ?? from));
+    if (branchGuard && !collectionGuards.has(owner)) collectionGuards.set(owner, branchGuard);
+  };
+  // An entry that is only present on some paths still participates in iteration.
+  type MapEntry = [key: string, value: string, mayBeAbsent?: boolean];
+  const maps = new Map<string, Map<string, MapEntry>>();
+  const mapsWithUnknownKeys = new Set<string>();
+  const mapsWithUncertainInput = new Set<string>();
+  // Replay the mutation when a test of a possibly absent lookup narrows reachability.
+  const lookupGuards = new Map<string, string>();
   const sets = new Set<string>();
-  type View = { owner: string; iterator: Generator<string>; pending: string[]; body?: ts.Block };
+  type GeneratorCompletion = { flow: Flow; values: Set<string> };
+  type GeneratorResume = { kind: 'return'; value: string } | { kind: 'throw' };
+  type View = {
+    owner: string; iterator: Generator<string, GeneratorCompletion | void>; buffer: string[]; cursors: Set<number>;
+    completion?: Set<string>;
+    exhausted?: boolean; escaped?: boolean; body?: ts.Block; kind?: string;
+    finalizerDepth?: number; protectedCursors?: Set<number>; unknownOwnProperty?: boolean;
+  };
+  const closed = -1;
+  const generatorThrow = Symbol();
   const views = new Map<string, View>();
+  const iteratorResults = new Set<string>();
   const fields = (owner: string) => {
     const known = objects.get(owner);
     if (known) return known;
@@ -709,6 +850,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // Save the value produced at evaluation time. Reading an expression again must
   // neither repeat a side effect nor substitute a later value for the original.
   const results = new Map<ts.Expression, string>();
+  const conditionalGuards = new Map<string, string>();
+  const negatedBooleans = new Map<string, string>();
+  const variableSpreadLength = new Set<ts.CallExpression>();
+  // An opaque sequence can supply arbitrarily many values after a known prefix.
+  const opaqueArguments = new Map<ts.CallExpression, number>();
+  const opaqueTails = new Map<string, number>();
+  const markOpaqueTail = (owner: string, from: number) => {
+    opaqueTails.set(owner, Math.min(from, opaqueTails.get(owner) ?? Infinity));
+    markUncertain(owner, from);
+  };
+  let resuming: string | undefined;
+  type Access = { owner: string; key: string };
+  const accesses = new Map<ts.Expression, Access>();
   const skipped = new Map<ts.Expression, 'always' | 'maybe'>();
   const active = new Set<ts.Node>();
   const alternatives = new Map<string, Set<string>>();
@@ -721,8 +875,12 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     alternatives.set(key, values);
     return key;
   };
+  const iteratorKey = '\0Symbol.iterator';
   const keyOf = (name: ts.Expression) => {
     const type = checker.getTypeAtLocation(name);
+    if (type.flags & ts.TypeFlags.UniqueESSymbol && type.symbol?.name === 'iterator' &&
+        type.symbol.declarations?.some((decl) => decl.getSourceFile().hasNoDefaultLib &&
+          ts.isInterfaceDeclaration(decl.parent) && decl.parent.name.text === 'SymbolConstructor')) return iteratorKey;
     return type.isStringLiteral() || type.isNumberLiteral() ? String(type.value) : '*';
   };
   const propertyKey = (name: ts.PropertyName) =>
@@ -743,11 +901,19 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (possible) return choice(access, new Set([...possible].map((o) => readField(o, key, access, self))));
     const properties = fields(owner);
     if (key === 'length' && arrays.has(owner)) return uncertain(owner) ? id(access) : `number:${lengthOf(owner)}`;
-    if (uncertainCollections.has(owner) && /^\d+$/.test(key)) return choice(access, new Set([...properties.values(), 'undefined']));
+    const opaqueFrom = opaqueTails.get(owner);
+    if (opaqueFrom !== undefined && /^\d+$/.test(key) && Number(key) >= opaqueFrom) {
+      return choice(access, new Set([id(access), 'undefined', ...[...properties]
+        .filter(([index]) => /^\d+$/.test(index) && Number(index) >= opaqueFrom).map(([, value]) => value)]));
+    }
+    if (/^\d+$/.test(key) && Number(key) >= (uncertainCollections.get(owner) ?? Infinity)) {
+      return choice(access, new Set([...properties.values(), 'undefined']));
+    }
     if (key === '*') return choice(access, new Set([id(access), ...properties.values()]));
     if (properties.has('*')) return id(access);
     const known = properties.get(key);
     if (known) return known;
+    if (arrays.has(owner) && /^\d+$/.test(key)) return 'undefined';
     const symbol = member(owner, key, access);
     const getter = symbol?.declarations?.find(ts.isGetAccessor);
     if (getter) return invoke(getter, [], owner, access);
@@ -785,6 +951,13 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       if (test !== undefined) return read(test ? expr.whenTrue : expr.whenFalse, self);
       return choice(expr, new Set([read(expr.whenTrue, self), read(expr.whenFalse, self)]));
     }
+    if (ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
+      const test = truth(expr.operand, self);
+      if (test !== undefined) return String(!test);
+      const operand = read(expr.operand, self);
+      const value = booleanGuard(operand);
+      if (value) return negateBoolean(operand, value);
+    }
     if (ts.isBinaryExpression(expr)) {
       const op = expr.operatorToken.kind;
       if (op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsEqualsToken) {
@@ -795,16 +968,18 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         const equal = op === ts.SyntaxKind.EqualsEqualsEqualsToken;
         if (left !== undefined && right !== undefined) return String((left === right) === equal);
         if (a === b && !alternatives.has(a)) return String(equal);
+        const operand = typeof left === 'boolean' ? b : a;
+        const test = typeof left === 'boolean' ? left : right;
+        const guard = booleanGuard(operand);
+        if (typeof test === 'boolean' && guard) return test === equal ? operand : negateBoolean(operand, guard);
       }
       const right = takesRight(expr, self);
       if (right === undefined) return choice(expr, new Set([read(expr.left, self), read(expr.right, self)]));
       if (right !== null) return read(right ? expr.right : expr.left, self);
     }
     if (ts.isCallExpression(expr)) return source(expr);
-    if (ts.isPropertyAccessExpression(expr) || ts.isElementAccessExpression(expr)) {
-      const key = ts.isPropertyAccessExpression(expr) ? expr.name.text : keyOf(expr.argumentExpression);
-      return readField(read(expr.expression, self), key, expr, self);
-    }
+    if (ts.isPropertyAccessExpression(expr)) return readField(read(expr.expression, self), expr.name.text, expr, self);
+    if (ts.isElementAccessExpression(expr)) return readField(read(expr.expression, self), elementKey(expr.argumentExpression, self), expr, self);
     if (!ts.isIdentifier(expr)) return source(expr);
     const decl = declarationOf(expr, checker);
     if (!decl) return id(expr);
@@ -825,6 +1000,9 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   const primitive = (value: string) => {
     if (value?.startsWith('number:')) return Number(value.slice(7));
     if (value === 'true' || value === 'false') return value === 'true';
+    const negated = negatedBooleans.get(value);
+    const decision = guards.get(negated ?? value);
+    if (decision !== undefined) return negated ? !decision : decision;
     const n = sources.get(value);
     if (!n) return undefined;
     if (ts.isStringLiteralLike(n)) return n.text;
@@ -834,7 +1012,23 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (n.kind === ts.SyntaxKind.NullKeyword) return null;
     return undefined;
   };
+  const booleanGuard = (value: string) => {
+    const negated = negatedBooleans.get(value);
+    if (negated) return negated;
+    const origin = sources.get(value);
+    if (origin && ts.isParameter(origin) && (checker.getTypeAtLocation(origin).flags & ts.TypeFlags.Boolean)) return value;
+  };
+  const negateBoolean = (value: string, guard: string) => {
+    if (value !== guard) return guard;
+    const negated = `!${guard}`;
+    negatedBooleans.set(negated, guard);
+    return negated;
+  };
   const literal = (expr: ts.Expression, self: string) => primitive(read(expr, self));
+  const elementKey = (expr: ts.Expression, self: string) => {
+    const index = literal(expr, self);
+    return typeof index === 'number' || typeof index === 'string' ? String(index) : keyOf(expr);
+  };
   const calculate = (op: ts.SyntaxKind, left: string, right: string): string | undefined => {
     const a = primitive(left);
     const b = primitive(right);
@@ -857,19 +1051,30 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     }
     return `number:${value}`;
   };
-  const truth = (expr: ts.Expression, self: string, nullish = false): boolean | undefined => {
+  const valueTruth = (key: string, nullish = false): boolean | undefined => {
+    if (key === 'undefined') return false;
+    if (arrays.has(key) || maps.has(key) || views.has(key) || iteratorResults.has(key)) return true;
+    const source = sources.get(key);
+    if (source && (ts.isObjectLiteralExpression(source) || ts.isFunctionLike(source))) return true;
+    const value = primitive(key);
+    if (value !== undefined) return nullish ? value !== null : !!value;
+  };
+  const truth = (expression: ts.Expression, self: string, nullish = false): boolean | undefined => {
+    const expr = unwrapExpression(expression);
     if (!nullish && ts.isPrefixUnaryExpression(expr) && expr.operator === ts.SyntaxKind.ExclamationToken) {
       const operand = truth(expr.operand, self);
       return operand === undefined ? undefined : !operand;
     }
     const key = read(expr, self);
-    if (key === 'undefined') return false;
-    const source = sources.get(key);
-    if (source && (ts.isObjectLiteralExpression(source) || ts.isArrayLiteralExpression(source) || ts.isFunctionLike(source))) return true;
-    const value = primitive(key);
-    if (value !== undefined) return nullish ? value !== null : !!value;
-    const type = checker.getTypeAtLocation(expr);
-    if (type.flags & ts.TypeFlags.Object) return true;
+    mapLookupGuard ??= lookupGuards.get(key);
+    const outcomes = new Set(variants(key).map((value) => valueTruth(value, nullish)));
+    if (outcomes.size > 1) return;
+    const known = outcomes.values().next().value;
+    if (known !== undefined) return known;
+    if (checker.getTypeAtLocation(expr).flags & ts.TypeFlags.Object) {
+      assumedControlFlow = true;
+      return true;
+    }
     return undefined;
   };
   const variants = (value: string) => [...(alternatives.get(value) ?? [value])];
@@ -890,12 +1095,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
   // Iterators read the collection as they advance. Array callbacks fix the index
   // range at the start, but still fetch each element just before calling back.
   let incomplete = false;
-  // A callback can keep extending its own collection. A partial traversal cannot prove a reset.
-  let remainingSteps = 10_000;
   const indexes = (value: string) => [...keysOf(value)].filter((k) => /^\d+$/.test(k)).map(Number);
   // Deleting an element leaves a hole. Only a length write or an array operation can shrink the array.
   const lengthOf = (value: string) => variants(value).reduce((size, v) => Math.max(size, arrays.get(v) ?? 0), 0);
-  function* entriesOf(owner: string, site: ts.Node, callback = false, reverse = false): Generator<[string, string]> {
+  function* entriesOf(owner: string, site: ts.Node, callback = false, reverse = false, visitHoles = false): Generator<MapEntry> {
     const entries = maps.get(owner);
     if (entries) {
       for (const pair of entries.values()) {
@@ -904,114 +1107,573 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       return;
     }
+    const owners = variants(owner);
+    const findLengths = visitHoles ? owners.map(lengthOf) : [];
     const length = lengthOf(owner);
     let limit = length;
     for (let cursor = 0; cursor < limit; cursor++) {
       if (--remainingSteps < 0) { incomplete = true; return; }
       const index = reverse ? length - cursor - 1 : cursor;
-      const present = variants(owner).flatMap((v) => fields(v).get(String(index)) ?? []);
+      const present = owners.flatMap((v, i) => {
+        if (visitHoles && index >= findLengths[i]) return [];
+        const value = fields(v).get(String(index));
+        if (value !== undefined) return [value];
+        return visitHoles || (!callback && index < lengthOf(v)) ? ['undefined'] : [];
+      });
       if (present.length) yield [`number:${index}`, choice(site, new Set(present))];
-      else if (!callback && index < lengthOf(owner)) yield [`number:${index}`, 'undefined'];
       if (!callback && cursor + 1 === limit) limit = lengthOf(owner);
     }
   }
-  // Delegating to a recursive generator cannot establish a definite reset.
-  const advance = (view: View): IteratorResult<string> => {
-    if (!view.body) return view.iterator.next();
-    if (active.has(view.body)) {
-      incomplete = true;
-      return { done: true, value: undefined };
+  // Collection cursors read live array entries. Generators and Map/Set streams
+  // share a lazy buffer so one branch can advance without erasing sibling cursors.
+  const readCursor = (view: View, cursor: number, site: ts.Node, maybe: boolean): string | undefined => {
+    if (cursor === closed) return;
+    if (arrays.has(view.owner)) {
+      if (cursor >= lengthOf(view.owner)) return;
+      if (--remainingSteps < 0) { incomplete = true; return; }
+      return entryValue(`number:${cursor}`, fields(view.owner).get(String(cursor)) ?? 'undefined', site, view.kind);
     }
-    active.add(view.body);
-    const step = view.iterator.next();
-    active.delete(view.body);
-    return step;
+    if (cursor < view.buffer.length) return view.buffer[cursor];
+    if (view.exhausted) return;
+    return advanceView(view, maybe);
   };
-  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values'): Generator<string> {
+  const advanceView = (view: View, maybe: boolean, resume?: GeneratorResume): string | undefined => {
+    if (view.body && (active.has(view.body) || --remainingSteps < 0)) { incomplete = true; return; }
+    if (view.body) active.add(view.body);
+    const advance = () => {
+      try {
+        const step = !resume ? view.iterator.next() : resume.kind === 'throw' ? view.iterator.throw(generatorThrow) :
+          view.iterator.return({ flow: 'stop', values: new Set([resume.value]) });
+        if (!step.done) {
+          view.buffer.push(step.value);
+          if (view.finalizerDepth) (view.protectedCursors ??= new Set()).add(view.buffer.length);
+          return step.value;
+        }
+        view.exhausted = true;
+        if (step.value) {
+          view.completion = step.value.values;
+          if (step.value.flow !== 'stop') view.completion.add('undefined');
+        }
+      } catch (error) {
+        if (error !== generatorThrow) throw error;
+        view.exhausted = true;
+        if (!maybe) {
+          setCursors(view, new Set([closed]));
+          throw error;
+        }
+      }
+    };
+    try {
+      return maybe && view.body ? possibly(advance) : advance();
+    } finally {
+      if (view.body) active.delete(view.body);
+    }
+  };
+  const resumeGenerator = (view: View, site: ts.Node, resume: GeneratorResume) => {
+    const throwing = resume.kind === 'throw';
+    const returning = throwing ? 'undefined' : resume.value;
+    const open = [...view.cursors].filter((cursor) => cursor !== closed);
+    const canResume = !optional && view.cursors.size === 1 && open[0] === view.buffer.length && !view.exhausted;
+    if (throwing && optional && open.length) split ??= branchGuard;
+    if (canResume) {
+      const value = advanceView(view, false, resume);
+      if (value !== undefined) {
+        setCursors(view, new Set([view.buffer.length]));
+        return { value, done: 'false' };
+      }
+    }
+    const protectedPaths = open.filter((cursor) => view.protectedCursors?.has(cursor));
+    if (protectedPaths.length && (!canResume || opaqueTails.has(view.owner))) {
+      // Earlier paths and unmodeled yields in a finalizer can still suspend.
+      markOpaqueTail(view.owner, Math.min(...protectedPaths));
+      setCursors(view, new Set([closed, ...protectedPaths.map((cursor) => cursor + 1)]));
+      if (throwing) possibleThrows++;
+      return { value: choice(site, new Set([returning, id(site)])), done: choice(site, new Set(['true', 'false'])) };
+    }
+    setCursors(view, new Set([closed]));
+    if (throwing && !canResume) throw generatorThrow;
+    const value = canResume && view.completion ? choice(site, view.completion) : returning;
+    return { value, done: 'true' };
+  };
+  const closeGenerator = (view: View | undefined, site: ts.Node, value = 'undefined') =>
+    view?.body ? resumeGenerator(view, site, { kind: 'return', value }) : { value, done: 'true' };
+  const stepView = (view: View, site: ts.Node) => {
+    const cursors = new Set<number>();
+    const values = new Set<string>();
+    const completions = new Set<string>();
+    const tail = optionalArrayTail.get(view.owner) ?? Infinity;
+    for (const cursor of view.cursors) {
+      if (view.cursors.size > 1 && --remainingSteps < 0) { incomplete = true; break; }
+      const value = readCursor(view, cursor, site, view.cursors.size > 1);
+      cursors.add(value === undefined ? closed : cursor + 1);
+      if (cursor >= tail) cursors.add(closed);
+      if (value !== undefined) values.add(value);
+      if (value === undefined || cursor >= tail) {
+        // The completion belongs to this cursor only. Iteration consumes yielded values.
+        const completion = cursor === view.buffer.length ? view.completion : undefined;
+        for (const result of completion ?? ['undefined']) completions.add(result);
+      }
+    }
+    setCursors(view, cursors);
+    return { values, completions, done: cursors.has(closed) };
+  };
+  const nextValue = (view: View, site: ts.Node, consumer: 'pattern' | 'next') => {
+    const open = [...view.cursors].filter((cursor) => cursor !== closed);
+    const { values, completions, done: exhausted } = stepView(view, site);
+    let done = exhausted;
+    const stable = view.escaped ? 0 : stablePrefix(view.owner);
+    if ((view.escaped || !optionalArrayTail.has(view.owner)) && open.some((cursor) => cursor >= stable)) {
+      split ??= collectionGuards.get(view.owner);
+      done = true;
+      completions.add('undefined');
+      setCursors(view, new Set([...view.cursors, closed]));
+      const first = Math.max(stable, Math.min(...open));
+      const opaque = opaqueTails.has(view.owner);
+      if (opaque) {
+        values.add(id(site));
+        // A simulated end does not exhaust an unmodeled stream.
+        setCursors(view, new Set([...view.cursors, ...open.map((cursor) => cursor + 1)]));
+      }
+      if (view.body) {
+        for (const candidate of view.buffer.slice(first)) values.add(candidate);
+        if (!view.exhausted) values.add(id(site));
+      } else {
+        let cursor = 0;
+        for (const candidate of iterate(view.owner, site, view.kind)) {
+          if (cursor++ >= first) values.add(candidate);
+        }
+      }
+    }
+    const status = done && values.size ? choice(site, new Set(['true', 'false'])) : String(done);
+    // A pattern receives undefined on exhaustion, even when next().value is a return value.
+    if (consumer === 'pattern') {
+      if (done) values.add('undefined');
+    } else {
+      for (const completion of completions) values.add(completion);
+    }
+    return { value: choice(site, values), done: status };
+  };
+  const entryValue = (key: string, value: string, site: ts.Node, kind?: string) => {
+    if (kind === 'entries') {
+      const pair = `${id(site)}:entry:${++invocation}`;
+      replaceItems(pair, [key, value]);
+      return pair;
+    }
+    return kind === 'keys' ? key : value;
+  };
+  function* iterateView(view: View, site: ts.Node, onShorter?: () => void): Generator<string> {
+    for (let step = stepView(view, site); step.values.size; step = stepView(view, site)) {
+      if (step.done) onShorter?.();
+      yield choice(site, step.values);
+    }
+  }
+  function* iterate(owner: string, site: ts.Node, kind = maps.has(owner) && !sets.has(owner) ? 'entries' : 'values', onShorter?: () => void): Generator<string> {
+    if (hasOverriddenNext(owner)) return;
     const view = views.get(owner);
     if (view) {
-      // A conditional consumer may leave the iterator untouched.
-      const pending = view.pending.splice(0);
-      if (optional) uncertainCollections.add(owner);
-      for (const value of pending) {
-        if (optional) view.pending.push(value);
-        yield value;
-      }
-      for (let step = advance(view); !step.done; step = advance(view)) {
-        if (optional) view.pending.push(step.value);
-        yield step.value;
-      }
+      yield* iterateView(view, site, onShorter);
       return;
     }
     for (const [key, value] of entriesOf(owner, site)) {
-      if (kind === 'entries') {
-        const pair = `${id(site)}:entry:${++invocation}`;
-        replaceItems(pair, [key, value]);
-        yield pair;
-      } else yield kind === 'keys' ? key : value;
+      yield entryValue(key, value, site, kind);
     }
   }
+  const delegate = (value: string, site: ts.Node, owner: View): IterableIterator<string, GeneratorCompletion | void> => {
+    const values = iterate(value, site);
+    const view = views.get(value);
+    if (!view?.body || hasOverriddenNext(value)) return values;
+    const protect = () => {
+      if ([...view.cursors].some((cursor) => view.protectedCursors?.has(cursor))) {
+        (owner.protectedCursors ??= new Set()).add(owner.buffer.length + 1);
+      }
+    };
+    // Forward abrupt resumes to the delegate, which can suspend again in catch or finally.
+    const forward = (resume: GeneratorResume): IteratorResult<string, GeneratorCompletion> => {
+      const result = resumeGenerator(view, site, resume);
+      if (result.done === 'true') return { done: true, value: { flow: 'stop', values: new Set(variants(result.value)) } };
+      if (result.done !== 'false') markOpaqueTail(owner.owner, owner.buffer.length);
+      protect();
+      return { done: false, value: result.value };
+    };
+    return {
+      [Symbol.iterator]() { return this; },
+      next() {
+        const step = values.next();
+        if (!step.done) protect();
+        return step;
+      },
+      return(completion) {
+        return forward({ kind: 'return', value: completion ? choice(site, completion.values) : 'undefined' });
+      },
+      throw() { return forward({ kind: 'throw' }); },
+    };
+  };
   const items = (value: string, site: ts.Node) => [...iterate(value, site)];
-  const iterable = (value: string) => isList(value) || maps.has(value) || views.has(value);
+  const stablePrefix = (owner: string) => variants(owner).reduce((limit, variant) => Math.min(limit,
+    uncertainCollections.get(variant) ?? Infinity,
+    alternatives.has(owner) ? arrays.get(variant) ?? 0 : Infinity,
+  ), Infinity);
+  const spreadSequences = (owner: string, site: ts.Node, maybe = false) => {
+    checkIteratorAdvance(owner);
+    const view = views.get(owner);
+    const spread = (values: string[], stable: number, position: number, opaqueFrom?: number) => {
+      const prefix = Math.min(values.length, Math.max(0, stable - position));
+      if (prefix < values.length) {
+        values.fill(choice(site, new Set(values.slice(prefix))), prefix);
+      }
+      return { values, prefix, offsets: Array.from({ length: values.length - prefix + 1 }, (_, i) => i), opaqueFrom };
+    };
+    if (!iterable(owner)) return [spread([], 0, 0, opaqueIteration(owner))];
+    if (!view) return [spread(items(owner, site), stablePrefix(owner), 0, opaqueIteration(owner))];
+    const starts = view.cursors;
+    const sequences = [];
+    for (const start of starts) {
+      const values: string[] = [];
+      for (let cursor = start; ; cursor++) {
+        if (starts.size > 1 && --remainingSteps < 0) { incomplete = true; break; }
+        const value = readCursor(view, cursor, site, maybe || starts.size > 1);
+        if (value === undefined) break;
+        values.push(value);
+      }
+      const stable = view.escaped ? 0 : stablePrefix(view.owner);
+      sequences.push(spread(values, stable, start, opaqueIteration(owner, [start])));
+    }
+    setCursors(view, new Set([closed]));
+    return sequences;
+  };
+  const spreadAlternatives = (value: string, site: ts.Node) => {
+    const owners = variants(value);
+    if (owners.length === 1 || (owners.every(iterable) && !owners.some((owner) => views.has(owner) || opaqueTails.has(owner)))) {
+      return spreadSequences(value, site);
+    }
+    remainingSteps -= owners.length;
+    if (remainingSteps < 0) { incomplete = true; return []; }
+    const paths = owners.map((owner) => branch(() => spreadSequences(owner, site, true)));
+    joinCursors(paths.map(({ exit }) => exit));
+    return paths.flatMap(({ result }) => result);
+  };
+  const hasOverriddenNext = (value: string) => {
+    const view = views.get(value);
+    return !!view && (fields(value).has('next') || !!view.unknownOwnProperty);
+  };
+  const checkIteratorAdvance = (value: string) => {
+    // Implicit consumers can call an unmodeled next and leave through a catch.
+    if (tryDepth && variants(value).some(hasOverriddenNext)) possibleThrows++;
+  };
+  const iterable = (value: string) => isList(value) || maps.has(value) || (views.has(value) && !hasOverriddenNext(value));
+  const opaqueViewTail = (view: View, cursors: Iterable<number> = view.cursors): number | undefined => {
+    if (!opaqueTails.has(view.owner)) return;
+    const tail = stablePrefix(view.owner);
+    let first = Infinity;
+    let mayBeClosed = false;
+    for (const cursor of cursors) {
+      if (cursor === closed) mayBeClosed = true;
+      else first = Math.min(first, Math.max(0, tail - cursor));
+    }
+    return first < Infinity ? (mayBeClosed ? 0 : first) : undefined;
+  };
+  // An unmodeled source can both end immediately and supply more values.
+  const opaqueIteration = (value: string, cursors?: Iterable<number>): number | undefined => {
+    const possible = alternatives.get(value);
+    if (possible) {
+      const first = Math.min(...[...possible].map((owner) => opaqueIteration(owner) ?? Infinity));
+      return first < Infinity ? Math.min(first, stablePrefix(value)) : undefined;
+    }
+    if (!iterable(value)) return 0;
+    const view = views.get(value);
+    if (view) return opaqueViewTail(view, cursors);
+    return opaqueTails.has(value) ? stablePrefix(value) : undefined;
+  };
   const uncertain = (value: string) => alternatives.has(value) || uncertainCollections.has(value) ||
-    uncertainCollections.has(views.get(value)?.owner ?? '');
+    uncertainCollections.has(views.get(value)?.owner ?? '') || (views.get(value)?.cursors.size ?? 0) > 1;
+  function* arrayCallbackEntries(list: string, site: ts.Node, reverse = false, visitHoles = false) {
+    const owners = variants(list);
+    const unknown = { item: `${id(site)}:item`, key: `${id(site)}:index`, position: undefined, optionalEntry: true };
+    const opaque = opaqueIteration(list) !== undefined;
+    if (opaque && reverse) yield unknown;
+    for (const [key, item] of entriesOf(list, site, true, reverse, visitHoles)) {
+      const position = Number(primitive(key));
+      const optionalEntry = position >= stablePrefix(list) ||
+        (!visitHoles && owners.length > 1 && owners.some((owner) => !fields(owner).has(String(position))));
+      yield { item, key, position, optionalEntry };
+    }
+    if (opaque && !reverse) yield unknown;
+  }
   const replaceItems = (key: string, values: string[]) => {
+    optionalArrayTail.delete(key);
     arrays.set(key, values.length);
     const properties = fields(key);
     for (const k of properties.keys()) if (/^\d+$/.test(k)) properties.delete(k);
     values.forEach((value, i) => properties.set(String(i), value));
   };
-  const arrayValue = (site: ts.Node, values: string[], maySkip = false) => {
+  const arrayValue = (site: ts.Node, values: string[], maySkip = false, opaqueFrom?: number) => {
     const key = source(site);
-    if (maySkip) uncertainCollections.add(key);
     replaceItems(key, values);
+    if (opaqueFrom !== undefined) markOpaqueTail(key, opaqueFrom);
+    else if (maySkip) markUncertain(key);
     return key;
   };
-  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string, returns?: Set<string>): void => {
-    const init = decl.initializer;
-    if (init && !ts.isVariableDeclaration(decl)) {
-      if (value === 'undefined') {
-        visit(init, self, returns);
-        value = read(init, self);
-      } else if (alternatives.get(value)?.has('undefined')) {
-        possibly(() => visit(init, self, returns));
-        const values = new Set(alternatives.get(value));
-        values.delete('undefined');
-        value = choice(decl, values.add(read(init, self)));
+  const definitelyDefined = (value: string) => {
+    const origin = sources.get(value);
+    if (primitive(value) !== undefined || arrays.has(value) || maps.has(value) || views.has(value) || iteratorResults.has(value)) return true;
+    if (!origin) return false;
+    if (ts.isObjectLiteralExpression(origin) || ts.isFunctionLike(origin)) return true;
+    if (!ts.isParameter(origin) || origin.questionToken) return false;
+    const type = checker.getTypeAtLocation(origin);
+    return (type.isUnion() ? type.types : [type]).every((part) =>
+      !!(part.flags & (ts.TypeFlags.Object | ts.TypeFlags.StringLike | ts.TypeFlags.NumberLike |
+        ts.TypeFlags.BooleanLike | ts.TypeFlags.BigIntLike | ts.TypeFlags.ESSymbolLike | ts.TypeFlags.Null)));
+  };
+  const withDefault = (value: string, init: ts.Expression, self: string, returns?: Set<string>, knownInput = true) => {
+    if (value === 'undefined') {
+      if (visit(init, self, returns) === 'throw') return;
+      return read(init, self);
+    }
+    const candidates = variants(value);
+    if (candidates.every(definitelyDefined)) {
+      if (knownInput && !reached) exclude(init, returns);
+      return value;
+    }
+    const before = possibleThrows;
+    const { result: flow, exit } = branch(() => visit(init, self, returns));
+    // A default that consumes an iterator must stay on the path that supplied no value.
+    if (!split && (exit.size || flow === 'throw' || before !== possibleThrows)) split = conditionalGuards.get(value);
+    joinCursors([exit, new Map()]);
+    const values = new Set(candidates);
+    values.delete('undefined');
+    if (flow !== 'throw') values.add(read(init, self));
+    return choice(init, values);
+  };
+  const knownIteration = (value: string) => iterable(value) && !uncertain(value) && !views.get(value)?.body;
+  // Both binding and assignment patterns advance a live iterator one element at a time.
+  const arrayPattern = (input: string, site: ts.Node, self: string) => {
+    const value = acquireArrayIterator(input, site, self);
+    const overridden = hasOverriddenNext(value);
+    const iterator = views.get(value);
+    const view = overridden ? undefined : iterator;
+    // GetIterator captures next before evaluating any assignment targets or defaults.
+    const method = overridden && !iterator?.unknownOwnProperty && !fields(value).has('*') ?
+      fields(value).get('next') : undefined;
+    const callback = method === undefined ? undefined : sources.get(method);
+    const fn = callback && ts.isFunctionLike(callback) && 'body' in callback && callback.body &&
+      !('asteriskToken' in callback && callback.asteriskToken) &&
+      !(ts.canHaveModifiers(callback) && ts.getModifiers(callback)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword)) ? callback : undefined;
+    const values = maps.has(value) ? iterate(value, site) : undefined;
+    let done: boolean | undefined = false;
+    const whenOpen = <T>(action: () => T, mayBeDone: boolean): T | undefined => mayBeDone ? possibly(() => {
+      try { return action(); } catch (error) {
+        if (error !== generatorThrow) throw error;
+        possibleThrows++;
+        return;
       }
+    }) : action();
+    const overrideStep = (element: ts.Node, elided = false) => {
+      const unknown = () => choice(element, new Set([`${id(element)}:item`, 'undefined']));
+      if (!fn) {
+        checkIteratorAdvance(value);
+        done = undefined;
+        return unknown();
+      }
+      if (done === true) return 'undefined';
+      if (--remainingSteps < 0) { incomplete = true; done = undefined; return unknown(); }
+      const mayBeDone = done === undefined;
+      const call = () => {
+        thrown.delete(element);
+        const result = invoke(fn, [], callbackReceiver(fn, self, value), element, method);
+        if (thrown.delete(element)) throw generatorThrow;
+        const readResult = (candidate: string) => {
+          if (candidate === 'undefined' || primitive(candidate) !== undefined) {
+            possibleThrows++;
+            throw generatorThrow;
+          }
+          if (tryDepth && valueTruth(candidate) !== true) possibleThrows++;
+          const completion = readField(candidate, 'done', element, self);
+          if (thrown.delete(element)) throw generatorThrow;
+          const outcomes = new Set(variants(completion).map((status) => valueTruth(status)));
+          const finished = outcomes.size === 1 ? outcomes.values().next().value : undefined;
+          const readItem = () => {
+            const item = readField(candidate, 'value', element, self);
+            if (thrown.delete(element)) throw generatorThrow;
+            return item;
+          };
+          const item = elided || finished === true ? 'undefined' : whenOpen(readItem, finished === undefined);
+          return { finished, item };
+        };
+        const candidates = variants(result);
+        return candidates.flatMap((candidate) => whenOpen(() => readResult(candidate), candidates.length > 1) ?? []);
+      };
+      const outcomes = whenOpen(call, mayBeDone) ?? [];
+      if (!mayBeDone && !outcomes.length) throw generatorThrow;
+      done = outcomes.every(({ finished }) => finished === true) ? true :
+        !mayBeDone && outcomes.every(({ finished }) => finished === false) ? false : undefined;
+      const items = new Set(outcomes.flatMap(({ item }) => item === undefined ? [] : [item]));
+      if (done !== false) items.add('undefined');
+      return choice(element, items);
+    };
+    const next = (element: ts.Node, index: number, rest: boolean) => {
+      if (overridden) {
+        if (!rest) return overrideStep(element, ts.isOmittedExpression(element));
+        const remaining: string[] = [];
+        while (done === false) {
+          const item = overrideStep(element);
+          if (done === false) remaining.push(item);
+        }
+        const opaque = done === true ? undefined : remaining.length;
+        done = true;
+        return arrayValue(element, remaining, false, opaque);
+      }
+      if (!view) checkIteratorAdvance(value);
+      if (rest) {
+        done = true;
+        const maySkip = uncertain(value);
+        const cursors = view?.cursors;
+        const remaining = view ? [...iterateView(view, element)] : values ? [...values] : items(value, element).slice(index);
+        const opaque = view ? opaqueViewTail(view, cursors) : opaqueIteration(value);
+        return arrayValue(element, remaining, maySkip, opaque === undefined ? undefined : Math.max(0, opaque - (view ? 0 : index)));
+      }
+      if (view) {
+        const step = nextValue(view, element, 'pattern');
+        done = valueTruth(step.done);
+        return step.value;
+      }
+      if (!iterable(value) && !alternatives.has(value)) return choice(element, new Set([id(element), 'undefined']));
+      if (!values) return;
+      const item = values.next().value ?? 'undefined';
+      if (index < stablePrefix(value)) return item;
+      // A conditional change can remove entries and let a later entry or the default win.
+      const candidates = new Set([item, 'undefined']);
+      if (opaqueTails.has(value)) candidates.add(`${id(element)}:item`);
+      let cursor = 0;
+      for (const candidate of iterate(value, element)) {
+        if (cursor++ >= index) candidates.add(candidate);
+      }
+      return choice(element, candidates);
+    };
+    const close = (alreadyThrowing = false) => {
+      if (!iterator || done === true) return;
+      const before = possibleThrows;
+      try {
+        // IteratorClose gets return from the iterator after the pattern has run.
+        const inherited = `${value}.return`;
+        const method = fields(value).get('return') ?? inherited;
+        iteratorMethodGuard ??= conditionalGuards.get(method);
+        if (method === inherited) {
+          closeGenerator(iterator, site);
+          return;
+        }
+        const callReturn = (target: string) => {
+          if (target === inherited) {
+            closeGenerator(iterator, site);
+            return true;
+          }
+          const literal = primitive(target);
+          if (target === 'undefined' || literal === null) return true;
+          const fn = sources.get(target);
+          if (fn && ts.isFunctionLike(fn) && 'body' in fn && fn.body) {
+            thrown.delete(site);
+            const result = invoke(fn, [], callbackReceiver(fn, self, value), site, target);
+            if (thrown.delete(site)) throw generatorThrow;
+            const results = variants(result);
+            const invalid = (item: string) => item === 'undefined' || primitive(item) !== undefined;
+            if (results.every(invalid)) throw generatorThrow;
+            if (tryDepth && results.some((item) => invalid(item) || valueTruth(item) !== true)) possibleThrows++;
+          } else {
+            if (literal !== undefined || valueTruth(target) === true) throw generatorThrow;
+            if (tryDepth) possibleThrows++;
+          }
+          return true;
+        };
+        const methods = variants(method);
+        const outcomes = methods.map((target) => whenOpen(() => callReturn(target), done === undefined || methods.length > 1));
+        if (done === false && !outcomes.some(Boolean)) throw generatorThrow;
+      } catch (error) {
+        if (!alreadyThrowing || error !== generatorThrow) throw error;
+      } finally {
+        // A close still runs on an abrupt completion, but its error is suppressed.
+        if (alreadyThrowing) possibleThrows = before;
+      }
+    };
+    const known = () => !!fn || (view ? !uncertain(value) && !view.body : knownIteration(value));
+    return { next, close, known };
+  };
+  const bind = (decl: ts.VariableDeclaration | ts.ParameterDeclaration | ts.BindingElement, value: string, self: string,
+    returns?: Set<string>, knownInput = true): 'throw' | undefined => {
+    if (decl.initializer && !ts.isVariableDeclaration(decl)) {
+      const initialized = withDefault(value, decl.initializer, self, returns, knownInput);
+      if (initialized === undefined) return 'throw';
+      value = initialized;
     }
     scopes[0].set(decl, value);
     if (ts.isIdentifier(decl.name)) return;
     const array = ts.isArrayBindingPattern(decl.name);
+    const pattern = array ? arrayPattern(value, decl, self) : undefined;
     const used = new Set<string>();
-    decl.name.elements.forEach((element, index) => {
+    const bindElement = (element: ts.ArrayBindingElement, index: number) => {
+      const before = possibleThrows;
+      const item = pattern?.next(element, index, ts.isBindingElement(element) && !!element.dotDotDotToken);
       if (!ts.isBindingElement(element)) return;
+      const knownElement = knownInput && (!pattern || pattern.known());
+      if (item !== undefined) {
+        const bindItem = () => bind(element, item, self, returns, knownElement);
+        return possibleThrows === before ? bindItem() : possibly(bindItem);
+      }
       const name = element.propertyName ?? element.name;
       const key = array ? String(index) : ts.isPropertyName(name) ? propertyKey(name) : '*';
       if (element.dotDotDotToken) {
-        const rest = array ? arrayValue(element, items(value, element).slice(index), uncertain(value)) : source(element);
-        if (!array) copyFields(rest, value, element, self, used);
-        bind(element, rest, self, returns);
-        return;
+        const rest = source(element);
+        copyFields(rest, value, element, self, used);
+        return bind(element, rest, self, returns);
       }
       used.add(key);
-      const values = variants(value).map((v) => {
-        if (element.initializer && !fields(v).has(key) && !member(v, key, element.name)) return 'undefined';
-        return readField(v, key, element.name, self);
-      });
-      bind(element, choice(element, new Set(values)), self, returns);
-    });
+      const values = variants(value).map((v) => readField(v, key, element.name, self));
+      return bind(element, choice(element, new Set(values)), self, returns, knownElement);
+    };
+    let mayThrow = false;
+    for (const [index, element] of decl.name.elements.entries()) {
+      if (array && !returns && element.pos >= evaluationEnd) break;
+      const before = possibleThrows;
+      const flow = mayThrow ? possibly(() => bindElement(element, index)) : bindElement(element, index);
+      if (flow === 'throw') {
+        pattern?.close(true);
+        return mayThrow ? undefined : 'throw';
+      }
+      mayThrow ||= possibleThrows !== before;
+    }
+    pattern?.close();
   };
 
   // Track throws even inside a declaration or an invoked helper. A catch can skip the rest of the try.
   let possibleThrows = 0;
   let tryDepth = 0;
+  let replayCallbackThrows = false;
   const thrown = new Set<ts.Node>();
   let detached = false;
+  const callbackPass = (site: ts.CallExpression, callback: ts.SignatureDeclaration, pass: () => string, maySkip: boolean, mayThrow: boolean) => {
+    const before = possibleThrows;
+    const async = ts.canHaveModifiers(callback) && ts.getModifiers(callback)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword);
+    const replay = replayCallbackThrows;
+    replayCallbackThrows = !async && tryDepth > 0;
+    let result: string;
+    try {
+      // Keep earlier throwing paths when simulating the next callback.
+      result = maySkip || mayThrow ? possibly(pass) : pass();
+    } finally {
+      replayCallbackThrows = replay;
+    }
+    const completed = async || !thrown.has(site);
+    if (async) {
+      // An async callback reports failure through its promise.
+      thrown.delete(site);
+      possibleThrows = before;
+    } else if (maySkip && thrown.delete(site)) possibleThrows++;
+    return { result, completed, mayThrow: mayThrow || possibleThrows !== before };
+  };
   const invoke = (fn: ts.SignatureDeclaration, args: string[], self: string, site: ts.Node, target = ''): string => {
     if (!('body' in fn) || !fn.body || active.has(fn)) return id(site);
     active.add(fn);
-    const spread = ts.isCallExpression(site) && site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self)));
+    const spread = ts.isCallExpression(site) && (variableSpreadLength.has(site) ||
+      site.arguments.some((arg) => ts.isSpreadElement(arg) && uncertain(read(arg.expression, self))));
+    const opaqueFrom = ts.isCallExpression(site) ? opaqueArguments.get(site) : undefined;
     const caller = frame;
     const outer = scopes;
     const callerOptional = optional;
@@ -1021,32 +1683,41 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     frame = `${id(site)}#${++invocation}`;
     const params = fn.parameters.filter((p) => p.name.getText() !== 'this');
     const returns = new Set<string>();
-    params.forEach((p, i) => {
-      const value = p.dotDotDotToken ? arrayValue(p, args.slice(i), spread) : args[i] ?? 'undefined';
-      bind(p, value, self, returns);
-    });
-    if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
-      const result = id(site);
-      const iterator = resume(fn.body, self, frame, scopes);
-      views.set(result, { owner: result, iterator, pending: [], body: fn.body });
-      returns.add(result);
-    } else {
-      const flow = visit(fn.body, self, returns);
-      if (flow === 'throw') thrown.add(site);
-      if (ts.isExpression(fn.body)) returns.add(read(fn.body, self));
-      else if (flow !== 'stop') returns.add('undefined');
+    try {
+      const parameterThrew = params.some((p, i) => {
+        const opaque = opaqueFrom !== undefined && i >= opaqueFrom;
+        const value = p.dotDotDotToken ? arrayValue(p, args.slice(i), spread) :
+          args[i] ?? (opaque ? choice(p, new Set([id(p), 'undefined'])) : 'undefined');
+        if (p.dotDotDotToken && opaqueFrom !== undefined) {
+          markOpaqueTail(value, Math.max(0, opaqueFrom - i));
+        }
+        return bind(p, value, self, returns) === 'throw';
+      });
+      if (parameterThrew) thrown.add(site);
+      else if ('asteriskToken' in fn && fn.asteriskToken && ts.isBlock(fn.body)) {
+        const result = id(site);
+        const iterator = resume(fn.body, self, frame, scopes, result);
+        views.set(result, { owner: result, iterator, buffer: [], cursors: new Set([0]), body: fn.body });
+        returns.add(result);
+      } else {
+        const flow = visit(fn.body, self, returns);
+        if (flow === 'throw') thrown.add(site);
+        if (ts.isExpression(fn.body)) returns.add(read(fn.body, self));
+        else if (flow !== 'stop') returns.add('undefined');
+      }
+      return choice(site, returns);
+    } finally {
+      scopes = outer;
+      frame = caller;
+      optional = callerOptional;
+      detached = callerDetached;
+      active.delete(fn);
     }
-    scopes = outer;
-    frame = caller;
-    optional = callerOptional;
-    detached = callerDetached;
-    active.delete(fn);
-    return choice(site, returns);
   };
   // A generator call binds its parameters. Its body runs only when consumed.
-  function* resume(body: ts.Block, self: string, localFrame: string, locals: Locals[]): Generator<string> {
+  function* resume(body: ts.Block, self: string, localFrame: string, locals: Locals[], owner: string,
+    mayExit = false, onPossibleThrow?: () => void): Generator<string, GeneratorCompletion> {
     const returns = new Set<string>();
-    let mayExit = false;
     const pending: ts.Statement[] = [...body.statements].reverse();
     while (pending.length) {
       const statement = pending.pop()!;
@@ -1054,42 +1725,99 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         pending.push(...[...statement.statements].reverse());
         continue;
       }
-      const outer = { frame, scopes, optional };
+      if (ts.isTryStatement(statement)) {
+        const view = views.get(owner)!;
+        const finalizer = statement.finallyBlock;
+        const handler = statement.catchClause?.block;
+        let completion: GeneratorCompletion;
+        try {
+          if (finalizer) view.finalizerDepth = (view.finalizerDepth ?? 0) + 1;
+          try {
+            const handlePossibleThrow = handler ? () => { possibly(() => visit(handler, self, returns)); } : onPossibleThrow;
+            completion = yield* resume(statement.tryBlock, self, localFrame, locals, owner, mayExit, handlePossibleThrow);
+          } catch (error) {
+            if (error !== generatorThrow || !handler) throw error;
+            completion = yield* resume(handler, self, localFrame, locals, owner, mayExit, onPossibleThrow);
+          }
+        } finally {
+          if (finalizer) {
+            view.finalizerDepth = view.finalizerDepth! - 1;
+            const final = yield* resume(finalizer, self, localFrame, locals, owner, mayExit, onPossibleThrow);
+            if (final.flow === 'stop') return final;
+            for (const value of final.values) returns.add(value);
+            mayExit ||= !!final.flow;
+          }
+        }
+        for (const value of completion.values) returns.add(value);
+        if (completion.flow === 'stop' || completion.flow === 'throw') return { flow: completion.flow, values: returns };
+        mayExit ||= !!completion.flow;
+        continue;
+      }
+      const outer = { frame, scopes, optional, resuming };
       frame = localFrame;
       scopes = locals;
       optional ||= mayExit;
+      resuming = owner;
+      const before = possibleThrows;
+      if (onPossibleThrow) tryDepth++;
       const pause = ts.isExpressionStatement(statement) && ts.isYieldExpression(statement.expression) ? statement.expression : undefined;
       let flow: Flow;
       if (ts.isIfStatement(statement)) {
-        visit(statement.expression, self, returns);
-        const test = truth(statement.expression, self);
-        if (test === undefined) {
-          possibly(() => {
-            visit(statement.thenStatement, self, returns);
-            if (statement.elseStatement) visit(statement.elseStatement, self, returns);
-          });
-          mayExit = true;
-        } else {
-          const branch = test ? statement.thenStatement : statement.elseStatement;
-          if (branch) pending.push(branch);
+        flow = visit(statement.expression, self, returns);
+        if (flow !== 'throw') {
+          const test = truth(statement.expression, self);
+          const guard = test === undefined ? guardKey(statement.expression, self) : undefined;
+          const decision = guard === undefined ? test : guards.get(guard);
+          const otherwise = statement.elseStatement;
+          if (decision === undefined) {
+            const yes = branch(() => visit(statement.thenStatement, self, returns), guard);
+            const no = branch(() => otherwise && visit(otherwise, self, returns), guard);
+            joinCursors([yes.exit, no.exit]);
+            if (yes.result === no.result) flow = yes.result;
+            else {
+              mayExit = true;
+              if (guard && !collectionGuards.has(owner)) collectionGuards.set(owner, guard);
+            }
+          } else {
+            const arm = decision ? statement.thenStatement : otherwise;
+            if (arm) pending.push(arm);
+          }
         }
       } else if (pause) {
         if (pause.expression) flow = visit(pause.expression, self, returns);
       } else flow = visit(statement, self, returns);
       const value = pause?.expression ? read(pause.expression, self) : 'undefined';
-      ({ frame, scopes, optional } = outer);
-      if (flow === 'stop' || flow === 'throw') return;
-      if (flow === 'maybe') mayExit = true;
-      if (pause?.asteriskToken) yield* iterate(value, pause);
-      else if (pause) yield value;
+      if (pause?.asteriskToken && flow !== 'throw') checkIteratorAdvance(value);
+      if (onPossibleThrow) {
+        tryDepth--;
+        if (flow !== 'throw' && before !== possibleThrows) {
+          possibleThrows = before;
+          onPossibleThrow();
+          mayExit = true;
+        }
+      }
+      ({ frame, scopes, optional, resuming } = outer);
+      if (flow === 'throw' && !mayExit) throw generatorThrow;
+      if (flow === 'stop' || flow === 'throw') return { flow, values: returns };
+      if (flow === 'maybe' || flow === 'maybeBreak') mayExit = true;
+      if (pause && mayExit) markUncertain(owner, views.get(owner)!.buffer.length);
+      if (pause?.asteriskToken) {
+        const view = views.get(owner)!;
+        if (opaqueIteration(value) !== undefined || uncertain(value)) markOpaqueTail(owner, view.buffer.length);
+        yield* delegate(value, pause, view);
+      } else if (pause) yield value;
     }
+    return { flow: mayExit ? 'maybe' : undefined, values: returns };
   }
-  const setField = (owner: string, key: string, value: string, site: ts.Expression) => {
+  const setField = (owner: string, key: string, value: string, site: ts.Expression): 'throw' | undefined => {
     for (const target of alternatives.get(owner) ?? [owner]) {
+      const view = views.get(target);
+      if (view && key === '*') view.unknownOwnProperty = true;
+      if (key === 'length' || key === '*' || /^\d+$/.test(key)) optionalArrayTail.delete(target);
       if (arrays.has(target) && key === 'length') {
         const length = primitive(value);
         if (optional || alternatives.has(owner) || typeof length !== 'number' || !Number.isSafeInteger(length) || length < 0) {
-          uncertainCollections.add(target);
+          markUncertain(target);
         } else {
           arrays.set(target, length);
           for (const i of indexes(target)) if (i >= length) fields(target).delete(String(i));
@@ -1098,17 +1826,24 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       if (arrays.has(target) && /^\d+$/.test(key) && Number(key) >= lengthOf(target)) {
         arrays.set(target, Number(key) + 1);
-        if (optional || alternatives.has(owner)) uncertainCollections.add(target);
+        if (optional || alternatives.has(owner)) markUncertain(target);
       }
       const setter = member(target, key, site)?.declarations?.find(ts.isSetAccessor);
-      if (setter?.body) invoke(setter, [value], target, site);
-      else {
+      if (setter?.body) {
+        thrown.delete(site);
+        invoke(setter, [value], target, site);
+        if (!alternatives.has(owner) && thrown.has(site)) return 'throw';
+      } else {
         const previous = fields(target).get(key) ?? `${target}.${key}`;
-        fields(target).set(key, optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value);
+        const assigned = optional || alternatives.has(owner) ? choice(site, new Set([previous, value])) : value;
+        if (branchGuard && assigned !== value && arrays.has(target) && key === iteratorKey) {
+          conditionalGuards.set(assigned, branchGuard);
+        }
+        fields(target).set(key, assigned);
       }
     }
   };
-  const write = (target: ts.Expression, value: string, self: string): void => {
+  const write = (target: ts.Expression, value: string, self: string, returns?: Set<string>): 'throw' | undefined => {
     const left = unwrapExpression(target);
     if (ts.isIdentifier(left)) {
       const decl = declarationOf(left, checker);
@@ -1116,59 +1851,193 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     } else if (ts.isPropertyAccessExpression(left) || ts.isElementAccessExpression(left)) {
       const owner = read(left.expression, self);
       const key = ts.isPropertyAccessExpression(left) ? left.name.text : keyOf(left.argumentExpression);
-      setField(owner, key, value, left);
+      return setField(owner, key, value, left);
     } else if (ts.isArrayLiteralExpression(left) || ts.isObjectLiteralExpression(left)) {
       if (ts.isArrayLiteralExpression(left)) {
-        left.elements.forEach((element, i) => write(element, readField(value, String(i), element, self), self));
+        const pattern = arrayPattern(value, left, self);
+        let mayThrow = false;
+        for (const [i, element] of left.elements.entries()) {
+          if (!returns && element.pos >= evaluationEnd) break;
+          const before = possibleThrows;
+          const evaluate = () => {
+            const rest = ts.isSpreadElement(element);
+            const fallback = ts.isBinaryExpression(element) && element.operatorToken.kind === ts.SyntaxKind.EqualsToken;
+            const target = unwrapExpression(fallback ? element.left : rest ? element.expression : element);
+            // Capture the reference before advancing the iterator or running the default.
+            let assign = (assigned: string) => write(target, assigned, self, returns);
+            if (ts.isPropertyAccessExpression(target) || ts.isElementAccessExpression(target)) {
+              if (visit(target.expression, self, returns) === 'throw') return 'throw';
+              const owner = read(target.expression, self);
+              if (ts.isElementAccessExpression(target) && visit(target.argumentExpression, self, returns) === 'throw') return 'throw';
+              if (!returns && target.end > evaluationEnd) return;
+              const key = ts.isPropertyAccessExpression(target) ? target.name.text : elementKey(target.argumentExpression, self);
+              assign = (assigned) => setField(owner, key, assigned, target);
+            }
+            const step = pattern.next(element, i, rest);
+            if (ts.isOmittedExpression(element)) return;
+            const item = step ?? readField(value, String(i), element, self);
+            const finish = () => {
+              const prior = possibleThrows;
+              const assigned = fallback ? withDefault(item, element.right, self, returns, pattern.known()) : item;
+              if (assigned === undefined) return 'throw';
+              if (!returns && fallback && element.end > evaluationEnd) return;
+              return possibleThrows !== prior ? possibly(() => assign(assigned)) : assign(assigned);
+            };
+            return possibleThrows !== before ? possibly(finish) : finish();
+          };
+          const flow = mayThrow ? possibly(evaluate) : evaluate();
+          if (flow === 'throw') {
+            pattern.close(true);
+            return mayThrow ? undefined : 'throw';
+          }
+          mayThrow ||= possibleThrows !== before;
+        }
+        pattern.close();
       } else for (const element of left.properties) {
         if (ts.isPropertyAssignment(element) || ts.isShorthandPropertyAssignment(element)) {
           const field = readField(value, propertyKey(element.name), element, self);
-          write(ts.isPropertyAssignment(element) ? element.initializer : element.name, field, self);
+          if (write(ts.isPropertyAssignment(element) ? element.initializer : element.name, field, self) === 'throw') return 'throw';
         }
       }
     }
   };
   const callbackReceiver = (fn: ts.SignatureDeclaration, self: string, thisArg?: string) =>
     ts.isArrowFunction(fn) ? self : thisArg ?? 'undefined';
-  const mapKey = (key: string) => JSON.stringify(primitive(key)) ?? key;
+  // GetIterator calls the array's own method before any consumer advances it.
+  // Indexed array operations and Array.prototype.values do not use that method.
+  const acquireArrayIterator = (input: string, site: ts.Node, self: string) => {
+    const owners = variants(input);
+    if (!owners.some((owner) => arrays.has(owner) && fields(owner).has(iteratorKey))) return input;
+    const methods = owners.flatMap((owner) => {
+      const inherited = `${owner}.${iteratorKey}`;
+      const method = arrays.has(owner) ? fields(owner).get(iteratorKey) : undefined;
+      if (method !== undefined) iteratorMethodGuard ??= conditionalGuards.get(method);
+      return variants(method ?? inherited).map((target) => ({ owner, inherited, target }));
+    });
+    const acquire = ({ owner, inherited, target }: typeof methods[number]) => {
+      if (target === inherited) return owner;
+      const fn = sources.get(target);
+      if (fn && ts.isFunctionLike(fn) && 'body' in fn && fn.body &&
+          !(ts.canHaveModifiers(fn) && ts.getModifiers(fn)?.some((m) => m.kind === ts.SyntaxKind.AsyncKeyword))) {
+        thrown.delete(site);
+        const result = invoke(fn, [], callbackReceiver(fn, self, owner), site, target);
+        if (thrown.delete(site)) throw generatorThrow;
+        if (views.has(result)) return result;
+      }
+      return `${id(site)}:iterator`;
+    };
+    if (methods.length === 1) return acquire(methods[0]);
+    const results = new Set<string>();
+    for (const method of methods) {
+      possibly(() => {
+        try {
+          results.add(acquire(method));
+        } catch (error) {
+          if (error !== generatorThrow) throw error;
+          possibleThrows++;
+        }
+      });
+    }
+    if (!results.size) throw generatorThrow;
+    return choice(site, results);
+  };
+  const knownMapKey = (key: string) => key === 'undefined' || primitive(key) !== undefined;
+  const mapKey = (key = 'undefined') => {
+    const value = primitive(key);
+    return value === undefined ? key : `${typeof value}:${String(value)}`;
+  };
+  const setMapEntry = (list: string, entries: Map<string, MapEntry>, argument: string, value: string, site: ts.Node, maybe = false) => {
+    const key = mapKey(argument);
+    const known = knownMapKey(argument);
+    if (!sets.has(list) && (!known || mapsWithUnknownKeys.has(list))) {
+      // An unknown key can overwrite an existing entry while keeping its position.
+      if (!known) mapsWithUnknownKeys.add(list);
+      for (const [candidate, entry] of entries) {
+        if (--remainingSteps < 0) { incomplete = true; break; }
+        if (candidate !== key && (!known || !knownMapKey(entry[0]))) {
+          entry[1] = choice(site, new Set([entry[1], value]));
+        }
+      }
+    }
+    const previous = entries.get(key);
+    if (maybe && !previous) markUncertain(list, entries.size);
+    entries.set(key, [argument, maybe ? choice(site, new Set([previous?.[1] ?? 'undefined', value])) : value,
+      maybe && (!previous || previous[2])]);
+  };
   const collectionCall = (node: ts.CallExpression, list: string, method: string, args: string[], self: string): boolean => {
     const view = views.get(list);
-    if (view && method === 'next') {
-      // A prior conditional advance leaves more than one possible next value.
-      const step = advance(view);
-      const value = step.done ? 'undefined' : step.value;
-      const ambiguous = view.pending.length > 0;
-      const candidates = new Set([...view.pending, value]);
-      const done = step.done && view.pending.length ? choice(node, new Set(['true', 'false'])) : String(!!step.done);
-      if (optional) uncertainCollections.add(list);
-      if (!optional) view.pending.shift();
-      if (!step.done && (optional || ambiguous)) view.pending.push(value);
+    // An own property replaces the prototype method.
+    if (fields(list).has(method) || fields(list).has('*')) return false;
+    if (view && (method === 'next' || (view.body && (method === 'return' || method === 'throw')))) {
+      const { value, done } = method === 'next' ? nextValue(view, node, 'next') :
+        resumeGenerator(view, node, method === 'throw' ? { kind: 'throw' } : { kind: 'return', value: args[0] ?? 'undefined' });
       const result = source(node);
-      fields(result).set('value', choice(node, candidates));
+      iteratorResults.add(result);
+      fields(result).set('value', value);
       fields(result).set('done', done);
       results.set(node, result);
       return true;
     }
     if (iterable(list) && ['keys', 'values', 'entries'].includes(method)) {
       const result = source(node);
-      views.set(result, { owner: list, iterator: iterate(list, node, method), pending: [] });
+      views.set(result, { owner: list, iterator: iterate(list, node, method), buffer: [], cursors: new Set([0]), kind: method });
       results.set(node, result);
       return true;
     }
     const entries = maps.get(list);
     if (entries) {
-      const key = mapKey(args[0]);
+      const argument = args[0] ?? 'undefined';
+      const key = mapKey(argument);
+      const known = knownMapKey(argument);
       if (method === 'has' || method === 'delete') {
-        if (!uncertain(list) && !alternatives.has(args[0]) && (entries.has(key) || !entries.size ||
-            (primitive(args[0]) !== undefined && [...entries.values()].every(([k]) => primitive(k) !== undefined)))) {
-          results.set(node, String(entries.has(key)));
+        const entry = entries.get(key);
+        // Iteration can remain uncertain after reinsertion makes this key present again.
+        if (sets.has(list) ? !uncertain(list) : !mapsWithUncertainInput.has(list)) {
+          if (entry && !entry[2]) results.set(node, 'true');
+          else if (!entry && !opaqueTails.has(list) &&
+              (!entries.size || (known && [...entries.values()].every(([k]) => knownMapKey(k))))) {
+            results.set(node, 'false');
+          }
         }
         if (method === 'has') return true;
       }
       if (method === 'delete' || method === 'clear') {
-        if (optional || alternatives.has(args[0])) uncertainCollections.add(list);
-        else if (method === 'delete') entries.delete(key);
-        else entries.clear();
+        if (method === 'clear') {
+          if (optional) {
+            markUncertain(list);
+            for (const entry of entries.values()) entry[2] = true;
+          } else {
+            entries.clear();
+            mapsWithUnknownKeys.delete(list);
+            mapsWithUncertainInput.delete(list);
+            opaqueTails.delete(list);
+            uncertainCollections.delete(list);
+            collectionGuards.delete(list);
+          }
+        } else {
+          const exact = entries.has(key);
+          const checkCollisions = sets.has(list) ? !exact : !known || mapsWithUnknownKeys.has(list);
+          if (exact && !optional && !checkCollisions && !opaqueTails.has(list)) {
+            entries.delete(key);
+            return true;
+          }
+          let from = 0;
+          for (const [candidate, entry] of entries) {
+            if (--remainingSteps < 0) { incomplete = true; break; }
+            if (candidate === key && !optional) {
+              if (opaqueTails.has(list)) markUncertain(list, from);
+              entries.delete(candidate);
+              continue;
+            }
+            // Removing the exact abstract entry may also remove a concrete entry it represents.
+            if (candidate === key || (checkCollisions && (!known || !knownMapKey(entry[0])))) {
+              if (!entry[2]) markUncertain(list, from);
+              entry[2] = true;
+              if (!checkCollisions) break;
+            }
+            from++;
+          }
+        }
         return true;
       }
       const callback = sources.get(args[0]);
@@ -1181,21 +2050,32 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         return true;
       }
       if (method === 'set' || method === 'add') {
-        if (optional && !entries.has(key)) uncertainCollections.add(list);
-        const previous = entries.get(key)?.[1] ?? 'undefined';
-        const value = method === 'add' ? args[0] : args[1];
-        entries.set(key, [args[0], optional ? choice(node, new Set([previous, value])) : value]);
+        setMapEntry(list, entries, argument, (method === 'add' ? argument : args[1]) ?? 'undefined', node, optional);
         results.set(node, list);
         return true;
       }
       if (method === 'get') {
-        const possible = new Set([...entries.values()].map(([, value]) => value));
-        results.set(node, entries.get(key)?.[1] ?? choice(node, possible.add('undefined')));
+        const entry = entries.get(key);
+        if (entry) {
+          const value = entry[2] ? choice(node, new Set([entry[1], 'undefined'])) : entry[1];
+          const guard = collectionGuards.get(list);
+          if (entry[2] && guard && !guards.has(guard)) lookupGuards.set(value, guard);
+          results.set(node, value);
+        } else {
+          const possible = new Set(['undefined']);
+          if (opaqueTails.has(list)) possible.add(id(node));
+          for (const [stored, value] of entries.values()) {
+            if (!knownMapKey(argument) || !knownMapKey(stored)) possible.add(value);
+          }
+          results.set(node, choice(node, possible));
+        }
         return true;
       }
     }
     if (isList(list)) {
       const input = items(list, node);
+      const opaque = opaqueIteration(list);
+      const reorderedTail = opaque === undefined ? undefined : 0;
       if (!alternatives.has(list)) {
         for (let i = 0; i < input.length; i++) if (!fields(list).has(String(i))) delete input[i];
       }
@@ -1203,32 +2083,66 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       const index = primitive(args[0]);
       if (['has', 'includes', 'indexOf', 'lastIndexOf'].includes(method)) return true;
       if (method === 'toReversed') {
-        results.set(node, arrayValue(node, input.reverse(), maySkip));
+        results.set(node, arrayValue(node, input.reverse(), maySkip, reorderedTail));
         return true;
       }
       if (method === 'flat' && !args.length) {
         const values = input.flatMap((v) => isList(v) ? items(v, node) : [v]);
-        results.set(node, arrayValue(node, values, maySkip || input.some(uncertain)));
+        results.set(node, arrayValue(node, values, maySkip || input.some(uncertain),
+          input.some((item) => isList(item) && opaqueIteration(item) !== undefined) ? 0 : reorderedTail));
         return true;
       }
       if (method === 'at') {
-        results.set(node, !maySkip && typeof index === 'number' ? input.at(index) ?? 'undefined' : choice(node, new Set([...input, 'undefined'])));
+        const position = args.length ? (typeof index === 'number' ? Math.trunc(index || 0) : undefined) : 0;
+        if (position !== undefined && (!maySkip || (position >= 0 && position < stablePrefix(list)))) {
+          results.set(node, input.at(position) ?? 'undefined');
+        } else {
+          const possible = new Set([...input, 'undefined']);
+          if (opaque !== undefined) possible.add(id(node));
+          results.set(node, choice(node, possible));
+        }
         return true;
       }
       if (method === 'slice') {
-        const end = primitive(args[1]);
-        const exact = !maySkip && (!args.length || typeof index === 'number') && (args.length < 2 || typeof end === 'number');
-        const result = exact ? input.slice(Number(index || 0), end === undefined ? undefined : Number(end)) : input;
-        results.set(node, arrayValue(node, result, !exact));
+        const start = args[0] === undefined || args[0] === 'undefined' ? 0 : index;
+        const end = args[1] === undefined || args[1] === 'undefined' ? Infinity : primitive(args[1]);
+        if (typeof start !== 'number' || typeof end !== 'number') {
+          results.set(node, arrayValue(node, input, true, reorderedTail));
+          return true;
+        }
+        const from = Math.trunc(start || 0);
+        const to = Math.trunc(end || 0);
+        if (maySkip && (from < 0 || to < 0)) {
+          results.set(node, arrayValue(node, input, true, reorderedTail));
+          return true;
+        }
+        const values = input.slice(from, to);
+        const stable = stablePrefix(list);
+        const prefix = Math.max(0, stable - from);
+        const tail = optionalArrayTail.get(list);
+        if (maySkip && to > from && to > stable && tail === undefined && prefix < values.length) {
+          // A mutation can move a modeled tail entry into the slice.
+          values.fill(choice(node, new Set(input.slice(stable))), prefix);
+        }
+        const result = arrayValue(node, values, false,
+          opaque !== undefined && to > Math.max(from, opaque) ? Math.max(0, opaque - from) : undefined);
+        if (maySkip && to > Math.max(from, stable)) {
+          markUncertain(result, prefix);
+          if (tail !== undefined) optionalArrayTail.set(result, Math.max(0, tail - from));
+        }
+        results.set(node, result);
         return true;
       }
       if (method === 'concat') {
         const more = args.flatMap((v) => isList(v) ? items(v, node) : [v]);
-        results.set(node, arrayValue(node, [...input, ...more], maySkip || args.some(uncertain)));
+        results.set(node, arrayValue(node, [...input, ...more], maySkip || args.some(uncertain),
+          args.some((item) => isList(item) && opaqueIteration(item) !== undefined) ? 0 : opaque));
         return true;
       }
       if (['push', 'pop', 'shift', 'unshift', 'reverse', 'splice', 'fill', 'copyWithin'].includes(method)) {
         const values = input.slice();
+        const frontOffset = method === 'shift' ? -1 :
+          method === 'unshift' && !variableSpreadLength.has(node) && !opaqueArguments.has(node) ? args.length : undefined;
         let result: string | undefined;
         if (method === 'fill' || method === 'copyWithin') {
           const start = primitive(args[1]);
@@ -1249,7 +2163,10 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (method === 'unshift') values.unshift(...args);
         if (!maySkip && (method === 'push' || method === 'unshift')) results.set(node, `number:${values.length}`);
         if (method === 'pop') result = values.pop();
-        if (method === 'shift') result = values.shift();
+        if (method === 'shift') {
+          results.set(node, readField(list, '0', node, self));
+          values.shift();
+        }
         if (method === 'reverse') {
           values.reverse();
           results.set(node, list);
@@ -1261,72 +2178,126 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           } else {
             maySkip = true;
             values.push(...args.slice(2));
-            results.set(node, arrayValue(node, input, true));
+            results.set(node, arrayValue(node, input, true, reorderedTail));
           }
         }
-        if (method === 'pop' || method === 'shift') {
-          results.set(node, maySkip ? choice(node, new Set([...input, 'undefined'])) : result ?? 'undefined');
+        if (method === 'pop') {
+          const possible = new Set([...input, 'undefined']);
+          if (opaque !== undefined) possible.add(id(node));
+          results.set(node, maySkip ? choice(node, possible) : result ?? 'undefined');
         }
         for (const owner of variants(list)) {
-          if (optional || maySkip) {
-            uncertainCollections.add(owner);
-            replaceItems(owner, [...new Set([...input, ...values])]);
+          if (frontOffset !== undefined && !optional && !alternatives.has(list)) {
+            // Front mutations move the known entries and each tail boundary by the same amount.
+            const tail = optionalArrayTail.get(owner);
+            const stable = uncertainCollections.get(owner);
+            const opaque = opaqueTails.get(owner);
+            replaceItems(owner, values);
+            if (stable !== undefined) uncertainCollections.set(owner, Math.max(0, stable + frontOffset));
+            if (opaque !== undefined) opaqueTails.set(owner, Math.max(0, opaque + frontOffset));
+            if (tail !== undefined) optionalArrayTail.set(owner, Math.max(0, tail + frontOffset));
+          } else if (optional || maySkip) {
+            if (method === 'pop' && !maySkip) markUncertain(owner, values.length);
+            else {
+              markUncertain(owner);
+              replaceItems(owner, [...new Set([...input, ...values])]);
+              const tail = opaqueTails.get(owner);
+              if (method === 'shift' && tail !== undefined) markOpaqueTail(owner, Math.max(0, tail - 1));
+            }
           } else replaceItems(owner, values);
         }
         return true;
       }
       const callback = sources.get(args[0]);
       if (callback && ts.isFunctionLike(callback) && (method === 'reduce' || method === 'reduceRight')) {
-        const entries = entriesOf(list, node, true, method === 'reduceRight');
-        let value = args[1] ?? entries.next().value?.[1] ?? 'undefined';
-        for (const [key, item] of entries) {
-          const pass = () => {
-            const next = invoke(callback, [value, item, key, list], self, node, args[0]);
-            value = uncertain(list) ? choice(node, new Set([value, next])) : next;
-          };
-          if (uncertain(list)) possibly(pass);
-          else pass();
+        let value: string | undefined = args[1];
+        let mayBeEmpty = value === undefined;
+        let mayThrow = false;
+        for (const { key, item, position, optionalEntry } of arrayCallbackEntries(list, node, method === 'reduceRight')) {
+          const outcomes = new Set<string>();
+          if (mayBeEmpty) outcomes.add(item);
+          // An opaque tail can supply both an initial accumulator and later callback arguments.
+          const accumulator = value ?? (position === undefined ? item : undefined);
+          if (accumulator !== undefined) {
+            if (optionalEntry && value !== undefined) outcomes.add(value);
+            const pass = callbackPass(node, callback, () => invoke(callback, [accumulator, item, key, list], self, node, args[0]),
+              optionalEntry || mayBeEmpty, mayThrow);
+            if (thrown.has(node)) return true;
+            mayThrow = pass.mayThrow;
+            if (pass.completed) outcomes.add(pass.result);
+          }
+          value = choice(node, outcomes);
+          mayBeEmpty &&= optionalEntry;
         }
-        results.set(node, value);
+        if (value === undefined) thrown.add(node);
+        else {
+          if (mayBeEmpty && tryDepth) possibleThrows++;
+          results.set(node, value);
+        }
         return true;
       }
       if (callback && ts.isFunctionLike(callback) && ['forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].includes(method)) {
         const mapped: string[] = [];
+        let mappedTail = method === 'map' ? opaque : reorderedTail;
         if (method === 'map') mapped.length = input.length;
-        for (const [key, item] of entriesOf(list, node, true)) {
+        const shortCircuit = method === 'some' || method === 'every' || method === 'find';
+        const runCallback = (item: string, key: string) =>
+          invoke(callback, [item, key, list], callbackReceiver(callback, self, args[1]), node, args[0]);
+        const found = new Set<string>();
+        let mayHaveStopped = false;
+        let mayThrow = false;
+        let stopped = false;
+        for (const { key, item, position, optionalEntry } of arrayCallbackEntries(list, node, false, method === 'find')) {
           maySkip ||= uncertain(list);
-          const pass = () => {
-            const result = invoke(callback, [item, key, list], callbackReceiver(callback, self, args[1]), node, args[0]);
-            if (method === 'map') mapped[Number(primitive(key))] = result;
-            if (method === 'flatMap') {
-              maySkip ||= uncertain(result);
-              mapped.push(...(isList(result) ? items(result, node) : [result]));
+          const pass = callbackPass(node, callback, () => runCallback(item, key), optionalEntry || mayHaveStopped, mayThrow);
+          if (thrown.has(node)) return true;
+          mayThrow = pass.mayThrow;
+          if (!pass.completed) continue;
+          const result = pass.result;
+          if (method === 'map' && position !== undefined) mapped[position] = result;
+          if (method === 'flatMap' && position !== undefined) {
+            maySkip ||= uncertain(result);
+            if (isList(result) && opaqueIteration(result) !== undefined) mappedTail = 0;
+            mapped.push(...(isList(result) ? items(result, node) : [result]));
+          }
+          if (method === 'filter') {
+            const keep = primitive(result);
+            if (keep === undefined) maySkip = true;
+            if (position !== undefined && (keep === undefined || keep)) mapped.push(item);
+          }
+          if (shortCircuit) {
+            const value = primitive(result);
+            const test = value !== undefined ? !!value : result === 'undefined' ? false : undefined;
+            if (method === 'find' && test !== false) found.add(item);
+            if (test === (method !== 'every') && !optionalEntry) {
+              stopped = true;
+              break;
             }
-            if (method === 'filter') {
-              const keep = primitive(result);
-              if (keep === undefined) maySkip = true;
-              if (keep === undefined || keep) mapped.push(item);
-            }
-          };
-          if (uncertain(list) || method === 'some' || method === 'every' || method === 'find') possibly(pass);
-          else pass();
+            mayHaveStopped ||= test === undefined || test === (method !== 'every');
+          }
         }
-        if (method === 'find') results.set(node, choice(node, new Set([...input, 'undefined'])));
-        else if (['map', 'flatMap', 'filter'].includes(method)) results.set(node, arrayValue(node, mapped, maySkip));
+        if (method === 'find') {
+          if (!stopped) found.add('undefined');
+          results.set(node, choice(node, found));
+        }
+        else if (['map', 'flatMap', 'filter'].includes(method)) {
+          const result = arrayValue(node, mapped, method !== 'map' && maySkip, mappedTail);
+          if (method === 'map' && maySkip && mappedTail === undefined) markUncertain(result, stablePrefix(list));
+          results.set(node, result);
+        }
         return true;
       }
     }
     return false;
   };
-  const call = (node: ts.CallExpression, self: string) => {
-    const args = node.arguments.flatMap((arg) => ts.isSpreadElement(arg) ? items(read(arg.expression, self), arg) : [read(arg, self)]);
+  const call = (node: ts.CallExpression, self: string, args: string[], target: string, access?: Access) => {
     const calleeAccess = unwrapExpression(node.expression);
     const receiver = ts.isPropertyAccessExpression(calleeAccess) || ts.isElementAccessExpression(calleeAccess) ? calleeAccess.expression : undefined;
-    const method = ts.isElementAccessExpression(calleeAccess) ? keyOf(calleeAccess.argumentExpression) : calledName(node);
+    const list = access?.owner;
+    const method = access?.key ?? calledName(node);
     if (receiver && ts.isIdentifier(receiver) && ['Object', 'Reflect'].includes(receiver.text) && args.length) {
       if (method === 'assign') {
-        for (const arg of node.arguments.slice(1)) {
-          const owner = read(arg, self);
+        for (const owner of args.slice(1)) {
           const obj = sources.get(owner);
           if (!obj || !ts.isObjectLiteralExpression(obj)) {
             setField(args[0], '*', id(node), node);
@@ -1334,7 +2305,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           }
           const keys = new Set(fields(owner).keys());
           for (const p of obj.properties) keys.add(p.name ? propertyKey(p.name) : '*');
-          for (const key of keys) setField(args[0], key, readField(owner, key, arg, self), node);
+          for (const key of keys) setField(args[0], key, readField(owner, key, node, self), node);
         }
         results.set(node, args[0]);
         return;
@@ -1343,42 +2314,75 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         const key = keyOf(node.arguments[1]);
         if (method === 'set') setField(args[0], key, args[2], node);
         else if (arrays.has(args[0]) && key === 'length') setField(args[0], key, fields(args[2]).get('value') ?? id(node), node);
-        else fields(args[0]).set(key, id(node));
+        else {
+          const view = views.get(args[0]);
+          if (view && key === '*') view.unknownOwnProperty = true;
+          fields(args[0]).set(key, id(node));
+        }
         return;
       }
     }
-    if (receiver && (method === 'call' || method === 'apply')) {
-      const callback = sources.get(read(receiver, self));
+    if (list && (method === 'call' || method === 'apply')) {
+      const callback = sources.get(list);
       if (callback && ts.isFunctionLike(callback)) {
-        const list = node.arguments[1];
-        const params = method === 'call' ? args.slice(1) : list && ts.isArrayLiteralExpression(list) ? list.elements.map((e) => read(e, self)) : [];
-        results.set(node, invoke(callback, params, ts.isArrowFunction(callback) ? self : args[0], node, read(receiver, self)));
+        const params = method === 'call' ? args.slice(1) : args[1] && isList(args[1]) ? items(args[1], node) : [];
+        results.set(node, invoke(callback, params, ts.isArrowFunction(callback) ? self : args[0], node, list));
         return;
       }
     }
-    const list = receiver && read(receiver, self);
-    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && iterable(args[0])) {
+    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'isArray' && args.length && target === `${list}.isArray` &&
+        declarationOf(receiver, checker)?.getSourceFile().isDeclarationFile && isList(args[0])) {
+      results.set(node, 'true');
+      return;
+    }
+    if (receiver && ts.isIdentifier(receiver) && receiver.text === 'Array' && method === 'from' && args.length) {
       const callback = sources.get(args[1]);
       if (!args[1] || (callback && ts.isFunctionLike(callback))) {
+        const input = acquireArrayIterator(args[0], node, self);
+        checkIteratorAdvance(input);
+        const maySkip = uncertain(input);
+        const view = views.get(input);
+        const cursors = view?.cursors;
+        const start = cursors?.values().next().value ?? 0;
+        const owner = view?.owner ?? input;
+        const mapper = callback && ts.isFunctionLike(callback) ? callback : undefined;
+        const mapItem = (fn: ts.SignatureDeclaration, item: string, index: string) =>
+          invoke(fn, [item, index], callbackReceiver(fn, self, args[2]), node, args[1]);
         const values: string[] = [];
-        for (const item of iterate(args[0], node)) {
-          const pass = () => values.push(callback && ts.isFunctionLike(callback) ?
-            invoke(callback, [item, `number:${values.length}`], callbackReceiver(callback, self, args[2]), node, args[1]) : item);
-          if (uncertain(args[0])) possibly(pass);
-          else pass();
+        let shorter = view?.escaped || (cursors?.size ?? 0) > 1;
+        let mayThrow = false;
+        for (const item of iterate(input, node, undefined, () => { shorter = true; })) {
+          if (!mapper) {
+            values.push(item);
+            continue;
+          }
+          const index = `number:${values.length}`;
+          const prefix = Math.min(stablePrefix(owner), optionalArrayTail.get(owner) ?? Infinity);
+          const optionalEntry = shorter || start + values.length >= prefix;
+          const pass = callbackPass(node, mapper, () => mapItem(mapper, item, index), optionalEntry, mayThrow);
+          if (thrown.has(node)) {
+            closeGenerator(view, node);
+            return;
+          }
+          mayThrow = pass.mayThrow;
+          values.push(pass.result);
         }
-        results.set(node, arrayValue(node, values, uncertain(args[0])));
+        const opaque = opaqueIteration(input, cursors);
+        if (mapper && opaque !== undefined && input !== 'undefined' && primitive(input) !== null) {
+          callbackPass(node, mapper, () => mapItem(mapper, `${id(node)}:item`, `${id(node)}:index`), true, mayThrow);
+        }
+        results.set(node, arrayValue(node, values, maySkip || uncertain(input), opaque));
         return;
       }
     }
     if (list && collectionCall(node, list, method, args, self)) return;
-    const target = read(node.expression, self);
     const possible = alternatives.get(target);
     if (possible) {
       const outputs = new Set<string>();
       for (const candidate of possible) {
         const fn = sources.get(candidate);
         if (fn && ts.isFunctionLike(fn)) possibly(() => outputs.add(invoke(fn, args, self, node, candidate)));
+        else outputs.add(id(node));
       }
       if (outputs.size) {
         results.set(node, choice(node, outputs));
@@ -1388,7 +2392,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     const callee = sources.get(target);
     const fn = callee && ts.isFunctionLike(callee) ? callee : calledFunction(node, checker);
     if (fn && 'body' in fn && fn.body && !fn.getSourceFile().isDeclarationFile) {
-      results.set(node, invoke(fn, args, receiver && !ts.isArrowFunction(fn) ? read(receiver, self) : self, node, target));
+      results.set(node, invoke(fn, args, list && !ts.isArrowFunction(fn) ? list : self, node, target));
       return;
     }
     // Unknown code can also mutate an object reached through a container or run a stored callback.
@@ -1402,7 +2406,12 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         if (callback && ts.isFunctionLike(callback)) possibly(() => invoke(callback, [], self, node, alias));
         else {
           for (const child of fields(alias).values()) expose(child);
-          if (iterable(alias)) uncertainCollections.add(alias);
+          const view = views.get(alias);
+          if (view) {
+            view.escaped = true;
+            setCursors(view, new Set([...view.cursors, closed]));
+          }
+          if (iterable(alias)) markUncertain(alias);
           for (const [key, child] of maps.get(alias)?.values() ?? []) {
             expose(key);
             expose(child);
@@ -1415,47 +2424,140 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
     if (list) expose(list);
   };
   // A conditional write adds a possible value. Only a write known to run can discard the old one.
-  type Flow = 'stop' | 'throw' | 'break' | 'maybe' | undefined;
+  type Flow = 'stop' | 'throw' | 'break' | ts.LabeledStatement | ts.IterationStatement | 'breakOrThrow' | 'maybe' | 'maybeBreak' | undefined;
+  const isBreak = (flow: Flow) => flow === 'break';
+  const loopBreak = (flow: Flow, loop: ts.IterationStatement) => {
+    if (isBreak(flow)) return true;
+    if (typeof flow !== 'object' || !ts.isLabeledStatement(flow)) return false;
+    let target: ts.Statement = flow.statement;
+    while (ts.isLabeledStatement(target)) target = target.statement;
+    return target === loop;
+  };
+  // Replay only decisions that can change iterator identity, cursors or which
+  // completion reaches the next statement. A boolean parameter keeps its
+  // value through aliases and negation. Other tests may change on each visit.
+  const shortCircuitGuard = (condition: ts.Expression, self: string): string | undefined => {
+    const expr = unwrapExpression(condition);
+    if (!ts.isBinaryExpression(expr)) return;
+    const op = expr.operatorToken.kind;
+    if (op !== ts.SyntaxKind.AmpersandAmpersandToken && op !== ts.SyntaxKind.BarBarToken) return;
+    const guard = booleanGuard(read(expr.left, self));
+    if (guard && !guards.has(guard)) return guard;
+    return shortCircuitGuard(expr.left, self);
+  };
+  const guardKey = (condition: ts.Expression, self: string) => {
+    const logical = shortCircuitGuard(condition, self);
+    if (logical) return logical;
+    const value = booleanGuard(read(condition, self));
+    if (value) return value;
+    const site = id(condition);
+    const count = (guardVisits.get(site) ?? 0) + 1;
+    guardVisits.set(site, count);
+    return `${site}:guard:${count}`;
+  };
   const visit = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
-    if (!returns && node.pos >= object.pos) return;
+    try {
+      return evaluateNode(node, self, returns);
+    } catch (error) {
+      if (error !== generatorThrow) throw error;
+      return 'throw';
+    }
+  };
+  const evaluateNode = (node: ts.Node, self: string, returns?: Set<string>): Flow => {
+    if (!returns && node.pos >= evaluationEnd) return;
+    if (node === object) {
+      reached = true;
+      reachedWithoutGuess ||= !optional && !assumedControlFlow && !assumedReceiverArm;
+    }
     if (ts.isFunctionLike(node) && (returns || !contains(node, object))) {
       if (ts.isFunctionDeclaration(node) && node.body) scopes[0].set(node, source(node));
       return;
     }
     if (ts.isExpression(node)) {
       results.delete(node);
+      accesses.delete(node);
       skipped.delete(node);
     }
     const run = (child: ts.Node) => visit(child, self, returns);
     const sequence = (statements: readonly ts.Statement[]): Flow => {
-      let maybe = false;
-      for (const statement of statements) {
+      let pending: 'maybe' | 'maybeBreak' | undefined;
+      for (const [index, statement] of statements.entries()) {
         const before = possibleThrows;
         let flow: Flow;
-        if (maybe) possibly(() => { flow = run(statement); });
+        if (pending) flow = possibly(() => run(statement));
         else flow = run(statement);
-        if (flow && flow !== 'maybe') return maybe ? 'maybe' : flow;
-        if (flow === 'maybe' || before !== possibleThrows) maybe = true;
+        if (flow && flow !== 'maybe' && flow !== 'maybeBreak') {
+          if (!pending) {
+            if (flow === 'stop' || flow === 'throw') {
+              const next = statements[index + 1];
+              if (next && next.pos <= object.pos && object.end <= statements.at(-1)!.end) exclude(node, returns);
+            }
+            return flow;
+          }
+          // Earlier paths that break and the remaining path leave the same loop.
+          return pending === 'maybeBreak' && flow === 'break' && before === possibleThrows ? 'break' : 'maybe';
+        }
+        if (flow === 'maybe' || before !== possibleThrows) pending = 'maybe';
+        else if (flow === 'maybeBreak') pending ??= flow;
       }
-      return maybe ? 'maybe' : undefined;
+      return pending;
     };
     if (ts.isBlock(node) || ts.isSourceFile(node)) return sequence(node.statements);
     if (ts.isExpressionStatement(node)) return run(node.expression);
     if (ts.isYieldExpression(node)) {
-      if (node.expression) run(node.expression);
+      if (node.expression && run(node.expression) === 'throw') return 'throw';
+      // The statement walker evaluates effects but cannot suspend here.
+      if (resuming !== undefined) markOpaqueTail(resuming, views.get(resuming)!.buffer.length);
       return 'maybe';
     }
     if (ts.isIfStatement(node) || ts.isConditionalExpression(node)) {
       const yes = ts.isIfStatement(node) ? node.thenStatement : node.whenTrue;
       const no = ts.isIfStatement(node) ? node.elseStatement : node.whenFalse;
       const condition = ts.isIfStatement(node) ? node.expression : node.condition;
-      run(condition);
+      if (run(condition) === 'throw') return 'throw';
       const test = truth(condition, self);
-      if (test === true || (!returns && contains(yes, object))) return run(yes);
-      if (test === false || (!returns && no && contains(no, object))) return no && run(no);
-      let exit = false;
-      possibly(() => { if (run(yes)) exit = true; if (no && run(no)) exit = true; });
-      return exit ? 'maybe' : undefined;
+      const guard = test === undefined ? guardKey(condition, self) : undefined;
+      const decision = guard === undefined ? test : guards.get(guard);
+      const evaluate = (arm: typeof yes | undefined) => {
+        if (!arm) return {};
+        const flow = run(arm);
+        const value = ts.isConditionalExpression(node) && ts.isExpression(arm) && flow !== 'throw' && (returns || arm.end <= evaluationEnd)
+          ? read(arm, self) : undefined;
+        return { flow, value };
+      };
+      if (decision !== undefined || (!returns && (contains(yes, object) || (no && contains(no, object))))) {
+        assumedReceiverArm ||= decision === undefined;
+        const skippedArm = decision ? no : yes;
+        if (decision !== undefined && skippedArm) exclude(skippedArm, returns);
+        const { flow, value } = evaluate((decision ?? contains(yes, object)) ? yes : no);
+        if (ts.isConditionalExpression(node) && value !== undefined) results.set(node, value);
+        return flow;
+      }
+      const before = possibleThrows;
+      const yesPath = branch(() => evaluate(yes), guard);
+      const noPath = branch(() => evaluate(no), guard);
+      // Replay caught callback throws separately so later callbacks only run on the continuing path.
+      if (replayCallbackThrows && possibleThrows !== before) callbackThrowGuard ??= guard;
+      const { flow: left, value: leftValue } = yesPath.result;
+      const { flow: right, value: rightValue } = noPath.result;
+      const values = [leftValue, rightValue].filter((value) => value !== undefined);
+      if (ts.isConditionalExpression(node) && values.length) {
+        const value = choice(node, new Set(values));
+        results.set(node, value);
+        if (guard && leftValue !== rightValue && alternatives.get(value)?.has('undefined')) conditionalGuards.set(value, guard);
+      }
+      if (guard && !split && (left !== right || yesPath.exit.size || noPath.exit.size ||
+          (leftValue !== rightValue && values.some((value) => variants(value).some((v) => views.has(v)))))) split = guard;
+      joinCursors([yesPath.exit, noPath.exit]);
+      if (left === right) return left;
+      if ([left, right].every((flow) => flow === 'break' || flow === 'throw' || flow === 'breakOrThrow')) {
+        return 'breakOrThrow';
+      }
+      return [left, right].every((flow) => !flow || flow === 'break' || flow === 'maybeBreak') ? 'maybeBreak' : 'maybe';
+    }
+    if (ts.isLabeledStatement(node)) {
+      const flow = run(node.statement);
+      return flow === node ? undefined : flow;
     }
     if (ts.isTryStatement(node)) {
       const before = possibleThrows;
@@ -1463,7 +2565,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       let flow = run(node.tryBlock);
       tryDepth--;
       const handler = node.catchClause?.block;
-      if (handler) {
+      if (handler && (flow === 'throw' || possibleThrows !== before)) {
         possibleThrows = before;
         if (flow === 'throw') flow = run(handler);
         else {
@@ -1475,7 +2577,7 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       return (node.finallyBlock && run(node.finallyBlock)) ?? flow;
     }
     if (ts.isSwitchStatement(node)) {
-      run(node.expression);
+      if (run(node.expression) === 'throw') return 'throw';
       const clauses = node.caseBlock.clauses;
       const value = literal(node.expression, self);
       const known = value !== undefined && clauses.every((c) => ts.isDefaultClause(c) || literal(c.expression, self) !== undefined);
@@ -1484,15 +2586,15 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
         const first = match >= 0 ? match : clauses.findIndex(ts.isDefaultClause);
         if (first < 0) return;
         const flow = sequence(clauses.slice(first).flatMap((c) => [...c.statements]));
-        return flow === 'break' ? undefined : flow;
+        return isBreak(flow) ? undefined : flow === 'maybeBreak' || flow === 'breakOrThrow' ? 'maybe' : flow;
       }
       let exit = false;
-      possibly(() => {
-        for (const clause of clauses) {
+      for (const clause of clauses) {
+        possibly(() => {
           const flow = sequence(clause.statements);
-          if (flow && flow !== 'break') exit = true;
-        }
-      });
+          if (flow && !isBreak(flow)) exit = true;
+        });
+      }
       return exit ? 'maybe' : undefined;
     }
     if ((ts.isPostfixUnaryExpression(node) || ts.isPrefixUnaryExpression(node)) &&
@@ -1505,84 +2607,146 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       results.set(node, ts.isPostfixUnaryExpression(node) ? previous : next);
       return;
     }
-    if (ts.isDeleteExpression(node) && ts.isElementAccessExpression(node.expression)) {
-      const access = node.expression;
-      const owner = read(access.expression, self);
-      if (isList(owner)) {
-        const key = keyOf(access.argumentExpression);
-        if (optional || key === '*' || alternatives.has(owner)) uncertainCollections.add(owner);
-        else fields(owner).delete(key);
-        return;
+    if (ts.isDeleteExpression(node)) {
+      if (run(node.expression) === 'throw') return 'throw';
+      const access = accesses.get(unwrapExpression(node.expression));
+      if (!access || (!returns && node.end > evaluationEnd)) return;
+      const { owner, key } = access;
+      const element = ts.isElementAccessExpression(unwrapExpression(node.expression));
+      for (const target of variants(owner)) {
+        const maybe = optional || alternatives.has(owner);
+        const properties = fields(target);
+        if ((views.has(target) && key === 'return') || (arrays.has(target) && key === iteratorKey)) {
+          const previous = properties.get(key);
+          if (previous === undefined) continue;
+          if (maybe) {
+            const method = choice(node, new Set([previous, `${target}.${key}`]));
+            if (branchGuard && method !== previous) conditionalGuards.set(method, branchGuard);
+            properties.set(key, method);
+          } else properties.delete(key);
+        } else if (arrays.has(target) && element) {
+          if (maybe || key === '*') markUncertain(target);
+          else properties.delete(key);
+        }
       }
+      return;
     }
     if (ts.isBinaryExpression(node)) {
       const op = node.operatorToken.kind;
-      if (run(node.left) === 'throw') return 'throw';
+      // Assignment patterns use their defaults only after reading the corresponding value.
+      const pattern = op === ts.SyntaxKind.EqualsToken && ts.isArrayLiteralExpression(unwrapExpression(node.left));
+      if (!pattern && run(node.left) === 'throw') return 'throw';
       const test = takesRight(node, self);
       if (test !== null) {
         const right = () => {
-          run(node.right);
-          if (isAssignment(op) && (returns || node.end <= object.getStart())) write(node.left, read(node.right, self), self);
+          if (run(node.right) === 'throw') return 'throw';
+          if (isAssignment(op) && (returns || node.end <= evaluationEnd)) return write(node.left, read(node.right, self), self);
         };
-        if (test === undefined) possibly(right);
-        else if (test) right();
+        if (test === undefined) {
+          const guard = shortCircuitGuard(node, self);
+          const before = possibleThrows;
+          const path = branch(right, guard);
+          joinCursors([path.exit, new Map()]);
+          if (replayCallbackThrows && possibleThrows !== before) callbackThrowGuard ??= guard;
+          if (path.exit.size || path.result === 'throw') split ??= guard;
+        } else {
+          const left = read(node.left, self);
+          const flow = test ? right() : undefined;
+          if (flow) return flow;
+          if (returns || node.end <= evaluationEnd) results.set(node, test ? read(node.right, self) : left);
+        }
         return;
       }
       const left = op === ts.SyntaxKind.EqualsToken ? undefined : read(node.left, self);
       if (left !== undefined) results.set(unwrapExpression(node.left), left);
-      if (run(node.right) === 'throw') return 'throw';
-      if (!returns && node.end > object.getStart()) return;
+      const entersPattern = pattern && !returns && contains(node.left, object);
+      // The RHS is evaluated before the pattern, even when it follows the receiver in source.
+      const end = evaluationEnd;
+      if (entersPattern) evaluationEnd = node.right.end;
+      const flow = run(node.right);
+      evaluationEnd = end;
+      if (flow === 'throw') return flow;
+      if (!returns && !entersPattern && node.end > evaluationEnd) return;
       const right = read(node.right, self);
       const value = left === undefined || op === ts.SyntaxKind.CommaToken ? right : calculate(op, left, right);
-      if (isAssignment(op)) write(node.left, value ?? id(node), self);
+      if (isAssignment(op) && write(node.left, value ?? id(node), self, returns) === 'throw') return 'throw';
       if (value !== undefined) results.set(node, value);
       return;
     }
     if (ts.isForOfStatement(node) || ts.isForInStatement(node)) {
-      run(node.expression);
-      const list = read(node.expression, self);
+      if (run(node.expression) === 'throw') return 'throw';
+      const input = read(node.expression, self);
+      const list = ts.isForOfStatement(node) ? acquireArrayIterator(input, node, self) : input;
+      if (ts.isForOfStatement(node)) checkIteratorAdvance(list);
       const pass = (item: string) => {
         const outer = scopes;
         const caller = frame;
         frame = `${id(node)}:iteration:${++invocation}`;
-        if (ts.isVariableDeclarationList(node.initializer)) {
-          if (node.initializer.flags & ts.NodeFlags.BlockScoped) scopes = [new Map(), ...scopes];
-          bind(node.initializer.declarations[0], item, self, returns);
-        } else write(node.initializer, item, self);
-        const flow = run(node.statement);
-        frame = caller;
-        scopes = outer;
-        return flow;
+        try {
+          let initializer: Flow;
+          if (ts.isVariableDeclarationList(node.initializer)) {
+            if (node.initializer.flags & ts.NodeFlags.BlockScoped) scopes = [new Map(), ...scopes];
+            initializer = bind(node.initializer.declarations[0], item, self, returns);
+          } else initializer = write(node.initializer, item, self, returns);
+          return initializer ?? run(node.statement);
+        } finally {
+          frame = caller;
+          scopes = outer;
+        }
       };
       if (ts.isForOfStatement(node) && iterable(list)) {
         let mayBreak = false;
-        for (const item of iterate(list, node)) {
-          if (uncertain(list) || mayBreak) possibly(() => { if (pass(item)) mayBreak = true; });
-          else {
-            const flow = pass(item);
-            if (flow === 'break') break;
-            if (flow === 'stop' || flow === 'throw') return flow;
-            mayBreak = flow === 'maybe';
+        const view = views.get(list);
+        const skipped = new Set<number>();
+        const values = iterate(list, node);
+        let step = values.next();
+        while (!step.done) {
+          const item = step.value;
+          const maybePass: boolean = uncertain(list) || mayBreak;
+          const completion: Flow = maybePass ? possibly(() => pass(item)) : pass(item);
+          const flow: Flow = completion === node ? undefined : completion;
+          if (loopBreak(flow, node) || flow === 'breakOrThrow') {
+            closeGenerator(view, node);
+            mayBreak ||= flow === 'breakOrThrow';
+            break;
           }
+          if (flow && flow !== 'maybe' && flow !== 'maybeBreak' && (!maybePass || view?.body)) {
+            closeGenerator(view, node);
+            return maybePass ? 'maybe' : flow;
+          }
+          mayBreak ||= !!flow;
+          if (mayBreak) {
+            // An early exit closes a generator. Collection iterators can resume here.
+            if (view && !view.body) {
+              for (const cursor of view.cursors) skipped.add(cursor);
+            }
+            const path = branch(() => values.next());
+            joinCursors([path.exit]);
+            step = path.result;
+          } else step = values.next();
         }
+        if (view && skipped.size) setCursors(view, new Set([...view.cursors, ...skipped]));
         return mayBreak ? 'maybe' : undefined;
       }
       let exit = false;
-      possibly(() => { if (pass(id(node))) exit = true; });
+      possibly(() => {
+        const flow = pass(id(node));
+        if (flow && flow !== node && !loopBreak(flow, node)) exit = true;
+      });
       return exit ? 'maybe' : undefined;
     }
     if (ts.isWhileStatement(node) || ts.isForStatement(node)) {
-      if (ts.isForStatement(node) && node.initializer) run(node.initializer);
+      if (ts.isForStatement(node) && node.initializer && run(node.initializer) === 'throw') return 'throw';
       const condition = ts.isWhileStatement(node) ? node.expression : node.condition;
       if (condition) {
-        run(condition);
+        if (run(condition) === 'throw') return 'throw';
         if (truth(condition, self) === false) return;
       }
       let exit = false;
       possibly(() => {
         const flow = run(node.statement);
-        if (flow && flow !== 'break') exit = true;
-        if (ts.isForStatement(node) && node.incrementor && flow !== 'stop' && flow !== 'break') run(node.incrementor);
+        if (flow && flow !== node && !loopBreak(flow, node)) exit = true;
+        if (ts.isForStatement(node) && node.incrementor && (!flow || flow === node || flow === 'maybe' || flow === 'maybeBreak')) run(node.incrementor);
       });
       return exit ? 'maybe' : undefined;
     }
@@ -1596,14 +2760,68 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       }
       const evaluate = (): Flow => {
         if (ts.isCallExpression(node)) {
-          for (const arg of node.arguments) if (run(arg) === 'throw') return 'throw';
-        } else if (ts.isElementAccessExpression(node) && run(node.argumentExpression) === 'throw') return 'throw';
-        if (!returns && node.end > object.getStart()) return;
-        thrown.delete(node);
-        if (ts.isCallExpression(node)) call(node, self);
-        else if (!(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
-                 !ts.isDeleteExpression(node.parent)) results.set(node, read(node, self));
-        if (thrown.has(node)) return 'throw';
+          // Resolve the callee and its receiver before arguments can reassign either.
+          const target = read(node.expression, self);
+          const access = accesses.get(unwrapExpression(node.expression));
+          // A shorter spread shifts later arguments and can leave parameters unset.
+          const slots: Set<string>[] = [];
+          let lengths = new Set([0]);
+          let opaqueFrom: number | undefined;
+          let interrupted = false;
+          for (const arg of node.arguments) {
+            const evaluateArgument = () => run(arg);
+            if ((interrupted ? possibly(evaluateArgument) : evaluateArgument()) === 'throw') return 'throw';
+            if (!returns && arg.end > evaluationEnd) return;
+            const before = possibleThrows;
+            const sequences = ts.isSpreadElement(arg)
+              ? spreadAlternatives(acquireArrayIterator(read(arg.expression, self), arg, self), arg)
+              : [{ values: [read(arg, self)], offsets: [0], prefix: 0, opaqueFrom: undefined }];
+            interrupted ||= possibleThrows !== before;
+            if (incomplete) return;
+            const nextLengths = new Set<number>();
+            for (const { values, offsets, prefix, opaqueFrom: start } of sequences) {
+              const ambiguous = lengths.size > 1 || sequences.length > 1 || offsets.length > 1;
+              for (const length of lengths) {
+                if (start !== undefined) opaqueFrom = Math.min(opaqueFrom ?? Infinity, length + start);
+                for (const offset of offsets) {
+                  if (ambiguous) {
+                    remainingSteps -= Math.max(1, values.length - offset);
+                    if (remainingSteps < 0) { incomplete = true; return; }
+                  }
+                  nextLengths.add(length + values.length - offset);
+                  for (let i = 0; i < values.length - offset; i++) {
+                    (slots[length + i] ??= new Set()).add(values[i < prefix ? i : i + offset]);
+                  }
+                }
+              }
+            }
+            lengths = nextLengths;
+          }
+          if (!returns && node.end > evaluationEnd) return;
+          const minLength = Math.min(...lengths);
+          if (opaqueFrom !== undefined) {
+            opaqueArguments.set(node, opaqueFrom);
+            for (let i = opaqueFrom; i < slots.length; i++) slots[i].add(`${id(node)}:argument:${i}`);
+          } else opaqueArguments.delete(node);
+          const args = slots.map((values, i) => choice(node, i < minLength ? values : values.add('undefined')));
+          if (lengths.size > 1) variableSpreadLength.add(node);
+          else variableSpreadLength.delete(node);
+          thrown.delete(node);
+          const invokeCall = () => call(node, self, args, target, access);
+          if (interrupted) possibly(invokeCall);
+          else invokeCall();
+          if (thrown.has(node)) return 'throw';
+        } else {
+          const owner = read(node.expression, self);
+          if (ts.isElementAccessExpression(node) && run(node.argumentExpression) === 'throw') return 'throw';
+          if (!returns && node.end > evaluationEnd) return;
+          const key = ts.isPropertyAccessExpression(node) ? node.name.text : elementKey(node.argumentExpression, self);
+          accesses.set(node, { owner, key });
+          thrown.delete(node);
+          if (!(ts.isBinaryExpression(node.parent) && node.parent.left === node && node.parent.operatorToken.kind === ts.SyntaxKind.EqualsToken) &&
+              !ts.isDeleteExpression(node.parent)) results.set(node, readField(owner, key, node, self));
+          if (thrown.has(node)) return 'throw';
+        }
       };
       if (!skip) return evaluate();
       skipped.set(node, skip);
@@ -1611,8 +2829,90 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
       results.set(node, skip === 'always' ? 'undefined' : choice(node, new Set(['undefined', read(node, self)])));
       return;
     }
+    if (ts.isArrayLiteralExpression(node)) {
+      // Finish each spread before a later element can mutate its source.
+      const inside = !!returns || node.end <= evaluationEnd;
+      const values: string[] = [];
+      let maySkip = false;
+      let tail: number | undefined;
+      let opaqueFrom = Infinity;
+      let unstableFrom = Infinity;
+      let interrupted = false;
+      for (const element of node.elements) {
+        const evaluateElement = () => run(element);
+        if ((interrupted ? possibly(evaluateElement) : evaluateElement()) === 'throw') return 'throw';
+        if (!returns && element.end > evaluationEnd) break;
+        if (ts.isSpreadElement(element)) {
+          const before = possibleThrows;
+          const input = acquireArrayIterator(read(element.expression, self), element, self);
+          interrupted ||= possibleThrows !== before;
+          const owners = variants(input);
+          if (owners.length > 1 && owners.some((owner) => views.has(owner)) && owners.every(iterable)) {
+            const sequences = spreadAlternatives(input, element);
+            if (incomplete) return;
+            if (inside) {
+              for (const sequence of sequences) {
+                if (sequence.opaqueFrom !== undefined) opaqueFrom = Math.min(opaqueFrom, values.length + sequence.opaqueFrom);
+              }
+              const length = Math.max(...sequences.map(({ values }) => values.length));
+              const minLength = Math.min(...sequences.map(({ values, offsets }) => values.length - offsets.at(-1)!));
+              if (minLength < length) {
+                const start = values.length + minLength;
+                unstableFrom = Math.min(unstableFrom, start);
+                const array = source(node);
+                if (element === node.elements.at(-1) && !maySkip && !uncertainCollections.has(array)) tail = start;
+                markUncertain(array, start);
+              }
+              for (let i = 0; i < length; i++) {
+                const slot = new Set(sequences.flatMap(({ values }) => i < values.length ? [values[i]] : []));
+                values.push(choice(element, slot));
+              }
+            }
+            continue;
+          }
+          const view = views.get(input);
+          const beforeAdvance = possibleThrows;
+          checkIteratorAdvance(input);
+          interrupted ||= possibleThrows !== beforeAdvance;
+          const cursors = view?.cursors;
+          const start = values.length;
+          const exactTail = inside && element === node.elements.at(-1) && !maySkip &&
+            !uncertainCollections.has(source(node)) && view && arrays.has(view.owner) && !uncertain(view.owner);
+          // Some cursors can finish before others, even though all are closed after the spread.
+          const onShorter = inside ? () => {
+            markUncertain(source(node), values.length);
+            if (exactTail) tail ??= values.length;
+          } : undefined;
+          for (const value of iterate(input, element, undefined, onShorter)) if (inside) values.push(value);
+          const opaque = opaqueIteration(input, cursors);
+          if (opaque !== undefined) opaqueFrom = Math.min(opaqueFrom, start + opaque);
+          else if (uncertain(input)) unstableFrom = Math.min(unstableFrom, start + (view ? 0 : stablePrefix(input)));
+          maySkip ||= uncertain(input);
+        } else if (inside) {
+          if (ts.isOmittedExpression(element)) values.length++;
+          else values.push(read(element, self));
+        }
+      }
+      if (inside) {
+        const array = arrayValue(node, values, false, opaqueFrom < Infinity ? Math.min(opaqueFrom, unstableFrom) : undefined);
+        if (opaqueFrom === Infinity && unstableFrom < Infinity) markUncertain(array, unstableFrom);
+        if (opaqueFrom === Infinity && tail !== undefined) optionalArrayTail.set(array, tail);
+      }
+      return;
+    }
+    // A write inside a binding default observes the declaration's later source initializer first.
+    if (!returns && ts.isVariableDeclaration(node) && ts.isArrayBindingPattern(node.name) && node.initializer && contains(node.name, object)) {
+      const end = evaluationEnd;
+      evaluationEnd = node.initializer.end;
+      const flow = run(node.initializer);
+      evaluationEnd = end;
+      if (flow === 'throw') return flow;
+      return bind(node, read(node.initializer, self), self);
+    }
+    // The binding pattern evaluates its defaults after the declaration's initializer.
+    if (ts.isArrayBindingPattern(node)) return;
     if (ts.forEachChild(node, (child) => run(child) === 'throw' || undefined)) return 'throw';
-    if (!returns && node.end > object.getStart()) return;
+    if (!returns && node.end > evaluationEnd) return;
     // A caller that does not await this promise can reach its next write before the callback resumes.
     if (detached && ts.isAwaitExpression(node)) optional = true;
     if (ts.isObjectLiteralExpression(node)) {
@@ -1624,41 +2924,83 @@ function identityOf(object: ts.Expression, checker: ts.TypeChecker): string {
           owner.set(propertyKey(p.name), read(ts.isPropertyAssignment(p) ? p.initializer : p.name, self));
         }
       }
-    } else if (ts.isArrayLiteralExpression(node)) {
-      const values: string[] = [];
-      for (const element of node.elements) {
-        if (ts.isOmittedExpression(element)) values.length++;
-        else if (ts.isSpreadElement(element)) values.push(...items(read(element.expression, self), element));
-        else values.push(read(element, self));
-      }
-      arrayValue(node, values, node.elements.some((e) => ts.isSpreadElement(e) && uncertain(read(e.expression, self))));
     } else if (ts.isNewExpression(node) && ts.isIdentifier(node.expression) && ['Set', 'Map', 'WeakMap'].includes(node.expression.text)) {
       const owner = source(node);
-      const entries = new Map<string, [string, string]>();
+      const entries = new Map<string, MapEntry>();
       maps.set(owner, entries);
       if (node.expression.text === 'Set') sets.add(owner);
       const arg = node.arguments?.[0];
       if (arg) {
-        const input = read(arg, self);
-        if (uncertain(input)) uncertainCollections.add(owner);
+        const input = acquireArrayIterator(read(arg, self), node, self);
+        checkIteratorAdvance(input);
+        const view = views.get(input);
+        const cursors = view?.cursors;
+        const canIterate = input !== 'undefined' && primitive(input) !== null;
+        const opaque = canIterate ? opaqueIteration(input, cursors) : undefined;
+        if (uncertain(input)) mapsWithUncertainInput.add(owner);
+        const backing = view?.owner ?? input;
+        const start = view?.cursors.values().next().value ?? 0;
+        const limit = view?.escaped || (cursors?.size ?? 0) > 1 ? 0 : opaque ?? Infinity;
+        let index = 0;
+        let prefix = 0;
+        let knownPrefixKeys = true;
         for (const item of iterate(input, node)) {
+          const stable = Math.min(limit, Math.min(stablePrefix(backing), optionalArrayTail.get(backing) ?? Infinity) - start);
+          const maybe = index++ >= stable;
           const [key, value] = sets.has(owner) ? [item, item] : items(item, node);
-          if (key && value) entries.set(mapKey(key), [key, value]);
+          if (key && value) {
+            // Only definite, distinct insertions contribute to the prefix before an opaque tail.
+            if (!maybe && (prefix === 0 || knownPrefixKeys)) {
+              knownPrefixKeys &&= knownMapKey(key);
+              if ((!prefix || knownPrefixKeys) && !entries.has(mapKey(key))) prefix++;
+            }
+            setMapEntry(owner, entries, key, value, node, maybe);
+          }
+        }
+        if (canIterate && (opaque !== undefined || opaqueIteration(input, cursors) !== undefined)) {
+          if (!sets.has(owner)) {
+            for (const entry of entries.values()) entry[1] = choice(node, new Set([entry[1], `${id(node)}:value`]));
+          }
+          markOpaqueTail(owner, prefix);
         }
       }
     } else if (ts.isVariableDeclaration(node)) {
-      bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
+      return bind(node, node.initializer ? read(node.initializer, self) : 'undefined', self, returns);
     } else if (ts.isReturnStatement(node)) {
       returns?.add(node.expression ? read(node.expression, self) : 'undefined');
       return 'stop';
     } else if (ts.isThrowStatement(node)) {
       possibleThrows++;
       return 'throw';
-    } else if (ts.isBreakStatement(node)) return 'break';
-    else if (ts.isContinueStatement(node)) return 'maybe';
+    } else if (ts.isBreakStatement(node)) {
+      if (!node.label) return 'break';
+      for (let parent = node.parent; parent; parent = parent.parent) {
+        if (ts.isLabeledStatement(parent) && parent.label.text === node.label.text) return parent;
+      }
+      return 'break';
+    } else if (ts.isContinueStatement(node)) {
+      for (let parent = node.parent; parent; parent = parent.parent) {
+        if (node.label) {
+          if (!ts.isLabeledStatement(parent) || parent.label.text !== node.label.text) continue;
+          let target = parent.statement;
+          while (ts.isLabeledStatement(target)) target = target.statement;
+          return ts.isIterationStatement(target, false) ? target : 'maybe';
+        }
+        if (ts.isIterationStatement(parent, false)) return parent;
+      }
+      return 'maybe';
+    }
   };
   visit(scope, 'this');
-  return incomplete ? id(object) : read(object, 'this');
+  const value = reached && !incomplete ? read(object, 'this') : undefined;
+  const access = object.parent;
+  if (ts.isPropertyAccessExpression(access) && access.expression === object && access.questionDotToken &&
+      (value === 'undefined' || (value !== undefined && primitive(value) === null))) {
+    exclude(object);
+    reached = reachedWithoutGuess = false;
+  }
+  return { reached, reachedWithoutGuess, excluded, incomplete, remainingSteps,
+    split: callbackThrowGuard ?? iteratorMethodGuard ?? (views.size ? split : undefined) ?? mapLookupGuard, value };
 }
 
 /** Writes through one transaction object commit together, also in a helper that receives it. */
@@ -2788,6 +4130,13 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
     };
     for (const { site, callNode, region } of entry.writes) {
       const receiver = !site.atomicRegion && ts.isPropertyAccessExpression(callNode.expression) ? callNode.expression.expression : undefined;
+      const alarmReceiver = site.store === 'do_alarm' ? receiver : undefined;
+      const kvReceiver = site.store === 'do_sync_kv' && receiver && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
+        ? receiver.expression : undefined;
+      const object = alarmReceiver ?? kvReceiver;
+      const identity = object && receiverIdentity(object, checker);
+      // Keep every detected write in the inventory. Only reachable writes can add a commit step.
+      if (object && identity === undefined) continue;
       addStep(
         {
           node: callNode,
@@ -2797,9 +4146,8 @@ export function analyzeDurableWrites(root: string, extraFiles: Record<string, st
           inLoop: isInsideLoop(callNode, entry.node),
           onlyPrepares: site.operation.startsWith('d1.prepare('),
           direct: true,
-          alarmStorage: receiver && site.store === 'do_alarm' ? identityOf(receiver, checker) : undefined,
-          kvStorage: receiver && site.store === 'do_sync_kv' && ts.isPropertyAccessExpression(receiver) && receiver.name.text === 'kv'
-            ? identityOf(receiver.expression, checker) : undefined,
+          alarmStorage: alarmReceiver ? identity : undefined,
+          kvStorage: kvReceiver ? identity : undefined,
           asCallback: false,
         },
         site.atomicRegion,

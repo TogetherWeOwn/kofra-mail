@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { stripTypeScriptTypes } from 'node:module';
 import path from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -995,6 +996,16 @@ const overloadedSave = `function save(k: string): Promise<void>; function save(k
   async function save(k: string | number) { await bucket.put(String(k), '1'); }`;
 const storageCases: typeof VERDICTS = {};
 for (const [label, setup, change, expected, receiver = 'h.s'] of [
+  ['holder destructured from Set', 'const h = { s };', 'const [first] = new Set([h]); first.s = x;', 'multi'],
+  ['holder destructured from Map iterator', 'const h = { s };', 'const [first] = new Map([[0, h]]).values(); first.s = x;', 'multi'],
+  ['holder destructured from array iterator', 'const h = { s };', 'const [first] = [h].values(); first.s = x;', 'multi'],
+  ['copied holder destructured from iterator', 'const h = { s };', 'const [first] = [{ ...h }].values(); first.s = x;', 'single'],
+  ['destructuring consumes the next iterator value', 'const h = { s }; const values = [s].values();',
+    'h.s = x; const [first] = values; for (const value of values) h.s = value;', 'multi'],
+  ['a call captures its first argument before a later increment', 'const h = { s }; let i = 0;',
+    'function select(n: number, ignored: number) { if (n === 0) h.s = x; } select(i, i++);', 'multi'],
+  ['a later increment does not change the first argument', 'const h = { s }; let i = 0;',
+    'function select(n: number, ignored: number) { if (n === 1) h.s = x; } select(i, i++);', 'single'],
   ['sparse literal skips reset', 'const h = { s }; const a = [,];', 'h.s = x; a.forEach(() => { h.s = s; });', 'multi'],
   ['sparse literal skips change', 'const h = { s }; const a = [,];', 'a.forEach(() => { h.s = x; });', 'single'],
   ['sparse map keeps last index', 'const h = { s }; const a = [s, , x];', 'a.map(v => v).forEach((v, i) => { if (i === 2 && v) h.s = v; });', 'multi'],
@@ -1102,6 +1113,50 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
   ['iterator after next', 'const h = { s }; const it = [s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'multi'],
   ['partly consumed iterator', 'const h = { s }; const it = [x, s].values();', 'h.s = x; it.next(); for (const v of it) h.s = v;', 'single'],
   ['conditional consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) it.next(); for (const v of it) h.s = v;', 'multi'],
+  ['partial destructuring after conditional consumption', 'const h = { s }; const it = [s, x].values();',
+    'if (s === x) Array.from(it); const [first] = it; for (const v of it) h.s = v;', 'multi'],
+  ['default after conditional iterator exhaustion', 'const h = { s }; const it = [s].values();',
+    'if (s === x) Array.from(it); const [first = x] = it; h.s = first;', 'multi'],
+  ['default on second read after conditional iterator exhaustion', 'const h = { s }; const it = [x, s].values();',
+    'if (s === x) Array.from(it); const [first] = it; const [last = x] = it; h.s = last;', 'multi'],
+  ['array iterator binding after conditional removal', 'const h = { s }; const a = [s];',
+    'if (Math.random() < 0.5) a.pop(); const [first = x] = a.values(); h.s = first;', 'multi'],
+  ['array iterator binding after conditional filtering', 'const h = { s }; const a = [s].filter(() => Math.random() < 0.5);',
+    'const [first = x] = a.values(); h.s = first;', 'multi'],
+  ['set binding after conditional deletion', 'const h = { s }; const a = new Set([s]);',
+    'if (Math.random() < 0.5) a.delete(s); const [first = x] = a; h.s = first;', 'multi'],
+  ['map iterator binding after conditional deletion', 'const h = { s }; const a = new Map([[0, s]]);',
+    'if (Math.random() < 0.5) a.delete(0); const [first = x] = a.values(); h.s = first;', 'multi'],
+  ['same store default after conditional array removal', 'const h = { s }; const a = [s];',
+    'if (Math.random() < 0.5) a.pop(); const [first = s] = a.values(); h.s = first;', 'single'],
+  ['same store default after conditional array filtering', 'const h = { s }; const a = [s].filter(() => Math.random() < 0.5);',
+    'const [first = s] = a.values(); h.s = first;', 'single'],
+  ['same store default after conditional set deletion', 'const h = { s }; const a = new Set([s]);',
+    'if (Math.random() < 0.5) a.delete(s); const [first = s] = a; h.s = first;', 'single'],
+  ['same store default after conditional map deletion', 'const h = { s }; const a = new Map([[0, s]]);',
+    'if (Math.random() < 0.5) a.delete(0); const [first = s] = a.values(); h.s = first;', 'single'],
+  ['stable first store after conditional tail removal', 'const h = { s }; const a = [s, x];',
+    'if (Math.random() < 0.5) a.pop(); const [first = s] = a.values(); h.s = first;', 'single'],
+  ['stable first store after conditional set tail deletion', 'const h = { s }; const a = new Set([s, x]);',
+    'if (Math.random() < 0.5) a.delete(x); const [first = s] = a; h.s = first;', 'single'],
+  ['stable first store after conditional map tail deletion', 'const h = { s }; const a = new Map([[0, s], [1, x]]);',
+    'if (Math.random() < 0.5) a.delete(1); const [first = s] = a.values(); h.s = first;', 'single'],
+  ['same store default after draining a two-item iterator', 'const h = { s }; const it = [s, x].values();',
+    'if (Math.random() < 0.5) Array.from(it); const [first = s] = it; h.s = first;', 'single'],
+  ['second iterator binding uses the value before its default', 'const h = { s }; const it = [s, x].values();',
+    'const [a] = it; const [b = a] = it; h.s = b;', 'multi'],
+  ['second iterator binding keeps the copied holder', 'const h = { s }; const it = [h, { ...h }].values();',
+    'const [a] = it; const [b = a] = it; b.s = x;', 'single'],
+  ['second iterator binding keeps a copied holder separate from the active store', 'const h = { s }; const it = [h, { ...h }].values();',
+    'h.s = x; const [a] = it; const [b = a] = it; b.s = s;', 'multi'],
+  ['array assignment before another iterator binding can move to a distinct store', 'const h = { s }; const it = [s, x].values();',
+    'let a; [a] = it; const [b = x] = it; h.s = b;', 'multi'],
+  ['array assignment can exhaust an iterator before the binding default', 'const h = { s }; const it = [s].values();',
+    'let a; [a] = it; const [b = x] = it; h.s = b;', 'multi'],
+  ['iterator binding after array assignment keeps a copied holder separate', 'const h = { s }; const it = [h, { ...h }].values();',
+    'let a; [a] = it; const [b = { ...h }] = it; b.s = x;', 'single'],
+  ['iterator binding after array assignment keeps a copied holder from resetting the active store', 'const h = { s }; const it = [h, { ...h }].values();',
+    'h.s = x; let a; [a] = it; const [b = { ...h }] = it; b.s = s;', 'multi'],
   ['unknown prior consumption', 'const h = { s }; const it = [x].values();', 'if (s === x) Array.from(it); for (const v of it) h.s = v;', 'multi'],
   ['set clear through element access', 'const h = { s }; const a = new Set([s]);', 'h.s = x; a["clear"](); a.forEach(v => { h.s = v; });', 'multi'],
   ['set callback by index', 'const h = { s }; const a = new Set([x]);', 'a["forEach"](v => { h.s = v; });', 'multi'],
@@ -1324,6 +1379,77 @@ for (const [label, setup, change, expected, receiver = 'h.s'] of [
     void ${receiver}.setAlarm(1); ${change} ${receiver}.kv.put('b', 2);
   }`];
 }
+for (const [label, order, change, expected] of [
+  ['empty assignment runs its default', '',
+    'let v = s, a; [a = (v = x)] = [];', 'multi'],
+  ['present assignment skips its default', 's',
+    'let v = s, a; [a = (v = x)] = [s];', 'single'],
+  ['exhausted spread runs its default', 's',
+    'const h = { s }; let r; it.next(); [r = (h.s = x)] = [...it]; const v = h.s;', 'multi'],
+  ['remaining spread skips its default', 's, s',
+    'const h = { s }; let r; it.next(); [r = (h.s = x)] = [...it]; const v = h.s;', 'single'],
+  ['default writes to original holder', '',
+    'const h = { s }, other = { s }; let dest = h; [dest.s = (dest = other, x)] = it; const v = h.s;', 'multi'],
+  ['default leaves replacement holder alone', '',
+    'const h = { s }, other = { s }; let dest = h; [dest.s = (dest = other, x)] = it; const v = other.s;', 'single'],
+  ['conditional next may select second store', 's, x',
+    'if (Math.random() < 0.5) it.next(); const [v = s] = it;', 'multi'],
+  ['conditional next keeps identical stores', 's, s',
+    'if (Math.random() < 0.5) it.next(); const [v = x] = it;', 'single'],
+  ['conditional drain may leave first store', 'x, s',
+    'if (Math.random() < 0.5) Array.from(it); const [v = s] = it;', 'multi'],
+  ['conditional drain skips the second store', 's, x',
+    'let v; if (Math.random() < 0.5) Array.from(it); [v = s] = it;', 'single'],
+  ['conditional drain may run assignment default', 's',
+    'let v = s, r; if (Math.random() < 0.5) Array.from(it); [r = (v = x)] = it;', 'multi'],
+  ['assignment default after conditional drain and definite exhaustion', 's',
+    'let v = s, r; if (Math.random() < 0.5) Array.from(it); it.next(); [r = (v = x)] = it;', 'multi'],
+  ['assignment default after conditional drain and full traversal', 's, s',
+    'let v = s, r; if (Math.random() < 0.5) Array.from(it); Array.from(it); [r = (v = x)] = it;', 'multi'],
+  ['conditional drain followed by a loop break can leave the second store', 's, x',
+    'if (Math.random() < 0.5) Array.from(it); for (const item of it) break; const [v = s] = it;', 'multi'],
+  ['conditional drain followed by a loop break keeps identical stores', 's, s',
+    'if (Math.random() < 0.5) Array.from(it); for (const item of it) break; const [v = s] = it;', 'single'],
+  ['conditional advance cannot exhaust two items', 's, x',
+    'let v = s, r; if (Math.random() < 0.5) it.next(); [r = (v = x)] = it;', 'single'],
+  ['partial loop may leave the second store', 's, x',
+    'if (Math.random() < 0.5) for (const item of it) { if (Math.random() < 0.5) break; } const [v = s] = it;', 'multi'],
+  ['partial loop keeps identical stores', 's, s',
+    'if (Math.random() < 0.5) for (const item of it) { if (Math.random() < 0.5) break; } const [v = s] = it;', 'single'],
+  ['spread before shift', 's, x', 'const [a] = it; const [v] = [...it, arr.shift()!];', 'multi'],
+  ['spread before shift keeps s', 'x, s', 'const [a] = it; const [v] = [...it, arr.shift()!];', 'single'],
+  ['assigned spread before shift', 's, x', 'let a, v; [a] = it; [v] = [...it, arr.shift()!];', 'multi'],
+  ['assigned spread before shift keeps s', 'x, s', 'let a, v; [a] = it; [v] = [...it, arr.shift()!];', 'single'],
+  ['assignment before binding default', 's, x', 'let a; [a] = it; const [v = s] = it;', 'multi'],
+  ['assignment before assignment default', 's, x', 'let a, v; [a] = it; [v = s] = it;', 'multi'],
+  ['assignment skips default', 'x, s', 'let a, v; [a] = it; [v = x] = it;', 'single'],
+  ['assignment takes default on exhaustion', 'x', 'let a, v; [a] = it; [v = s] = it;', 'single'],
+  ['conditional assignment leaves cursor uncertain', 's, x', 'let a, v; if (s !== x) [a] = it; [v = s] = it;', 'multi'],
+  ['binding after conditional assignment', 's, x', 'let a; if (s !== x) [a] = it; const [v = s] = it;', 'multi'],
+  ['spread after conditional assignment', 's, x', 'let a; if (s !== x) [a] = it; const [v] = [...it, arr.shift()!];', 'multi'],
+  ['index before later increment', 's, x', 'let i = 0; const v = pick(arr[i], i++);', 'single'],
+  ['index before later increment selects x', 'x, s', 'let i = 0; const v = pick(arr[i], i++);', 'multi'],
+  ['index after earlier increment', 'x, s', 'let i = 0; function last(n: number, store: DurableObjectStorage) { return store; } const v = last(i++, arr[i]);', 'single'],
+  ['captured index in helper', 's, x', 'let i = 0; function at(n: number, ignored: number) { return arr[n]; } const v = at(i, i++);', 'single'],
+  ['call captures a function before an argument reassigns it', '',
+    'let select = (_: unknown) => x; const v = select(select = () => s);', 'multi'],
+  ['call captures a method receiver before an argument reassigns it', '',
+    'let target = { s, update(_: unknown) { this.s = x; } }; const first = target, other = { ...target }; target.update(target = other); const v = first.s;', 'multi'],
+  ['computed access captures its receiver before evaluating the key', '',
+    'let target = [s]; const other = [x]; const v = target[(target = other, 0)];', 'single'],
+  ['Object.assign captures a source before a later argument reassigns it', '',
+    'const dest = { s }; let from = { s: x }; Object.assign(dest, from, (from = { s }, {})); const v = dest.s;', 'multi'],
+  ['unknown index', 's, x', 'let i = s === x ? 0 : 1; const v = pick(arr[i], i++);', 'multi'],
+] as const) {
+  storageCases[`receiver evaluation order: ${label}`] = ['run', expected, `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function pick(first: DurableObjectStorage, ignored: number) { return first; }
+      const arr = [${order}], it = arr.values();
+      void s.setAlarm(1);
+      ${change}
+      v.kv.put('b', 2);
+    }`];
+}
 const followUps: typeof VERDICTS = {
   'set of stores deletion is local': ['del', 'none', `
     export function del(s: DurableObjectStorage) { const pending = new Set([s]); pending.delete(s); }`],
@@ -1343,6 +1469,22 @@ const followUps: typeof VERDICTS = {
       await bucket.delete('b');
     }`],
   ...storageCases,
+  'argument spread drains an iterator before a write in a later argument': ['run', 'multi', `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function ignore(...args: unknown[]) {}
+      const it = [s].values();
+      let v = s;
+      void s.setAlarm(1);
+      ignore(...it, ([v = x] = it, v.kv.put('b', 2)));
+    }`],
+  'argument spread keeps the same store for a write in a later argument': ['run', 'single', `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage) {
+      function ignore(...args: unknown[]) {}
+      const it = [x].values();
+      let v = s;
+      void s.setAlarm(1);
+      ignore(...it, ([v = s] = it, v.kv.put('b', 2)));
+    }`],
   'catch restores after rejected selection': ['run', 'single', `
     export async function run(s: DurableObjectStorage, x: DurableObjectStorage) {
       const h = { s };
@@ -1563,6 +1705,1078 @@ const followUps: typeof VERDICTS = {
   'an external write inside nested transactions': ['save', 'multi', `export async function save(s: DurableObjectStorage) {
     await s.transaction(async () => { await s.transaction(async t => { await t.put('a', 1); await bucket.delete('b'); }); }); }`],
 };
+const replayFlags = Array.from({ length: 12 }, (_, i) => `f${i}`);
+const unrelatedAdvances = `const it = [0].values(); ${replayFlags.map((flag) => `if (${flag}) it.next();`).join(' ')}`;
+const replayRegressions = [
+  ['generator throw skips the write after consuming it',
+    "function* gen() { h.store = x; throw 1; } try { Array.from(flag ? gen() : [s].values()); h.store.kv.put('b', 2); } catch {}", 'single'],
+  ['generator exhaustion reaches the write with the changed receiver',
+    "function* gen() { h.store = x; } try { Array.from(flag ? gen() : [s].values()); h.store.kv.put('b', 2); } catch {}", 'multi'],
+  ['unrelated advances leave the receiver stable',
+    `${unrelatedAdvances} s.kv.put('b', 2);`, 'single', replayFlags],
+  ['unrelated advances still allow a reassigned receiver',
+    `${unrelatedAdvances} if (flag) s = x; s.kv.put('b', 2);`, 'multi', replayFlags],
+  ['continue skips an iterator advance',
+    "const it = [s, x].values(); for (const _ of [0]) { continue; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['continue leaves a distinct first item',
+    "const it = [x, s].values(); for (const _ of [0]) { continue; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['labelled continue skips both the inner and outer advances',
+    "const it = [s, x].values(); outer: for (const _ of [0]) { for (const _ of [0]) { continue outer; } it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['labelled continue preserves the cursor on the distinct item',
+    "const it = [s, x].values(); outer: for (const _ of [0]) { for (const _ of [0]) { it.next(); continue outer; } it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['boolean comparisons advance together',
+    "const it = [s, x].values(); if (flag === true) it.next(); if (flag === true) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a changed boolean comparison can expose the distinct item',
+    "const it = [s, x].values(); if (flag === true) it.next(); flag = !flag; if (flag === true) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['negated boolean aliases retain the original value across reassignment',
+    "const it = [s, x].values(); const skip = !flag; if (flag === true) it.next(); flag = false; if (false === skip) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a changed negated alias can expose the distinct item',
+    "const it = [s, x].values(); let skip = !flag; if (flag === true) it.next(); skip = !skip; if (false === skip) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['conditional parameter default consumes only the unshortened array',
+    "const a = [s, x], it = a.values(); if (flag) a.pop(); function pick(v = (it.next(), it.next(), s)) {} pick(flag ? s : undefined); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['conditional parameter default can leave a distinct binding fallback',
+    "const a = [s, x], it = a.values(); if (flag) a.pop(); function pick(v = (it.next(), it.next(), s)) {} pick(flag ? s : undefined); const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+] as const;
+
+const iteratorReviewCases = [
+  ...replayRegressions,
+  ['an outer block break skips the following advance',
+    "const it = [s, s, x].values(); label: { for (const _ of it) break label; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a local break reaches the following advance',
+    "const it = [s, s, x].values(); label: { for (const _ of it) break; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a loop throw skips the guarded advance',
+    "const it = [s, s, x].values(); try { for (const _ of it) { if (flag) break; else throw 0; } if (!flag) it.next(); } catch {} const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a loop break reaches the guarded advance',
+    "const it = [s, s, x].values(); try { for (const _ of it) { if (flag) break; else throw 0; } if (flag) it.next(); } catch {} const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a literal spread can drain the original iterator before replay',
+    "const it = [s].values(); const a = flag ? it : [s, x].values(); const b = [...a]; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['a literal spread can drain either iterator with the same default',
+    "const it = [s].values(); const a = flag ? it : [s, x].values(); const b = [...a]; const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a conditional spread can exhaust an iterator through an alias',
+    "const it = [s].values(); const a = flag ? it : [s].values(); const b = [...a]; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['an unreachable conditional spread leaves the original iterator open',
+    "const it = [s].values(); const a = flag ? it : [s].values(); if (false) void [...a]; const [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['a discarded literal spread can exhaust the selected iterator',
+    "const it = [s].values(); void [...(flag ? it : [s].values())]; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['a discarded literal spread can select the fresh iterator only',
+    "const it = [s].values(); void [...(false ? it : [s].values())]; const [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['an enclosing label bypasses the rest of the block',
+    "const it = [s, s, x].values(); outer: { for (const _ of it) break outer; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['an enclosing label can leave a distinct value available',
+    "const it = [s, x, s].values(); outer: { for (const _ of it) break outer; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a catch advances from the throw cursor',
+    "const a = [s, s, x].values(); try { for (const _ of a) { if (flag) { a.next(); throw 1; } break; } } catch { a.next(); } const [v = s] = a; v.kv.put('b', 2);", 'single'],
+  ['a catch can advance to a distinct value from the throw cursor',
+    "const a = [s, s, s, x].values(); try { for (const _ of a) { if (flag) { a.next(); throw 1; } break; } } catch { a.next(); } const [v = s] = a; v.kv.put('b', 2);", 'multi'],
+  ['a throw after a conditional break skips the second advance',
+    "const it = [s, s, x].values(); try { for (const _ of it) { if (flag) break; throw 1; } if (!flag) it.next(); } catch {} const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a guard selects the throw cursor after the catch',
+    "const it = [s, s, x].values(); try { for (const _ of it) { if (flag) break; it.next(); throw 1; } } catch {} if (flag) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a guard can advance the shorter path to the same cursor',
+    "const it = [s, s, s, x].values(); try { for (const _ of it) { if (flag) break; it.next(); throw 1; } } catch {} if (flag) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a conditional holder can expose the original iterator to a literal spread',
+    "const it = [s].values(); const fresh = [s].values(); const a = flag ? { it } : { it: fresh }; void [...a.it]; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['a conditional holder can expose either iterator with the same default',
+    "const it = [s].values(); const fresh = [s].values(); const a = flag ? { it } : { it: fresh }; void [...a.it]; const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a literal spread through a holder can leave an empty snapshot',
+    "const it = [s].values(), fresh = [].values(); const a = flag ? { it } : { it: fresh }; const snapshot = [...a.it]; const [v = x] = snapshot.values(); v.kv.put('b', 2);", 'multi'],
+  ['an empty snapshot through a holder can use the alarm store',
+    "const it = [s].values(), fresh = [].values(); const a = flag ? { it } : { it: fresh }; const snapshot = [...a.it]; const [v = s] = snapshot.values(); v.kv.put('b', 2);", 'single'],
+  ['a literal spread keeps the cursor after next and drains the selected iterator',
+    "const it = [x, s].values(); it.next(); const alias = flag ? it : [s].values(); const snapshot = [...alias]; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['a labeled break from an inner loop resumes after its target loop',
+    "const it = [s, s, x].values(); outer: for (const _ of [0]) { for (const _ of it) break outer; it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a catch is unreachable after a local break with no throw',
+    "const it = [s, s, x].values(); try { for (const _ of it) break; } catch { it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['an aliased guard selects the throw cursor after the catch',
+    "const it = [s, s, x].values(); const skip = flag; try { for (const _ of it) { if (skip) break; it.next(); throw 1; } } catch {} if ((!flag)) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['an aliased guard can read a distinct value on the throwing path',
+    "const it = [s, s, x, x].values(); const skip = flag; try { for (const _ of it) { if (skip) break; it.next(); throw 1; } } catch {} if ((!flag)) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['argument spread can select the iterator for a different store',
+    "const it = flag ? [s].values() : [x].values(); function pick(v = s, ...rest) { return v; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['argument spread selects the same store from either iterator',
+    "const it = flag ? [s].values() : [s, x].values(); function pick(v = x, ...rest) { return v; } pick(...it).kv.put('b', 2);", 'single'],
+  ['argument spread omits the unreachable iterator',
+    "const it = true ? [s].values() : [x].values(); function pick(v = x, ...rest) { return v; } pick(...it).kv.put('b', 2);", 'single'],
+  ['two advances in one branch skip the middle store',
+    "const it = [s, x, s].values(); if (flag) { it.next(); it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['two advances through an alias can reach a different third store',
+    "const it = [s, s, x].values(); const alias = it; if (flag) { it.next(); alias.next(); } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['two unreachable advances leave the first store',
+    "const it = [s, s, x].values(); if (false) { it.next(); it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['an advance after a drain in the same branch stays exhausted',
+    "const it = [s, x].values(); if (flag) { Array.from(it); it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['an advance after a drain can leave a different default store',
+    "const it = [s, s].values(); if (flag) { Array.from(it); it.next(); } const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['an unreachable drain and advance leave the default unused',
+    "const it = [s, x].values(); if (false) { Array.from(it); it.next(); } const [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['explicit generator return discards the next yield',
+    "function* stores() { yield s; yield x; } const it = stores(); it.next(); it.return(undefined); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['explicit generator return can expose a different default store',
+    "function* stores() { yield s; yield s; } const it = stores(); it.next(); it.return(undefined); const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['an unreachable generator return leaves the next yield available',
+    "function* stores() { yield s; yield x; } const it = stores(); it.next(); if (false) it.return(undefined); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['for-of break can expose a different generator default',
+    "function* stores() { yield s; yield s; } const it = stores(); for (const _ of it) break; const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['for-of break discards a different generator yield',
+    "function* stores() { yield s; yield x; } const it = stores(); for (const _ of it) break; const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['for-of throw can expose a different generator default',
+    "function* stores() { yield s; yield s; } const it = stores(); try { for (const _ of it) throw 1; } catch {} const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['for-of throw discards a different generator yield',
+    "function* stores() { yield s; yield x; } const it = stores(); try { for (const _ of it) throw 1; } catch {} const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['for-of break leaves the array iterator open',
+    "const it = [s, s].values(); for (const _ of it) break; const [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['for-of throw leaves the array iterator open',
+    "const it = [s, x].values(); try { for (const _ of it) throw 1; } catch {} const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a skipped for-of leaves the generator untouched',
+    "function* stores() { yield s; yield x; } const it = stores(); if (false) { for (const _ of it) break; } const [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['a conditional for-of can expose a different generator default',
+    "function* stores() { yield s; yield s; } const it = stores(); if (flag) { for (const _ of it) break; } const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['a conditional break cannot leave a later generator yield available',
+    "function* stores() { yield s; yield x; } const it = stores(); for (const _ of it) { if (flag) break; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['for-of break stops the generator from either starting cursor',
+    "function* stores() { yield s; yield s; h.store = x; yield x; } const it = stores(); if (flag) it.next(); for (const _ of it) break; h.store.kv.put('b', 2);", 'single'],
+  ['an array spread can be empty after a conditional advance',
+    "const it = [s].values(); if (flag) it.next(); const [v = x] = [...it]; v.kv.put('b', 2);", 'multi'],
+  ['an empty array spread can default to the alarm store',
+    "const it = [s].values(); if (flag) it.next(); const [v = s] = [...it]; v.kv.put('b', 2);", 'single'],
+  ['re-iterating a conditional spread keeps the first store or the default',
+    "const it = [s, x].values(); if (flag) Array.from(it); const a = [...it]; const [v = s] = a.values(); v.kv.put('b', 2);", 'single'],
+  ['re-iterating a conditional spread can reach a different first store',
+    "const it = [x, s].values(); if (flag) Array.from(it); const a = [...it]; const [v = s] = a.values(); v.kv.put('b', 2);", 'multi'],
+  ['re-iterating a conditional spread can use a different default store',
+    "const it = [s, s].values(); if (flag) Array.from(it); const a = [...it]; const [v = x] = a.values(); v.kv.put('b', 2);", 'multi'],
+  ['re-iterating a conditional spread can reach the following array element',
+    "const it = [s, s].values(); if (flag) Array.from(it); const a = [...it, x]; const [v = s] = a.values(); v.kv.put('b', 2);", 'multi'],
+  ['a break in both branches leaves the second array entry at the alarm store',
+    "const it = [s, s, x].values(); for (const _ of it) { if (flag) break; else break; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a break in both branches can leave a different second array entry',
+    "const it = [s, x, x].values(); for (const _ of it) { if (flag) break; else break; } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a break or throw leaves the second array entry at the alarm store',
+    "const it = [s, s, x].values(); try { for (const _ of it) { if (flag) break; else throw 1; } } catch {} const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a break or throw can leave a different second array entry',
+    "const it = [s, x, s].values(); try { for (const _ of it) { if (flag) break; else throw 1; } } catch {} const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['labeled breaks targeting the loop leave the second array entry at the alarm store',
+    "const it = [s, s, x].values(); loop: for (const _ of it) { if (flag) break loop; else break loop; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['labeled breaks targeting the loop can leave a different second array entry',
+    "const it = [s, x, s].values(); loop: for (const _ of it) { if (flag) break loop; else break loop; } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['a final break after conditional breaks leaves the second array entry at the alarm store',
+    "const it = [s, s, s, x].values(); for (const _ of it) { if (flag) break; if (other) break; break; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['a final break after conditional breaks can leave a different second array entry',
+    "const it = [s, x, s, x].values(); for (const _ of it) { if (flag) break; if (other) break; break; } const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['an array spread drains the iterator before a later element writes',
+    "const it = [s].values(); let v = s; void [...it, ([v = x] = it, v.kv.put('b', 2))];", 'multi'],
+  ['an array spread lets a later element default to the alarm store',
+    "const it = [x].values(); let v = s; void [...it, ([v = s] = it, v.kv.put('b', 2))];", 'single'],
+  ['a short-circuited array spread leaves the value for the later write',
+    "const it = [s].values(); let v = s; void (false && [...it]); [v = x] = it; v.kv.put('b', 2);", 'single'],
+  ['a throwing assignment default skips a later store change',
+    "function fail() { throw Error('stop'); } try { let ignored; [ignored = fail(), h.store] = [undefined, x]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a present assignment value skips the throwing default and permits the store change',
+    "function fail() { throw Error('stop'); } try { let ignored; [ignored = fail(), h.store] = [s, x]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['exclusive iterator branches both consume the first value',
+    "const it = [x, s].values(); if (flag) it.next(); else Array.from(it); const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['exclusive iterator branches also consume the first value with the drain first',
+    "const it = [x, s].values(); if (flag) { Array.from(it); } else { it.next(); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['the exclusive next branch can still expose a distinct second value',
+    "const it = [s, x].values(); if (flag) it.next(); else Array.from(it); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['an iterator branch can leave the first value untouched',
+    "const it = [x, s].values(); if (flag) it.next(); const [v = s] = it; v.kv.put('b', 2);", 'multi'],
+  ['the drained iterator branch can use a distinct default',
+    "const it = [s, s].values(); if (flag) it.next(); else Array.from(it); const [v = x] = it; v.kv.put('b', 2);", 'multi'],
+  ['generator binding uses the yielded store',
+    "function* values() { yield s; } const [v = x] = values(); v.kv.put('b', 2);", 'single'],
+  ['generator assignment starts the body',
+    "function* values() { h.store = x; yield s; } let first; [first] = values(); h.store.kv.put('b', 2);", 'multi'],
+  ['generator rest follows the elision',
+    "function* values() { yield x; yield s; } const [, ...rest] = values(); rest[0].kv.put('b', 2);", 'single'],
+  ['a partial binding closes the generator before another next',
+    "function* values() { yield s; h.store = x; yield x; } const it = values(); const [first] = it; it.next(); h.store.kv.put('b', 2);", 'single'],
+  ['a conditional binding leaves the generator untouched or closed',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['computed target changes the array before the iterator advances',
+    "const a = [s], it = a.values(); [h[(a[0] = x, 'store')]] = it; h.store.kv.put('b', 2);", 'multi'],
+  ['uncertain array iterator can run an assignment default',
+    "const a = [s]; if (flag) a.pop(); let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'multi'],
+  ['one alternative backing array can be empty',
+    "const a = flag ? [s] : []; let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'multi'],
+  ['conditional Map deletion can expose a later value',
+    "const a = new Map([[0, s], [1, x]]); if (flag) a.delete(0); const [v = s] = a.values(); v.kv.put('b', 2);", 'multi'],
+  ['conditional Map tail deletion leaves the first value present',
+    "const a = new Map([[0, s], [1, x]]); if (flag) a.delete(1); let first; [first = (h.store = x)] = a.values(); h.store.kv.put('b', 2);", 'single'],
+  ['a throwing target skips the generator advance',
+    "function fail() { throw 1; } function* values() { h.store = x; yield s; } try { [h[fail()]] = values(); } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a throwing target receiver skips a later assignment',
+    "function fail() { throw 1; } try { [fail().store, h.store] = [x, x]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a throwing setter skips a later reset',
+    "const target = { set first(value) { throw 1; } }; h.store = x; try { [target.first, h.store] = [s, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throwing assignment default skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = fail(), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throw in an assignment default condition skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (fail() ? x : s), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a throw on the evaluated side of a logical assignment default skips a later reset',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (true && fail()), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a short-circuited throw in a default leaves the later reset reachable',
+    "function fail() { throw 1; } h.store = x; try { let first; [first = (false && fail()), h.store] = [undefined, s]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['a possibly throwing assignment default can skip a later reset',
+    "function fail() { throw 1; } const a = [s]; if (flag) a.pop(); h.store = x; try { let first; [first = fail(), h.store = s] = a.values(); } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a present binding value skips a throwing default',
+    "function fail() { h.store = x; throw 1; } try { const [first = fail()] = [s]; } catch {} h.store.kv.put('b', 2);", 'single'],
+  ['the binding RHS runs before a throwing default',
+    "function fail() { throw 1; } function input() { h.store = x; return []; } try { const [first = fail(), second = (h.store = s)] = input(); } catch {} h.store.kv.put('b', 2);", 'multi'],
+  ['a write inside a binding default uses the store selected by the RHS',
+    "const [first = h.store.kv.put('b', 2)] = (h.store = x, []);", 'multi'],
+  ['argument spread after a possible pop can use its parameter default',
+    "const stores = [s]; if (flag) stores.pop(); function pick(store = x, ...rest) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after a possible pop can default to the alarm store',
+    "const stores = [s]; if (flag) stores.pop(); function pick(store = s, ...rest) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a possible pop keeps a known first value',
+    "const stores = [s, x]; if (flag) stores.pop(); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a possible pop can shift a following argument',
+    "const stores = [s, s]; if (flag) stores.pop(); function pick(first, second = s) { return second; } pick(...stores.values(), x).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion can use its parameter default',
+    "const stores = new Map([[0, s]]); if (flag) stores.delete(0); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion can shift a later value to the front',
+    "const stores = new Map([[0, s], [1, x]]); if (flag) stores.delete(0); function pick(store = s) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Map deletion keeps a known first value',
+    "const stores = new Map([[0, s], [1, x]]); if (flag) stores.delete(1); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after Set deletion can use its parameter default',
+    "const stores = new Set([s]); if (flag) stores.delete(s); function pick(store = x) { return store; } pick(...stores.values()).kv.put('b', 2);", 'multi'],
+  ['argument spread after Set deletion can default to the alarm store',
+    "const stores = new Set([s]); if (flag) stores.delete(s); function pick(store = s) { return store; } pick(...stores.values()).kv.put('b', 2);", 'single'],
+  ['argument spread after a partial generator binding can use its parameter default',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } function pick(store = x) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['argument spread after a partial generator binding can default to the alarm store',
+    "function* values() { yield s; yield x; } const it = values(); if (flag) { const [first] = it; } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'single'],
+  ['argument spread of an open generator skips the parameter default',
+    "function* values() { yield s; yield x; } function pick(store = x) { return store; } pick(...values()).kv.put('b', 2);", 'single'],
+  ['nested iterator branches can leave the first value untouched',
+    "const it = [x, s].values(); if (flag) { if (other) it.next(); else Array.from(it); } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['nested iterator branches can expose the second value before a drain',
+    "const it = [s, x].values(); if (flag) { if (other) Array.from(it); else it.next(); } function pick(store = s) { return store; } pick(...it).kv.put('b', 2);", 'multi'],
+] as const;
+
+test('#294 iterator fixtures match native JavaScript', () => {
+  for (const [name, body, expected, extra = []] of iteratorReviewCases) {
+    const flags = ['flag', 'other', ...extra];
+    const run = new Function('s', 'x', 'h', ...flags, `void s.setAlarm(1); ${body}`);
+    let multipleStores = false;
+    for (let mask = 0; mask < 2 ** flags.length; mask++) {
+      const stores = new Set<string>();
+      const s = { setAlarm: () => stores.add('s'), kv: { put: () => stores.add('s') } };
+      const x = { kv: { put: () => stores.add('x') } };
+      run(s, x, { store: s }, ...flags.map((_, i) => Boolean(mask & (1 << i))));
+      multipleStores ||= stores.size > 1;
+    }
+    assert.equal(multipleStores ? 'multi' : 'single', expected, name);
+  }
+});
+
+const iteratorConversionCases = [
+  ['override via binding default', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); const [v = x.kv.put('b',2)] = it;"],
+  ['override via assignment default', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); let v; [v = x.kv.put('b',2)] = it;"],
+  ['override via spread', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); if ([...it].values().next().done) x.kv.put('b',2);"],
+  ['override via Array.from', "const it = [1].values(); it.next = () => ({done:true,value:undefined}); if (!Array.from(it).length) x.kv.put('b',2);"],
+  ['opaque Map', "const input: [number, number][] = Reflect.get({a:[[0,1]]},'a'); if (!new Map(input).values().next().done) x.kv.put('b',2);"],
+  ['opaque array destructuring rest', "const it = [...Reflect.get({a:[1]},'a')].values(); const [...rest] = it; if (!rest.values().next().done) x.kv.put('b',2);"],
+  ['array iterator overridden through computed property', "const it = [1].values(); const k: 'next' = 'next'; it[k] = () => ({done:true,value:undefined}); const [v = x.kv.put('b',2)] = it;"],
+  ['opaque Set construction', "const input: number[]=Reflect.get({a:[1]},'a'); if (!new Set(input).values().next().done) x.kv.put('b',2);"],
+  ['aliased overridden next in spread', "const it=[1].values(), alias=it; alias.next=()=>({done:true,value:undefined}); if ([...it].values().next().done) x.kv.put('b',2);"],
+  ['opaque snapshot mapped before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); if (![...input].map(v=>v).values().next().done) x.kv.put('b',2);"],
+  ['opaque snapshot mapped with known prefix before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); const it=[0,...input].map(v=>v).values(); it.next(); if (!it.next().done) x.kv.put('b',2);"],
+  ['opaque snapshot Array.from before checking done', "const input:number[]=Reflect.get({a:[1]},'a'); if (!Array.from([...input]).values().next().done) x.kv.put('b',2);"],
+  ['early generator close reaches a finally guarded distinct write', "function* gen(){try { yield 1; } finally { yield 2; }} const it=gen(); it.next(); if (!it.return(undefined).done) x.kv.put('b',2);"],
+  ['generator for-of close can suspend in finally', "function* gen(){try { yield 1; } finally { yield 2; yield 3; }} const it=gen(); for (const _ of it) break; if (!it.next().done) x.kv.put('b',2);"],
+  ['generator array binding close can suspend in finally', "function* gen(){try { yield 1; } finally { yield 2; yield 3; }} const it=gen(); const [v]=it; if (!it.next().done) x.kv.put('b',2);"],
+  ['generator close can suspend at an unmodeled yield', "function* gen() { try { yield 1; } finally { while (Reflect.get({ more: true }, 'more')) { yield 2; break; } } } const it = gen(); it.next(); if (!it.return(undefined).done) x.kv.put('b', 2);"],
+] as const;
+const iteratorConversionControls = [
+  ['built-in next skips the binding default', "const it = [1].values(); const [v = x.kv.put('b',2)] = it;", 's:alarm'],
+  ['known prefix survives mapping an opaque tail', "const input:number[]=Reflect.get({a:[1]},'a'); if ([0,...input].map(v=>v).values().next().done) x.kv.put('b',2);", 's:alarm'],
+  ['a finally without a yield completes the close', "function* gen(){try { yield 1; } finally { const v = 2; }} const it=gen(); for (const _ of it) break; if (!it.next().done) x.kv.put('b',2);", 's:alarm'],
+  ['next completes a close after the last finally yield', "function* gen() { try { yield 1; } finally { yield 2; } } const it = gen(); const [v] = it; if (!it.next().done) x.kv.put('b', 2);", 's:alarm'],
+  ['an empty Map has no value to iterate', "if (!new Map([]).values().next().done) x.kv.put('b', 2);", 's:alarm'],
+  ['a known Array.from input skips the empty case', "if (!Array.from([1].values()).length) x.kv.put('b', 2);", 's:alarm'],
+  ['Array.from and map keep the alarm receiver before an opaque tail', "const input: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); const it = Array.from([s, ...input]).map(v => v).values(); it.next().value.kv.put('b', 2);", 's:alarm,s:b'],
+  ['the next yield after a suspended close keeps the alarm receiver', "function* gen() { try { yield x; } finally { yield x; yield s; } } const it = gen(); const [v] = it; it.next().value.kv.put('b', 2);", 's:alarm,s:b'],
+  ...iteratorConversionCases.map(([name, body]) =>
+    [`${name} with the alarm store`, body.replace('x.kv.put', 's.kv.put'), 's:alarm,s:b'] as const),
+] as const;
+
+test('#294 iteration conversions and generator close match native JavaScript', () => {
+  for (const [name, body, expected] of [
+    ...iteratorConversionCases.map(([name, body]) => [name, body, 's:alarm,x:b'] as const),
+    ...iteratorConversionControls,
+  ]) {
+    const run = new Function('s', 'x', stripTypeScriptTypes(`void s.setAlarm(1); ${body}`));
+    const trace: string[] = [];
+    run(
+      { setAlarm: () => trace.push('s:alarm'), kv: { put: () => trace.push('s:b') } },
+      { kv: { put: () => trace.push('x:b') } },
+    );
+    assert.equal(trace.join(','), expected, name);
+  }
+});
+
+const independentIteratorFlags = Array.from({ length: 10 }, (_, i) => `flag${i}`);
+const unrelatedIterators = independentIteratorFlags.map((flag, i) =>
+  `const it${i} = [s].values(); if (${flag}) it${i}.next();`).join('\n');
+const delegatedCleanup = (cleanup: string, consume: string, suffix = '') =>
+  `let alias = s; function* inner() { try { yield s; } finally { ${cleanup} } }
+    function* outer() { yield* inner(); ${suffix} } const it = outer();
+    ${consume} alias.kv.put('b', 2);`;
+const delegatedCleanupCases = [
+  ['explicit return closes a suspended delegate', 'alias = x;', 'it.next(); it.return(undefined);', '', 'x'],
+  ['breaking for-of closes a suspended delegate', 'alias = x;', 'for (const v of it) break;', '', 'x'],
+  ['partial destructuring closes a suspended delegate', 'alias = x;', 'const [v] = it;', '', 'x'],
+  ['full consumption runs delegated cleanup', 'alias = x;', 'const [...v] = it;', '', 'x'],
+  ['full consumption runs cleanup and continues past delegation', 'alias = x;', 'const [...v] = it;', 'alias = s;', 's'],
+  ['return skips the rest of the delegating body', 'alias = x;', 'it.next(); it.return(undefined);', 'alias = s;', 'x'],
+  ['return on an unstarted generator skips delegate cleanup', 'alias = x;', 'it.return(undefined);', '', 's'],
+  ['a skipped close leaves the delegate suspended', 'alias = x;', 'it.next(); if (false) it.return(undefined);', '', 's'],
+  ['delegated cleanup can retain the alarm store', 'alias = s;', 'for (const v of it) break;', '', 's'],
+  ['return reports a yield from delegated cleanup', 'yield x;', 'it.next(); const result = it.return(undefined); if (!result.done) alias = result.value;', '', 'x'],
+  ['return can suspend before the delegate finishes cleanup', 'yield s; alias = x;', 'it.next(); it.return(undefined);', '', 's'],
+  ['next resumes suspended delegate cleanup after return', 'yield s; alias = x;', 'it.next(); it.return(undefined); it.next();', '', 'x'],
+  ['next continues past delegation after a suspended return', 'yield s; alias = x;', 'it.next(); it.return(undefined); it.next();', 'alias = s;', 's'],
+  ['breaking for-of can suspend delegated cleanup until next', 'yield s; alias = x;', 'for (const v of it) break; it.next();', '', 'x'],
+  ['partial destructuring can suspend delegated cleanup until next', 'yield s; alias = x;', 'const [v] = it; it.next();', '', 'x'],
+] as const;
+const generatorThrowCases = [
+  ['runs finally after throw', 'try { yield 1; } finally { alias = x; }', 'it.next(); try { it.throw(1); } catch {}', 'x'],
+  ['skips finally before the first next', 'try { yield 1; } finally { alias = x; }', 'try { it.throw(1); } catch {}', 's'],
+  ['skips finally when throw is unreachable', 'try { yield 1; } finally { alias = x; }', 'it.next(); if (false) it.throw(1);', 's'],
+  ['keeps the alarm store in finally', 'try { yield 1; } finally { alias = s; }', 'it.next(); try { it.throw(1); } catch {}', 's'],
+  ['catches throw inside the generator', 'try { yield 1; } catch { alias = x; }', 'it.next(); it.throw(1);', 'x'],
+  ['continues after an internally caught throw', 'try { yield 1; } catch { alias = x; } alias = s;', 'it.next(); it.throw(1);', 's'],
+  ['propagates throw to the caller after finally', 'try { yield 1; } finally { alias = s; }', 'it.next(); try { it.throw(1); } catch { alias = x; }', 'x'],
+  ['return still runs finally', 'try { yield 1; } finally { alias = x; }', 'it.next(); it.return(undefined);', 'x'],
+  ['throw can suspend in finally', 'try { yield 1; } finally { yield 2; alias = x; }', 'it.next(); try { it.throw(1); } catch {}', 's'],
+  ['throw reports a yield from finally', 'try { yield 1; } finally { yield 2; }', 'it.next(); try { if (!it.throw(1).done) alias = x; } catch {}', 'x'],
+  ['next resumes finally and propagates the pending throw', 'try { yield 1; } finally { yield 2; alias = x; }',
+    'it.next(); try { it.throw(1); it.next(); alias = s; } catch {}', 'x'],
+] as const;
+const abstractMapDeletion = (key: string, suffix: string) =>
+  `const key: number = ${key}; const map = new Map([[0, 1]]); map.set(key, 1); map.delete(key); ${suffix}`;
+const mapDeletionCases = [
+  ['has allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.has(0))', 'x'],
+  ['delete allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.delete(0))', 'x'],
+  ['get allows a collision deleted through an abstract key', "Reflect.get({ key: 0 }, 'key')", 'if (!map.get(0))', 'x'],
+  ['a definite collision removes the entry', '0', 'if (!map.has(0))', 'x'],
+  ['a definite noncollision preserves the entry', '1', 'if (!map.has(0))', undefined],
+  ['the deleted abstract key is absent from an otherwise empty Map', "Reflect.get({ key: 0 }, 'key')",
+    'map.clear(); map.set(key, 1); map.delete(key); if (map.get(key))', undefined],
+  ['reinserting a known key makes membership definite', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.has(0))', undefined],
+  ['reinserting a known key makes deletion succeed', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.delete(0))', undefined],
+  ['reinserting a known key restores its value', "Reflect.get({ key: 0 }, 'key')", 'map.set(0, 1); if (!map.get(0))', undefined],
+] as const;
+const forEachCompletion = (callback: string, input = '[0, 1]') =>
+  `let alias = s; try { ${input}.forEach(i => { ${callback} }); } catch {} alias.kv.put('b', 2);`;
+const arrayCallbackCompletionCases = ['Array.from', 'forEach', 'map', 'flatMap', 'some', 'every', 'filter', 'find'].flatMap((method) => {
+  const run = (input: string, callback: string) => {
+    const call = method === 'Array.from' ? `Array.from(${input}, ${callback})` : `(${input}).${method}(${callback})`;
+    return `let alias = s; try { ${call}; } catch {} alias.kv.put('b', 2);`;
+  };
+  const input = 'flag ? [0, 1] : [0, 1]';
+  const callback = (fail: string, throwingStore = 'x', normalStore = 's') =>
+    `(_, i) => { if (${fail}) { alias = ${throwingStore}; throw 1; } alias = ${normalStore}; return ${method === 'every'}; }`;
+  return [
+    [`${method} stops after a callback throws`, run(input, callback('i === 0')), 'multi', ['s:alarm,x:b'], []],
+    [`${method} preserves the effects of a conditional callback throw`, run(input, callback('i === 0 && other')),
+      'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+    [`${method} continues on the path that avoids a conditional callback throw`, run(input, callback('i === 0 && other', 's', 'x')),
+      'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+    [`${method} skips a throwing callback on empty arrays`, run('flag ? [] : []', callback('i === 0')), 'single', ['s:alarm,s:b'], []],
+    [`${method} can throw after assigning the alarm store`, run(input, callback('i === 0', 's')),
+      'single', ['s:alarm,s:b'], []],
+    [`${method} continues after a successful callback`,
+      run(input, `(_, i) => { alias = i === 0 ? x : s; return ${method === 'every'}; }`), 'single', ['s:alarm,s:b'], []],
+  ] as const;
+});
+const sliceWithOpaqueTail = (first: string, bounds = '') =>
+  `const tail: DurableObjectStorage[] = Reflect.get({ a: [x, x] }, 'a'); const a = [${first}, ...tail]; const b = a.slice(${bounds}); (Array.isArray(b) ? b[0] : a[0])?.kv.put('b', 2);`;
+const overriddenNextCases = [
+  ['binding', 'const [v] = it;'],
+  ['assignment', 'let v; [v] = it;'],
+  ['spread', 'void [...it];'],
+  ['argument spread', 'function consume(...values: number[]) {} consume(...it);'],
+  ['Array.from', 'Array.from(it);'],
+  ['for-of', 'for (const v of it) {}'],
+  ['Set', 'new Set(it);'],
+  ['explicit next', 'it.next();'],
+] as const;
+const nextInTry = (consume: string, override = 'it.next = () => { throw 1; };', caught = 'x') =>
+  `let alias = s; const it = [1].values(); ${override} try { ${consume} } catch { alias = ${caught}; } alias.kv.put('b', 2);`;
+const opaqueNumbers = "const a: number[] = Reflect.get({ a: [1] }, 'a');";
+const opaqueStores = (items: string, prefix = '') =>
+  `const stores: DurableObjectStorage[] = Reflect.get({ a: [${items}] }, 'a'); const arr = [${prefix}...stores];`;
+const uncertainArrayCases = [
+  ...['find(() => true)', 'shift()', 'reduce(() => 1, 0)', 'reduceRight(() => 1, 0)'].flatMap((operation) => [
+    [`${operation} can return a truthy value from an opaque tail`,
+      `${opaqueNumbers} if ([...a].${operation}) x.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+    [`${operation} can guard a write on the alarm store`,
+      `${opaqueNumbers} if ([...a].${operation}) s.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+    [`${operation} yields a falsy result on an empty array`,
+      `if (([] as number[]).${operation}) x.kv.put('b', 2);`, 'single', ['s:alarm'], []],
+  ] as const),
+  ...(['reduce', 'reduceRight'] as const).flatMap((method) => {
+    const first = method === 'reduce' ? 0 : 1;
+    return [
+      [`${method} stops after the first callback throws`,
+        `let alias = s; try { [0, 1].${method}((_, i) => { if (i === ${first}) { alias = x; throw 1; } alias = s; return 0; }, 0); } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${method} can skip the reset after an opaque callback throws`,
+        `${opaqueNumbers} let alias = x; try { [...a].${method}(() => { throw 1; }, 0); alias = s; } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${method} without an initializer throws on empty input`,
+        `let alias = x; try { ([] as number[]).${method}(() => 1); alias = s; } catch {} alias.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+    ] as const;
+  }),
+  ['reduceRight can throw in the opaque tail before reaching the known prefix',
+    `${opaqueNumbers} let alias = s; try { [0, ...a].reduceRight((_, v) => { if (v === 1) { alias = x; throw 1; } alias = s; return 0; }, 0); } catch {} alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['find can return a distinct store from an opaque tail',
+    "const stores: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); [...stores].find(() => true)?.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['find skips all opaque items when the predicate is false',
+    `${opaqueStores('x')} arr.find(() => false)?.kv.put('b', 2);`, 'single', ['s:alarm'], []],
+  ['find stops at a guaranteed match before the opaque tail',
+    `${opaqueStores('x', 's, ')} arr.find(() => true)?.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift puts the alarm store before an opaque tail',
+    `${opaqueStores('x')} arr.unshift(s); (arr[0] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift still puts the alarm store first when the opaque tail is empty',
+    `${opaqueStores('')} arr.unshift(s); (arr[0] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift preserves argument order before the opaque tail',
+    `${opaqueStores('x')} arr.unshift(x, s); (arr[1] ?? x).kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['unshift moves the opaque tail after the inserted store',
+    `${opaqueStores('x')} arr.unshift(s); arr[1]?.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+  ['shift returns the first known store and preserves the next known store',
+    `${opaqueStores('x', 's, s, ')} arr.shift()?.kv.put('b', 2); (arr[0] ?? x).kv.put('c', 3);`,
+    'single', ['s:alarm,s:b,s:c'], []],
+  ['shift can reach a distinct store after removing the known prefix',
+    `${opaqueStores('x', 's, ')} arr.shift(); arr[0]?.kv.put('b', 2);`, 'multi', ['s:alarm,x:b'], []],
+  ['a conditional shift can move the opaque tail to the first position',
+    `${opaqueStores('x', 's, ')} if (flag) arr.shift(); (arr[0] ?? s).kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a skipped unshift leaves the first known store intact',
+    `${opaqueStores('x', 's, ')} if (false) arr.unshift(x); (arr[0] ?? x).kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+] as const;
+const arrayIteratorConsumers = [
+  ['binding', 'const [value] = array;'],
+  ['assignment', 'let value; [value] = array;'],
+  ['for-of', 'for (const value of array) {}'],
+  ['array spread', 'void [...array];'],
+  ['argument spread', 'function consume(...values: unknown[]) {} consume(...array);'],
+  ['Array.from', 'Array.from(array);'],
+  ['Set', 'new Set(array);'],
+  ['Map', 'new Map(array);'],
+] as const;
+const throwingArrayIterator = 'array[Symbol.iterator] = () => { throw 0; };';
+const receiverReachabilityCases = [
+  ...arrayIteratorConsumers.flatMap(([consumer, consume]) =>
+    (['x', 's', 'ordinary', 'skipped'] as const).map((mode) => {
+      const replace = mode === 'ordinary' ? '' : throwingArrayIterator;
+      const use = mode === 'skipped' ? `if (false) { ${consume} }` : consume;
+      return [`${consumer} with ${mode === 'ordinary' ? 'the built-in array iterator' : `a throwing array iterator (${mode})`}`,
+        `let store = s; const array: [number, number][] = [[0, 1]]; ${replace}
+          try { ${use} } catch { store = ${mode === 's' ? 's' : 'x'}; } store.kv.put('b', 2);`,
+        mode === 'x' ? 'multi' : 'single', [mode === 'x' ? 's:alarm,x:b' : 's:alarm,s:b'], []] as const;
+    })),
+  ['array iterator acquisition precedes the assignment target',
+    `let store = s; const array = [1]; const target = [0]; ${throwingArrayIterator}
+      try { [target[(store = x, 0)]] = array; } catch {} store.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+  ['a throwing array iterator stops later array elements',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      try { void [(store = x), ...array, (store = s)]; } catch {} store.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['a throwing array iterator stops later call arguments and the call',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      function consume(...values: unknown[]) { store = s; }
+      try { consume((store = x), ...array, (store = s)); } catch {} store.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], []],
+  ['array values bypasses Symbol.iterator',
+    `let store = s; const array = [1]; ${throwingArrayIterator}
+      try { const [value] = array.values(); if (value !== 1) store = x; } catch { store = x; }
+      store.kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ['a successful array iterator override uses its receiver and runs once',
+    `let calls = 0; const array = [s];
+      array[Symbol.iterator] = function () { calls++; return this.values(); };
+      const [store] = array; (calls === 1 ? store : x).kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+  ['a conditional array iterator override can throw',
+    `let store = s; const array = [1]; if (flag) { ${throwingArrayIterator} }
+      try { void [...array]; } catch { store = x; } store.kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a conditional array iterator override is skipped on the alternate path',
+    `let store = s; const array = [1]; if (flag) { ${throwingArrayIterator} }
+      try { if (!flag) void [...array]; } catch { store = x; } store.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], []],
+  ...([
+    ['lookup can miss a conditional constructor entry', 'flag ? [[0, 1]] : []', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+    ['lookup misses in an empty constructor', '[]', '', 'multi', ['s:alarm,x:b']],
+    ['lookup finds a definite constructor entry', '[[0, 1]]', '', 'single', ['s:alarm']],
+    ['lookup finds a definite prefix before a conditional constructor entry',
+      '[[0, 1], ...(flag ? [[1, 1] as const] : [])]', '', 'single', ['s:alarm']],
+    ['lookup can miss a conditional constructor entry after a definite prefix',
+      '[[1, 1], ...(flag ? [[0, 1] as const] : [])]', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+    ['lookup finds a reinserted conditional constructor entry', 'flag ? [[0, 1]] : []', 'm.set(0, 1);', 'single', ['s:alarm']],
+    ['lookup finds a definite entry after an optional constructor overwrite',
+      '[[0, 1], ...(flag ? [[0, 2] as const] : [])]', '', 'single', ['s:alarm']],
+    ['lookup can use a falsy optional constructor overwrite',
+      '[[0, 1], ...(flag ? [[0, 0] as const] : [])]', '', 'multi', ['s:alarm', 's:alarm,x:b']],
+  ] as const).map(([name, input, update, verdict, traces]) =>
+    [`Map ${name}`, `const m = new Map(${input}); ${update} if (!m.get(0)) x.kv.put('b', 2);`,
+      verdict, traces, []] as const),
+  ['Map lookup can run a default after a conditional constructor omits the entry',
+    "const m = new Map(flag ? [[0, s]] : []); const [v = x] = [m.get(0)]; v.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ...(['binding', 'assignment'] as const).flatMap((pattern) => {
+    const destructure = (elements: string, input: string) => pattern === 'binding' ?
+      `const [${elements}] = ${input};` : `[${elements}] = ${input};`;
+    const closeCase = (name: string, body: string, store: 's' | 'x', initial = 'x', yielded = '1', cleanup = 's') =>
+      [`${pattern} IteratorClose ${name}`,
+        `let a = ${initial};
+          function* g() { try { yield ${yielded}; } finally { a = ${cleanup}; } }
+          const it = g(); ${pattern === 'assignment' ? 'let value, extra;' : ''}
+          ${body} a.kv.put('b', 2);`,
+        store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const;
+    const step = destructure('value', 'it');
+    const noOpReturn = 'it.return = () => ({ done: true as const, value: undefined });';
+    const setOnReturn = (store: 's' | 'x') =>
+      `it.return = () => { a = ${store}; return { done: true as const, value: undefined }; };`;
+    const next = (override: string, fallback: 's' | 'x') =>
+      `const it = [s].values(); ${override} ${pattern === 'assignment' ? 'let v;' : ''}
+        ${destructure(`v = ${fallback}`, 'it')} v.kv.put('b', 2);`;
+    const done = 'it.next = () => ({ done: true as const, value: undefined });';
+    const collection = (kind: 'Map' | 'Set', prefix: string, iterable: string, index = '', condition = 'entry') =>
+      `${prefix} ${pattern === 'assignment' ? 'let entry;' : ''}
+        ${destructure(`${index}entry`, `new ${kind}(${iterable})`)} if (${condition}) x.kv.put('b', 2);`;
+    const getter = (initial: 's' | 'x', body: string, elided: boolean, reset = false) => {
+      const step = destructure(elided ? ',' : 'item', 'it');
+      const consume = reset ? `try { ${step} v = s; } catch {}` : step;
+      return `let v = ${initial}; ${pattern === 'assignment' ? 'let item;' : ''} const it = [1].values();
+        it.next = () => ({ done: false as const, get value() { ${body} } });
+        ${consume} v.kv.put('b', 2);`;
+    };
+    return [
+      closeCase('uses an override without running the generator finally', `${noOpReturn} ${step}`, 'x'),
+      closeCase('runs an override that selects the alarm store', `${setOnReturn('s')} ${step}`, 's', 'x', '1', 'x'),
+      closeCase('runs an override that selects a distinct store', `${setOnReturn('x')} ${step}`, 'x', 's'),
+      closeCase('uses the inherited return after deleting a distinct-store override',
+        `${setOnReturn('x')} delete it.return; ${step}`, 's', 's'),
+      closeCase('uses the inherited return after deleting a no-op override',
+        `${noOpReturn} delete it['return']; ${step}`, 'x', 's', '1', 'x'),
+      closeCase('keeps the override when deletion is skipped',
+        `${setOnReturn('x')} if (false) delete it.return; ${step}`, 'x', 's'),
+      closeCase('looks up the inherited return after deletion in a default',
+        `${setOnReturn('x')} const remove = () => { delete it.return; };
+          ${destructure('value = remove()', 'it')}`, 's', 's', 'undefined'),
+      closeCase('uses the inherited return on the deletion branch',
+        `${noOpReturn} if (flag) delete it.return; ${step} if (!flag) a = x;`, 'x', 's', '1', 'x'),
+      closeCase('can skip the inherited return on the branch that keeps the override',
+        `${noOpReturn} if (flag) delete it.return; ${step} if (flag) a = s;`, 's', 's', '1', 'x'),
+      closeCase('propagates a throwing override to the caller',
+        `it.return = () => { a = x; throw 1; }; try { ${step} a = s; } catch {}`, 'x', 's'),
+      closeCase('runs the built-in generator finally', step, 's'),
+      closeCase('skips an undefined return', `it.return = undefined; ${step}`, 'x'),
+      closeCase('skips a null return', `it.return = null; ${step}`, 'x'),
+      closeCase('skips a pattern in an untaken branch', `${setOnReturn('x')} if (false) { ${step} }`, 's', 's'),
+      closeCase('skips return after next reports exhaustion',
+        `${setOnReturn('x')} ${destructure('value, extra', 'it')}`, 's'),
+      closeCase('skips return when the cached next throws',
+        `${setOnReturn('x')} it.next = () => { throw 1; }; try { ${step} } catch {}`, 's', 's'),
+      closeCase('skips return when the cached next reports done',
+        `${setOnReturn('x')} it.next = () => ({ done: true as const, value: undefined }); ${step}`, 's', 's'),
+      closeCase('skips return after rest drains the iterator',
+        `${setOnReturn('x')} ${destructure('...value', 'it')}`, 's'),
+      closeCase('calls return for an empty pattern', `${setOnReturn('x')} ${destructure('', 'it')}`, 'x', 's'),
+      closeCase('looks up return after evaluating a default',
+        `${setOnReturn('s')} const replace = () => { ${setOnReturn('x')} };
+          ${destructure('value = replace()', 'it')}`, 'x', 's', 'undefined'),
+      closeCase('runs a throwing return after a default throws',
+        `it.return = () => { a = x; throw 1; }; function fail() { throw 0; }
+          try { ${destructure('value = fail()', 'it')} a = s; } catch {}`, 'x', 's', 'undefined'),
+      closeCase('rejects a non-callable return', `it.return = 1; try { ${step} a = s; } catch {}`, 'x'),
+      closeCase('rejects a primitive return result', `it.return = () => 1; try { ${step} a = s; } catch {}`, 'x'),
+      closeCase('does not read the close result properties',
+        `it.return = () => ({ get done() { a = s; return true; }, get value() { a = s; return undefined; } }); ${step}`, 'x'),
+      [`${pattern} elision skips a value getter that assigns the alarm store`,
+        getter('x', 'v = s; return 1;', true), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} elision skips a value getter that assigns a distinct store`,
+        getter('s', 'v = x; return 1;', true), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} named element reads a value getter`,
+        getter('x', 'v = s; return 1;', false), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} elision skips a throwing value getter`,
+        getter('x', 'throw 1;', true, true), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} named element propagates a throwing value getter`,
+        getter('x', 'throw 1;', false, true), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} elision checks a throwing done getter`,
+        `let v = x; const it = [1].values();
+          it.next = () => ({ get done(): false { throw 1; }, value: 1 });
+          try { ${destructure(',', 'it')} v = s; } catch {} v.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      ...(['Map', 'Set'] as const).flatMap((kind) => {
+        const [type, item, tail] = kind === 'Map' ? ['[number, number]', '[0, 1]', '[1, 2]'] : ['number', '1', '2'];
+        const input = (value: string) => `const input: ${type}[] = Reflect.get({ a: [${value}] }, 'a');`;
+        return [
+          [`${pattern} reads an opaque ${kind} entry`, collection(kind, input(item), 'input'), 'multi', ['s:alarm,x:b'], []],
+          [`${pattern} reads an opaque ${kind} tail`, collection(kind, input(tail), `[${item}, ...input]`, ', '), 'multi', ['s:alarm,x:b'], []],
+          [`${pattern} keeps a definite ${kind} entry before an opaque tail`, collection(kind, input(tail), `[${item}, ...input]`, '', '!entry'), 'single', ['s:alarm'], []],
+          [`${pattern} keeps an empty ${kind} exhausted`, collection(kind, '', '[]'), 'single', ['s:alarm'], []],
+        ] as const;
+      }),
+      [`${pattern} uses the alarm default after an overridden next completes`, next(done, 's'), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} uses a distinct default after an overridden next completes`, next(done, 'x'), 'multi', ['s:alarm,x:b'], []],
+      [`${pattern} keeps a yielded value from an overridden next`,
+        next('it.next = () => ({ done: false as const, value: s });', 'x'), 'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps the yielded path of an unknown done value`,
+        next("it.next = () => ({ done: Reflect.get({ flag }, 'flag') as true, value: x });", 's'),
+        'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+      [`${pattern} keeps the default path of an unknown done value`,
+        next("it.next = () => ({ done: Reflect.get({ flag }, 'flag') as false, value: s });", 'x'),
+        'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+      [`${pattern} keeps an opaque next override possible`,
+        next("it.next = Reflect.get({ next: () => ({ done: true, value: undefined }) }, 'next');", 'x'),
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} keeps an opaque next result possible`,
+        next("it.next = () => Reflect.get({ result: { done: false, value: x } }, 'result') as { done: true; value: undefined };", 's'),
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} observes captured effects of an overridden next`,
+        next('it.next = () => { h.store = x; return { done: true as const, value: undefined }; };', 's') + " h.store.kv.put('c', 3);",
+        'multi', ['s:alarm,s:b,x:c'], []],
+      [`${pattern} observes effects before an overridden next throws`,
+        `const it = [s].values(); it.next = () => { h.store = x; throw 1; }; ${pattern === 'assignment' ? 'let v;' : ''}
+          try { ${destructure('v = (h.store = s)', 'it')} } catch {} h.store.kv.put('b', 2);`,
+        'multi', ['s:alarm,x:b'], []],
+      [`${pattern} caches an overridden next across steps`,
+        `const it = [s, x].values(); it.next = () => {
+          it.next = () => ({ done: false as const, value: x }); return { done: false as const, value: s };
+        }; ${pattern === 'assignment' ? 'let v;' : ''} ${destructure(', v', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps completion after the default replaces next`,
+        `const it = [s].values(); ${done} ${pattern === 'assignment' ? 'let first, v;' : ''}
+          ${destructure('first = (it.next = () => ({ done: false as const, value: x })), v = s', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} keeps an overridden next when draining the rest`,
+        `const it = [s, x].values(); let count = 0;
+          it.next = () => {
+            it.next = () => ({ done: true as const, value: undefined });
+            return count++ === 2 ? { done: true as const, value: undefined } : { done: false as const, value: s };
+          };
+          ${pattern === 'assignment' ? 'let rest;' : ''} ${destructure(', ...rest', 'it')}
+          (rest[0] ?? x).kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+      [`${pattern} caches the built-in next across steps`,
+        `const it = [undefined, s].values(); ${pattern === 'assignment' ? 'let first, v;' : ''}
+          ${destructure('first = (it.next = () => ({ done: false as const, value: x })), v', 'it')} v.kv.put('b', 2);`,
+        'single', ['s:alarm,s:b'], []],
+    ] as const;
+  }),
+  ['assignment caches next before evaluating the first target',
+    `const it = [s].values(); const out = [x];
+      [out[(it.next = () => ({ done: false as const, value: x }), 0)]] = it;
+      out[0].kv.put('b', 2);`, 'single', ['s:alarm,s:b'], []],
+  ...delegatedCleanupCases.map(([name, cleanup, consume, suffix, store]) =>
+    [name, delegatedCleanup(cleanup, consume, suffix), store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`], []] as const),
+  ...(['direct', 'delegated'] as const).flatMap((kind) =>
+    [
+      ...generatorThrowCases.map(([name, body, consume, store]) =>
+        [name, body, consume, store === 'x' ? 'multi' : 'single', [`s:alarm,${store}:b`]] as const),
+      ['runs finally only on the branch that throws', 'try { yield 1; } finally { alias = x; }',
+        'it.next(); try { if (flag) it.throw(1); } catch {}', 'multi', ['s:alarm,s:b', 's:alarm,x:b']] as const,
+    ].map(([name, body, consume, verdict, traces]) => [
+      `${kind} generator ${name}`,
+      `let alias = s; function* inner() { ${body} } ${kind === 'delegated' ? 'function* outer() { yield* inner(); }' : ''}
+        const it = ${kind === 'delegated' ? 'outer' : 'inner'}(); ${consume} alias.kv.put('b', 2);`,
+      verdict, traces, [],
+    ] as const)),
+  ['the delegating generator catches a throw from its delegate',
+    "let alias = s; function* inner() { yield 1; } function* outer() { try { yield* inner(); } catch { alias = x; } } const it = outer(); it.next(); it.throw(1); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ...mapDeletionCases.map(([name, key, test, store]) =>
+    [name, abstractMapDeletion(key, `${test} x.kv.put('b', 2);`), store ? 'multi' : 'single',
+      [store ? 's:alarm,x:b' : 's:alarm'], []] as const),
+  ['forEach discards a temporary store change on successful completion',
+    forEachCompletion('if (i === 0 && flag) throw 0; alias = i === 0 ? x : s;'), 'single', ['s:alarm,s:b'], []],
+  ['forEach retains a distinct store assigned before a conditional throw',
+    forEachCompletion('alias = i === 0 ? x : s; if (i === 0 && flag) throw 0;'), 'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['forEach can finish on a distinct store after avoiding a throw',
+    forEachCompletion('if (i === 0 && flag) throw 0; alias = i === 0 ? s : x;'), 'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['empty forEach skips a callback that changes the store and throws',
+    forEachCompletion('alias = x; if (flag) throw 0;', '[]'), 'single', ['s:alarm,s:b'], []],
+  ...arrayCallbackCompletionCases,
+  ...overriddenNextCases.flatMap(([label, consume]) => [
+    [`${label} can throw through an overridden next`, nextInTry(consume), 'multi', ['s:alarm,x:b'], []],
+    [`${label} can throw and keep the alarm store`, nextInTry(consume, undefined, 's'), 'single', ['s:alarm,s:b'], []],
+    [`${label} uses the nonthrowing built-in next`, nextInTry(consume, ''), 'single', ['s:alarm,s:b'], []],
+  ] as const),
+  ['a skipped binding does not call the overridden next', nextInTry('if (false) { const [v] = it; }'),
+    'single', ['s:alarm,s:b'], []],
+  ['an empty binding does not call the overridden next', nextInTry('const [] = it;'),
+    'single', ['s:alarm,s:b'], []],
+  ['explicit next can call a nonthrowing override', nextInTry('it.next();', 'it.next = () => ({ done: true, value: undefined });'),
+    'single', ['s:alarm,s:b'], []],
+  ['a throwing next can skip the later array element',
+    "let alias = x; const it = [1].values(); it.next = () => { throw 1; }; try { void [...it, (alias = s)]; } catch {} alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a throwing next can skip the call after argument spread',
+    "let alias = x; const it = [1].values(); it.next = () => { throw 1; }; function reset(...args: number[]) { alias = s; } try { reset(...it); } catch {} alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ...uncertainArrayCases,
+  ['Array.from continues after a callback returns a rejected promise',
+    "let alias = s; const promises = Array.from([0, 1], async (_, i) => { if (i === 0) { alias = x; throw 1; } alias = s; }); alias.kv.put('b', 2); for (const promise of promises) void promise.catch(() => {});",
+    'single', ['s:alarm,s:b'], []],
+  ['slice keeps the alarm store before an opaque tail', sliceWithOpaqueTail('s'), 'single', ['s:alarm,s:b'], []],
+  ['slice keeps a distinct store before an opaque tail', sliceWithOpaqueTail('x'), 'multi', ['s:alarm,x:b'], []],
+  ['slice can reach a distinct store in an opaque tail', sliceWithOpaqueTail('s', '1'), 'multi', ['s:alarm,x:b'], []],
+  ['slice can start inside a guaranteed prefix', sliceWithOpaqueTail('x, s', '1, 2'), 'single', ['s:alarm,s:b'], []],
+  ['an empty slice skips the write before an opaque tail', sliceWithOpaqueTail('x', '0, 0'), 'single', ['s:alarm'], []],
+  ['Map lookup can run a default after a conditional deletion',
+    "let alias = s; const m = new Map([[0, 1]]); if (flag) m.delete(0); const [v = (alias = x)] = [m.get(0)]; alias.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['Map lookup can observe absence after an opaque deletion',
+    "const m = new Map([[0, 1]]); const key = Reflect.get({ key: 0 }, 'key'); m.delete(key); if (!m.get(0)) x.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['Map lookup can observe absence after a conditional clear',
+    "const m = new Map([[0, 1]]); if (flag) m.clear(); if (!m.get(0)) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['Map lookup preserves unrelated keys across deletions and repeated reads',
+    "const m = new Map([[0, s], [1, x]]); if (flag) m.delete(1); m.delete(2); m.get(0); const [v = x] = [m.get(0)]; v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Map lookup keeps a saved read across a deletion',
+    "const m = new Map([[0, s], [1, x]]); const saved = m.get(0); m.delete(0); const [v = saved] = [m.get(0)]; v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Map lookup sees absence on repeated reads after a conditional deletion',
+    "const m = new Map([[0, 1]]); if (flag) m.delete(0); m.get(0); if (!m.get(0)) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['Map lookup sees a reinserted key after a conditional deletion',
+    "const m = new Map([[0, s], [1, x]]); if (flag) m.delete(0); m.get(0); m.set(0, s); const [v = x] = [m.get(0)]; v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks run on a present prefix before an empty opaque tail',
+    "let alias = x; const tail = Reflect.get({ a: [] }, 'a'); [0, ...tail].map(() => { alias = s; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks run on a present prefix before a nonempty opaque tail',
+    "let alias = x; const tail = Reflect.get({ a: [1] }, 'a'); [0, ...tail].forEach(() => { alias = s; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks run on a present prefix before a conditional tail',
+    "let alias = x; const tail = flag ? [] : [1]; [0, ...tail].map(() => { alias = s; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks can skip a hole and an optional tail',
+    "let alias = x; const tail = flag ? [] : [1]; [, ...tail].map(() => { alias = s; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['array callbacks skip holes before an empty tail',
+    "let alias = s; [, ...[]].map(() => { alias = x; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks can reach a distinct store in an opaque tail',
+    "let alias = x; const tail = Reflect.get({ a: [1] }, 'a'); [0, ...tail].map((v, i) => { alias = i === 0 ? s : x; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['array callbacks are skipped when the call is short-circuited',
+    "let alias = s; const tail = Reflect.get({ a: [1] }, 'a'); false && [0, ...tail].map(() => { alias = x; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks stop some after a truthy prefix result',
+    "let alias = x; const tail = Reflect.get({ a: [1] }, 'a'); [0, ...tail].some((v, i) => { alias = i === 0 ? s : x; return true; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks stop every after a falsy prefix result',
+    "let alias = x; const tail = flag ? [] : [1]; [0, ...tail].every((v, i) => { alias = i === 0 ? s : x; return false; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks stop find after matching a hole in the prefix',
+    "let alias = x; const tail = flag ? [] : [1]; [, ...tail].find((v, i) => { alias = i === 0 ? s : x; return true; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['array callbacks can reach a distinct store after a nonmatching prefix',
+    "let alias = x; const tail = flag ? [] : [1]; [0, ...tail].find((v, i) => { alias = i === 0 ? s : x; return i > 0; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['an opaque Map key can delete the only entry',
+    'const m = new Map([[0, 1]]); const key: number = Reflect.get({ key: 0 }, "key"); m.delete(key); if (m.values().next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['a known different Map key leaves the entry available',
+    'const m = new Map([[0, 1]]); m.delete(1); if (m.values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a known matching Map key reaches the shared store',
+    'const m = new Map([[0, 1]]); m.delete(0); if (m.values().next().done) s.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque literal spread can yield an entry',
+    'const input: number[] = Reflect.get({ input: [1] }, "input"); if (![...input].values().next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['a known empty literal spread cannot yield an entry',
+    'const input: number[] = []; if (![...input].values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a known nonempty literal spread reaches the shared store',
+    'const input: number[] = [1]; if (![...input].values().next().done) s.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque spread preserves a known leading entry',
+    'const input: number[] = Reflect.get({ input: [] }, "input"); if ([1, ...input].values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['an opaque binding value can run a default that changes the receiver',
+    'let alias = s; const a: (number | undefined)[] = Reflect.get({ a: [undefined] }, "a"); const [v = (alias = x, 1)] = [a[0]]; alias.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['a known binding value skips a default that would change the receiver',
+    'let alias = s; const a = [1]; const [v = (alias = x, 1)] = [a[0]]; alias.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque binding value can run a default that keeps the receiver',
+    'let alias = s; const a: (number | undefined)[] = Reflect.get({ a: [undefined] }, "a"); const [v = (alias = s, 1)] = [a[0]]; alias.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque binding source can skip a default that would restore the receiver',
+    'let alias = x; const a: (number | undefined)[] = Reflect.get({ a: [1] }, "a"); const [v = (alias = s, 1)] = a; alias.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['an overridden next can report exhaustion',
+    'const it = [1].values(); it.next = () => ({ done: true, value: undefined }); if (it.next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['an overridden next can skip a distinct write',
+    'const it = [].values(); it.next = () => ({ done: false, value: 1 }); if (it.next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['an overridden next can reach the shared store',
+    'const it = [1].values(); it.next = () => ({ done: true, value: undefined }); if (it.next().done) s.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['a generator can yield on an unknown branch',
+    'function* values() { if (flag) yield 1; } if (!values().next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a generator can yield inside a loop',
+    'function* values() { for (const n of [1]) yield n; } if (!values().next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['a generator can return before its first yield',
+    'function* values() { if (flag) return; yield 1; } if (values().next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a generator yields on either branch before it can finish',
+    'function* values() { if (flag) yield 1; else yield 2; } if (values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a generator can yield more than once in an unmodeled loop',
+    'function* values() { for (const n of [1, 2]) yield n; } const it = values(); it.next(); if (!it.next().done) x.kv.put("b", 2);',
+    'multi', ['s:alarm,x:b'], []],
+  ['a generator does not yield in an empty loop',
+    'function* values() { for (const n of []) yield n; } if (!values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a generator cannot yield after a definite return',
+    'function* values() { return; yield 1; } if (!values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a generator skips a yield in a known false branch',
+    'function* values() { if (false) yield 1; } if (!values().next().done) x.kv.put("b", 2);',
+    'single', ['s:alarm'], []],
+  ['a definite generator yield reaches the shared store',
+    'function* values() { yield 1; } if (!values().next().done) s.kv.put("b", 2);',
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque argument spread can displace a later argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); pick(...args, s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a fixed empty argument spread keeps the later argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = []; pick(...args, s).kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['a fixed nonempty argument spread supplies the first argument',
+    "function pick(...args: DurableObjectStorage[]) { return args[0]; } const args: DurableObjectStorage[] = [x]; pick(...args, s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an opaque argument spread can fill a later parameter',
+    "function pick(first = s, second = s) { return second; } const args: DurableObjectStorage[] = Reflect.get({ a: [s, x] }, 'a'); pick(...args).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an opaque argument spread leaves an earlier fixed parameter intact',
+    "function pick(first: DurableObjectStorage, ...rest: DurableObjectStorage[]) { return first; } const args: DurableObjectStorage[] = Reflect.get({ a: [x] }, 'a'); pick(s, ...args).kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an opaque argument spread stays open when forwarding a rest parameter',
+    "function pick(first = s, second = s) { return second; } function forward(...args: DurableObjectStorage[]) { return pick(...args); } const args: DurableObjectStorage[] = Reflect.get({ a: [s, x] }, 'a'); forward(...args).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a conditional pop can make the iterator done',
+    "const a = [1]; if (flag) a.pop(); if (a.values().next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['an unreachable pop leaves the iterator open',
+    "const a = [1]; if (false) a.pop(); if (a.values().next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a conditional Map deletion can make the iterator done',
+    "const a = new Map([[0, 1]]); if (flag) a.delete(0); if (a.values().next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a deletion after the first Map entry keeps that entry reachable',
+    "const a = new Map([[0, 1], [1, 2]]); if (flag) a.delete(1); if (a.values().next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a conditional Map deletion can shift a distinct value to the front',
+    "const m = new Map([[0, s], [1, x]]); if (flag) m.delete(0); m.values().next().value!.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['opaque Map lookup guards a write',
+    "const pairs: [number, number][] = Reflect.get({pairs: [[0, 1]]}, 'pairs'); const m = new Map(pairs); if (m.get(0)) x.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['opaque Map lookup followed by a definite clear',
+    "const pairs: [number, number][] = Reflect.get({pairs: [[0, 1]]}, 'pairs'); const m = new Map(pairs); m.clear(); if (m.get(0)) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['unknown Map key can replace a definite entry',
+    "const m = new Map([[0, s]]); const key = Reflect.get({key: 0}, 'key'); m.set(key, x); m.get(0)!.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['a potentially colliding Map write can keep the alarm store',
+    "const m = new Map([[0, s]]); const key = Reflect.get({key: 0}, 'key'); m.set(key, s); m.get(0)!.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['a definite Map overwrite wins over opaque entries and keys',
+    "const more: [number, DurableObjectStorage][] = Reflect.get({more: [[0, x]]}, 'more'); const m = new Map([[0, s], ...more]); m.set(Reflect.get({key: 0}, 'key'), x); m.set(0, s); m.get(0)!.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Map conditional deletion with a correlated repeated lookup',
+    "const m = new Map([[0, s]]); if (flag) m.delete(0); if (!m.get(0)) return; const [v = x] = [m.get(0)]; v.kv.put('b', 2);",
+    'single', ['s:alarm', 's:alarm,s:b'], []],
+  ['Map conditional deletion lets the surviving lookup reach a distinct store',
+    "const m = new Map([[0, x]]); if (flag) m.delete(0); if (!m.get(0)) return; const [v = s] = [m.get(0)]; v.kv.put('b', 2);",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['guaranteed Array.from callback restores a mutable alias',
+    "let alias = x; const tail = Reflect.get({tail: [1]}, 'tail'); Array.from([0, ...tail], () => { alias = s; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['opaque Array.from callback can change a mutable alias',
+    "let alias = s; const tail = Reflect.get({tail: [1]}, 'tail'); Array.from(tail, () => { alias = x; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an empty Array.from input skips the callback alias change',
+    "let alias = s; Array.from([], () => { alias = x; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Array.from callback can keep the alarm store on an opaque tail',
+    "let alias = s; const tail = Reflect.get({tail: [1]}, 'tail'); Array.from(tail, () => { alias = s; }); alias.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Array.from visits a hole in a guaranteed alternative prefix',
+    "let alias = x; Array.from(flag ? [s] : [,], v => { alias = v ?? x; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['a binding uses its default instead of the generator return value',
+    "function* gen(){yield s; return s;} const [, v = x] = gen(); v.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an assignment ignores a distinct generator return value',
+    "function* gen(){yield s; return x;} let v; [, v = s] = gen(); v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['generator explicitly returns a distinct store',
+    "function* gen(){return x;} const it=gen(); (it.next().value ?? s).kv.put('b',2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['generator completion has a value and reports done',
+    "function* gen(){yield x; return s;} const it = gen(); it.next(); const result = it.next(); if (!result.done) x.kv.put('b', 2); (result.value ?? x).kv.put('c', 3);",
+    'single', ['s:alarm,s:c'], []],
+  ['a completed generator skips its return value on subsequent reads',
+    "function* gen(){return x;} const it = gen(); it.next(); (it.next().value ?? s).kv.put('b',2);",
+    'single', ['s:alarm,s:b'], []],
+  ['Array.from skips the generator return value',
+    "function* gen(){yield s; return x;} const [, v = s] = Array.from(gen()); v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['opaque Map lookup with a visible unrelated entry',
+    "const more: [number, number][] = Reflect.get({more: [[1, 1]]}, 'more'); const m = new Map([[0, 1], ...more]); if (m.get(1)) x.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['find on alternative array with a hole',
+    "let alias = s; const a = flag ? [1, 2] : [, 2]; a.find((v, i) => { if (i === 0) return v === 1; alias = x; return true; }); alias.kv.put('b', 2);",
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], []],
+  ['opaque array at reads a tail value',
+    "const more: number[] = Reflect.get({more:[1]}, 'more'); if ([...more].at(0)) x.kv.put('b',2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['array at preserves the guaranteed prefix before an opaque tail',
+    "const more: DurableObjectStorage[] = Reflect.get({more:[x]}, 'more'); [s, ...more].at(0)!.kv.put('b',2);",
+    'single', ['s:alarm,s:b'], []],
+  ['opaque array pop can return a tail value',
+    "const more: number[] = Reflect.get({more:[1]}, 'more'); if ([...more].pop()) x.kv.put('b',2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['pop on a definite empty array skips the write',
+    "if ([...[]].pop()) x.kv.put('b',2);",
+    'single', ['s:alarm'], []],
+  ['a conditional Map deletion preserves a shared receiver',
+    "const m = new Map([[0, s], [1, s]]); if (flag) m.delete(0); m.values().next().value!.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an iterator escaped through an alias can expose a distinct binding default',
+    "const it = [s].values(); let alias = it; Reflect.apply(alias.next, alias, []); const [v = x] = it; v.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an iterator escaped through an alias can keep a shared binding receiver',
+    "const it = [s].values(); let alias = it; Reflect.apply(alias.next, alias, []); const [v = s] = it; v.kv.put('b', 2);",
+    'single', ['s:alarm,s:b'], []],
+  ['an escaped iterator can report done',
+    "const it = [1].values(); Reflect.apply(it.next, it, []); if (it.next().done) x.kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an escaped iterator can report a distinct later value',
+    "const it = [s, x].values(); Reflect.apply(it.next, it, []); (it.next().value ?? s).kv.put('b', 2);",
+    'multi', ['s:alarm,x:b'], []],
+  ['an unreachable iterator escape leaves its first result open',
+    "const it = [1].values(); if (false) Reflect.apply(it.next, it, []); if (it.next().done) x.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a short circuit return precludes a write guarded by the same flag',
+    "const it = [s, x].values(); if (flag && it.next()) return; if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
+  ['a short circuit return allows a write guarded by an independent flag',
+    "const it = [x, s].values(); if (flag && it.next()) return; if (other) { const [v = s] = it; v.kv.put('b', 2); }",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a disjunction can return before a write guarded by its left operand',
+    "const it = [s, x].values(); if (flag || !it.next()) return; if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
+  ['a repeated guard cannot reach the write after returning',
+    "const it = [s, x].values(); if (flag) { it.next(); return; } if (flag) { const [v = s] = it; v.kv.put('b', 2); }",
+    'single', ['s:alarm'], []],
+  ['an independent guard can reach a distinct iterator receiver',
+    "const it = [x, s].values(); if (flag) { it.next(); return; } if (other) { const [v = s] = it; v.kv.put('b', 2); }",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['a stable receiver alias still needs reachability after a guarded return',
+    "const alias = x; const it = [s].values(); if (flag) { it.next(); return; } if (flag) alias.kv.put('b', 2);",
+    'single', ['s:alarm'], []],
+  ['a present binding value skips a write through the reassigned store',
+    "const [v = h.store.kv.put('b', 2)] = (h.store = x, [1]); s.kv.put('c', 3);",
+    'single', ['s:alarm,s:c'], []],
+  ['an empty binding source executes a write through the reassigned store',
+    "const [v = h.store.kv.put('b', 2)] = (h.store = x, []); s.kv.put('c', 3);",
+    'multi', ['s:alarm,x:b,s:c'], []],
+  ['an opaque spread can supply undefined before a known array entry',
+    "const items = Reflect.get({ items: [undefined] }, 'items'); const [v = x.kv.put('b', 2)] = [...items, 1];",
+    'multi', ['s:alarm,x:b'], []],
+  ['an escaped iterator can advance before the binding default',
+    "const it = [1].values(); Reflect.apply(it.next, it, []); const [v = x.kv.put('b', 2)] = it;",
+    'multi', ['s:alarm,x:b'], []],
+  ['incomplete traversal cannot prove that a later binding default was skipped',
+    "const items = [1]; items.length = 10_001; Array.from(items.values()); const [v = x.kv.put('b', 2)] = flag ? [1] : [];",
+    'multi', ['s:alarm', 's:alarm,x:b'], []],
+  ['unrelated iterator branches preserve a stable receiver alias',
+    `const alias = s; ${unrelatedIterators} alias.kv.put('b', 2);`,
+    'single', ['s:alarm,s:b'], independentIteratorFlags],
+  ['unrelated iterator branches cannot hide a reassigned receiver alias',
+    `let alias = s; ${unrelatedIterators} if (flag) alias = x; alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,s:b', 's:alarm,x:b'], independentIteratorFlags],
+  ['a stable alias chain still distinguishes a different parameter',
+    `const original = x; const alias = original; ${unrelatedIterators} alias.kv.put('b', 2);`,
+    'multi', ['s:alarm,x:b'], independentIteratorFlags],
+] as const;
+
+test('#294 receiver reachability and aliases match native JavaScript', () => {
+  for (const [name, body, , expected, extra] of receiverReachabilityCases) {
+    const flags = ['flag', 'other', ...extra];
+    const source = `(function(s, x, h, ${flags.join(', ')}) { void s.setAlarm(1); ${body} })`;
+    const run = new Function(`return ${stripTypeScriptTypes(source)}`)();
+    const traces = new Set<string>();
+    for (let mask = 0; mask < 2 ** flags.length; mask++) {
+      const trace: string[] = [];
+      const s = { setAlarm: () => trace.push('s:alarm'), kv: { put: (key: string) => trace.push(`s:${key}`) } };
+      const x = { kv: { put: (key: string) => trace.push(`x:${key}`) } };
+      run(s, x, { store: s }, ...flags.map((_, i) => Boolean(mask & (1 << i))));
+      traces.add(trace.join(','));
+    }
+    assert.deepEqual([...traces].sort(), [...expected].sort(), name);
+  }
+});
+
+const issue294: typeof VERDICTS = {};
+for (const [name, body, expected, extra = []] of [
+  ['write in an assignment default uses the reassigned store',
+    "let ignored; [ignored = (h.store = x, h.store.kv.put('b', 2))] = [];", 'multi'],
+  ['write in an assignment default can use the alarm store',
+    "let ignored; [ignored = (h.store = s, h.store.kv.put('b', 2))] = [];", 'single'],
+  ['a present assignment value skips the default',
+    "let ignored; [ignored = (h.store = x, h.store.kv.put('b', 2))] = [1]; h.store.kv.put('c', 3);", 'single'],
+  ['write in a computed assignment target uses the reassigned store',
+    "const target = [0]; [target[(h.store = x, h.store.kv.put('b', 2), 0)]] = [1];", 'multi'],
+  ['write in a computed assignment target can use the alarm store',
+    "const target = [0]; [target[(h.store = s, h.store.kv.put('b', 2), 0)]] = [1];", 'single'],
+  ['the assignment RHS runs before the computed target',
+    "const target = [0]; [target[(h.store.kv.put('b', 2), 0)]] = (h.store = x, [1]);", 'multi'],
+  ['the assignment RHS runs before the default',
+    "let ignored; [ignored = h.store.kv.put('b', 2)] = (h.store = x, []);", 'multi'],
+  ['a conditional advance and drain leave the initial item or the default',
+    "const it = [s, x].values(); if (flag) { it.next(); Array.from(it); } const [v = s] = it; v.kv.put('b', 2);", 'single'],
+  ['conditional drain before argument spread may run the parameter default',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = x) { return v; } pick(...it).kv.put('b', 2);", 'multi'],
+  ['conditional drain before argument spread can keep the alarm store',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it).kv.put('b', 2);", 'single'],
+  ['conditional drain before argument spread may shift a following argument',
+    "const it = [s].values(); if (flag) Array.from(it); function pick(v = s) { return v; } pick(...it, x).kv.put('b', 2);", 'multi'],
+  ...iteratorReviewCases,
+  ...iteratorConversionCases.map(([name, body]) => [name, body, 'multi'] as const),
+  ...iteratorConversionControls.map(([name, body]) => [name, body, 'single'] as const),
+  ...receiverReachabilityCases.map(([name, body, expected, , extra]) => [name, body, expected, extra] as const),
+] as const) {
+  issue294[name] = ['run', expected, `
+    export function run(s: DurableObjectStorage, x: DurableObjectStorage, flag: boolean, other: boolean${extra.map((flag) => `, ${flag}: boolean`).join('')}) {
+      void s.setAlarm(1);
+      const h = { store: s };
+      ${body}
+    }`];
+}
 const fetchFixture = `
   import { AwsClient } from 'aws4fetch';
   declare const client: AwsClient;
@@ -1574,7 +2788,7 @@ const fetchFixture = `
   export async function overwritten() { await changed('GET'); await bucket.delete('a'); }
 `;
 const fetchFile = 'workers/mail-backend/src/synthetic-kofra.ts';
-const cases = { ...VERDICTS, ...followUps };
+const cases = { ...VERDICTS, ...followUps, ...issue294 };
 const { functions: verdictFunctions } = analyzeDurableWrites(ROOT, {
   ...Object.fromEntries(Object.values(cases).map(([, , source], i) => [verdictFile(i), `${verdictHead} ${source}`])),
   [fetchFile]: verdictHead + fetchFixture,
@@ -1585,7 +2799,7 @@ test('#253 shared S3 helper follows the HTTP method supplied by each caller', ()
   }
 });
 for (const [i, [name, [symbol, verdict]]] of Object.entries(cases).entries()) {
-  test(`#${name in followUps ? 253 : 163} ${name}`, () => {
+  test(`#${name in issue294 ? 294 : name in followUps ? 253 : 163} ${name}`, () => {
     const found = verdictFunctions.find((f) => f.id === `${verdictFile(i)}#${symbol}`);
     assert.equal(found ? (found.multiStep ? 'multi' : 'single') : 'none', verdict);
   });
