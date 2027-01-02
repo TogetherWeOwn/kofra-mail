@@ -267,7 +267,7 @@ const preload = (bridge: string) => `data:text/javascript,${encodeURIComponent(`
 /** Runs the real CLI. At provider call `op`, sends it `signal`; the provider applies that call either way. */
 async function runCli(s3: S3, stop?: { op: S3Op; signal: NodeJS.Signals }) {
   let pending = stop;
-  const server = createServer(async (incoming, outgoing) => {
+  const server = createServer((incoming, outgoing) => { void (async () => {
     const chunks: Buffer[] = [];
     for await (const chunk of incoming) chunks.push(chunk as Buffer);
     const [url, method, headers] = JSON.parse(incoming.headers['x-request'] as string) as [string, string, [string, string][]];
@@ -281,7 +281,7 @@ async function runCli(s3: S3, stop?: { op: S3Op; signal: NodeJS.Signals }) {
     }
     outgoing.setHeader('x-response', JSON.stringify([response.status, [...response.headers]]));
     outgoing.end(Buffer.from(await response.arrayBuffer()));
-  });
+  })(); });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const bridge = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
