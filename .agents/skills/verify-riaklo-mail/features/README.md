@@ -1,12 +1,12 @@
-# Kofra Mail verification map
+# Riaklo Mail verification map
 
-This directory is the maintained source for verifying user-facing and crash-recovery behavior of Kofra Mail (Riaklo Mail). Read this index before driving the app, then follow the matching feature recipe.
+This directory is the maintained source for verifying user-facing and crash-recovery behavior of Riaklo Mail. Read this index before driving the app, then follow the matching feature recipe.
 
 ## Baseline preconditions
 
 - Use Node `>= 24` with workspace dependencies installed (`make setup` or `npm ci` in root and `workers/mail-backend`).
-- Launch each run with a distinct `--run-id <id>` so scratch directories (`/tmp/kofra-verify-<id>`) and loopback ports never collide.
-- Run `.agents/skills/verify-kofra-mail/helpers/verify-kofra-mail.mjs doctor --run-id <id>` before driving webmail features and require `ok: true`.
+- Launch each run with a distinct `--run-id <id>` so scratch directories (`/tmp/riaklo-verify-<id>`) and loopback ports never collide.
+- Run `.agents/skills/verify-riaklo-mail/helpers/verify-riaklo-mail.mjs doctor --run-id <id>` before driving webmail features and require `ok: true`.
 - Never point verification at production data, real addresses, or production secrets.
 - Never drive an instance that was not started by the current run.
 
@@ -30,7 +30,7 @@ Each feature file starts with an H1 title and one paragraph describing the obser
 
 1. `Sub-features` lists short IDs with one line for each behavior.
 2. `How to get to it (user POV)` lists every user or operator entry point.
-3. `Driving it with verify-kofra-mail` starts with `Preconditions:` and pairs each action with an exact command and observable result.
+3. `Driving it with verify-riaklo-mail` starts with `Preconditions:` and pairs each action with an exact command and observable result.
 4. `Gotchas` lists traps that can invalidate a verification run.
 
 ## Features

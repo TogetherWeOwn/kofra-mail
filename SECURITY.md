@@ -1,7 +1,7 @@
 # Security
 
 Report vulnerabilities privately through GitHub:
-[report a vulnerability](https://github.com/TogetherWeOwn/kofra-mail/security/advisories/new). The
+[report a vulnerability](https://github.com/TogetherWeOwn/riaklo-mail/security/advisories/new). The
 [security policy](.github/SECURITY.md) covers disclosure and safe harbor.
 
 The rest of this file is for agents and maintainers auditing Riaklo Mail or triaging

@@ -14,7 +14,7 @@ Collection runs through a private RPC entrypoint with no routes, public hostname
 
 The production templates enable [Workers Issues](https://developers.cloudflare.com/workers/observability/issues/) on web, backend, sender and the private collector. Leave `MAIL_OBSERVABILITY_ENABLED` unset for Issues alone. The collector then receives no forwarded events.
 
-Cloudflare groups occurrences per Worker. [Issue details](https://developers.cloudflare.com/workers/observability/issues/investigate/) can include the invocation, request path, version, exception message and stack. Detection includes uncaught errors, failed invocations, returned 5xx responses and error logs (including logged errors or stacks). There is no documented switch to redact paths. In [the synthetic check on #258](https://github.com/TogetherWeOwn/kofra-mail/issues/258), the path survived, the query did not, and three repeated failures produced one issue and one report. Recheck that behavior on release.
+Cloudflare groups occurrences per Worker. [Issue details](https://developers.cloudflare.com/workers/observability/issues/investigate/) can include the invocation, request path, version, exception message and stack. Detection includes uncaught errors, failed invocations, returned 5xx responses and error logs (including logged errors or stacks). There is no documented switch to redact paths. In [the synthetic check on #258](https://github.com/TogetherWeOwn/riaklo-mail/issues/258), the path survived, the query did not, and three repeated failures produced one issue and one report. Recheck that behavior on release.
 
 ### Entry points
 

@@ -1,7 +1,7 @@
 # Security policy
 
 Report security vulnerabilities affecting Riaklo Mail or the Workers it deploys privately through GitHub:
-[report a vulnerability](https://github.com/TogetherWeOwn/kofra-mail/security/advisories/new). Please do not open a
+[report a vulnerability](https://github.com/TogetherWeOwn/riaklo-mail/security/advisories/new). Please do not open a
 public issue, and do not disclose them publicly until we have had a reasonable opportunity to
 investigate and remediate them.
 
