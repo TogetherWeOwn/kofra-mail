@@ -67,7 +67,7 @@ async function seedTrashMessage(db) {
   const received = Date.UTC(2026, 0, 1);
   db.prepare(`INSERT INTO messages (id, raw_key, size, sender, recipients, cc, subject, snippet, thread_id,
     flags, internal_date, dedupe_key) VALUES ('m', ?, ?, ?, ?, '', '', ?, 't', 0, ?, ?)`)
-    .run(rawKey, mail.size, mail.sender, mail.to, mail.snippet, received, mail.dedupeKey);
+    .run(rawKey, mail.size, mail.sender, mail.to, mail.snippet, received, mail.dedupeKey ?? 'delivery/m');
   db.prepare("INSERT INTO mailbox_api_display VALUES ('m', ?, NULL)").run(JSON.stringify(mail.display));
   const [move] = threadChanges(sql, { ids: ['t'], set: { folder: 'trash' } }, received);
   db.prepare("UPDATE messages SET flags = ? WHERE id = 'm'").run(move.flags);

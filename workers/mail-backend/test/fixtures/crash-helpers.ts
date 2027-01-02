@@ -6,6 +6,7 @@ export const CRASH_TEST_IDS = [
   'crash-delivery-98-abandoned-resend',
   'crash-delivery-98-late-duplicate-restore',
   'crash-delivery-inbound-no-msgid',
+  'crash-delivery-97-lost-original',
   'crash-delivery-internal-handoff',
   'crash-send-external',
   'crash-send-quota-alarm',
