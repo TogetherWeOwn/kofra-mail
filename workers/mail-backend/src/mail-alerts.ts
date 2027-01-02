@@ -19,6 +19,7 @@ const STUCK_PREFIX = 'delivery_stuck:';
 const HANDOFF_STUCK_PREFIX = 'handoff_stuck:';
 const LINK_REPORTED_PREFIX = 'link_reported:';
 const VIEW_REFUSED_PREFIX = 'view_refused:';
+const isLinkProbeNonce = (value: string) => /^[0-9a-f]{24}$/.test(value);
 const ALERT_PAGE = 12;
 const PRUNE_PAGE = 100;
 
@@ -89,7 +90,7 @@ export class MailAlerts {
       for (const code of ['link_confirm_stale', 'delete_failed'] as const) {
         if (!key.startsWith(`${code}:`)) continue;
         const upload = key.slice(code.length + 1);
-        return { key, event: isLinkUploadId(upload) ? { code, key: upload } : undefined };
+        return { key, event: isLinkUploadId(upload) || (code === 'delete_failed' && isLinkProbeNonce(upload)) ? { code, key: upload } : undefined };
       }
       if (key.startsWith(VIEW_REFUSED_PREFIX)) {
         const [reason, messageId] = key.slice(VIEW_REFUSED_PREFIX.length).split(':');

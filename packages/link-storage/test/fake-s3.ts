@@ -40,7 +40,8 @@ export function fakeS3(options: FakeS3Options) {
   const uploadKeys = new Map<string, string>();
   const failures = new Map<S3Op, number>();
   let loseUploadId = false;
-  let loseCompleted = false;
+  let loseCompleted: 200 | 404 | undefined;
+  let bucketDeleted = false;
   const versions: { key: string; versionId: string }[] = [];
   const markers: { key: string; versionId: string }[] = [];
   let versionCounter = 0;
@@ -113,7 +114,10 @@ export function fakeS3(options: FakeS3Options) {
         ...(op === 'UploadPart' && { unsignedPayload: request.headers.get('x-amz-content-sha256') === 'UNSIGNED-PAYLOAD' }) });
       return response;
     };
-    if (where.bucket !== options.bucket) return record(error('NoSuchBucket', 404));
+    if (bucketDeleted || where.bucket !== options.bucket) {
+      const missing = error('NoSuchBucket', 404);
+      return record(request.method === 'HEAD' ? new Response(null, missing) : missing);
+    }
     if (op === 'unknown') return record(error('NotImplemented', 501));
     if (signedBy === false) return record(error('SignatureDoesNotMatch', 403));
     if (op === 'DeleteObjectVersion' && options.versionIdsOnly) return record(error('NotImplemented', 501));
@@ -224,7 +228,11 @@ export function fakeS3(options: FakeS3Options) {
         const headers = write(where.key, bytes);
         uploads.delete(uploadId);
         uploadKeys.delete(uploadId);
-        if (loseCompleted) { loseCompleted = false; return record(xml('<Error><Code>InternalError</Code></Error>')); }
+        if (loseCompleted) {
+          const status = loseCompleted;
+          loseCompleted = undefined;
+          return record(status === 404 ? error('NoSuchUpload', 404) : error('InternalError', 200));
+        }
         const done = xml(`<CompleteMultipartUploadResult><Key>${where.key}</Key><ETag>&quot;${objectTag(bytes)}&quot;</ETag></CompleteMultipartUploadResult>`);
         for (const [name, value] of Object.entries(headers)) done.headers.set(name, value);
         return record(done);
@@ -234,5 +242,9 @@ export function fakeS3(options: FakeS3Options) {
   }
 
   return { fetch: handle, objects, uploads, versions, markers, calls,
-    fail(op: S3Op, count = 1) { failures.set(op, count); }, enableVersioning() { options.versioning = true; }, loseNextUploadId() { loseUploadId = true; }, loseNextComplete() { loseCompleted = true; } };
+    fail(op: S3Op, count = 1) { failures.set(op, count); }, enableVersioning() { options.versioning = true; }, loseNextUploadId() { loseUploadId = true; },
+    /** Applies the next Complete but answers an error: in a 200, or the 404 that a repeated Complete gets. */
+    loseNextComplete(status: 200 | 404 = 200) { loseCompleted = status; },
+    /** Deletes the bucket with everything in it. */
+    deleteBucket() { bucketDeleted = true; objects.clear(); uploads.clear(); uploadKeys.clear(); versions.length = 0; markers.length = 0; } };
 }
